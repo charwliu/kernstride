@@ -1,0 +1,303 @@
+#pragma once
+#include "kernstride/inference_bridge.h"
+#include "native.hpp"
+#include "kernstride/json.hpp"
+#include <thread>
+#include <mutex>
+
+namespace ks {
+struct MediaEndpoints {
+    using ModelPtr = std::shared_ptr<KSModel>;
+    struct Entry {
+        S architecture;
+        P path;
+        std::mutex mutex;
+        ModelPtr model;
+    };
+    std::map<S, Entry> registry;
+    template <class T>
+    static T checked(T result) {
+        if (!result) {
+            throw Error(ks_error_message(), ks_error_code() ? ks_error_code() : 500);
+        }
+        return result;
+    }
+    MediaEndpoints() {
+        if (opt.speech) {
+            registry["apple-speech"].architecture = "system";
+        }
+        for (const auto& [name, spec] : opt.media_models) {
+            auto& item = registry[name];
+            item.architecture = spec.first;
+            item.path = spec.second;
+        }
+        auto text = models();
+        for (auto& [name, item] : registry) {
+            check(!text.contains(name), "duplicate model id", 409);
+            load(name);
+        }
+    }
+    ModelPtr load(const S& name) {
+        auto& e = registry.at(name);
+        std::lock_guard guard(e.mutex);
+        if (!e.model) {
+            ModelPtr m(checked(e.architecture == "system"
+                                   ? ks_speech_open(opt.exe.c_str())
+                                   : ks_model_open(opt.exe.c_str(), e.path.c_str(), 0, "native", "bf16")),
+                       ks_model_close);
+            if (e.architecture != "system") {
+                check(str(j::parse(ks_model_descriptor(m.get())).at("architecture")) == e.architecture,
+                      "media architecture");
+            }
+            e.model = std::move(m);
+        }
+        return e.model;
+    }
+    void stop(const S& name) {
+        auto& e = registry.at(name);
+        std::lock_guard guard(e.mutex);
+        check(e.model.use_count() <= 1, "model busy", 409);
+        e.model.reset();
+    }
+    O status() {
+        O result;
+        for (auto& [name, e] : registry) {
+            std::lock_guard guard(e.mutex);
+            result[name] =
+                O{{"architecture", e.architecture}, {"loaded", bool(e.model)}, {"busy", e.model.use_count() > 1}};
+        }
+        return result;
+    }
+    static bool matches(const S& path) {
+        return path == "/v1/audio/speech" || path == "/v1/audio/transcriptions" || path == "/v1/images/generations" ||
+               path == "/v1/images/edits";
+    }
+    bool enabled(const S& path, const S& id = {}) const {
+        for (const auto& [name, e] : registry) {
+            if (!id.empty() && name != id) {
+                continue;
+            }
+            if (path == "/v1/audio/transcriptions" && e.architecture == "system") {
+                return true;
+            }
+            if (path == "/v1/audio/speech" && e.architecture != "Qwen-Image-2.1") {
+                return true;
+            }
+            if (path.starts_with("/v1/images/") && e.architecture == "Qwen-Image-2.1") {
+                return true;
+            }
+        }
+        return false;
+    }
+    std::vector<S> names() const {
+        std::vector<S> ids;
+        for (const auto& [name, e] : registry) {
+            ids.push_back(name);
+        }
+        return ids;
+    }
+    // Client data never supplies a path. Only the server chooses local filenames.
+    static O parse(const S& content, const S& body) {
+        if (!content.starts_with("multipart/form-data")) {
+            check(bool(engine::json::parse(body)), "JSON");
+            return j::parse(body).as_object();
+        }
+        auto pos = content.find("boundary=");
+        check(pos != S::npos, "multipart boundary");
+        S boundary = trim(content.substr(pos + 9));
+        if (boundary.size() > 1 && boundary.front() == '"' && boundary.back() == '"') {
+            boundary = boundary.substr(1, boundary.size() - 2);
+        }
+        check(!boundary.empty() && boundary.size() <= 70 && boundary.find_first_of("\r\n") == S::npos,
+              "multipart boundary");
+        auto marker = "--" + boundary;
+        O result;
+        pos = 0;
+        while (true) {
+            check(body.compare(pos, marker.size(), marker) == 0, "multipart delimiter");
+            pos += marker.size();
+            if (body.compare(pos, 2, "--") == 0) {
+                check(body.size() == pos + 2 || body.substr(pos + 2) == "\r\n", "multipart end");
+                break;
+            }
+            check(body.compare(pos, 2, "\r\n") == 0, "multipart header");
+            auto end = body.find("\r\n\r\n", pos);
+            check(end != S::npos && end - pos <= 4096, "multipart header");
+            S header = body.substr(pos, end - pos);
+            auto name = header.find(" name=\"");
+            check(name != S::npos, "multipart name");
+            name += 7;
+            auto quote = header.find('"', name);
+            check(quote != S::npos, "multipart name");
+            auto key = header.substr(name, quote - name);
+            // A boundary prefix inside binary media is ordinary payload.
+            const auto delimiter = "\r\n" + marker;
+            pos = end + 4;
+            while ((pos = body.find(delimiter, pos)) != S::npos) {
+                const auto suffix = pos + delimiter.size();
+                if (body.compare(suffix, 2, "\r\n") == 0 || body.compare(suffix, 2, "--") == 0) break;
+                pos = suffix;
+            }
+            check(pos != S::npos && !result.contains(key), "multipart field");
+            auto value = body.substr(end + 4, pos - end - 4);
+            if (key == "file" || key == "image" || key == "reference_audio") {
+                result[key] = base64(std::move(value), false);
+            } else if (key == "steps" || key == "seed" || key == "n" || key == "guidance" || key == "speed" ||
+                       key == "stream") {
+                result[key] = j::parse(value);
+            } else {
+                result[key] = value;
+            }
+            pos += 2;
+        }
+        return result;
+    }
+    struct Transfer {
+        std::function<void()> connected;
+        std::function<void(const O&)> emit;
+        std::chrono::milliseconds wait, service;
+        bool stream;
+    };
+    static KSPermit* admit(KSPrepared*, const Transfer&);
+    static O run(KSPrepared* raw, const Transfer& transfer) {
+        std::unique_ptr<KSPrepared, decltype(&ks_prepared_close)> p(checked(raw), ks_prepared_close);
+        using Clock = std::chrono::steady_clock;
+        std::unique_ptr<KSPermit, decltype(&ks_permit_close)> ticket(admit(p.get(), transfer), ks_permit_close);
+        auto end = transfer.service.count() ? Clock::now() + transfer.service : Clock::time_point::max();
+        auto connected = [&] {
+            if (Clock::now() >= end) {
+                throw Error("media service timeout", 504, "service_timeout");
+            }
+            transfer.connected();
+        };
+        std::unique_ptr<KSGeneration, decltype(&ks_generation_close)> g(checked(ks_begin(p.get(), ticket.get())),
+                                                                        ks_generation_close);
+        std::jthread monitor([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                try {
+                    connected();
+                }
+                catch (...) {
+                    ks_cancel(g.get());
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        for (;;) {
+            connected();
+            auto line = ks_next(g.get());
+            connected();
+            auto event = j::parse(checked(line)).as_object();
+            auto type = field(event, "type");
+            if (type == "image.completed" || type == "speech.completed") {
+                return event;
+            }
+            check(type == "image.progress" || type == "speech.segment" || type == "speech.audio", "media event", 500);
+            if (transfer.stream) {
+                transfer.emit(event);
+            }
+        }
+    }
+    std::pair<S, S> handle(const S& path, const O& body, const Transfer& connected) {
+        Temp temp;
+        auto save = [&](S encoded, S name) {
+            auto data = base64(std::move(encoded), true);
+            check(!data.empty(), "empty upload");
+            P file = temp.path / name;
+            atomic(file, data);
+            return file;
+        };
+        auto id = field(body, "model");
+        check(!id.empty() && enabled(path, id), "media model", 404);
+        auto selected = load(id);
+        auto locale = field(body, "language", "zh-CN");
+        check(locale.find('\0') == S::npos, "language");
+        if (path == "/v1/audio/transcriptions") {
+            keys(body, "model stream file language response_format");
+
+            check(field(body, "response_format", "json") == "json", "response_format");
+            auto input = save(field(body, "file"), "audio");
+            auto result =
+                run(ks_prepare_speech(
+                        selected.get(), KS_SPEECH_RECOGNIZE, input.c_str(), locale.c_str(), nullptr, 1, nullptr),
+                    connected);
+            return {"application/json", serialize(O{{"text", result.at("text")}})};
+        }
+        if (path == "/v1/audio/speech") {
+            keys(body, "model stream input voice speed language response_format reference_audio reference_text");
+            auto m = selected.get();
+            check(m, "speech model", 404);
+            const auto* format = connected.stream ? "pcm" : "wav";
+            check(field(body, "response_format", format) == format, "response_format");
+            auto text = field(body, "input"), voice = field(body, "voice");
+            auto output = temp.path / "speech.wav";
+            auto speed = get(body, "speed", 1).to_number<double>();
+            check(text.find('\0') == S::npos && voice.find('\0') == S::npos && locale.find('\0') == S::npos,
+                  "speech text");
+            const auto* destination = connected.stream ? nullptr : output.c_str();
+            O terminal;
+            if (body.contains("reference_audio")) {
+                check(voice.empty() && speed == 1, "clone options");
+                auto reference = save(field(body, "reference_audio"), "reference");
+                auto transcript = field(body, "reference_text");
+                check(transcript.find('\0') == S::npos, "reference text");
+                terminal = run(ks_prepare_voice_clone(
+                                   m, text.c_str(), locale.c_str(), reference.c_str(), transcript.c_str(), destination),
+                               connected);
+            } else {
+                check(!body.contains("reference_text"), "reference_audio");
+                terminal =
+                    run(ks_prepare_speech(
+                            m, KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(), voice.c_str(), speed, destination),
+                        connected);
+            }
+            if (connected.stream) {
+                return {"application/json", serialize(terminal)};
+            }
+            return {"audio/wav", read(output)};
+        }
+        keys(body, "model stream prompt size n response_format image steps seed guidance");
+
+        bool edit = path == "/v1/images/edits";
+        check(edit == body.contains("image") && get(body, "n", 1) == 1 &&
+                  field(body, "response_format", "b64_json") == "b64_json",
+              "image options");
+        auto size = field(body, "size", "1024x1024"), prompt = field(body, "prompt");
+        check(std::regex_match(size, std::regex("[1-9][0-9]{1,4}x[1-9][0-9]{1,4}")) && prompt.find('\0') == S::npos,
+              "prompt or size");
+        KSImageRequest r{};
+        auto output = temp.path / "out";
+        r.output = output.c_str();
+        r.prompt = prompt.c_str();
+        r.width = std::stoul(size);
+        r.height = std::stoul(size.substr(size.find('x') + 1));
+        r.steps = get(body, "steps", 40).to_number<unsigned>();
+        r.guidance = get(body, "guidance", 1).to_number<float>();
+        r.seed = get(body, "seed", 0).to_number<uint64_t>();
+        r.reference_resolution = 1024;
+        std::vector<P> inputs;
+        std::vector<const char*> filenames;
+        if (edit) {
+            auto& files = body.at("image");
+            if (files.is_array()) {
+                check(!files.as_array().empty() && files.as_array().size() <= 8, "image count");
+                for (auto& file : files.as_array()) {
+                    inputs.push_back(save(str(file), std::to_string(inputs.size())));
+                }
+            } else {
+                inputs.push_back(save(str(files), "ref"));
+            }
+            for (auto& file : inputs) {
+                filenames.push_back(file.c_str());
+            }
+            r.images = filenames.data();
+            r.image_count = filenames.size();
+        }
+        auto result = run(ks_prepare(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, nullptr, &r), connected);
+        return {"application/json",
+                serialize(O{{"created", time(nullptr)},
+                            {"data", A{O{{"b64_json", base64(read(field(result, "png")), false)}}}}})};
+    }
+};
+} // namespace ks

@@ -1,0 +1,581 @@
+/** @file Resident Qwen4 worker. One private pipe and one writable session per lease slot. */
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <list>
+#include <map>
+#include <numeric>
+#include <random>
+#include "generation_entrypoints.hpp"
+#include "image_grid.hpp"
+#include "kernstride/mapped_file.hpp"
+#include "prefix_cache.hpp"
+#include "verification_capture.hpp"
+#ifdef ENGINE_HAS_METAL_PROJECTION
+#include "qwen/vision.hpp"
+#endif
+#include "generation_request.hpp"
+#include "kernstride/json.hpp"
+#include "kernstride/text_decoder.hpp"
+
+namespace engine::cli {
+namespace {
+template<class T> T unwrap(Result<T> result) {
+    if (!result) fail_owned(std::move(result).error());
+    if constexpr (!std::is_void_v<T>) return std::move(*result);
+}
+
+uint32_t sample(const std::vector<float>& logits, double temperature, double top_p) {
+    require(!logits.empty() && std::ranges::all_of(logits, [](float v) { return std::isfinite(v); }),
+            ErrorCode::numerical, "Invalid logits for sampling");
+    static thread_local std::mt19937 rng(std::random_device{}());
+    std::vector<uint32_t> order(logits.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::sort(order, std::greater{}, [&](uint32_t i) { return logits[i]; });
+    std::vector<double> weights;
+    for (auto i : order) weights.push_back(std::exp((double(logits[i]) - logits[order.front()]) / temperature));
+    const auto limit = top_p * std::accumulate(weights.begin(), weights.end(), 0.);
+    double mass = 0;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        mass += weights[i];
+        if (mass >= limit) {
+            weights.resize(i + 1);
+            break;
+        }
+    }
+    return order[std::discrete_distribution<size_t>(weights.begin(), weights.end())(rng)];
+}
+
+void send(const json::Value& value) {
+    std::cout << json::dump(value) << std::endl;
+}
+}
+
+// Request = [segments, max_output, temperature, top_p, reasoning]. Only template segments allow controls.
+// The next line commits the prepared request, allowing the frontend to reject it untouched.
+static int run_worker(const char* path, const char* capacity, bool& ready) {
+    using V = json::Value;
+    runtime::memory.attach();
+    GenerationRequest request;
+    request.model = path;
+    request.capacity = std::stoull(capacity);
+    require(request.capacity && request.capacity <= 131072, ErrorCode::invalid_argument, "Invalid context");
+    const auto* draft = std::getenv("KS_WORKER_DRAFT");
+    const std::string mode = draft ? draft : "native";
+    require(mode == "native" || mode == "mtp" || mode == "dflash2", ErrorCode::invalid_argument, "Draft mode");
+    const std::string kv = std::getenv("KS_WORKER_KV") ? std::getenv("KS_WORKER_KV") : "bf16";
+    require(kv == "bf16" || kv == "int8", ErrorCode::invalid_argument, "KV format");
+    if (kv == "int8") request.kv_format = Qwen4KvFormat::int8;
+    request.mtp = mode == "mtp";
+    if (mode == "dflash2") request.draft_model = request.model / "dflash2";
+    const auto decoder = unwrap(QwenPieceDecoder::load(path));
+    if (std::getenv("KS_WORKER_COMPILE_MIB")) send(V(std::string("compiling")));
+    auto session = open_qwen4_session(request);
+    require(mode == "native" || session.supports_verification(), ErrorCode::unsupported, "Draft unavailable");
+    const auto* cap = std::getenv("KS_WORKER_PREFILL_ROWS");
+    const auto prefix_width =
+        cap ? std::min(session.prefix_span_limit(), uint32_t(std::stoul(cap))) : session.prefix_span_limit();
+    PrefixCache cache;
+    std::string active_media;
+    struct Visual {
+        std::string file, key;
+        uint32_t start, h, w, sh, sw;
+        bool video, padded;
+        std::string sampling, decoder;
+    };
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    std::unique_ptr<gpu::VisionEncoder> encoder;
+    std::list<std::pair<std::string, std::vector<float>>> features;
+#endif
+    const auto* rows = std::getenv("KS_WORKER_ROWS");
+    const auto tree_rows = rows ? uint32_t(std::stoul(rows)) : 8u;
+    const bool audit = std::getenv("KS_VISION_AUDIT") != nullptr;
+    const char* audit_root = audit ? std::getenv("KS_VISION_AUDIT_DIR") : nullptr;
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> audit_rows(nullptr, &std::fclose);
+    const auto capture_round = std::getenv("KS_WORKER_CAPTURE") ? std::stoul(std::getenv("KS_WORKER_ROUND")) : 0ul;
+    auto record = [&](std::span<const float> logits) {
+        if (!audit) {
+            return;
+        }
+        require(logits.size() == 248320 && std::ranges::all_of(logits, [](float v) { return std::isfinite(v); }),
+                ErrorCode::numerical,
+                "Invalid vision logits");
+        if (audit_root) {
+            require(std::fwrite(logits.data(), sizeof(float), logits.size(), audit_rows.get()) == logits.size(),
+                    ErrorCode::io, "Write visual audit");
+        }
+        std::fprintf(stderr,
+                     "fp32 %s top1=%td\n",
+                     unwrap(validation::content_sha256(std::as_bytes(logits))).c_str(),
+                     std::ranges::max_element(logits) - logits.begin());
+    };
+    std::vector<uint32_t> committed;
+    std::optional<uint32_t> greedy;
+    std::string line;
+    if (std::getenv("KS_WORKER_WARMUP") && session.uses_metal_graph()) {
+        runtime::DeviceTurn turn;
+        const auto begin = std::chrono::steady_clock::now();
+        const auto reserve = mode == "native" ? 1u : tree_rows + 1;
+        if (session.prefix_span_limit() && request.capacity > reserve) {
+            send(V(std::string("prefill")));
+            const size_t width = std::min<uint64_t>(prefix_width, request.capacity - reserve);
+            for (size_t n : {size_t(8), size_t(128), width}) {
+                if (n > width || !n) {
+                    continue;
+                }
+                std::vector<uint32_t> prompt(n, 42);
+                unwrap(session.consume_prefix(prompt));
+                unwrap(session.reset());
+            }
+        }
+        send(V(std::string("decode")));
+        auto token = unwrap(session.consume_selected(42, true)).token;
+        if (session.supports_verification() && request.capacity >= 3) {
+            send(V(std::string("verify")));
+            unwrap(session.verify_adaptive(token,
+                                           decoder.model_end_tokens(),
+                                           std::min<uint64_t>(tree_rows, request.capacity - 1),
+                                           false,
+                                           tree_rows));
+        }
+        unwrap(session.reset());
+        std::fprintf(stderr,
+                     "warmup_ms %.2f\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+    }
+    runtime::memory.sample();
+    ready = true;
+    send(V(std::string("ready")));
+    while (std::getline(std::cin, line)) {
+        const auto parsed = unwrap(json::parse(line));
+        const auto& args = parsed.array();
+        std::vector<Visual> media;
+        std::vector<uint32_t> ids;
+        for (const auto& segment : args.at(0).array()) {
+            const auto& pair = segment.array();
+            if (std::holds_alternative<std::nullptr_t>(pair.at(0).data)) {
+                for (const auto& value : pair.at(1).array()) {
+                    const auto id = value.u64();
+                    require(id < 248320, ErrorCode::invalid_argument, "Prepared token");
+                    ids.push_back(uint32_t(id));
+                }
+                continue;
+            }
+            if (std::holds_alternative<V::Array>(pair.at(1).data)) {
+                const auto& a = pair.at(1).array();
+                auto h = uint32_t(a.at(1).u64()), w = uint32_t(a.at(2).u64()), token = uint32_t(a.at(5).u64());
+                require(h && w && uint64_t(h) * w <= 1024 && (token == 248056 || token == 248057),
+                        ErrorCode::invalid_argument,
+                        "Invalid visual plan");
+                media.push_back({a.at(0).string(),
+                                 {},
+                                 uint32_t(ids.size()),
+                                 h,
+                                 w,
+                                 uint32_t(a.at(3).u64()),
+                                 uint32_t(a.at(4).u64()),
+                                 token == 248057,
+                                 a.at(6).boolean(),
+                                 a.at(7).string(), a.at(8).string()});
+                ids.insert(ids.end(), h * w, token);
+                continue;
+            }
+        }
+        const auto temperature = args.at(2).real(), top_p = args.at(3).real();
+        const auto limit = args.at(1).u64();
+        bool hit =
+            std::ranges::starts_with(ids, committed) && (ids.size() > committed.size() || (greedy && temperature == 0));
+        std::cout << "[" << ids.size() << "," << (media.empty() && active_media.empty() && hit ? committed.size() : 0)
+                  << "]" << std::endl;
+        if (!std::getline(std::cin, line)) break;
+        if (media.empty() && line != "go") {
+            continue;
+        }
+        auto digests = media.empty() ? V(V::Array{}) : unwrap(json::parse(line));
+        require(digests.array().size() == media.size(), ErrorCode::invalid_argument, "Visual digest count");
+        require(!ids.empty() && ids.size() < request.capacity && limit <= request.capacity - ids.size(),
+                ErrorCode::invalid_argument, "Context exceeded");
+
+        cache.begin_media();
+        size_t media_index = 0;
+        for (auto& v : media) {
+            const auto bytes = uint64_t(v.h) * v.w * 4 * 1536 * 2;
+            require(bytes && bytes <= 4096 * 1536 * 2, ErrorCode::resource_limit, "Patch extent");
+            const auto& digest = digests.array()[media_index++].string();
+            require(digest.size() == 64, ErrorCode::invalid_argument, "Visual digest");
+            v.key = v.decoder + "/" + std::string(v.video ? "patch1" : ks::image_grid::version) + "/" +
+                    std::to_string(v.video) + std::to_string(v.padded) + "/" + std::to_string(v.sh) + "/" +
+                    std::to_string(v.sw) + "/" + std::to_string(v.h) + "/" + std::to_string(v.w) + "/" + digest;
+            // Timestamp text affects language history only. The tower sees the
+            // same ordered patch pair even if the requested time range changes.
+            cache.add_media(v.start, v.h, v.w, v.key + "/" + v.sampling);
+        }
+        hit = hit && active_media == cache.media_identity(committed.size());
+        auto snapshot = cache.pin(ids, hit ? committed.size() : 0);
+        std::cout << "[" << snapshot.position << "," << snapshot.bytes() << ",\"" << snapshot.source << "\"]"
+                  << std::endl;
+        if (!std::getline(std::cin, line)) {
+            break;
+        }
+        if (line == "drop") {
+            snapshot.image.reset();
+            snapshot.charge.reset();
+            std::cout << "dropped" << std::endl;
+            continue;
+        }
+        require(line == "begin", ErrorCode::invalid_argument, "Invalid prefix lease");
+        const auto begin = std::chrono::steady_clock::now();
+        if (audit_root) {
+            require(limit && limit <= 256, ErrorCode::resource_limit, "Audit output budget");
+            const auto dir = std::filesystem::path(audit_root);
+            struct stat st{};
+            require(!lstat(dir.c_str(), &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077),
+                    ErrorCode::io,
+                    "Private audit directory required");
+            const auto path = dir / (std::getenv("KS_VISION_AUDIT_BY_SLOT")
+                                         ? "output." + std::to_string(runtime::memory.slot) + ".f32"
+                                         : "output.f32");
+            const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+            require(fd >= 0, ErrorCode::io, "Exclusive audit output");
+            audit_rows.reset(fdopen(fd, "wb"));
+            if (!audit_rows) {
+                close(fd);
+            }
+            require(bool(audit_rows), ErrorCode::io, "Open visual audit");
+        }
+        active_media = cache.media_identity();
+        if (audit_root) {
+            int64_t offset = 0;
+            for (const auto& v : media) {
+                std::fprintf(stderr,"audit visual start=%u height=%u width=%u base=%lld\n",
+                             v.start,v.h,v.w,(long long)v.start+offset);
+                offset += int64_t(std::max(v.h,v.w)) - int64_t(v.h)*v.w;
+            }
+            std::fprintf(stderr,"audit input=%zu delta=%lld\n",ids.size(),(long long)offset);
+        }
+        std::string source;
+        for (;;) {
+            {
+                runtime::DeviceTurn turn;
+                source = cache.resume(session, snapshot, committed);
+            }
+            snapshot.image.reset();
+            snapshot.charge.reset();
+            if (source != "invalid") {
+                break;
+            }
+            // A digest-valid snapshot may still have an incompatible state schema.
+            // Re-admit a strictly shorter candidate before restoring any of its blocks.
+            snapshot = cache.pin(std::span(ids).first(snapshot.position), 0);
+            std::cout << "[" << snapshot.position << "," << snapshot.bytes() << ",\"" << snapshot.source << "\"]"
+                      << std::endl;
+            require(bool(std::getline(std::cin, line)) && line == "begin",
+                    ErrorCode::invalid_argument,
+                    "Invalid replacement lease");
+        }
+        std::vector<uint32_t> chunks;
+        auto record_boundary = [&] {
+            if (audit_root) {
+                int64_t delta = 0;
+                for (auto& v : media) {
+                    if (v.start + v.h*v.w <= committed.size())
+                        delta += int64_t(std::max(v.h,v.w)) - int64_t(v.h)*v.w;
+                }
+                std::fprintf(stderr, "audit cursor=%zu delta=%lld\n", committed.size(), (long long)delta);
+            }
+            if (capture_round && !committed.empty() && (chunks.empty() || chunks.back() != committed.size())) {
+                chunks.push_back(uint32_t(committed.size()));
+            }
+        };
+        record_boundary();
+        if (source != "live") {
+            greedy.reset();
+        }
+        std::vector<Qwen4VisualSpan> spans;
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        std::vector<gpu::VisionInput> missing;
+        std::map<std::string, size_t> first;
+        std::vector<size_t> destinations;
+        for (const auto& v : media) {
+            auto i = spans.size();
+            spans.push_back({v.start, v.h, v.w, {}});
+            if (size_t(v.start) + v.h * v.w <= committed.size() || !first.emplace(v.key, i).second) {
+                continue;
+            }
+            auto it = std::ranges::find_if(features, [&](const auto& f) { return f.first == v.key; });
+            if (it != features.end()) {
+                spans.back().features = it->second;
+                std::fprintf(stderr, "vision hit rows=%u\n", v.h * v.w);
+                continue;
+            }
+            spans.back().features = cache.feature(v.key, size_t(v.h) * v.w * 2048);
+            if (spans.back().features.empty()) {
+                missing.push_back({v.file, 2 * v.h, 2 * v.w});
+                destinations.push_back(i);
+            } else {
+                std::fprintf(stderr, "vision ssd rows=%u video=%d padded=%d\n", v.h * v.w, v.video, v.padded);
+            }
+        }
+        if (!missing.empty()) {
+            V::Array needed;
+            for (auto i : destinations) {
+                needed.push_back(json::number(uint64_t(i)));
+            }
+            send(V(V::Object{{"decode", V(std::move(needed))}}));
+            require(bool(std::getline(std::cin, line)) && line == "go", ErrorCode::io, "Missing media handshake");
+            for (auto i : destinations) {
+                auto& v = media[i];
+                auto file = unwrap(MappedFile::open(v.file));
+                auto patches = file->slice(0, uint64_t(v.h) * v.w * 4 * 1536 * 2);
+                require(unwrap(validation::content_sha256(patches)) == digests.array()[i].string(),
+                        ErrorCode::invalid_format,
+                        "Visual patch digest");
+            }
+            if (!encoder) {
+                encoder = std::make_unique<gpu::VisionEncoder>(path);
+            }
+            auto encoded = [&]{ runtime::DeviceTurn turn; return encoder->encode(missing); }();
+            for (size_t j = 0; j < encoded.size(); ++j) {
+                auto i = destinations[j];
+                const auto& v = media[i];
+                spans[i].features = std::move(encoded[j]);
+                cache.save_feature(v.key, spans[i].features);
+                std::fprintf(stderr, "vision encoded rows=%u video=%d padded=%d\n", v.h * v.w, v.video, v.padded);
+            }
+        }
+        // Publish complete spans in request order, including duplicates.
+        for (size_t i = 0; i < media.size(); ++i) {
+            const auto& v = media[i];
+            if (size_t(v.start) + v.h * v.w <= committed.size()) {
+                continue;
+            }
+            auto sourceIndex = first.at(v.key);
+            if (i != sourceIndex) {
+                spans[i].features = spans[sourceIndex].features;
+            }
+            auto cached = std::ranges::find_if(features, [&](const auto& f) { return f.first == v.key; });
+            if (cached != features.end()) {
+                features.splice(features.begin(), features, cached);
+                continue;
+            }
+            features.emplace_front(v.key, spans[i].features);
+            size_t bytes = 0;
+            for (const auto& f : features) {
+                bytes += f.second.size() * sizeof(float);
+            }
+            while (bytes > cache.feature_budget()) {
+                bytes -= features.back().second.size() * sizeof(float);
+                features.pop_back();
+            }
+        }
+#else
+        if (!media.empty()) {
+            fail_owned({ErrorCode::unsupported, "Vision requires Metal"});
+        }
+#endif
+        unwrap(session.set_visual_inputs(std::move(spans)));
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin);
+        send(V(V::Object{{"cached", json::number(uint64_t(committed.size()))}, {"source", V(source)},
+                         {"restore_ms", json::number(elapsed.count())}}));
+        auto select = [&](uint32_t token) {
+            uint32_t next;
+            if (temperature == 0) {
+                if (audit) {
+                    auto logits = unwrap(session.consume(token, true)).logits;
+                    record(logits);
+                    next = uint32_t(std::ranges::max_element(logits) - logits.begin());
+                } else {
+                    next = unwrap(session.consume_selected(token, true)).token;
+                }
+                greedy = next;
+            } else {
+                next = sample(unwrap(session.consume(token, true)).logits, temperature, top_p);
+                greedy.reset();
+            }
+            committed.push_back(token);
+            return next;
+        };
+        uint32_t next = greedy.value_or(0);
+        if (ids.size() > committed.size()) {
+            const auto restored_position = committed.size();
+            auto prefix = std::span(ids).subspan(committed.size());
+            prefix = prefix.first(prefix.size() - 1);
+            if (!prefix.empty()) {
+                const auto width = prefix_width;
+                while (!prefix.empty()) {
+                    size_t target = (committed.size() / 16384 + 1) * 16384;
+                    size_t safe = cache.safe_boundary(std::min(target, ids.size() - 1));
+                    const auto boundary = safe > committed.size() ? safe - committed.size()
+                                                                  : std::min(target, ids.size() - 1) - committed.size();
+                    const bool overlap = width && width == session.prefix_span_limit() && !media.empty() &&
+                                         std::getenv("KS_WORKER_OVERLAP");
+                    const auto part = prefix.first(
+                        std::min<size_t>({prefix.size(), width ? width * (overlap ? 2u : 1u) : 32, boundary}));
+                    {
+                        runtime::DeviceTurn turn;
+                        if (width) unwrap(session.consume_prefix(part));
+                        else for (auto id : part) unwrap(session.consume_selected(id, false));
+                    }
+                    if (capture_round && part.size() > width && width) {
+                        chunks.push_back(uint32_t(committed.size() + width));
+                    }
+                    committed.insert(committed.end(), part.begin(), part.end());
+                    prefix = prefix.subspan(part.size());
+                    record_boundary();
+                    if (committed.size() == safe && (safe < target || target >= ids.size() || prefix.size() >= 2048) && safe >= 16 &&
+                        !prefix.empty()) {
+                        cache.save(session, committed);
+                    }
+                    // At long-prefill boundaries give the transport a cancellation point.
+                    if (!prefix.empty()) {
+                        std::cout << "null" << std::endl;
+                        if (!std::getline(std::cin, line) || line != "go") return 0;
+                    }
+                }
+            }
+            // Leave the last input outside the snapshot. It must feed the head on every hit.
+            if (committed.size() >= 16 && committed.size() > restored_position) cache.save(session, committed, true);
+            runtime::DeviceTurn turn;
+            next = select(ids.back());
+        }
+        const auto budget = limit ? limit : std::min<uint64_t>(4096, request.capacity - ids.size());
+        IncrementalUtf8 utf8;
+        bool stopped = false;
+        uint64_t count = 0, reasoning_tokens = 0;
+        bool thinking = args.size() > 4 && args.at(4).boolean();
+        bool tool_body = false;
+        const auto before = session.mtp_stats();
+        const auto emit_token = [&](uint32_t token) {
+            if (audit_root) {
+                int64_t rope = int64_t(committed.size());
+                for (const auto& v : media) rope += int64_t(std::max(v.h,v.w)) - int64_t(v.h)*v.w;
+                std::fprintf(stderr,"audit token=%u cursor=%zu rope=%lld\n",token,committed.size(),(long long)rope);
+            }
+            ++count;
+            stopped = std::ranges::contains(decoder.model_end_tokens(), token);
+            if (!stopped) {
+                const auto bytes = unwrap(decoder.piece(token));
+                // Qwen4 encodes the delimiters as individual control tokens.
+                if (!tool_body) {
+                    if (bytes == "<think>") thinking = true;
+                    else if (bytes == "</think>") thinking = false;
+                    else if (thinking) ++reasoning_tokens;
+                    else if (bytes == "<tool_call>") tool_body = true;
+                }
+                const auto piece = unwrap(utf8.push(bytes));
+                if (!piece.empty()) send(V(piece));
+            }
+        };
+        std::fprintf(stderr,
+                     "worker_first_token_ms %.3f\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+        const auto decoding = std::chrono::steady_clock::now();
+        emit_token(next);
+        record_boundary();
+        size_t round = 0;
+        while (!stopped && count < budget) {
+            if (!std::cout) return 1;
+            const auto left = budget - count;
+            if (temperature == 0 && session.supports_verification() && left >= 2) {
+                // Visual MTP uses the two-position graph for both live generation and replay.
+                Qwen4VerificationBatch batch;
+                runtime::VerificationTrace trace;
+                const bool capturing = ++round == capture_round;
+                if (capturing || audit_root) {
+                    trace.tokens.push_back(next);
+                }
+                runtime::VerificationTrace::Scope guard(capturing || audit_root ? &trace : nullptr);
+                if (!media.empty() && mode == "mtp") {
+                    runtime::DeviceTurn turn;
+                    auto pair = unwrap(session.verify_next(next, decoder.model_end_tokens(), audit));
+                    batch.steps.push_back(std::move(pair.first));
+                    if (pair.second) {
+                        batch.steps.push_back(std::move(*pair.second));
+                    }
+                    batch.next_position = pair.next_position;
+                } else {
+                    runtime::DeviceTurn turn;
+                    batch = unwrap(session.verify_adaptive(
+                        next, decoder.model_end_tokens(), left, audit && mode != "dflash2", tree_rows));
+                }
+                require(!batch.steps.empty() && batch.steps.size() <= left &&
+                            batch.next_position == committed.size() + batch.steps.size(),
+                        ErrorCode::numerical, "Invalid verification commit");
+                if (audit_root && !trace.accepted.empty()) {
+                    require(trace.tokens.size() == trace.parents.size() && trace.accepted.size() == batch.steps.size(),
+                            ErrorCode::numerical, "Audit trace dimensions");
+                    std::string path;
+                    for (size_t i=0; i<trace.accepted.size(); ++i) {
+                        const auto j = trace.accepted[i];
+                        const auto expected = i ? batch.steps[i-1].selected : next;
+                        require(j < trace.parents.size() && trace.tokens[j] == expected &&
+                                    (i ? j > trace.accepted[i-1] && trace.parents[j] == trace.accepted[i-1] : !j),
+                                ErrorCode::numerical, "Invalid accepted path");
+                        path += std::to_string(j) + ",";
+                    }
+                    std::string parents;
+                    for (auto p : trace.parents) parents += std::to_string(p) + ",";
+                    std::fprintf(stderr,"audit round=%zu valid=%zu parents=%s accepted=%s\n",
+                                 round,trace.tokens.size(),parents.c_str(),path.c_str());
+                }
+                for (const auto& step : batch.steps) {
+                    require(!stopped, ErrorCode::numerical, "Committed past end token");
+                    record(step.logits);
+                    require(!audit || std::ranges::max_element(step.logits) - step.logits.begin() == step.selected,
+                            ErrorCode::numerical,
+                            "Verification top-1 mismatch");
+                    committed.push_back(next);
+                    next = step.selected;
+                    greedy = next;
+                    emit_token(next);
+                }
+                record_boundary();
+                if (capturing) {
+                    auto profile = mode + "/" + kv + "/" + std::to_string(tree_rows) + "/" +
+                                   std::getenv("KS_WORKER_PROFILE") + "/" +
+                                   capture::hash(std::as_bytes(std::span(active_media)));
+                    capture::save(session, trace, committed, chunks, request.capacity, profile, next);
+                }
+            } else {
+                next = [&]{runtime::DeviceTurn turn;return select(next);}();
+                emit_token(next);
+                if (audit_root) record_boundary();
+            }
+        }
+        const auto after = session.mtp_stats();
+        std::fprintf(stderr,
+                     "worker_decode_ms %.3f tokens=%llu\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decoding).count(),
+                     static_cast<unsigned long long>(count - 1));
+        if (audit_root) {
+            require(std::fclose(audit_rows.release()) == 0, ErrorCode::io, "Close visual audit");
+        }
+        std::fprintf(stderr,
+                     "proposed=%llu accepted=%llu tree_rows=%u\n",
+                     static_cast<unsigned long long>(after.proposed - before.proposed),
+                     static_cast<unsigned long long>(after.accepted - before.accepted),
+                     tree_rows);
+        std::fprintf(stderr, "decode=%s verified=%llu rounds=%llu\n", temperature ? "sample" : mode.c_str(),
+                     static_cast<unsigned long long>(after.verified_tokens - before.verified_tokens),
+                     static_cast<unsigned long long>(after.verification_batches - before.verification_batches));
+        const auto last = unwrap(utf8.finish());
+        if (!last.empty()) send(V(last));
+        runtime::memory.sample();
+        std::cout << "[" << count << "," << (stopped ? "true" : "false") << "," << committed.size() << "," << reasoning_tokens << "]" << std::endl;
+    }
+    return 0;
+}
+int serve_worker(const char* path, const char* capacity) {
+    bool ready = false;
+    try {
+        return run_worker(path, capacity, ready);
+    } catch (...) {
+        // Distinguish explicit initialization failures from transport loss.
+        if (!ready) std::cout << "false" << std::endl;
+        else {
+            std::cout << R"({"worker_failure":true})" << std::endl;
+        }
+        throw;
+    }
+}
+} // namespace engine::cli

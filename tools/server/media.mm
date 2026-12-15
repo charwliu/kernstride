@@ -1,0 +1,247 @@
+#import <AVFoundation/AVFoundation.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include "video_plan.hpp"
+#include "vision.hpp"
+
+#include <vector>
+namespace engine::cli {
+namespace {
+    void ensure(bool ok, const char* msg) {
+        if (!ok)
+            throw std::runtime_error(msg);
+    }
+    // The media process receives only private copies created by the loopback frontend.
+    // Probe and decode repeat the same bounded frame selection and compare plans.
+    struct Frame {
+        CVPixelBufferRef pixels = nullptr;
+        CVMetalTextureRef mapped = nullptr;
+        id<MTLTexture> texture = nil;
+        ~Frame() {
+            if (mapped)
+                CFRelease(mapped);
+            if (pixels)
+                CFRelease(pixels);
+        }
+    };
+    struct Converter {
+        gpu::PatchEncoder patches;
+        id<MTLDevice> device = (__bridge id<MTLDevice>)patches.device();
+        CVMetalTextureCacheRef cache = nullptr;
+        size_t uploaded = 0;
+        Converter() {
+            if (!std::getenv("KS_VISION_FORCE_UPLOAD"))
+                CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &cache);
+        }
+        ~Converter() {
+            if (cache)
+                CFRelease(cache);
+            if (std::getenv("KS_VISION_AUDIT") || uploaded)
+                fprintf(stderr, "vision uploaded_bytes=%zu\n", uploaded);
+        }
+        std::shared_ptr<Frame> raster(CGImageRef image, unsigned w, unsigned h) {
+            ensure(image && CGImageGetWidth(image) == w && CGImageGetHeight(image) == h, "Raster extent");
+            auto f = std::make_shared<Frame>();
+            NSDictionary* props = @{
+                (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+                (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES
+            };
+            ensure(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)props,
+                                       &f->pixels) == kCVReturnSuccess,
+                   "Pixel allocation");
+            auto pixels = f->pixels;
+            ensure(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel lock");
+            auto stride = CVPixelBufferGetBytesPerRow(pixels);
+            auto base = CVPixelBufferGetBaseAddress(pixels);
+            if (!base || stride < size_t(w) * 4) {
+                CVPixelBufferUnlockBaseAddress(pixels, 0);
+                throw std::runtime_error("Invalid pixel storage");
+            }
+            std::memset(base, 255, stride * h);
+            auto color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            auto context =
+                CGBitmapContextCreate(base, w, h, 8, stride, color,
+                                      unsigned(kCGImageAlphaPremultipliedFirst) | unsigned(kCGBitmapByteOrder32Little));
+            CGColorSpaceRelease(color);
+            if (!context) {
+                CVPixelBufferUnlockBaseAddress(pixels, 0);
+                throw std::runtime_error("Pixel conversion");
+            }
+            CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+            CGContextRelease(context);
+            ensure(CVPixelBufferUnlockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel unlock");
+            if (cache &&
+                CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, pixels, nullptr, MTLPixelFormatBGRA8Unorm, w,
+                                                          h, 0, &f->mapped) == kCVReturnSuccess)
+                f->texture = CVMetalTextureGetTexture(f->mapped);
+            if (!f->texture) {
+                auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                               width:w
+                                                                              height:h
+                                                                           mipmapped:NO];
+                desc.storageMode = MTLStorageModeShared;
+                f->texture = [device newTextureWithDescriptor:desc];
+                ensure(f->texture &&
+                           CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
+                       "Pixel upload");
+                [f->texture replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                              mipmapLevel:0
+                                withBytes:CVPixelBufferGetBaseAddress(pixels)
+                              bytesPerRow:stride];
+                ensure(CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
+                       "Upload unlock");
+                uploaded += size_t(w) * h * 4;
+            }
+            return f;
+        }
+        void write(NSString* file, unsigned gw, unsigned gh, const Frame& a, const Frame& b) {
+            patches.encode({file.fileSystemRepresentation, gh, gw}, (__bridge void*)a.texture,
+                           (__bridge void*)b.texture);
+        }
+    };
+    void bounds(double width, double height) {
+        ensure(width > 0 && height > 0 && width * height <= 16777216 && width <= 8192 && height <= 8192 &&
+                   std::max(width, height) <= 64 * std::min(width, height),
+               "Unsupported media dimensions");
+    }
+    int media(bool decode, NSString* path, bool video, int64_t start, int64_t end, bool paired, unsigned gw,
+              unsigned gh, bool analyze) {
+        auto url = [NSURL fileURLWithPath:path];
+        auto file = [path stringByAppendingString:@".patches"];
+        if (!video) {
+            std::unique_ptr<CGImageSource, decltype(&CFRelease)> src(
+                CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr), CFRelease);
+            ensure(src && CGImageSourceGetCount(src.get()) == 1, "Invalid single image");
+            NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src.get(), 0, nullptr));
+            unsigned w = [props[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedIntValue];
+            unsigned h = [props[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedIntValue];
+            bounds(w, h);
+            const int orientation = [props[(__bridge NSString*)kCGImagePropertyOrientation] intValue];
+            if (orientation >= 5)
+                std::swap(w, h);
+            if (decode || analyze) {
+                const auto extent = analyze ? std::min(1024u, std::max(w, h)) : std::max(w, h);
+                NSDictionary* opts = @{
+                    (__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+                    (__bridge NSString*)kCGImageSourceCreateThumbnailWithTransform : @YES,
+                    (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize : @(extent)
+                };
+                std::unique_ptr<CGImage, decltype(&CGImageRelease)> img(
+                    CGImageSourceCreateThumbnailAtIndex(src.get(), 0, (__bridge CFDictionaryRef)opts), CGImageRelease);
+                Converter converter;
+                if (analyze) {
+                    ensure(img && CGImageGetWidth(img.get()) && CGImageGetHeight(img.get()) &&
+                               CGImageGetWidth(img.get()) <= extent && CGImageGetHeight(img.get()) <= extent,
+                           "Invalid image preview");
+                    unsigned pw = CGImageGetWidth(img.get()), ph = CGImageGetHeight(img.get());
+                    auto frame = converter.raster(img.get(), pw, ph);
+                    auto n = converter.patches.statistics((__bridge void*)frame->texture);
+                    printf("[%u,%u,[0],%d,[%u,%u,%u,%u,%u]]\n", w, h, orientation, pw * ph, n[0], n[1], n[2], n[3]);
+                    return 0;
+                }
+                auto frame = converter.raster(img.get(), w, h);
+                converter.write(file, gw, gh, *frame, *frame);
+            }
+            printf("[%u,%u,[0],%d]\n", w, h, orientation);
+            return 0;
+        }
+        auto asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+        AVAssetTrack* track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        ensure(track && !asset.hasProtectedContent, "Video track unavailable");
+        auto size = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+        bounds(std::abs(size.width), std::abs(size.height));
+        auto w = unsigned(std::round(std::abs(size.width))), h = unsigned(std::round(std::abs(size.height)));
+        ensure(w && h, "Empty video raster");
+        auto micros = [](CMTime t) { return CMTimeConvertScale(t, 1000000, kCMTimeRoundingMethod_Default).value; };
+        int64_t duration = micros(asset.duration);
+        if (end < 0)
+            end = duration;
+        ensure(start >= 0 && start < end && end <= duration && duration <= 600000000, "Video interval");
+        auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
+        ensure(cursor != nil, "Video has no sample cursor");
+        std::vector<std::pair<CMTime, size_t>> samples;
+        size_t count = 0;
+        do {
+            auto t = cursor.presentationTimeStamp;
+            ensure(++count <= 72000 && CMTIME_IS_NUMERIC(t), "Video frame limit or invalid time");
+            for (AVAssetTrackSegment* segment in track.segments) {
+                const auto mapping = segment.timeMapping;
+                if (segment.empty || !CMTimeRangeContainsTime(mapping.source, t))
+                    continue;
+                auto pts = CMTimeMapTimeFromRangeToRange(t, mapping.source, mapping.target);
+                if (micros(pts) >= start && micros(pts) < end)
+                    samples.emplace_back(pts, count - 1);
+            }
+        }
+        while ([cursor stepInPresentationOrderByCount:1] == 1);
+        std::stable_sort(samples.begin(), samples.end(),
+                         [](auto a, auto b) { return CMTimeCompare(a.first, b.first) < 0; });
+        ensure(!samples.empty(), "Empty video interval");
+        std::vector<int64_t> pts;
+        for (auto& sample : samples)
+            pts.push_back(micros(sample.first));
+        const auto slots = ks::video_slots(pts, end - start, paired, 33554432ull / (uint64_t(w) * h));
+        const unsigned frames = unsigned(slots.size());
+        ensure(uint64_t(w) * h * ((frames + 1) & ~1u) <= 67108864, "Video raster budget");
+        auto gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.requestedTimeToleranceBefore = gen.requestedTimeToleranceAfter = kCMTimeZero;
+        printf("[%u,%u,[", w, h);
+        auto converter = decode ? std::make_unique<Converter>() : nullptr;
+        std::shared_ptr<Frame> previous, current;
+        for (unsigned i = 0; i < frames; ++i) {
+            auto t = samples[slots[i]].first;
+            printf("%s%lld", i ? "," : "", static_cast<long long>(micros(t)));
+            if (decode) {
+                if (!i || slots[i] != slots[i - 1]) {
+                    CMTime actual;
+                    std::unique_ptr<CGImage, decltype(&CGImageRelease)> img(
+                        [gen copyCGImageAtTime:t actualTime:&actual error:nil], CGImageRelease);
+                    ensure(img && CMTimeCompare(actual, t) == 0, "Sample time mismatch");
+                    current = converter->raster(img.get(), w, h);
+                }
+                if (i % 2 == 0)
+                    previous = current;
+                if (i % 2 || i + 1 == frames) {
+                    converter->write([file stringByAppendingFormat:@".%u", i / 2], gw, gh, *previous, *current);
+                    previous.reset();
+                }
+            }
+        }
+        printf("],%s,[", slots.size() > samples.size() ? "true" : "false");
+        for (unsigned i = 0; i < frames; ++i)
+            printf("%s%zu", i ? "," : "", samples[slots[i]].second);
+        const auto t = track.preferredTransform;
+        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]]\n",
+               track.trackID, t.a, t.b, t.c, t.d, t.tx, t.ty);
+        return 0;
+    }
+} // namespace
+int media_command(int argc, char** argv) {
+    if (argc < 7 || strcmp(argv[1], "--media-worker"))
+        return -1;
+    bool decode = !strcmp(argv[2], "decode");
+    int count = argc - (decode ? 2 : 0);
+    if (count != 7 && count != 8)
+        return -1;
+    @autoreleasepool {
+        try {
+            return media(!strcmp(argv[2], "decode"), [NSString stringWithUTF8String:argv[3]], !strcmp(argv[4], "video"),
+                         std::stoll(argv[5]), std::stoll(argv[6]), count == 8 && !strcmp(argv[7], "paired"),
+                         decode ? std::stoul(argv[count]) : 0, decode ? std::stoul(argv[count + 1]) : 0,
+                         !decode && count == 8 && !strcmp(argv[7], "statistics"));
+        }
+        catch (const std::exception& e) {
+            fprintf(stderr, "%s\n", e.what());
+            return 2;
+        }
+    }
+}
+} // namespace engine::cli

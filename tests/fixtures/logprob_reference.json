@@ -1,0 +1,533 @@
+{
+  "oracle": "Python decimal exp/ln, weighted groups, 500 and 800 decimal digits",
+  "float_inputs": "exact F32 via bit decoding and Decimal.from_float",
+  "rounding": "both precisions must produce identical F64 bits",
+  "extreme_cutoff": "delta<-2000 contributes less than N*exp(-2000); N<=248320, below half minimum F64 subnormal",
+  "scalar_gate_ULP": 8,
+  "negative_reference_requires_negative_actual": true,
+  "cases": [
+    {
+      "name": "dominant-tail",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13570356756753357348
+        },
+        {
+          "f32_bits": 3256877056,
+          "count": 1,
+          "f64_logprob_bits": 13854198353698488320
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "dominant-tail-reversed",
+      "groups": [
+        {
+          "f32_bits": 3256877056,
+          "count": 1,
+          "f64_logprob_bits": 13854198353698488320
+        },
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13570356756753357348
+        }
+      ],
+      "top_ids": [
+        1,
+        0
+      ]
+    },
+    {
+      "name": "vocabulary-202048-tail",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13649904128626623518
+        },
+        {
+          "f32_bits": 3256877056,
+          "count": 202047,
+          "f64_logprob_bits": 13854198353698488441
+        }
+      ],
+      "top_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "name": "vocabulary-248320-tail",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13651130715852820249
+        },
+        {
+          "f32_bits": 3256877056,
+          "count": 248319,
+          "f64_logprob_bits": 13854198353698488468
+        }
+      ],
+      "top_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "name": "vocabulary-248320-tail-reversed",
+      "groups": [
+        {
+          "f32_bits": 3256877056,
+          "count": 248319,
+          "f64_logprob_bits": 13854198353698488468
+        },
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13651130715852820249
+        }
+      ],
+      "top_ids": [
+        248319,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "name": "uniform-202048",
+      "groups": [
+        {
+          "f32_bits": 1148846080,
+          "count": 202048,
+          "f64_logprob_bits": 13846438798229477867
+        }
+      ],
+      "top_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "name": "uniform-248320",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 248320,
+          "f64_logprob_bits": 13846554885796730937
+        }
+      ],
+      "top_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "name": "equal-peaks-and-tail",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 2,
+          "f64_logprob_bits": 13827790571168218837
+        },
+        {
+          "f32_bits": 3256877056,
+          "count": 65535,
+          "f64_logprob_bits": 13854295905491740923
+        }
+      ],
+      "top_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "name": "mixed-scales",
+      "groups": [
+        {
+          "f32_bits": 3284664320,
+          "count": 17,
+          "f64_logprob_bits": 13869129610389045826
+        },
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13828245713945134143
+        },
+        {
+          "f32_bits": 3248488448,
+          "count": 10001,
+          "f64_logprob_bits": 13849904080869401634
+        },
+        {
+          "f32_bits": 3212836864,
+          "count": 3,
+          "f64_logprob_bits": 13833903684427334175
+        },
+        {
+          "f32_bits": 3256877056,
+          "count": 65537,
+          "f64_logprob_bits": 13854303017097630225
+        }
+      ],
+      "top_ids": [
+        17,
+        10019,
+        10020,
+        10021,
+        18,
+        19,
+        20
+      ]
+    },
+    {
+      "name": "near-unit-peaks",
+      "groups": [
+        {
+          "f32_bits": 1065353216,
+          "count": 1,
+          "f64_logprob_bits": 13835739416297926325
+        },
+        {
+          "f32_bits": 1065353217,
+          "count": 2,
+          "f64_logprob_bits": 13835739416029490869
+        },
+        {
+          "f32_bits": 1065353215,
+          "count": 7,
+          "f64_logprob_bits": 13835739416432144053
+        }
+      ],
+      "top_ids": [
+        1,
+        2,
+        0,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "name": "zero-and-f32-subnormal",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13832294170795588079
+        },
+        {
+          "f32_bits": 2147483648,
+          "count": 1,
+          "f64_logprob_bits": 13832294170795588079
+        },
+        {
+          "f32_bits": 1,
+          "count": 1,
+          "f64_logprob_bits": 13832294170795588079
+        },
+        {
+          "f32_bits": 2147483649,
+          "count": 1,
+          "f64_logprob_bits": 13832294170795588079
+        }
+      ],
+      "top_ids": [
+        2,
+        0,
+        1,
+        3
+      ]
+    },
+    {
+      "name": "f32-extremes",
+      "groups": [
+        {
+          "f32_bits": 2139095039,
+          "count": 1,
+          "f64_logprob_bits": 0
+        },
+        {
+          "f32_bits": 4286578687,
+          "count": 1,
+          "f64_logprob_bits": 14411518807048716288
+        },
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 14407015207421345792
+        }
+      ],
+      "top_ids": [
+        0,
+        2,
+        1
+      ]
+    },
+    {
+      "name": "single",
+      "groups": [
+        {
+          "f32_bits": 1065353216,
+          "count": 1,
+          "f64_logprob_bits": 0
+        }
+      ],
+      "top_ids": [
+        0
+      ]
+    },
+    {
+      "name": "masked",
+      "groups": [
+        {
+          "f32_bits": 4286578688,
+          "count": 3,
+          "f64_logprob_bits": 18442240474082181120
+        },
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13615392753027062296
+        },
+        {
+          "f32_bits": 3256877056,
+          "count": 1024,
+          "f64_logprob_bits": 13854198353698488321
+        }
+      ],
+      "top_ids": [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ]
+    },
+    {
+      "name": "masked-equal-peaks",
+      "groups": [
+        {
+          "f32_bits": 4286578688,
+          "count": 4,
+          "f64_logprob_bits": 18442240474082181120
+        },
+        {
+          "f32_bits": 0,
+          "count": 3,
+          "f64_logprob_bits": 13833299120010136883
+        },
+        {
+          "f32_bits": 2147483648,
+          "count": 2,
+          "f64_logprob_bits": 13833299120010136883
+        }
+      ],
+      "top_ids": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-80",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13310386049994141253
+        },
+        {
+          "f32_bits": 3265265664,
+          "count": 1,
+          "f64_logprob_bits": 13858701953325858816
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-100",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 13180501324575453021
+        },
+        {
+          "f32_bits": 3267887104,
+          "count": 1,
+          "f64_logprob_bits": 13860109328209412096
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-700",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 9282287353353285759
+        },
+        {
+          "f32_bits": 3291414528,
+          "count": 1,
+          "f64_logprob_bits": 13872740517789302784
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-740",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 9223372036854775893
+        },
+        {
+          "f32_bits": 3292069888,
+          "count": 1,
+          "f64_logprob_bits": 13873092361510191104
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-744",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 9223372036854775810
+        },
+        {
+          "f32_bits": 3292135424,
+          "count": 1,
+          "f64_logprob_bits": 13873127545882279936
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-745",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 9223372036854775809
+        },
+        {
+          "f32_bits": 3292151808,
+          "count": 1,
+          "f64_logprob_bits": 13873136341975302144
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-746",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 9223372036854775808
+        },
+        {
+          "f32_bits": 3292168192,
+          "count": 1,
+          "f64_logprob_bits": 13873145138068324352
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "gap-800",
+      "groups": [
+        {
+          "f32_bits": 0,
+          "count": 1,
+          "f64_logprob_bits": 9223372036854775808
+        },
+        {
+          "f32_bits": 3293052928,
+          "count": 1,
+          "f64_logprob_bits": 13873620127091523584
+        }
+      ],
+      "top_ids": [
+        0,
+        1
+      ]
+    }
+  ],
+  "case_count": 23,
+  "complete_values": 1291227,
+  "unformatted_header_sha256": "37f7fb406838576e1aadac89008de425d63bcfc89504dbb0117b1c09237b04f6",
+  "model_or_GPU_executed": false
+}

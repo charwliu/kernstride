@@ -1,0 +1,358 @@
+#pragma once
+#include "qwen_tts.hpp"
+
+namespace embedded {
+using namespace ks;
+inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr) {
+    O event = j::parse(child.line(120000, cancelled)).as_object();
+    if (field(event, "type") == "speech.error") {
+        throw Error(field(event, "message"), 422);
+    }
+    return event;
+}
+
+// Probe only the copied, private input. The probe never starts analysis and
+// exits before admission. Recheck its format or selected voice at execution.
+struct SpeechPlan {
+    Temp files;
+    S worker;
+    P output;
+    O request, format;
+    KSResources resources{};
+    KSAudioFormat audio{};
+    bool recognize;
+    std::shared_ptr<const QwenSpeech> qwen;
+    SpeechPlan(S binary, KSTask task, const char* input, const char* locale, S voice, double speed, S destination,
+               std::shared_ptr<const QwenSpeech> model, S reference = {}, S transcript = {}) :
+        worker(std::move(binary)), recognize(task == KS_SPEECH_RECOGNIZE), qwen(std::move(model)) {
+        check(input && *input && locale && *locale && std::strlen(locale) <= 64, "speech input and locale");
+        request["locale"] = locale;
+        if (qwen) {
+            check(!recognize && speed == 1, "Qwen3-TTS only accepts synthesis at native speed");
+            check(qwen->base == !reference.empty(),
+                  "Base requires reference audio, CustomVoice requires a preset voice");
+            if (qwen->base) {
+                check(voice.empty(), "cannot mix a preset voice and reference audio");
+                voice = "clone";
+                if (!transcript.empty()) {
+                    check(!trim(transcript).empty() && transcript.size() <= 8192, "invalid reference transcript");
+                    request["transcript"] = transcript;
+                }
+            } else {
+                if (voice.empty()) {
+                    voice = "vivian";
+                }
+                std::ranges::transform(voice, voice.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                check(std::ranges::any_of(qwen->voices, [&](const V& v) { return str(v) == voice; }),
+                      "unknown Qwen3-TTS voice");
+            }
+            qwen->verify();
+            request["model"] = qwen->root.string();
+            static const std::map<S, S> languages{{"zh", "chinese"}, {"en", "english"}, {"ja", "japanese"},
+                                                  {"ko", "korean"}, {"fr", "french"}, {"de", "german"},
+                                                  {"es", "spanish"}, {"pt", "portuguese"}, {"it", "italian"},
+                                                  {"ru", "russian"}};
+            S code(locale, std::strcspn(locale, "-"));
+            std::ranges::transform(code, code.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            check(languages.contains(code), "Unsupported Qwen3-TTS language", 422);
+            request["language"] = languages.at(code);
+        } else {
+            check(reference.empty() && transcript.empty(), "voice cloning requires Qwen3-TTS Base");
+        }
+        if (recognize || !reference.empty()) {
+            P source(recognize ? S(input) : reference);
+            check(fs::is_regular_file(source), "expected an audio file");
+            auto size = fs::file_size(source);
+            check(size && size <= (128ULL << 20), "audio input exceeds 128 MiB or empty", 413);
+            auto copy = files.path / "audio";
+            std::ifstream from(source, std::ios::binary);
+            std::ofstream to(copy, std::ios::binary);
+            std::array<char, 65536> block;
+            for (auto left = size; left;) {
+                auto n = std::min<uintmax_t>(block.size(), left);
+                check(bool(from.read(block.data(), n)) && bool(to.write(block.data(), n)), "audio copy");
+                left -= n;
+            }
+            to.close();
+            check(to && from.peek() == EOF, "audio changed while preparing");
+            request[recognize ? "path" : "reference"] = copy.string();
+        }
+        if (recognize) {
+            check(destination.empty() && voice.empty() && speed == 1, "recognition options");
+            request["task"] = "recognize";
+        } else {
+            check(task == KS_SPEECH_SYNTHESIZE && std::strlen(input) <= 8192 && !trim(input).empty() &&
+                      voice.size() <= 256 && speed >= 0.5 && speed <= 2,
+                  "speech text, voice or speed");
+            if (!destination.empty()) {
+                output = fs::absolute(destination);
+                check(fs::is_directory(output.parent_path()) && !fs::exists(output), "expected new WAV file");
+            }
+            request["task"] = "synthesize";
+            request["text"] = input;
+            request["voice"] = voice;
+            request["speed"] = speed;
+        }
+        resources.estimated_bytes = (256ULL << 20) + (qwen ? qwen->deviceBytes : 0);
+        if (qwen && !qwen->base) {
+            // Preset voices are fully specified by the checked model configuration.
+            request["mode"] = "custom_voice";
+            request["transcript"] = "";
+            return;
+        }
+        Child probe;
+        probe.start({}, {}, worker);
+        probe.send(serialize(request));
+        shutdown(probe.fd, SHUT_WR);
+        format = speech_event(probe);
+        check(field(format, "type") == "ready", "speech preparation", 503);
+        // System speech assets live in an OS-managed service. Budget the
+        // worker and a conservative full float decode of the source.
+        if (recognize || !reference.empty()) {
+            audio.audio_frames = format.at("frames").to_number<uint64_t>();
+            audio.sample_rate = format.at("sample_rate").to_number<uint32_t>();
+            audio.channels = format.at("channels").to_number<uint32_t>();
+            resources.estimated_bytes += audio.audio_frames * (audio.channels * sizeof(float) + 8);
+        } else {
+            request["voice"] = format.at("voice");
+        }
+    }
+};
+
+struct WaveFile {
+    S temporary;
+    FILE* file = nullptr;
+    ~WaveFile() {
+        if (file) {
+            fclose(file);
+        }
+        if (!temporary.empty()) {
+            unlink(temporary.c_str());
+        }
+    }
+    void append(const P& output, const S& samples) {
+        if (!file) {
+            S path = (output.parent_path() / ".ks-audio-XXXXXX").string();
+            int fd = mkstemp(path.data());
+            check(fd >= 0, "create WAV file");
+            temporary = std::move(path);
+            file = fdopen(fd, "wb");
+            if (!file) {
+                ::close(fd);
+                throw Error("open WAV file");
+            }
+            check(!fseek(file, 44, SEEK_SET), "reserve WAV header");
+        }
+        check(fwrite(samples.data(), 1, samples.size(), file) == samples.size(), "write WAV");
+    }
+    void publish(const P& output, uint32_t frames, uint32_t rate, const std::atomic<bool>& cancelled) {
+        // RIFF PCM, mono s16le. Apple Silicon is little endian.
+        uint32_t header[] = {0x46464952,
+                             36 + frames * 2,
+                             0x45564157,
+                             0x20746d66,
+                             16,
+                             0x00010001,
+                             rate,
+                             rate * 2,
+                             0x00100002,
+                             0x61746164,
+                             frames * 2};
+        check(file && !fseek(file, 0, SEEK_SET) && fwrite(header, 1, 44, file) == 44 && !fflush(file), "finish WAV");
+        check(!fclose(std::exchange(file, nullptr)), "close WAV");
+        check(!cancelled, "cancelled", 499);
+        check(!renamex_np(temporary.c_str(), output.c_str(), RENAME_EXCL), "publish WAV", 409);
+        temporary.clear();
+    }
+};
+
+struct SpeechTask {
+    std::shared_ptr<const SpeechPlan> plan;
+    std::chrono::steady_clock::time_point expiry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::atomic<bool> cancelled{false};
+    Child child;
+    Child* output = nullptr;
+    std::unique_ptr<WaveFile> wave;
+    S event;
+    uint32_t frames = 0, rate = 0;
+    bool done = false;
+    explicit SpeechTask(std::shared_ptr<const SpeechPlan> p) : plan(std::move(p)) {
+        // Runtime::admit_media holds the admission mutex.
+        std::lock_guard guard(QwenSpeech::slotMutex);
+        check(!QwenSpeech::busy, "speech busy", 429);
+        if (QwenSpeech::resident != plan->qwen.get()) {
+            QwenSpeech::evict();
+        }
+        for (;;) {
+            {
+                SharedMemory::Lease lock(shared_memory, 0);
+                auto& h = *shared_memory.data;
+                auto& slot = h.workers[9];
+                auto bytes = plan->resources.estimated_bytes;
+                uint64_t device = plan->qwen ? plan->qwen->deviceBytes : 0;
+                auto host = bytes - device;
+                device = std::max(device, slot.current);
+                check(host + device <= h.budget - sizeof(h) - h.capacity - h.workers[10].charge(),
+                      "speech memory budget",
+                      503);
+                check(device <= h.device_limit - h.expert_size, "Qwen3-TTS device budget", 503);
+                bool fits = h.reserved() - slot.charge() <= h.budget - host - device;
+                if (fits && device) {
+                    auto used = h.preview_device;
+                    for (auto& w : h.workers) {
+                        if (&w != &slot) {
+                            used += std::max(w.current, w.planned);
+                        }
+                    }
+                    fits = used <= h.device_limit - device;
+                }
+                if (fits) {
+                    slot.planned = device;
+                    slot.host = host;
+                    QwenSpeech::busy = true;
+                    return;
+                }
+            }
+            if (!runtime.evict_language()) {
+                throw Error("speech memory budget", 503, "memory_busy");
+            }
+        }
+    }
+    ~SpeechTask() {
+        finish();
+    }
+    void finish(bool completed = false) {
+        if (done) {
+            return;
+        }
+        done = true;
+        if (!completed && child.pid > 0) {
+            kill(child.pid, SIGKILL);
+        }
+        child.close();
+        wave.reset();
+        // The prepared reference can be reused after cancellation or completion.
+        if (plan->qwen && plan->qwen->base) {
+            unlink((plan->files.path / "audio.pcm").c_str());
+        }
+        std::lock_guard admission(runtime.mutex);
+        std::lock_guard guard(QwenSpeech::slotMutex);
+        runtime.media_busy[1] = false;
+        runtime.queue.released();
+        if (!completed && plan->qwen && plan->qwen->worker.pid > 0) {
+            kill(plan->qwen->worker.pid, SIGKILL);
+            plan->qwen->worker.close();
+        }
+        SharedMemory::Lease lock(shared_memory, 0);
+        auto& slot = shared_memory.data->workers[9];
+        QwenSpeech::busy = false;
+        QwenSpeech::resident = completed ? plan->qwen.get() : nullptr;
+        if (QwenSpeech::resident) {
+            slot.planned = 0;
+            slot.host = 256ULL << 20;
+        } else {
+            slot = {};
+        }
+        runtime.changed.notify_all();
+    }
+    const char* next() {
+        check(!done, "finished", 410);
+        try {
+            check(!cancelled, "cancelled", 499);
+            if (!output) {
+                if (plan->qwen) {
+                    plan->qwen->verify();
+                }
+                if (!plan->qwen || plan->qwen->base) {
+                    child.start({}, {}, plan->worker);
+                    child.send(serialize(plan->request));
+                    check(speech_event(child, &cancelled) == plan->format, "speech format changed", 409);
+                    child.send("begin");
+                }
+                if (plan->qwen) {
+                    auto request = plan->request;
+                    if (plan->qwen->base) {
+                        auto params = speech_event(child, &cancelled);
+                        check(field(params, "type") == "speech.prepared", "reference preparation failed");
+                        child.close();
+                        request["mode"] = params.at("mode");
+                        request["transcript"] = params.at("transcript");
+                    }
+                    check(!cancelled, "cancelled", 499);
+                    auto& worker = plan->qwen->worker;
+                    if (worker.pid > 0 && waitpid(worker.pid, nullptr, WNOHANG) == worker.pid) {
+                        worker.pid = -1;
+                        worker.close();
+                    }
+                    if (worker.pid < 0) {
+                        worker.start({"--qwen-tts-worker"},
+                                     {{"SHARED", std::to_string(shared_memory.fd)},
+                                      {"LOCK", std::to_string(shared_memory.lock)},
+                                      {"SLOT", "9"}},
+                                     plan->qwen->executable);
+                    }
+                    worker.send(serialize(request));
+                    output = &worker;
+                } else {
+                    output = &child;
+                }
+                if (!plan->output.empty()) {
+                    wave = std::make_unique<WaveFile>();
+                }
+            }
+            for (;;) {
+                auto obj = speech_event(*output, &cancelled);
+                auto type = field(obj, "type");
+                check(!cancelled, "cancelled", 499);
+                if (type == "speech.completed") {
+                    if (plan->qwen) {
+                        plan->qwen->verify();
+                        SharedMemory::Lease ledger(shared_memory, 0);
+                        auto& slot = shared_memory.data->workers[9];
+                        obj["device_bytes"] = slot.current;
+                        obj["device_peak_bytes"] = slot.peak;
+                    }
+                    if (!plan->recognize) {
+                        check(frames && obj.at("frames").to_number<uint32_t>() == frames &&
+                                  obj.at("sample_rate").to_number<uint32_t>() == rate,
+                              "incomplete speech");
+                        if (wave) {
+                            obj["wav"] = plan->output.string();
+                        }
+                    }
+                    event = serialize(obj);
+                    if (wave) {
+                        wave->publish(plan->output, frames, rate, cancelled);
+                    }
+                    finish(true);
+                    return event.c_str();
+                }
+                if (plan->recognize) {
+                    check(type == "speech.segment", "speech segment");
+                } else {
+                    check(type == "speech.audio" && obj.at("start_frame").to_number<uint32_t>() == frames,
+                          "speech frame sequence");
+                    auto hz = obj.at("sample_rate").to_number<uint32_t>();
+                    auto count = obj.at("frames").to_number<uint32_t>();
+                    check((!rate || rate == hz) && count && count <= 4096 && frames <= 500000000 - count,
+                          "speech frame format");
+                    rate = hz;
+                    frames += count;
+                    if (wave) {
+                        auto samples = base64(field(obj, "audio"), true);
+                        check(samples.size() == 2 * count, "speech sample count");
+                        wave->append(plan->output, samples);
+                        continue;
+                    }
+                }
+                event = serialize(obj);
+                return event.c_str();
+            }
+        }
+        catch (...) {
+            finish();
+            throw;
+        }
+    }
+};
+} // namespace embedded

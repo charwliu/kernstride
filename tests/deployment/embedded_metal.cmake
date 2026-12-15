@@ -1,0 +1,25 @@
+# Verify the actual Mach-O section contains the complete production library.
+cmake_minimum_required(VERSION 3.25)
+execute_process(COMMAND /usr/bin/otool -L "${CLI}"
+    OUTPUT_VARIABLE imports COMMAND_ERROR_IS_FATAL ANY)
+if(imports MATCHES "/(MetalPerformanceShaders[A-Za-z]*|MPS[A-Za-z]*)[.]framework/")
+    message(FATAL_ERROR "Pure Metal backend must not link MPS or MPSGraph in ${CLI}")
+endif()
+execute_process(COMMAND /usr/bin/otool -l "${CLI}"
+    OUTPUT_VARIABLE commands COMMAND_ERROR_IS_FATAL ANY)
+string(REGEX MATCH "sectname __muser_metal\n +segname __TEXT\n +addr 0x[0-9a-f]+\n +size (0x[0-9a-f]+)\n +offset ([0-9]+)"
+    section "${commands}")
+if(section STREQUAL "")
+    message(FATAL_ERROR "Missing embedded Metal library in ${CLI}")
+endif()
+set(offset "${CMAKE_MATCH_2}")
+math(EXPR size "${CMAKE_MATCH_1}")
+file(SIZE "${LIBRARY}" expected_size)
+if(NOT size EQUAL expected_size OR size EQUAL 0)
+    message(FATAL_ERROR "Embedded Metal library size differs in ${CLI}")
+endif()
+file(READ "${CLI}" embedded OFFSET "${offset}" LIMIT "${size}" HEX)
+file(READ "${LIBRARY}" expected HEX)
+if(NOT embedded STREQUAL expected)
+    message(FATAL_ERROR "Embedded Metal library bytes differ in ${CLI}")
+endif()

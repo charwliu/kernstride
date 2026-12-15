@@ -1,0 +1,125 @@
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <optional>
+#include "kernstride/inference.hpp"
+using namespace kernstride;
+namespace fs = std::filesystem;
+template <class T>
+T take(Result<T> r) {
+    if (!r) {
+        throw std::runtime_error(r.error().message);
+    }
+    return std::move(*r);
+}
+void check(bool ok, const char* what) {
+    if (!ok) {
+        throw std::runtime_error(what);
+    }
+}
+std::string read(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    check(bool(f), "read");
+    return {std::istreambuf_iterator<char>(f), {}};
+}
+// CLI, image checkpoint, new output directory, optional language checkpoint and Responses fixture.
+int main(int argc, char** argv) try {
+    if (argc != 4 && argc != 6) {
+        return 2;
+    }
+    fs::path root = argv[3];
+    check(fs::create_directory(root), "new audit directory");
+    // Only the private copy is mutated in the stale-checkpoint test.
+    const auto snapshot = root / "snapshot", source = fs::canonical(argv[2]);
+    check(fs::create_directory(snapshot), "new snapshot");
+    fs::copy_file(source / "model_index.json", snapshot / "model_index.json");
+    for (auto part : {"processor", "text_encoder", "scheduler", "transformer", "vae"}) {
+        fs::create_directory_symlink(source / part, snapshot / part);
+    }
+    auto model = take(Model::open(argv[1], snapshot.string()));
+    check(model.descriptor().json.contains("image.edit") && !model.prepare(ChatRequest::text("test")), "image capabilities");
+    ImageGenerationRequest q;
+    q.output = root / "cancelled";
+    q.prompt = "一朵花";
+    q.width = q.height = 128;
+    q.steps = 3;
+    auto p = take(model.prepare(q));
+    check(p.countInputTokens() && p.estimatedBytes() && p.resources().steps == 3 && p.resources().latent_tokens == 64 &&
+              !Runtime::admit(p, "wrong"),
+          "image resources");
+    q.output = root / "first";
+    auto first = take(model.prepare(q));
+    {
+        auto ticket = take(Runtime::admit(p));
+        check(!Runtime::admit(first) && !Runtime::begin(first, std::move(ticket)), "exclusive permit");
+        auto stream = take(Runtime::begin(p, std::move(ticket)));
+        check(!Runtime::begin(p, std::move(ticket)), "permit replay");
+        check(take(stream.next()).contains("image.progress"), "progress");
+        stream.cancel();
+        auto stop = stream.next();
+        check(!stop && stop.error().code == 499 && !fs::exists(root / "cancelled"), "cancel");
+    }
+    std::optional<Model> text;
+    if (argc == 6) {
+        text = take(Model::open(argv[1], argv[4], 8192));
+    }
+    auto generate = [&](PreparedRequest& prepared) {
+        auto ticket = take(Runtime::admit(prepared));
+        auto stream = take(Runtime::begin(prepared, std::move(ticket)));
+        for (unsigned i = 0; i < 3; ++i) {
+            check(take(stream.next()).contains("image.progress"), "step");
+        }
+        check(take(stream.next()).contains("image.completed") && !stream.next(), "terminal");
+    };
+    if (text) {
+        check(!text->prepare(q), "language capabilities");
+        // This audit takes a raw Responses fixture from disk, exercising the C ABI.
+        PreparedRequest language(ks_prepare(text->handle.get(), KS_CHAT, read(argv[5]).c_str(), nullptr));
+        check(bool(language.handle), "Responses fixture");
+        auto ticket = take(Runtime::admit(language, "mixed"));
+        auto mixed = std::async(std::launch::async, [&] {
+            auto stream = take(Runtime::begin(language, std::move(ticket)));
+            for (;;) {
+                auto event = take(stream.next());
+                if (event.contains("response.completed") || event.contains("response.incomplete")) {
+                    break;
+                }
+            }
+        });
+        generate(first);
+        mixed.get();
+    } else {
+        generate(first);
+    }
+    q.output = root / "second";
+    auto second = take(model.prepare(q));
+    generate(second);
+    check(read(root / "first/image.png") == read(root / "second/image.png"), "rebound image");
+    auto report = read(root / "second/manifest.json");
+    check(report.contains("\"dit_plan_hit\":true") && report.contains("\"dit_replays\":2"), "plan hit");
+    ImageEditingRequest edit;
+    static_cast<ImageGenerationRequest&>(edit) = q;
+    edit.output = root / "edited";
+    check(!model.prepare(edit), "empty edit");
+    edit.images = {root / "second/image.png"};
+    edit.reference_resolution = 256;
+    edit.rgba = true;
+    auto prepared = take(model.prepare(edit));
+    fs::remove(edit.images.front());
+    generate(prepared);
+    check(read(root / "edited/manifest.json").contains("\"alpha\":\"straight\""), "edit");
+    q.output = root / "stale";
+    auto stale = take(model.prepare(q));
+    auto ticket = take(Runtime::admit(stale));
+    std::ofstream(snapshot / "model_index.json", std::ios::app) << ' ';
+    auto rejected = Runtime::begin(stale, std::move(ticket));
+    check(!rejected && rejected.error().code == 409 && !model.prepare(q) && !fs::exists(q.output),
+          "changed checkpoint");
+    std::cout
+        << "Verified permits, cancellation, generation, plan reuse, immutable edits and stale artifact rejection\n";
+    return 0;
+}
+catch (std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

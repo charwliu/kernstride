@@ -1,0 +1,109 @@
+#include "kernstride/inference.hpp"
+#include <iostream>
+#include <future>
+#include <thread>
+#include <stdexcept>
+using namespace kernstride;
+template <class T>
+T take(Result<T> r) {
+    if (!r) {
+        throw std::runtime_error(r.error().message);
+    }
+    return std::move(*r);
+}
+int main(int argc, char** argv) try {
+    ChatRequest sample;
+    sample.input = {Message{Role::user, {std::string("before"), ImageInput{"image", ImageDetail::high},
+                       VideoInput{"video", VideoInput::Interval{10,20}, TemporalMode::paired}}},
+                    ToolCall{"a", "read", {{"n", engine::json::Value(engine::json::Number{"9007199254740993"})}}},
+                    ToolResult{"a", "ok"}};
+    sample.tools = {FunctionTool{"read", "lookup", {{"type", engine::json::Value(std::string("object"))}}, false}};
+    sample.options.toolChoice = std::string("read");
+    sample.options.reasoning = true;
+    auto encoded = take(sample.encode());
+    if (!encoded.contains("9007199254740993") || !encoded.contains("\"start_us\":10") ||
+        !encoded.contains("\"end_us\":20") || !encoded.contains("\"temporal_mode\":\"paired\"") ||
+        !encoded.contains("\"detail\":\"high\"") || !encoded.contains("function_call_output") ||
+        !encoded.contains("\"effort\":\"medium\"")) return 10;
+    if (argc == 1) {
+        if (Model::open("", "", 0) || ks_begin(nullptr, nullptr) || ks_next(nullptr) || ks_reset(nullptr, nullptr)) {
+            return 1;
+        }
+        return 0;
+    }
+    if (argc != 4 && argc != 5) {
+        return 2;
+    }
+    if (argc == 5 && std::string_view(argv[4]) != "int8") return 2;
+    auto kv = argc == 5 ? KVFormat::int8 : KVFormat::bf16;
+    auto otherKV = argc == 5 ? KVFormat::bf16 : KVFormat::int8;
+    // An existing non-checkpoint must not pin the process to the failed open.
+    if (Model::open(argv[1], argv[1], 8192, argv[3], otherKV)) return 11;
+    auto model = take(Model::open(argv[1], argv[2], 8192, argv[3], kv));
+    auto conflict = Model::open(argv[1], argv[2], 8192, argv[3], otherKV);
+    if (conflict || conflict.error().code != 409 ||
+        !model.descriptor().json.contains(argc == 5 ? "\"kv_format\":\"int8\"" : "\"kv_format\":\"bf16\"")) return 12;
+    if (Runtime::contextLimit(model) != 8192 ||
+        model.prepare(ChatRequest::text("x", 8192))) {
+        return 3;
+    }
+    auto p = take(model.prepare(
+        ChatRequest::text("请用中文解释什么是前缀复用，字数限制在一百字之内。", 32)));
+    auto q = take(model.prepare(ChatRequest::text("other")));
+    auto dormant = take(model.prepare(ChatRequest::text("cancel before activation")));
+    auto revoked = take(Runtime::admit(dormant, "test"));
+    dormant.cancel();
+    // Keep the revoked permit alive across re-admission on the same session.
+    auto old = take(Runtime::admit(p, "test"));
+    if (Runtime::begin(dormant, std::move(revoked))) {
+        return 11;
+    }
+    auto pending = take(model.prepare(ChatRequest::text("cancel queued admission")));
+    auto queued = std::async(std::launch::async, [&] { return Runtime::admit(pending, "test"); });
+    using namespace std::chrono_literals;
+    if (queued.wait_for(50ms) != std::future_status::timeout) {
+        return 8;
+    }
+    pending.cancel();
+    if (queued.wait_for(1s) != std::future_status::ready) {
+        return 9;
+    }
+    auto aborted = queued.get();
+    if (aborted || aborted.error().code != 499) {
+        return 10;
+    }
+    if (Runtime::begin(q, std::move(old)) || !Runtime::reset(model, "test") || Runtime::begin(p, std::move(old))) {
+        return 4;
+    }
+    auto ticket = take(Runtime::admit(q, "other"));
+    auto cancelled = take(Runtime::begin(q, std::move(ticket)));
+    cancelled.cancel();
+    cancelled.cancel();
+    auto error = cancelled.next();
+    if (error || error.error().code != 499) {
+        return 5;
+    }
+    auto other = take(model.prepare(
+        ChatRequest::text("请用中文解释什么是前缀复用，字数限制在一百字之内。", 32)));
+    auto permit = take(Runtime::admit(other, "test"));
+    auto stream = take(Runtime::begin(other, std::move(permit)));
+    if (Runtime::begin(other, std::move(permit))) {
+        return 6;
+    }
+    bool delta = false;
+    for (;;) {
+        auto event = take(stream.next());
+        delta |= event.contains("response.output_text.delta");
+        if (event.contains("response.completed") || event.contains("response.incomplete")) {
+            if (!delta || !event.contains("\"input_tokens\":" + std::to_string(other.countInputTokens()))) {
+                return 7;
+            }
+            std::cout << "Prepared input matched generated usage and streamed text\n";
+            return 0;
+        }
+    }
+}
+catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

@@ -1,0 +1,29 @@
+#pragma once
+#include <functional>
+#include <memory>
+#include "kernstride/image.hpp"
+namespace engine::image {
+inline constexpr unsigned max_latent_tokens = 16384;
+struct Result {
+    std::filesystem::path png, manifest;
+    unsigned width, height;
+    bool rgba;
+};
+struct Callbacks {
+    std::function<bool()> cancelled;
+    std::function<void(unsigned, unsigned)> progress;
+};
+struct Plan {
+    unsigned tokens;
+    uint64_t bytes;
+    std::function<Result(Callbacks)> execute;
+    std::function<void()> verify;
+    unsigned steps, latent_tokens, references;
+};
+struct Model {
+    std::string identity;
+    bool quantized;
+    std::function<Plan(kernstride::ImageEditingRequest, bool)> prepare;
+};
+Model open(const std::filesystem::path&, std::string, std::function<void()>, double);
+} // namespace engine::image

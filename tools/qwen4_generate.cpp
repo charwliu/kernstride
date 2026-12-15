@@ -1,0 +1,267 @@
+/** @file
+ * @brief 统一命令的 Qwen4 文本生成适配器。
+ */
+#include <cstdio>
+#include <deque>
+#include <format>
+#include <print>
+
+#include "generation_entrypoints.hpp"
+#include "generation_output.hpp"
+#include "generation_request.hpp"
+#include "kernstride/generation_metrics.hpp"
+#include "kernstride/qwen4_model.hpp"
+#include "kernstride/qwen_tokenizer.hpp"
+#include "kernstride/text_decoder.hpp"
+#include "trace_output.hpp"
+#ifdef ENGINE_HAS_METAL_PROJECTION
+#include "qwen/qwen4_graph.hpp"
+#include "qwen/qwen4_projection.hpp"
+#endif
+
+namespace engine::cli {
+namespace {
+    template <class T>
+    T take(Result<T> value) {
+        if (!value) {
+            fail_owned(std::move(value).error());
+        }
+        return std::move(*value);
+    }
+
+    json::Value ids(std::span<const uint32_t> values) {
+        json::Value::Array result;
+        result.reserve(values.size());
+        for (auto id : values) {
+            result.push_back(json::number(uint64_t(id)));
+        }
+        return json::Value(std::move(result));
+    }
+
+} // namespace
+
+Qwen4Session open_qwen4_session(const GenerationRequest& request) {
+    std::unique_ptr<Qwen4ProjectionBackend> projection;
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    if (request.backend == GenerationBackend::metal) {
+        if (std::filesystem::is_directory(request.model)) {
+            const auto config = take(read_json_file(request.model / "config.json"));
+            if (config.find("quantization") || config.find("quantization_config")) {
+                return take(Qwen4Session::create(request.model, request.capacity, {}, request.mtp,
+                    gpu::detail::create_qwen4_graph(request.draft_model, request.kv_format.value_or(Qwen4KvFormat::bf16))));
+            }
+        }
+        require(request.draft_model.empty(), ErrorCode::unsupported, "DFlash2 requires Qwen4 MLX affine Safetensors");
+        require(!request.kv_format, ErrorCode::unsupported, "KV format requires Qwen4 MLX affine Safetensors");
+        projection = take(gpu::detail::create_qwen4_projection());
+    }
+#else
+    require(request.draft_model.empty(), ErrorCode::unsupported, "DFlash2 requires the Qwen4 Metal graph");
+    require(!request.kv_format, ErrorCode::unsupported, "KV format requires the Qwen4 Metal graph");
+#endif
+    return take(Qwen4Session::create(request.model, request.capacity, std::move(projection), request.mtp));
+}
+
+int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
+    const bool chat = request.input_mode == InputMode::chat;
+    const auto tokenizer = take(QwenTokenizer::load(request.model));
+    const auto prompt =
+        chat ? take(tokenizer.encode_user_prompt(request.prompt)) : take(tokenizer.encode(request.prompt));
+    require(!prompt.empty() && prompt.size() <= request.capacity,
+            ErrorCode::invalid_argument,
+            "Qwen4 encoded prompt is empty or exceeds capacity");
+    const auto formatted = chat ? take(tokenizer.user_prompt(request.prompt)) : request.prompt;
+    const auto decoder = take(QwenPieceDecoder::load(request.model));
+    const auto eog = decoder.model_end_tokens();
+    auto session = open_qwen4_session(request);
+    const bool metal = request.backend == GenerationBackend::metal;
+
+    cli_output::reserve_directory(request.output);
+    auto raw = cli_output::new_file(request.output / "output.bytes");
+    auto text = cli_output::new_file(request.output / "output.txt");
+    IncrementalUtf8 display;
+    uint64_t raw_bytes = 0, text_bytes = 0;
+    const auto emit = [&](std::string_view bytes) {
+        if (bytes.empty()) {
+            return;
+        }
+        text.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        text.flush();
+        require(std::fwrite(bytes.data(), 1, bytes.size(), stdout) == bytes.size() && std::fflush(stdout) == 0,
+                ErrorCode::io,
+                "Qwen4 text output failed");
+        text_bytes += bytes.size();
+        if (metrics) {
+            metrics->visible_output(bytes.size());
+        }
+    };
+
+    const GenerationConfig config{248320, request.capacity, request.max_tokens, eog};
+    uint64_t consumed = 0, selections = 0;
+    std::deque<std::pair<uint32_t, Qwen4GraphStep>> pending;
+    const auto feed = [&](uint32_t id, bool select) -> Result<Qwen4GraphStep> {
+        return attempt([&] {
+            Qwen4GraphStep step;
+            if (!pending.empty()) {
+                require(select && id == pending.front().first, ErrorCode::invalid_argument,
+                        "Qwen4 committed verification consumer mismatch");
+                step = std::move(pending.front().second);
+                pending.pop_front();
+            } else if (select && session.supports_verification() && consumed >= prompt.size() &&
+                       request.max_tokens - selections >= 2 && request.capacity - consumed >= 2) {
+                const auto remaining = std::min(request.max_tokens - selections, request.capacity - consumed);
+                auto batch = take(session.verify_adaptive(id, eog, remaining, request.trace, request.verify_rows.value_or(8), request.learn_lookup));
+                require(!batch.steps.empty() && batch.next_position == consumed + batch.steps.size(),
+                        ErrorCode::numerical, "Qwen4 verification position mismatch");
+                for (size_t i = 1; i < batch.steps.size(); ++i) {
+                    pending.emplace_back(batch.steps[i - 1].selected, std::move(batch.steps[i]));
+                }
+                step = std::move(batch.steps.front());
+            } else if (request.trace || !session.uses_metal_graph()) {
+                auto single = take(session.consume(id, select));
+                require(single.next_position == consumed + 1, ErrorCode::numerical, "Qwen4 position mismatch");
+                step.logits = std::move(single.logits);
+            } else {
+                const auto single = take(session.consume_selected(id, select));
+                require(single.next_position == consumed + 1, ErrorCode::numerical, "Qwen4 position mismatch");
+                step.selected = single.token;
+            }
+            ++consumed;
+            selections += select;
+            return step;
+        });
+    };
+    const auto observe = [&](auto&& step) {
+        if (!step.is_eog) {
+            const auto piece = take(decoder.piece(step.token));
+            raw.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            raw.flush();
+            raw_bytes += piece.size();
+            emit(take(display.push(piece)));
+        }
+    };
+    const auto write_logits = [&](uint64_t index, std::span<const float> logits) {
+        const auto dir = request.output / std::format("step-{}", index);
+        require(std::filesystem::create_directory(dir), ErrorCode::io, "Qwen4 trace directory failed");
+        cli_output::write_trace_bytes(dir / "logits.f32", std::as_bytes(logits));
+    };
+    const auto select_id = [&](uint32_t id, bool select) {
+        return attempt([&] {
+            const auto step = take(feed(id, select));
+            if (request.trace && select) {
+                write_logits(selections - 1, step.logits);
+                return SelectedGenerationStep{take(greedy_token(step.logits)), consumed};
+            }
+            return SelectedGenerationStep{step.selected, consumed};
+        });
+    };
+    const auto run_selected = [&] {
+        if (session.prefix_span_limit()) {
+            const auto batch = [&](std::span<const uint32_t> tokens) {
+                return session.consume_prefix(tokens).transform([&](uint64_t next) { return consumed = next; });
+            };
+            // The session splits the prefix into its supported device batches.
+            const auto width = session.prefix_span_limit();
+            ChunkTailGenerationConsumer tail;
+            if (session.supports_prefill_tail(prompt.size())) {
+                tail = [&](std::span<const uint32_t> tokens) {
+                    return attempt([&] {
+                        const auto step = take(session.consume_prefill_tail(tokens, request.trace));
+                        consumed += tokens.size();
+                        if (request.trace) write_logits(selections, step.logits);
+                        ++selections;
+                        return SelectedGenerationStep{step.selected, consumed};
+                    });
+                };
+            }
+            return metrics ? metrics->selected_chunked(prompt, config, select_id, batch, width, observe, tail)
+                           : generate_greedy_selected_chunked(prompt, config, select_id, batch, width, observe, tail);
+        }
+        return generate_greedy_selected_measured(prompt, config, select_id, observe, metrics);
+    };
+    const auto result = session.uses_metal_graph()
+                            ? take(run_selected())
+                            : take(generate_greedy_measured(
+                                  prompt,
+                                  config,
+                                  [&](uint32_t id, bool logits) {
+                                      return feed(id, logits).transform([&](auto&& step) {
+                                          return GenerationStep{std::move(step.logits), consumed};
+                                      });
+                                  },
+                                  [&](const GenerationSelection& step) {
+                                      if (request.trace) {
+                                          write_logits(step.index, step.logits);
+                                      }
+                                      observe(step);
+                                  },
+                                  metrics));
+    require(pending.empty(), ErrorCode::numerical, "Qwen4 stopped with a pending committed position");
+    emit(take(display.finish()));
+    raw.close();
+    text.close();
+
+    using V = json::Value;
+    const bool graph = session.uses_metal_graph();
+    const std::string profile = session.uses_affine_weights()                 ? "qwen4-safetensors-affine"
+                                : std::filesystem::is_directory(request.model) ? "qwen4-safetensors-bf16"
+                                                                              : "qwen4-gguf";
+    const auto execution = graph ? "-metal-tensor-cpu-dispatch-v1" : metal ? "-metal-projection-v1" : "-cpu-v1";
+    const auto mode = request.draft_model.empty() ? "" : "-dflash2";
+    V::Object manifest{{"architecture", V(std::string("qwen4exp"))},
+                       {"profile", V(profile + execution + mode)},
+                       {"model", V(request.model.string())},
+                       {"backend", V(std::string(metal ? "metal" : "cpu"))},
+                       {"input_mode", V(std::string(chat ? "chat" : "raw"))},
+                       {"formatted_prompt", V(formatted)},
+                       {"prompt_ids", ids(prompt)},
+                       {"selected_ids", ids(result.selected_ids)},
+                       {"emitted_ids", ids(result.emitted_ids)},
+                       {"eog_ids", ids(eog)},
+                       {"capacity", json::number(request.capacity)},
+                       {"max_tokens", json::number(request.max_tokens)},
+                       {"selected_count", json::number(uint64_t(result.selected_ids.size()))},
+                       {"consumed_count", json::number(result.consumed_count)},
+                       {"stop_reason", V(std::string(stop_reason_name(result.stop)))},
+                       {"raw_output_bytes", json::number(raw_bytes)},
+                       {"display_output_bytes", json::number(text_bytes)},
+                       {"diagnostic_export", V(request.trace)},
+                       {"full_gpu_execution", V(false)},
+                       {"tensor_graph_execution", V(graph)},
+                       {"reference_numerical_acceptance", V(false)},
+                       {"unified_entrypoint", V(std::string("engine-generate-v1"))}};
+    if (graph) {
+        manifest.emplace("kv_format", V(std::string(qwen4_kv_format_name(request.kv_format.value_or(Qwen4KvFormat::bf16)))));
+        manifest.emplace("prefill_span_limit", json::number(uint64_t(session.prefix_span_limit())));
+    }
+    if (request.mtp || !request.draft_model.empty()) {
+        const auto stats = session.mtp_stats();
+        manifest.emplace(
+            request.mtp ? "mtp" : "dflash2",
+            V(V::Object{{"proposed", json::number(stats.proposed)},
+                        {"accepted", json::number(stats.accepted)},
+                        {"max_draft_depth", json::number(uint64_t(stats.max_draft_depth))},
+                        {"verification_batches", json::number(stats.verification_batches)},
+                        {"verified_tokens", json::number(stats.verified_tokens)}}));
+    }
+    if (!request.draft_model.empty()) {
+        const auto stats = session.mtp_stats();
+        manifest.emplace("verify_rows", json::number(uint64_t(request.verify_rows.value_or(8))));
+        manifest.emplace("learn_lookup", V(request.learn_lookup));
+        manifest.emplace("lookup_verified", json::number(stats.lookup_verified));
+        manifest.emplace("lookup_accepted", json::number(stats.lookup_accepted));
+        manifest.emplace("draft_model", V(request.draft_model.string()));
+    }
+    if (metrics) {
+        manifest.emplace("performance", take(metrics->finish(request.trace)));
+    }
+    std::println(stderr,
+                 "{}: selected={} consumed={}",
+                 stop_reason_name(result.stop),
+                 result.selected_ids.size(),
+                 result.consumed_count);
+    require(std::fflush(stderr) == 0, ErrorCode::io, "Qwen4 stop report failed");
+    cli_output::publish_manifest(request.output, json::dump(V(std::move(manifest))) + "\n");
+    return 0;
+}
+} // namespace engine::cli

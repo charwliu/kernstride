@@ -1,0 +1,248 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace engine::runtime {
+// Inherited descriptors only. The POSIX object and lock file have no name by
+// the time a worker is spawned. No pointers are stored in the shared mapping.
+struct WorkerMemory {
+    struct Allocation {
+        uint64_t host, planned, current, peak, denied;
+        uint64_t charge() const {
+            return host + std::max(planned, current);
+        }
+    };
+    struct Snapshot {
+        uint64_t offset, bytes, age, tokens;
+        char identity[64];
+        char manifest[64];
+    };
+    struct Header {
+        uint64_t budget, device_limit, capacity, cursor, serial, hits;
+        uint64_t preview_host, preview_device, preview_denials;
+        // Slots 0..7 are language workers, 8 is image, 9 is offline speech.
+        // Slot 10 is a single service-wide, page-aligned expert pool.
+        Allocation workers[11];
+        uint64_t expert_offset, expert_size;
+        struct Stats {
+            uint64_t hits, misses, evictions, reads, load_ns, wait_ns, shared_hits;
+            uint64_t pack_hits;
+            uint64_t disk_bytes, disk_unavailable, gpu_ns, overlap_ns, gpu_unavailable, peak_staging;
+        };
+        Stats experts[8];
+        Snapshot entries[32];
+        uint64_t reserved() const {
+            uint64_t total = capacity + sizeof(Header) + preview_host + preview_device;
+            for (auto& w : workers) {
+                total += w.charge();
+            }
+            return total;
+        }
+    };
+    int fd = -1, lock = -1;
+    size_t size = 0, slot = 0;
+    Header* data = nullptr;
+    // Snapshot selection may charge the ledger while holding the RAM ring.
+    // Keep the two process-local locks distinct, with ring before ledger.
+    std::mutex local[2];
+    // Single-flight worker. Publish the load interval to the submitting
+    // thread through the staging future, never through the shared directory.
+    uint64_t load_start = 0, load_end = 0;
+    std::atomic<uint64_t> mapped_experts{0};
+    uint64_t exclusive(uint64_t n) const {
+        return n - std::min(n, mapped_experts.load());
+    }
+    uint64_t (*measure)() = nullptr;
+    void sample() {
+        if (!data || !measure) {
+            return;
+        }
+        Lease ledger(*this, 0);
+        auto& w = data->workers[slot];
+        w.current = exclusive(measure());
+        w.peak = std::max(w.peak, w.current);
+        if (!fits(w.current)) {
+            w.denied = w.current;
+            throw std::runtime_error("Metal device budget");
+        }
+    }
+    WorkerMemory() = default;
+    WorkerMemory(const WorkerMemory&) = delete;
+    ~WorkerMemory() {
+        if (data) {
+            munmap(data, size);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (lock >= 0) {
+            close(lock);
+        }
+    }
+    struct Lease {
+        WorkerMemory& owner;
+        std::unique_lock<std::mutex> guard;
+        off_t region;
+        Lease(WorkerMemory& m, off_t area) : owner(m), guard(m.local[area]), region(area) {
+            struct flock f{};
+            f.l_type = F_WRLCK;
+            f.l_whence = SEEK_SET;
+            f.l_start = region;
+            f.l_len = 1;
+            while (fcntl(owner.lock, F_SETLKW, &f) < 0) {
+                if (errno != EINTR) {
+                    throw std::runtime_error("worker memory lock");
+                }
+            }
+        }
+        ~Lease() {
+            struct flock f{};
+            f.l_type = F_UNLCK;
+            f.l_whence = SEEK_SET;
+            f.l_start = region;
+            f.l_len = 1;
+            while (fcntl(owner.lock, F_SETLK, &f) < 0 && errno == EINTR) {
+            }
+        }
+    };
+    void map() {
+        struct stat st{};
+        if (fstat(fd, &st) || st.st_size < off_t(sizeof(Header))) {
+            throw std::runtime_error("worker memory size");
+        }
+        size = size_t(st.st_size);
+        auto p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) {
+            throw std::runtime_error("worker memory map");
+        }
+        data = static_cast<Header*>(p);
+    }
+    void create(std::string directory, uint64_t limit, uint64_t device, uint64_t capacity, uint64_t experts = 0) {
+        std::string name = "/ks" + std::to_string(getpid()) + "-" + std::to_string(arc4random());
+        fd = shm_open(name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
+        if (fd < 0 || shm_unlink(name.c_str())) {
+            throw std::runtime_error("worker shared memory");
+        }
+        directory += "/.ks-lock-XXXXXX";
+        lock = mkstemp(directory.data());
+        if (lock < 0 || unlink(directory.c_str())) {
+            throw std::runtime_error("worker lock");
+        }
+        if (limit <= sizeof(Header)) {
+            throw std::runtime_error("Worker memory budget");
+        }
+        if (capacity >= limit - sizeof(Header)) {
+            capacity = 0;
+        }
+        auto page = uint64_t(getpagesize());
+        auto offset = (sizeof(Header) + capacity + page - 1) / page * page;
+        auto meta = experts ? 40 * page : 0;
+        if (experts && (experts > device || offset + experts + meta > limit)) {
+            throw std::runtime_error("expert memory budget");
+        }
+        if (ftruncate(fd, off_t(experts ? offset + experts + meta : sizeof(Header) + capacity))) {
+            throw std::runtime_error("worker memory capacity");
+        }
+        map();
+        new (data) Header{};
+        data->budget = limit;
+        data->device_limit = std::min(limit, device);
+        data->capacity = capacity;
+        data->expert_offset = offset;
+        data->expert_size = experts;
+        data->workers[10].planned = experts;
+        data->workers[10].host = experts ? meta + offset - sizeof(Header) - capacity : 0;
+    }
+    std::byte* expert_base() const {
+        if (!data || !data->expert_size || data->expert_offset > size ||
+            data->expert_size + 40 * uint64_t(getpagesize()) > size - data->expert_offset) {
+            throw std::runtime_error("invalid expert mapping");
+        }
+        return reinterpret_cast<std::byte*>(data) + data->expert_offset;
+    }
+    void attach(bool speech = false) {
+        const char* value = std::getenv("KS_WORKER_SHARED");
+        if (!value) {
+            return;
+        }
+        fd = std::stoi(value);
+        if (!std::getenv("KS_WORKER_LOCK") || !std::getenv("KS_WORKER_SLOT")) {
+            throw std::runtime_error("Missing worker memory descriptors");
+        }
+        lock = std::stoi(std::getenv("KS_WORKER_LOCK"));
+        slot = std::stoul(std::getenv("KS_WORKER_SLOT"));
+        map();
+        if ((speech ? slot != 9 : slot >= 8) || data->capacity > size - sizeof(Header)) {
+            throw std::runtime_error("worker memory layout");
+        }
+    }
+    std::byte* payload() {
+        return reinterpret_cast<std::byte*>(data + 1);
+    }
+    // Called with the ledger lease held. Preserve the other workers' pending
+    // reservations until their first request has completed.
+    bool fits(uint64_t next) const {
+        auto& h = *data;
+        uint64_t others = h.preview_device;
+        for (size_t i = 0; i < std::size(h.workers); ++i) {
+            if (i != slot) {
+                others += std::max(h.workers[i].planned, h.workers[i].current);
+            }
+        }
+        const auto& w = h.workers[slot];
+        auto base = h.reserved() - w.charge() + w.host;
+        return others <= h.device_limit && next <= h.device_limit - others && base <= h.budget &&
+               next <= h.budget - base;
+    }
+};
+inline WorkerMemory memory;
+// Cross-process compute quantum. Never hold the accounting lock, wait for
+// client I/O, or retain the turn between progress events. POSIX releases the
+// region automatically if a worker exits.
+struct DeviceTurn {
+    int fd = -1;
+    DeviceTurn(const DeviceTurn&) = delete;
+    DeviceTurn() {
+        if (!memory.data) {
+            return;
+        }
+        fd = memory.lock;
+        struct flock f{};
+        f.l_type = F_WRLCK;
+        f.l_whence = SEEK_SET;
+        f.l_start = 2;
+        f.l_len = 1;
+        while (fcntl(fd, F_SETLKW, &f) < 0) {
+            if (errno != EINTR) {
+                throw std::runtime_error("device scheduling");
+            }
+        }
+    }
+    ~DeviceTurn() {
+        if (fd < 0) {
+            return;
+        }
+        struct flock f{};
+        f.l_type = F_UNLCK;
+        f.l_whence = SEEK_SET;
+        f.l_start = 2;
+        f.l_len = 1;
+        while (fcntl(fd, F_SETLK, &f) < 0 && errno == EINTR) {
+        }
+    }
+};
+} // namespace engine::runtime

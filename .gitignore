@@ -1,0 +1,9 @@
+/build*/
+/artifacts/
+/.reference-artifacts/
+/cmake-build*/
+/.DS_Store
+/compile_commands.json
+**/__pycache__/
+*.pyc
+/.idea/

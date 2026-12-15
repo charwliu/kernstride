@@ -1,0 +1,272 @@
+# KernStride
+
+KernStride 是面向 Apple Silicon 的 C++23 本地推理引擎。可以直接在终端运行模型，启动兼容 OpenAI API 的本地服务，或通过 C++ 和 Swift 在应用中使用同一套推理运行时。
+
+[构建](#构建) · [本地对话](#本地对话) · [图像生成与编辑](#图像生成与编辑) · [语音](#离线语音识别与合成) · [服务与 Codex](#本地推理服务与-codex) · [测试](#测试与验证)
+
+| 任务 | 模型或后端 | 输入与运行方式 |
+| --- | --- | --- |
+| 文本生成、图像与视频理解 | [Qwen4-35B-A3B](docs/design.md#qwen4-35b-a3b) | oQ4e、AF8 Safetensors 使用 Metal 整图。官方 BF16 Safetensors 和 GGUF 可使用 CPU 或 Metal 投影。视觉输入需要完整视觉塔和处理器配置。 |
+| 文生图、多图编辑 | [Qwen-Image 2.1](docs/design.md#qwen-image-21) | 官方 BF16、MLX 4bit 和本地校准的混合精度快照。使用 Metal 推理和 FP32 VAE 解码。 |
+| 离线转写、语音合成 | macOS 本机语音 | 使用已安装的识别资源和音色。 |
+| 预设音色、声音克隆 | [Qwen3-TTS](docs/design.md#qwen3-tts-预设音色与声音克隆) | 12Hz 1.7B CustomVoice 或 Base 的 BF16 快照，输出 24 kHz 单声道音频。 |
+
+## 构建
+
+默认构建面向 arm64 macOS 27.2 及以上版本。需要 CMake 3.30+、Ninja、支持 MSL 4.0 的 Xcode 和 Metal 工具链，以及 Xcode 的 `swiftc`。
+
+- `KS_LLVM_ROOT` 指向 LLVM 23 安装目录，需包含 Clang、libc++、libc++abi 和 libunwind。目录布局见[工具链配置](cmake/llvm23-macos.cmake)。
+- 服务前端依赖 Boost.JSON、Boost.Beast 头文件和系统 libcurl。若未自动找到 Boost，可加 `-DKS_BOOST_INCLUDE=/path/to/boost/include`。
+- 离线构建时用 `KS_METAL_CPP_ROOT` 指向包含 `Metal/Metal.hpp` 的固定版本 metal-cpp 目录。省略这一行时，CMake 会下载[项目指定的版本](CMakeLists.txt)。
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DKS_LLVM_ROOT=/path/to/llvm23 \
+  -DKS_METAL_CPP_ROOT=/path/to/metal-cpp \
+  -DENGINE_ENABLE_METAL_MATVEC=ON -DBUILD_TESTING=ON
+cmake --build build
+build/kernstride --capabilities
+```
+
+最后一条命令无需模型即可查看后端和权重格式。要在其他机器上运行，请参阅[可搬移命令行安装包](docs/design.md#可搬移命令行安装包)。
+
+## 本地对话
+
+已有模型时，直接运行 `chat` 即可，无需启动服务。下面的示例使用已经缓存在本机的模型，也可以将 `MODEL` 换成快照目录或 GGUF 文件路径。
+
+```sh
+MODEL=Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16
+build/kernstride chat "$MODEL"
+```
+
+每行输入一条消息，进程内保留多轮上下文。输入 `/reset` 开始新对话，输入 `/exit` 或按 Ctrl-D 退出。
+
+### 从本地 Hugging Face 缓存加载模型
+
+已有本地路径优先。仓库名通过 `$HF_HOME/hub/models--组织名--模型名/refs/main` 定位快照。设置 `HF_HUB_CACHE` 时直接使用该缓存目录。未设置这两个变量时使用 `$XDG_CACHE_HOME/huggingface/hub` 或 `~/.cache/huggingface/hub`。缺少引用或对应快照时返回错误，不联网下载。要固定旧版，可直接传入快照目录。
+
+### 单次生成和解码选项
+
+```sh
+build/kernstride "$MODEL" --input-mode chat --prompt "你好" \
+  --max-tokens 128 --metrics --output reply
+```
+
+输出目录须不存在。单次生成默认为原文输入，使用 `--input-mode chat` 应用聊天模板。`--metrics` 记录计时与内存指标，`--trace` 导出执行轨迹。默认使用内置着色器库的 Metal 后端。对支持 CPU 的模型可显式指定 `--backend cpu`。
+
+| 选项 | 适用条件 |
+| --- | --- |
+| `--kv-format int8` | 量化 Qwen4 Metal 整图默认使用 BF16 KV。INT8 为每个词元的每个 KV 头保存独立的 FP32 缩放因子，GDN 递推状态仍为 FP32。 |
+| `--mtp` | 快照须包含 MTP 权重。 |
+| `--draft-model DIR` | 使用本地 BF16 DFlash2 草稿快照，可加 `--verify-rows 4`、`8` 或 `16`。草稿 KV 保持 BF16。 |
+
+`--mtp` 和 `--draft-model` 二选一。量化模型的预填充按最多 2,048 个词元分块。详见[Metal 整图](docs/design.md#qwen4-metal-整图)和[推测解码](docs/design.md#qwen4-dflash2)。
+
+## 图像生成与编辑
+
+```sh
+QWEN_IMAGE=Synomancer/Qwen-Image-2.1-KS-Q4
+build/kernstride image generate "$QWEN_IMAGE" \
+  --prompt "窗台上的橘猫" --width 512 --height 512 --seed 42 --output cat
+
+build/kernstride image edit "$QWEN_IMAGE" \
+  --image cat/image.png --image room.png \
+  --prompt "把第一张图的橘猫放在第二张图的窗台上" --output edited
+```
+
+编辑示例需要另备 `room.png`。可按顺序传入 1–8 张参考图。生成和编辑都使用新输出目录，宽高须为 32 的倍数。默认运行 40 步。更多参数见[图像模型与量化](docs/design.md#qwen-image-21)。
+
+## 离线语音识别与合成
+
+构建时使用 Xcode 的 `swiftc`。运行时让 `ks_speech_worker` 与 `kernstride` 位于同一目录，并在 macOS 安装对应的本地音色和离线识别资源。默认语言为 `zh-CN`。
+
+```sh
+build/kernstride speech synthesize --text "你好，欢迎使用语音识别。" --output hello.wav
+build/kernstride speech transcribe --input hello.wav --locale zh-CN
+build/kernstride speech synthesize --locale en-US --speed 1.1 --text "Good morning."
+```
+
+识别逐行返回带微秒时间戳的 JSON 分段及最终文本。合成可用 `--voice` 指定音色，省略 `--output` 时输出包含 Base64 PCM 的 JSON 流。已有文件不会被覆盖。详见[语音接口](docs/design.md#本机语音识别与合成)。
+
+### Qwen3-TTS 预设音色与声音克隆
+
+Metal 构建内置 Qwen3-TTS。C++ 通过 Metal Tensor 执行模型，Swift 负责音频读取、重采样和可选的离线转写。将变量设为实际的模型快照目录，目录中须有 `speech_tokenizer/`。
+
+```sh
+cmake --build build --target kernstride ks_inference
+build/kernstride speech synthesize --model "$CUSTOM_VOICE" --voice vivian \
+  --text "你好，欢迎使用语音识别。" --output reference.wav
+build/kernstride speech synthesize --model "$BASE" --reference-audio reference.wav \
+  --reference-text "你好，欢迎使用语音识别。" --text "今天的天气很好，我们一起去公园。" \
+  --output cloned.wav
+```
+
+`CUSTOM_VOICE` 和 `BASE` 分别指向 `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` 与 `Qwen/Qwen3-TTS-12Hz-1.7B-Base` 的 BF16 快照。仅使用有权使用的参考声音。建议提供准确逐字稿。省略逐字稿时优先用指定语言的本机离线转录，无对应识别资源时只提取说话人特征。详情见[模型、接口与验收](docs/design.md#qwen3-tts-预设音色与声音克隆)。
+
+## 本地推理服务与 Codex
+
+### 启动服务
+
+在第一个终端启动服务。默认仅监听 `127.0.0.1:11435`，可以通过 `KERNSTRIDE_HOST` 更改本机端口。若设置了 `KERNSTRIDE_API_KEY`，客户端和服务需使用相同密钥。
+
+```sh
+build/kernstride serve
+```
+
+在第二个终端运行下列命令。省略提示词可进入交互对话。
+
+```sh
+MODEL=Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16
+build/kernstride run "$MODEL" "你好"
+build/kernstride ps --json
+```
+
+`run`、`load` 和 `launch codex --model` 首次使用仓库名时会登记本地 Qwen4 快照，默认上下文为 65,536 个词元，最大 131,072，实际容量受内存限制。后续沿用已登记版本。切换到新的 `refs/main` 时先用 `rm` 解除登记，本地缓存文件会保留。
+
+### 模型别名与 Codex
+
+如需自定义别名或上下文容量，可在 Modelfile 中使用仓库名或本地路径。
+
+```sh
+cat >Modelfile <<'EOF'
+FROM Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16
+PARAMETER num_ctx 131072
+EOF
+build/kernstride create qwen4:oq4e -f Modelfile
+```
+
+服务运行时，使用别名对话或生成 Codex 配置。
+
+```sh
+build/kernstride list
+build/kernstride run qwen4:oq4e "你好"
+build/kernstride ps
+build/kernstride launch codex --model qwen4:oq4e --config
+codex --profile kernstride exec "解释这个仓库的用途"
+```
+
+安装 Codex CLI 后，去掉 `--config` 可直接启动 Codex。也可用 `build/kernstride launch codex --model qwen4:oq4e -- exec "概括本仓库"` 传入 Codex 子命令。生成的 `kernstride.config.toml` 和模型目录位于 `CODEX_HOME`（默认 `~/.codex`）。
+
+用 `build/kernstride stop qwen4:oq4e` 卸载模型，`rm` 只移除标签。模型登记在 `KERNSTRIDE_HOME`（默认 `~/.kernstride`）。`pull` 读取该目录下的 `sources.json`，按标签查找 `repo`、40 位 `revision` 和 `files`（文件名到 SHA-256 的映射）。下载使用系统 libcurl。
+
+在线启动 Codex 时，KernStride 使用模拟工具结果验证实际调用和结果续写，未通过单调用验证时停止启动。并行、强制、指定函数分别探测。Swift 的 `.toolCalling` 也根据当前模型的探测结果启用。探测不执行宿主工具。对具备视觉能力的模型，服务还会用本地图片探测 Responses。离线生成的目录只声明文本输入。
+
+### HTTP 接口
+
+OpenAI SDK 的基础地址为 `http://127.0.0.1:11435/v1`。支持模型查询、Responses、Chat Completions、SSE 与函数调用。以下示例沿用上面登记的别名，假设未启用鉴权。启用后需添加 `-H "Authorization: Bearer $KERNSTRIDE_API_KEY"`。
+
+```sh
+curl -fsS http://127.0.0.1:11435/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4:oq4e","input":"用一句话解释什么是 KV 缓存。","max_output_tokens":128}'
+```
+
+Responses 使用 `reasoning.effort`，Chat Completions 使用 `reasoning_effort`，可选 `none` 或 `medium`。推理段仅报告词元数。客户端负责执行工具，并在下一次请求带回完整历史。接口范围见[服务契约](docs/design.md#本地-server-模式)。
+
+### 解码与缓存
+
+默认逐词解码。贪心请求可用 `serve --dflash2` 或 `serve --mtp` 启用推测解码，前者需要模型目录下的 `dflash2/`，后者需要内置 MTP 权重。非零温度使用逐词采样。
+
+常驻文本服务支持 `kernstride serve --kv-format int8`，默认 BF16。INT8 需要量化 Metal 整图，与 BF16 使用独立的前缀缓存。通过 `kernstride ps --json` 查看 `kv_format`。
+
+RAM 快照默认 512 MiB，SSD 默认关闭。持久快照含未加密的 token 历史，默认按服务启动目录隔离，可用 `--cache-scope` 指定作用域。运行 `kernstride clear-cache` 清空本服务的所有作用域快照。详见[服务契约](docs/design.md#本地-server-模式)。
+
+### 并发与内存预算
+
+`kernstride serve --sessions 2 --memory-mib 98304` 最多使用两个独立 worker，合计接纳预算为 96 GiB。默认会话数为 2，可选 1–8。省略内存参数时使用物理内存的 75%。冷启动按模型与上下文估算，运行时按 Metal 分配量和主机侧预留计算，共享 RAM 池只计一次。第二个会话首次使用时也要装载模型。只需单会话时可指定 `--sessions 1`。用 `kernstride ps --json` 查看排队数、预算、各槽位的模型身份、阶段、代际和已提交位置。
+
+携带相同 `X-KernStride-Session` 头的同模型请求串行取得写许可。客户端仍须发送完整历史。同一服务的 worker 共享语言 RAM 快照，视觉特征 RAM 仍按 worker 独立，SSD 缓存在相同身份和作用域内复用。注册时 `create` 会读取完整模型并固定文件摘要。旧标签缺少清单或模型文件有意更新时，核对来源后重新执行 `create`。
+
+`serve --device-memory-mib 65536` 可将所有 worker 的 Metal 分配合计限制在 64 GiB。`ps --json` 分别列出设备分配与总预留。使用 BF16 KV 时，`serve --dflash2 --capture-verification ./captures --capture-round 3` 可在每次贪心请求的第三轮验证导出比较样本，也可换用 `--mtp`。目录仅限本人访问，样本包含未加密的输入词元和模型状态，请按需开启并及时删除。
+
+`ks_compare REFERENCE.json ACTUAL.json` 比较两份已捕获的固定样本。只有所有必检项都通过才返回 0。检查点格式见[固定比较样本前端](docs/design.md#固定比较样本前端)。
+
+服务可用 `--warmup` 预热前缀、解码和验证图，`--warmup-all` 还会预编译语言 worker 的全部 Metal 入口。`--compile-memory-mib 256` 按峰值 RSS 增量调整编译并行度。`--overlap` 让 CPU 提前准备下一批多模态输入。`--dispatch-log DIR` 在私有目录保存 Metal 选核记录。以上选项默认关闭。
+
+### 按需加载专家权重
+
+内存受限时，Qwen4 oQ4e 可用 `serve --expert-cache-mib 432`，8bit 可用 `serve --expert-cache-mib 816`。同一服务的语言 worker 共享专家池，按单个专家分配，上述预算分别容纳 256 个专家。槽位跨层按 LRU 复用。少于 256 槽时会限制预填充块宽，做逐位对照时用 `--prefill-rows` 让全驻留使用相同块宽。加 `--overlap` 可在读取缺失权重时运行命中专家和共享专家。按需读取会增加 I/O 和同步开销。默认全驻留。
+
+`--expert-pipeline` 让下一批专家读取与当前批重排并行。可选的预排文件需要私有目录，oQ4e 约占 17 GiB，8bit 约占 32 GiB。以下命令可提前生成，服务也能在首次请求时按需补齐。原模型仍须保留。
+
+```sh
+build/kernstride pack-experts Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16 --output "$HOME/.kernstride/expert-packs"
+build/kernstride serve --expert-cache-mib 864 --overlap --expert-pipeline \
+  --expert-pack-dir "$HOME/.kernstride/expert-packs"
+```
+
+### 语音和图像接口
+
+以下选项可以单独开启。若已有服务占用默认端口，先停止该服务，再按需添加启动参数。`QWEN3_TTS` 和 `QWEN_IMAGE` 分别指定本地语音和图像模型快照。可重复传入 `--tts-model clone=PATH` 或 `--image-model ID=PATH` 登记其他快照，用 `kernstride load ID` 和 `kernstride stop ID` 管理。用 `GET /v1/models` 查询启用的模型，默认图像返回 Base64 PNG，合成返回 WAV。传 `stream=true` 可接收 SSE 识别分段、PCM 音频或出图进度。启用鉴权时给每个请求添加 Bearer 凭据。
+
+```sh
+build/kernstride serve --speech --tts-model "$QWEN3_TTS" --image-model "$QWEN_IMAGE"
+# 在另一终端调用
+api=http://127.0.0.1:11435/v1
+curl -fsS "$api/audio/speech" -H 'Content-Type: application/json' \
+  -d '{"model":"apple-speech","input":"你好，欢迎使用本地语音。"}' -o hello.wav
+curl -fsS "$api/audio/transcriptions" -F model=apple-speech -F file=@hello.wav
+curl -fsS "$api/images/generations" -H 'Content-Type: application/json' \
+  -d '{"model":"qwen-image-2.1","prompt":"一艘蓝色帆船","size":"1024x1024","steps":20}'
+```
+
+### Qwen4 图像与视频
+
+使用带完整 BF16 视觉塔和两份处理器配置的模型目录。服务端启用原生视频后，在另一个终端运行客户端。单图、多图和视频段按参数顺序处理。
+
+```sh
+build/kernstride serve --video --dflash2 --cache-ssd-mib 4096
+# 在另一终端调用
+build/kernstride run qwen4:oq4e --image a.png --text "和" --image b.jpg --text "有什么不同？"
+build/kernstride run qwen4:oq4e --video clip.mp4 --text "按时间描述画面"
+build/kernstride launch codex --model qwen4:oq4e -- exec --image a.png "读出图中文字"
+```
+
+Responses 用 `input_image.image_url`，Chat 用 `image_url.url`，只接受 PNG、JPEG、WebP 的内联 Base64 data URL。原生 MP4 和 MOV 走 `POST /kernstride/v1/responses` 的 `input_video.video_data`，可附带整数微秒区间 `[start_us,end_us)`。服务按时间采样至多 16 帧。原生视频的 `temporal_mode` 默认 `auto`，对短小、低帧率片段可采用重叠时间组，保留中间帧细节。重叠分组超出预算时，服务先尝试标准配对，再决定是否拒绝请求。指定 `paired` 使用上游非重叠双帧分组，奇数末帧复制。最多 16 个媒体项、4096 个视觉词元。Codex 只声明图像和文本输入。
+
+视觉特征缓存独立设置 `--feature-ram-mib` 和 `--feature-ssd-mib`，默认 128 和 1024 MiB。启用 SSD 前缀缓存后才写入磁盘，媒体特征也未加密。只在相同模型和执行配置下比较缓存恢复的逐位一致性。跨解码模式的逐位一致性尚未全面验证。小字图片可能误读，标准配对模式在相邻画面文字不同的视频上可能漏读第二个时间槽。
+
+```sh
+cmake --build build --target ks_server_audit
+build/ks_server_audit build/kernstride /path/to/model dflash2 a.png b.png clip.mp4 8
+```
+
+验收程序需要两张不同的等尺寸文字图片和一段含三组文字的视频。它在独立临时目录启动服务，重启后分别检查 SSD 语言快照和视觉特征，逐行比对完整 FP32 logits 的哈希，并检查损坏回退和清空。最后一个参数可用 `4`、`8` 或 `16` 选择 DFlash2 验证宽度。
+
+## 本机 C++ 与 Swift
+
+C++ 和 Swift 使用结构化 `ChatRequest` 提交有序消息、媒体和工具。打开量化文本模型时，C++ 可传入 `KVFormat::int8`，Swift 可指定 `kv: .int8`。
+
+`ks_inference` 共用 Server 的模型检查、会话接纳和缓存，直接启动本机 worker，无需运行 HTTP 服务。C++ 使用 [inference.hpp](include/kernstride/inference.hpp)。Swift 使用 [Inference.swift](swift/Inference.swift) 与 [Image.swift](swift/Image.swift) 拉取对话和图像事件，或在 macOS 27.2 上接入 [Foundation Models](swift/LanguageModel.swift)。同一宿主进程使用同一 worker 可执行文件与解码模式。
+
+```sh
+cmake --build build --target ks_inference ks_inference_audit
+build/ks_inference_audit
+swiftc -whole-module-optimization -swift-version 6 -target arm64-apple-macos27.2 -I swift \
+  swift/Inference.swift swift/Image.swift swift/ToolLedger.swift swift/LanguageModel.swift \
+  tests/generation/inference.swift -Lbuild -lks_inference \
+  -Xlinker -rpath -Xlinker "$PWD/build" -o build/swiftaudit
+build/swiftaudit
+```
+
+图像模型使用 `Model::open(executable, checkpoint)`，上下文取 0。C++ 传入 `ImageGenerationRequest` 或 `ImageEditingRequest`，Swift 传入 `.generate(request)` 或 `.edit(request)`。图像任务省略会话 ID，按顺序拉取 `image.progress` 和 `image.completed`。同一模型句柄可复用已打开的权重和 DiT 计划。可参考 [C++ 混合任务验收](tests/generation/multimodal.cpp) 与 [Swift 图像示例](tests/generation/image21.swift)。
+
+上面的命令不需要模型权重。使用本地 Qwen4 快照时，以下命令分别验证 C++ 流式生成和 Swift 工具回填。接口细节见[运行时与工具边界](docs/design.md#swift-接入设计)。
+
+```sh
+build/ks_inference_audit build/kernstride "$MODEL" native
+build/swiftaudit build/kernstride "$MODEL" native
+```
+
+## 测试与验证
+
+以下命令无需模型权重，覆盖生成控制、服务协议和本机推理接口。
+
+```sh
+cmake --build build --target ks_generation_selected_tests ks_server_protocol ks_inference_audit
+ctest --test-dir build --output-on-failure --no-tests=error \
+  -R '^(generation-selected-unit|server-protocol-unit|inference-api-unit)$'
+```
+
+[测试指南](tests/README.md)列出了全量 CTest 所需的额外构建目标、Metal 数值检查和外部输入。模型级验证见 [Qwen4 生成测试](tests/generation/README.md)、[oMLX 对照方法](docs/design.md#qwen4-oq4e-兼容性基准)与[多模态验收](docs/design.md#多模态验收)。生成的报告可存入 `artifacts/`。

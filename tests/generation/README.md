@@ -1,0 +1,33 @@
+# Qwen4 生成测试
+
+详见[数值与性能对照](../../docs/design.md#qwen4-数值与性能对照)。
+
+## Splash 逐词基准与 DFlash2
+
+[英译中基准提示](../assets/emerson/README.md) 提供 1,024 和 2,052 词元的完整文本及预分词输入。每条提示需配套使用对应的参考 logits。
+
+```sh
+cmake --build build-release --target ks_qwen4_prefix_audit
+build-release/ks_qwen4_prefix_audit MODEL --reference tests/assets/emerson/1024.ids S1.f32
+```
+
+使用含 `dflash2` 子目录的模型，KV 固定为 BF16。示例中的 `1024.ids` 包含空白分隔的十进制提示词元 ID。
+`S1.f32` 必须来自相同模型、提示和 KV 设置下的 Splash 逐词贪心生成，包含从首词开始的
+128 行原始 FP32 logits，每行 248320 个值，无文件头。保留模型快照、提示摘要和 Splash 版本以便复核。
+
+工具逐行输入参考 argmax，报告固定前缀的 top-1 差异、逐位相等元素数、最大绝对误差和 RMSE。
+随后重置会话，分别执行本机逐词生成与八行 DFlash2，检查全部 128 个词元和 logits，末尾只剩一词时逐词收尾。
+跨引擎误差作为诊断输出。本机两条路径不一致时命令失败。
+
+## Qwen4 oQ4e 与 oMLX
+
+用本地模型和 oMLX 自带的 Python 运行审计。两端消费相同的词元 ID，每个固定位置独立比较 top‑1，自由生成另记首个分叉位置。oMLX 参考关闭 MTP 和 KV 压缩。
+
+```sh
+cmake --build build-release --target ks_qwen4_prefix_audit
+/path/to/omlx-python tests/generation/compare_qwen4_prefix.py /path/to/Qwen4-oQ4e \
+  --native build-release/ks_qwen4_prefix_audit --output /tmp/qwen4-prefix-audit \
+  --corpus /path/to/corpus.json
+```
+
+`corpus.json` 是记录列表，每项包含 `id`、`genre`（`code`、`dialogue` 或 `prose`）、相对清单的 UTF‑8 `path`、起始前缀长度 `prefill` 和评分位置数 `positions`。三类合计至少 16,384 个评分位置。换用 `--regression-only` 可独立运行随仓库保存的第 69 步用例，检查固定回放和自由生成中的 MTP 是否与原生逐词解码一致。

@@ -1,0 +1,116 @@
+#include <boost/json.hpp>
+#include <charconv>
+#include <csignal>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+#include "kernstride/inference.hpp"
+
+namespace {
+volatile std::sig_atomic_t interrupted = 0;
+template <class T>
+T number(std::string_view value) {
+    T n{};
+    auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+    if (ec != std::errc{} || end != value.data() + value.size()) {
+        throw std::invalid_argument("Invalid number");
+    }
+    return n;
+}
+} // namespace
+int image_command(int argc, char** argv) {
+    try {
+        constexpr auto usage = "kernstride image generate|edit MODEL --prompt TEXT --output NEW_DIR [--image PATH ...] "
+                               "[--width N --height N --steps N --seed N --rgba --negative-prompt TEXT --guidance N "
+                               "--sigmas 1,...,0 --noise-f32 PATH --reference-resolution N]";
+        if (argc == 3 && std::string_view(argv[2]) == "--help") {
+            std::cout << usage << '\n';
+            return 0;
+        }
+        if (argc < 4) {
+            throw std::invalid_argument(usage);
+        }
+        kernstride::ImageEditingRequest q;
+        bool edit = std::string_view(argv[2]) == "edit";
+        if (!edit && std::string_view(argv[2]) != "generate") {
+            throw std::invalid_argument(usage);
+        }
+        std::set<std::string_view> seen;
+        for (int i = 4; i < argc; ++i) {
+            std::string_view key = argv[i];
+            if (key != "--image" && !seen.insert(key).second) {
+                throw std::invalid_argument("Duplicate image option");
+            }
+            if (key == "--rgba") {
+                q.rgba = true;
+                continue;
+            }
+            if (++i == argc) {
+                throw std::invalid_argument(usage);
+            }
+            std::string_view v = argv[i];
+            if (key == "--prompt") {
+                q.prompt = v;
+            } else if (key == "--negative-prompt") {
+                q.negative_prompt = v;
+            } else if (key == "--guidance") {
+                q.guidance = number<float>(v);
+            } else if (key == "--output") {
+                q.output = v;
+            } else if (key == "--image" && edit) {
+                q.images.emplace_back(v);
+            } else if (key == "--noise-f32") {
+                q.noise_f32 = v;
+            } else if (key == "--reference-resolution" && edit) {
+                q.reference_resolution = number<unsigned>(v);
+            } else if (key == "--width") {
+                q.width = number<unsigned>(v);
+            } else if (key == "--height") {
+                q.height = number<unsigned>(v);
+            } else if (key == "--seed") {
+                q.seed = number<uint64_t>(v);
+            } else if (key == "--steps") {
+                q.steps = number<unsigned>(v);
+            } else if (key == "--sigmas") {
+                for (;;) {
+                    auto j = v.find(',');
+                    q.sigmas.push_back(number<float>(v.substr(0, j)));
+                    if (j == v.npos) {
+                        break;
+                    }
+                    v.remove_prefix(j + 1);
+                }
+            } else {
+                throw std::invalid_argument(usage);
+            }
+        }
+        std::signal(SIGINT, [](int) { interrupted = 1; });
+        auto take = [](auto result) {
+            if (!result) {
+                throw std::runtime_error(result.error().message);
+            }
+            return std::move(*result);
+        };
+        using namespace kernstride;
+        auto model = take(Model::open(argv[0], argv[3]));
+        auto prepared = take(model.prepare(edit ? InferenceRequest(q) : InferenceRequest(ImageGenerationRequest(q))));
+        auto permit = take(Runtime::admit(prepared));
+        auto stream = take(Runtime::begin(prepared, std::move(permit)));
+        for (;;) {
+            if (interrupted) {
+                stream.cancel();
+            }
+            auto event = boost::json::parse(take(stream.next())).as_object();
+            if (event.at("type") == "image.completed") {
+                std::cout << event.at("png").as_string().c_str() << '\n';
+                return 0;
+            }
+            std::cerr << "Denoising " << event.at("completed") << "/" << event.at("total") << "\n";
+        }
+    }
+    catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return interrupted ? 130 : 1;
+    }
+}

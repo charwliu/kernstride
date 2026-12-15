@@ -1,0 +1,4 @@
+module KernStrideInference {
+    header "../include/kernstride/inference_bridge.h"
+    export *
+}

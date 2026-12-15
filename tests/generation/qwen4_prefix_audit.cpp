@@ -1,0 +1,334 @@
+/** @file @brief Audit fixed prefixes and speculative verification on the native Qwen4 Metal graph. */
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <array>
+#include <charconv>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <print>
+#include <ranges>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+#include "kernstride/qwen4_model.hpp"
+#include "kernstride/text_decoder.hpp"
+#include "qwen/qwen4_graph.hpp"
+
+namespace {
+using namespace engine;
+constexpr uint32_t capacity = 131072;
+constexpr uint32_t vocabulary = 248320;
+
+template <class T>
+T take(Result<T> result) {
+    if (!result) {
+        fail_owned(std::move(result).error());
+    }
+    if constexpr (!std::is_void_v<T>) {
+        return std::move(*result);
+    }
+}
+
+struct Sequence {
+    std::string id;
+    std::vector<uint32_t> tokens;
+    size_t prompt_size = 0;
+    bool fixed_mtp = false;
+    std::vector<uint32_t> serial;
+};
+
+Sequence read_sequence(const std::filesystem::path& file, size_t free_limit) {
+    Sequence sequence;
+    sequence.id = file.stem().string();
+    std::ifstream input(file);
+    input >> sequence.prompt_size >> sequence.fixed_mtp;
+    require(bool(input), ErrorCode::io, "Cannot read Qwen4 audit sequence header");
+    sequence.tokens.assign(std::istream_iterator<uint32_t>(input), std::istream_iterator<uint32_t>());
+    require(input.eof() && sequence.prompt_size && sequence.prompt_size < sequence.tokens.size() &&
+                sequence.tokens.size() <= capacity && sequence.prompt_size + free_limit <= capacity &&
+                std::ranges::all_of(sequence.tokens, [](uint32_t id) { return id < vocabulary; }),
+            ErrorCode::invalid_argument, "Qwen4 audit token IDs or sequence lengths");
+    return sequence;
+}
+
+Qwen4Session open_session(const std::filesystem::path& model, bool mtp, uint32_t window) {
+    auto session = take(Qwen4Session::create(
+        model, window, {}, mtp, gpu::detail::create_qwen4_graph()));
+    require(session.uses_metal_graph() && session.uses_affine_weights() && session.supports_verification() == mtp,
+            ErrorCode::unsupported, "Qwen4 audit requires the Qwen4 affine Metal graph");
+    return session;
+}
+
+void print_ids(std::string_view id, std::string_view kind, std::span<const uint32_t> tokens) {
+    std::print("{} {}", id, kind);
+    for (const auto token : tokens) {
+        std::print(" {}", token);
+    }
+    std::println();
+    std::fflush(stdout);
+}
+
+uint32_t start(Qwen4Session& session, const Sequence& sequence) {
+    take(session.reset());
+    if (session.supports_prefill_tail(sequence.prompt_size)) {
+        return take(session.consume_prefill_tail(std::span(sequence.tokens).first(sequence.prompt_size), false)).selected;
+    }
+    const auto prefix = std::span(sequence.tokens).first(sequence.prompt_size - 1);
+    if (!prefix.empty()) {
+        require(take(session.consume_prefix(prefix)) == prefix.size(), ErrorCode::numerical,
+                "Qwen4 audit prefill position mismatch");
+    }
+    return take(session.consume_selected(sequence.tokens[sequence.prompt_size - 1], true)).token;
+}
+
+std::vector<uint32_t> fixed_serial(Qwen4Session& session, const Sequence& sequence) {
+    const auto continuation = std::span(sequence.tokens).subspan(sequence.prompt_size);
+    std::vector choices{start(session, sequence)};
+    choices.reserve(continuation.size());
+    for (const auto token : continuation.first(continuation.size() - 1)) {
+        choices.push_back(take(session.consume_selected(token, true)).token);
+    }
+    return choices;
+}
+
+std::vector<uint32_t> fixed_mtp(Qwen4Session& session, const Sequence& sequence, std::span<const uint32_t> eog) {
+    const auto continuation = std::span(sequence.tokens).subspan(sequence.prompt_size);
+    std::vector choices{start(session, sequence)};
+    while (choices.size() < continuation.size()) {
+        const auto offset = choices.size();
+        const auto token = continuation[offset - 1];
+        // Verify ahead only while the known serial trajectory follows the fixed input.
+        auto end = offset;
+        while (end + 1 < continuation.size() && sequence.serial[end] == continuation[end] &&
+               !std::ranges::contains(eog, sequence.serial[end])) {
+            ++end;
+        }
+        if (end == offset) {
+            // Treat the serial prediction as EOG so verification commits just this position.
+            const std::array stop{sequence.serial[offset]};
+            const auto pair = take(session.verify_next(token, stop, false));
+            require(!pair.second, ErrorCode::numerical, "Qwen4 fixed audit committed a different input");
+            choices.push_back(pair.first.selected);
+            continue;
+        }
+        const auto batch = take(session.verify_adaptive(token, eog, end - offset + 1));
+        require(!batch.steps.empty(), ErrorCode::numerical, "Empty Qwen4 audit verification batch");
+        for (const auto& step : batch.steps) {
+            choices.push_back(step.selected);
+        }
+        if (!std::ranges::equal(std::span(choices).subspan(offset),
+                                std::span(sequence.serial).subspan(offset, choices.size() - offset))) {
+            break;
+        }
+    }
+    return choices;
+}
+
+std::vector<uint32_t> free_generation(Qwen4Session& session, const Sequence& sequence, size_t limit,
+                                      std::span<const uint32_t> eog, bool mtp) {
+    std::vector<uint32_t> output;
+    const auto first = start(session, sequence);
+    if (std::ranges::contains(eog, first)) {
+        return output;
+    }
+    output.push_back(first);
+    while (output.size() < limit) {
+        const auto remaining = limit - output.size();
+        if (mtp && remaining >= 2) {
+            const auto batch = take(session.verify_adaptive(output.back(), eog, remaining));
+            require(!batch.steps.empty(), ErrorCode::numerical, "Empty Qwen4 audit verification batch");
+            for (const auto& step : batch.steps) {
+                if (std::ranges::contains(eog, step.selected)) {
+                    return output;
+                }
+                output.push_back(step.selected);
+            }
+        } else {
+            const auto choice = take(session.consume_selected(output.back(), true)).token;
+            if (std::ranges::contains(eog, choice)) {
+                return output;
+            }
+            output.push_back(choice);
+        }
+    }
+    return output;
+}
+// Compare complete, finite FP32 distributions across a destructive reset, not just top-1.
+// Identical teacher-forced tokens also probe the state carried into the next step.
+void checkpoint_audit(const std::filesystem::path& model, std::string_view mode, uint32_t end) {
+    require(mode == "native" || mode == "mtp" || mode == "dflash2", ErrorCode::invalid_argument, "audit mode");
+    auto session = take(Qwen4Session::create(model, capacity, {}, mode == "mtp",
+        gpu::detail::create_qwen4_graph(mode == "dflash2" ? model / "dflash2" : std::filesystem::path{})));
+    std::vector<uint32_t> history(end);
+    for (uint32_t i = 0; i < end; ++i) history[i] = 100 + (i * 7919u + i / 7) % 20000;
+    uint32_t cursor = 0;
+    for (auto boundary : {1024u, 4096u, 16384u, 65536u, capacity}) {
+        if (boundary > end) break;
+        const uint32_t saved = boundary - 2;
+        const auto prefix = std::span(history).first(saved);
+        require(take(session.consume_prefix(prefix.subspan(cursor))) == saved, ErrorCode::numerical, "prefix cursor");
+        auto state = take(session.checkpoint());
+        const auto first = take(session.consume(history[saved], true));
+        const auto last = take(session.consume(history[saved + 1], true));
+        take(session.reset());
+        auto label = state.back().name;
+        state.back().name += "invalid";
+        require(!session.restore(prefix, state) && !session.prefill_position(), ErrorCode::numerical, "bad layout");
+        state.back().name = label;
+        take(session.restore(prefix, state));
+        for (const auto* expected : {&first, &last}) {
+            const auto actual = take(session.consume(history[session.prefill_position()], true));
+            require(actual.next_position == expected->next_position && actual.logits.size() == vocabulary &&
+                    expected->logits.size() == vocabulary &&
+                    std::ranges::all_of(actual.logits, [](float v) { return std::isfinite(v); }) &&
+                    !std::memcmp(actual.logits.data(), expected->logits.data(), vocabulary * sizeof(float)),
+                    ErrorCode::numerical, "checkpoint FP32 mismatch at " + std::to_string(actual.next_position));
+        }
+        cursor = boundary;
+        std::println("{} {} blocks={} logits={}x2 bitwise OK", mode, boundary, state.size(), vocabulary);
+        std::fflush(stdout);
+    }
+}
+// Teacher-force Splash's greedy choices for cross-engine comparison. Restart
+// on the native trajectory to check accepted DFlash2 rows against native FP32.
+void reference_audit(const std::filesystem::path& model, const std::filesystem::path& prompt_file,
+                     const std::filesystem::path& reference_file) {
+    constexpr size_t positions = 128, row_bytes = vocabulary * sizeof(float);
+    std::ifstream input(prompt_file);
+    std::vector<uint32_t> prompt{std::istream_iterator<uint32_t>(input), {}};
+    require(input.eof() && !prompt.empty() && prompt.size() <= capacity - positions &&
+                std::ranges::all_of(prompt, [](auto id) { return id < vocabulary; }),
+            ErrorCode::invalid_argument, "Invalid reference prompt");
+    std::ifstream reference(reference_file, std::ios::binary | std::ios::ate);
+    require(reference && reference.tellg() == std::streamoff(positions * row_bytes),
+            ErrorCode::io, "Expected 128 complete FP32 reference rows");
+    reference.seekg(0);
+    // The device verification graph exports accepted logits only in audit mode.
+    require(::setenv("KS_VISION_AUDIT", "1", 1) == 0, ErrorCode::io, "Cannot enable verification logits");
+    auto session = take(Qwen4Session::create(model, prompt.size() + positions <= 4096 ? 4096 : capacity, {}, false,
+        gpu::detail::create_qwen4_graph(model / "dflash2", Qwen4KvFormat::bf16)));
+    const auto top = [](std::span<const float> row) {
+        require(row.size() == vocabulary && std::ranges::all_of(row, [](float x) { return std::isfinite(x); }),
+                ErrorCode::numerical, "Invalid logits row");
+        return uint32_t(std::ranges::max_element(row) - row.begin());
+    };
+    std::vector<float> expected(vocabulary);
+    auto actual = take(session.consume_prefill_tail(prompt, true)).logits;
+    size_t matches = 0, equal = 0, identical_rows = 0;
+    double squared = 0, maximum = 0;
+    for (size_t i = 0; i < positions; ++i) {
+        require(bool(reference.read(reinterpret_cast<char*>(expected.data()), row_bytes)),
+                ErrorCode::io, "Cannot read reference logits");
+        const auto target = top(expected), choice = top(actual);
+        if (target == choice) ++matches;
+        else std::println("position={} reference={} native={}", i + 1, target, choice);
+        const auto before = equal;
+        for (size_t j = 0; j < vocabulary; ++j) {
+            const double delta = double(actual[j]) - expected[j];
+            squared += delta * delta;
+            maximum = std::max(maximum, std::abs(delta));
+            if (!std::memcmp(&actual[j], &expected[j], sizeof(float))) ++equal;
+            else if (equal == i * vocabulary + j)
+                std::println("first mismatch position={} vocab_id={} reference={} native={}",
+                             i + 1, j, expected[j], actual[j]);
+        }
+        if (equal - before == vocabulary) ++identical_rows;
+        if (!i) std::println("prefill bitwise={}/{}", equal, vocabulary);
+        if (i + 1 < positions) actual = take(session.consume(target, true)).logits;
+    }
+    std::println("fixed top1={}/{} bitwise={}/{} max_abs={} rmse={}", matches, positions, equal,
+                 positions * vocabulary, maximum, std::sqrt(squared / (positions * vocabulary)));
+    std::println("complete rows bitwise={}/{}", identical_rows, positions);
+    take(session.reset());
+    std::vector<std::vector<float>> rows;
+    rows.push_back(take(session.consume_prefill_tail(prompt, true)).logits);
+    while (rows.size() < positions)
+        rows.push_back(take(session.consume(top(rows.back()), true)).logits);
+    take(session.reset());
+    size_t index = 0;
+    const auto check = [&](const Qwen4GraphStep& step) {
+        require(index < positions && step.selected == top(rows[index]) && step.logits.size() == vocabulary &&
+                    !std::memcmp(step.logits.data(), rows[index].data(), row_bytes),
+                ErrorCode::numerical, "DFlash2 mismatch at " + std::to_string(index + 1));
+        ++index;
+    };
+    check(take(session.consume_prefill_tail(prompt, true)));
+    while (index < positions) {
+        const auto token = top(rows[index - 1]);
+        if (index + 1 == positions) {
+            const auto tail = take(session.consume(token, true));
+            require(top(tail.logits) == top(rows[index]) && !std::memcmp(tail.logits.data(), rows[index].data(), row_bytes),
+                    ErrorCode::numerical, "Single-token tail mismatch");
+            ++index;
+            break;
+        }
+        const auto batch = take(session.verify_adaptive(token, {}, std::min<size_t>(8, positions - index), false, 8));
+        require(!batch.steps.empty(), ErrorCode::numerical, "Empty verification batch");
+        for (const auto& step : batch.steps) check(step);
+    }
+    std::println("native vs DFlash2 tokens and FP32 logits {}/{} bitwise OK", index, positions);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 4) {
+        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --checkpoint native|mtp|dflash2 [--short]");
+        return 2;
+    }
+    try {
+        if (std::string_view(argv[2]) == "--reference") {
+            require(argc == 5, ErrorCode::invalid_argument, "Expected --reference PROMPT_IDS LOGITS_F32");
+            reference_audit(argv[1], argv[3], argv[4]);
+            return 0;
+        }
+        if (std::string_view(argv[2]) == "--checkpoint") {
+            require(argc == 4 || (argc == 5 && std::string_view(argv[4]) == "--short"),
+                    ErrorCode::invalid_argument, "Invalid checkpoint audit option");
+            checkpoint_audit(argv[1], argv[3], argc == 5 ? 4096 : capacity);
+            return 0;
+        }
+        size_t free_limit = 0;
+        const std::string_view limit = argv[2];
+        const auto parsed = std::from_chars(limit.data(), limit.data() + limit.size(), free_limit);
+        require(parsed.ec == std::errc{} && parsed.ptr == limit.data() + limit.size() && free_limit && free_limit < capacity,
+                ErrorCode::invalid_argument, "Invalid Qwen4 audit generation limit");
+        uint32_t window = 4096;
+        std::vector<Sequence> sequences;
+        for (int i = 3; i < argc; ++i) {
+            sequences.push_back(read_sequence(argv[i], free_limit));
+            const auto& seq = sequences.back();
+            if (std::max(seq.tokens.size(), seq.prompt_size + free_limit) > window) window = capacity;
+        }
+        const auto decoder = take(QwenPieceDecoder::load(argv[1]));
+        const auto eog = decoder.model_end_tokens();
+        {
+            auto session = open_session(argv[1], false, window);
+            for (auto& sequence : sequences) {
+                sequence.serial = fixed_serial(session, sequence);
+                print_ids(sequence.id, "fixed", sequence.serial);
+                print_ids(sequence.id, "free", free_generation(session, sequence, free_limit, eog, false));
+            }
+        }
+        {
+            auto session = open_session(argv[1], true, window);
+            for (const auto& sequence : sequences) {
+                if (sequence.fixed_mtp) {
+                    print_ids(sequence.id, "fixed_mtp", fixed_mtp(session, sequence, eog));
+                }
+                print_ids(sequence.id, "free_mtp", free_generation(session, sequence, free_limit, eog, true));
+                const auto count = static_cast<uint32_t>(session.mtp_stats().verification_batches);
+                print_ids(sequence.id, "free_mtp_batches", std::span(&count, 1));
+            }
+        }
+    } catch (const Failure& failure) {
+        std::println(stderr, "{}", failure.error.message);
+        return 1;
+    }
+}

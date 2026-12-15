@@ -1,0 +1,806 @@
+#include <sys/wait.h>
+#include "../../src/metal/dispatch_policy.hpp"
+using engine::gpu::detail::DispatchPolicy;
+constexpr DispatchPolicy maxGPU{"Apple M4 Max", 40};
+static_assert(maxGPU.tiled_apple9_register_splits(2048, 4096) == 8);
+static_assert(maxGPU.staged_splits(32, 4096) == 8);
+static_assert(maxGPU.tiled_column_splits(2048, 4096, 136) == 1);
+static_assert(maxGPU.narrow_prefill(9, 1024, 2048, 2048, false));
+static_assert(!maxGPU.narrow_prefill(9, 1023, 2048, 2048, false));
+static_assert(DispatchPolicy{"Apple M4 Max", 40}.short_register(16, 16, true));
+static_assert(!DispatchPolicy{"Apple M4 Max", 40}.short_register(17, 16, true));
+static_assert(!DispatchPolicy{"Apple M4 Max", 40}.short_register(8, 16, false));
+static_assert(!DispatchPolicy::sparse(2043, 8) && DispatchPolicy::sparse(2044, 8));
+#include "../../tools/server/native.hpp"
+#include "../../tools/server/tool_probe.hpp"
+#include "../../tools/server/media_endpoints.hpp"
+#include "../../tools/server/admission.hpp"
+#include "../../tools/server/image_grid.hpp"
+#include "../../tools/server/prefix_cache.hpp"
+#include "../../src/metal/streamed_experts.hpp"
+#include "../../tools/server/video_plan.hpp"
+using namespace ks;
+
+static void hub_cache_test() {
+    Temp home;
+    const auto old_home = env("HF_HOME"), old_hub = env("HF_HUB_CACHE");
+    setenv("HF_HOME", home.path.c_str(), 1);
+    unsetenv("HF_HUB_CACHE");
+    const S id = "Synomancer/fixture-" + home.path.filename().string();
+    const auto repo = home.path / "hub" / ("models--Synomancer--" + P(id).filename().string());
+    const S revision(40, 'a');
+    const auto snapshot = repo / "snapshots" / revision;
+    using engine::resolve_model_directory;
+    check(!resolve_model_directory(id) && !fs::exists(repo), "cache miss must not create a repository");
+    fs::create_directories(repo / "refs");
+    fs::create_directories(repo / "snapshots" / S(40, 'b'));
+    atomic(repo / "refs/main", revision);
+    check(!resolve_model_directory(id), "missing pinned revision must not select another snapshot");
+    fs::create_directories(snapshot);
+    check(resolve_model_directory(id).value() == snapshot && resolve_model_directory(repo).value() == snapshot &&
+              resolve_model_directory(snapshot).value() == snapshot,
+          "Hub ID, cache root and snapshot must agree");
+    atomic(repo / "refs/main", "../" + S(37, 'a'));
+    check(!resolve_model_directory(id), "invalid revision");
+    atomic(repo / "refs/main", revision + "\n");
+    setenv("HF_HUB_CACHE", (home.path / "hub").c_str(), 1);
+    setenv("HF_HOME", (home.path / "elsewhere").c_str(), 1);
+    check(resolve_model_directory(id).value() == snapshot, "Hub override and trailing newline");
+    for (const auto* path : {"../x", "a/..", "a/b/c", "a//b", "/org/model", "org/model@rev", "a/b--c"}) {
+        check(!engine::is_hub_model_id(path), "invalid repo name");
+    }
+    if (old_home.empty()) {
+        unsetenv("HF_HOME");
+    } else {
+        setenv("HF_HOME", old_home.c_str(), 1);
+    }
+    if (old_hub.empty()) {
+        unsetenv("HF_HUB_CACHE");
+    } else {
+        setenv("HF_HUB_CACHE", old_hub.c_str(), 1);
+    }
+}
+
+static void tool_probe_test() {
+    auto trial = [](int mode, bool wrong, bool duplicate) {
+        const bool parallel = mode == 1;
+        return probe_tools("fixture", mode, [&](const O& body) -> V {
+            A output;
+            if (body.at("tool_choice") != "none") {
+                if (mode == 2) check(body.at("tool_choice") == "required", "required probe");
+                if (mode == 3) check(body.at("tool_choice").at("name") == "readTaskStatus" &&
+                                     body.at("tools").as_array().size() == 2, "named probe");
+                for (S task : parallel ? std::vector<S>{"alpha", "beta"} : std::vector<S>{"test"}) {
+                    output.emplace_back(O{{"type", "function_call"},
+                                          {"name", "readTaskStatus"},
+                                          {"call_id", duplicate ? "same" : task},
+                                          {"arguments", serialize(O{{"task", task}})}});
+                }
+            } else {
+                S answer;
+                for (auto& item : body.at("input").as_array()) {
+                    if (item.as_object().contains("output")) {
+                        answer += str(item.at("output")) + " ";
+                    }
+                }
+                output.emplace_back(O{{"type", "message"}, {"content", A{O{{"text", wrong ? "guess" : answer}}}}});
+            }
+            return O{{"status", "completed"}, {"output", output}};
+        });
+    };
+    check(trial(false, false, false) && trial(true, false, false), "tool probe roundtrip");
+    check(trial(2, false, false) && trial(3, false, false) && !trial(2, true, false) && !trial(3, true, false),
+          "forced tool probes");
+    check(!trial(false, true, false) && !trial(true, false, true), "unverified tool capabilities");
+}
+
+static void admission_test() {
+    AdmissionQueue q;
+    auto now = AdmissionClock::now(), end = now + std::chrono::seconds(1);
+    auto expired = q.push("m", "x", now);
+    auto a = q.push("m", "a", end);
+    auto a2 = q.push("m", "a", end);
+    auto b = q.push("m", "b", end);
+    auto b2 = q.push("m", "b", end);
+    auto other = q.push("other", "a", end);
+    auto busy = [](const S& m, const S& s) { return m == "m" && s == "a"; };
+    auto idle = [](const S&, const S&) { return false; };
+    check(q.eligible(a, now, idle) && !q.eligible(a2, now, idle), "FIFO within a session");
+    check(q.eligible(b, now, busy), "blocked session cannot block unrelated requests");
+    q.cancel(expired);
+    q.grant(a);
+    check(q.eligible(b, now, idle), "rotate named backlog");
+    q.grant(b);
+    check(q.eligible(other, now, busy), "session identity includes model");
+    q.grant(other);
+    check(q.eligible(a2, now, idle), "return to first session");
+    q.cancel(a2);
+    check(q.eligible(b2, now, idle), "cancellation releases turn");
+    q.grant(b2);
+    auto retry = q.push("m", "b", end);
+    auto next = q.push("m", "c", end);
+    check(q.eligible(next, now, idle) && !q.eligible(retry, now, idle), "arrivals during active turn");
+    q.cancel(next);
+    check(q.eligible(retry, now, idle), "no idle slot when only previous session remains");
+    q.grant(retry);
+    auto first = q.push("m", "", end);
+    auto second = q.push("m", "", end);
+    q.push("m", "c", end);
+    q.grant(first);
+    check(q.eligible(second, now, idle) && q.size() == 2, "anonymous FIFO");
+    AdmissionQueue mixed;
+    auto blocked = mixed.push("m", "", end);
+    auto speech = mixed.push("@speech", "@speech", end);
+    auto image = mixed.push("@image", "@image", end);
+    auto saturated = [](const S& name, const S&) { return name != "@image"; };
+    check(mixed.eligible(image, now, saturated) && !mixed.eligible(blocked, now, saturated),
+          "media bypasses saturated slots");
+    mixed.grant(image);
+    mixed.cancel(blocked);
+    check(mixed.eligible(speech, now, idle), "media queue release");
+    AdmissionQueue bounded;
+    auto large = bounded.push("m", "large", end);
+    auto later = bounded.push("m", "large", end);
+    for (int i = 0; i < 3; ++i) {
+        bounded.pressure(large, now);
+        auto small = bounded.push("m", "", end);
+        check(!bounded.eligible(later, now, idle) && bounded.eligible(small, now, idle), "bounded memory bypass");
+        bounded.grant(small);
+        bounded.released();
+        check(bounded.eligible(large, now, idle), "reservation retry on release");
+    }
+    bounded.pressure(large, now);
+    auto last = bounded.push("@image", "@image", end);
+    check(bounded.eligible(large, now, idle) && !bounded.eligible(last, now, idle), "no starvation");
+    bounded.cancel(large);
+    check(bounded.eligible(later, now, idle), "cancel protected reservation");
+    check(request_limit("120000", 120000).count() == 120000, "queue limit");
+    for (auto value : {"", "0", "-1", "5ms", "120001", "99999999999999"}) {
+        try {
+            request_limit(value, 120000);
+        } catch (const Error& e) {
+            check(e.status == 400, "timeout validation status");
+            continue;
+        }
+        throw Error("invalid timeout accepted");
+    }
+}
+
+namespace engine::cli {
+struct PrefixCacheTest {
+    static void run() {
+        Temp root;
+        {
+            using Bank = gpu::detail::ExpertBank;
+            auto file = root.path / "shard";
+            atomic(file, "abc");
+            int fd = open(file.c_str(), O_RDWR);
+            Bank::Source source;
+            check(fd >= 0 && !fstat(fd, &source.identity), "expert shard fixture");
+            source.verify(fd);
+            uint8_t data[4]{};
+            Bank::read_exact(fd, data, 3, 0);
+            check(!memcmp(data, "abc", 3), "expert read");
+            auto expect_io = [](auto operation) {
+                try {
+                    operation();
+                }
+                catch (const Failure& f) {
+                    check(f.error.code == ErrorCode::io, "expert error type");
+                    return;
+                }
+                throw ks::Error("invalid expert data accepted");
+            };
+            expect_io([&] { Bank::read_exact(fd, data, 4, 0); });
+            check(!ftruncate(fd, 1), "truncate expert fixture");
+            expect_io([&] { source.verify(fd); });
+            close(fd);
+        }
+        {
+            runtime::WorkerMemory pool;
+            const uint64_t page = getpagesize();
+            pool.create(root.path, 64 * page, 2 * page, 123, page);
+            check(pool.data->reserved() == pool.size, "expert pool must charge page padding");
+            check(pool.fits(page) && !pool.fits(page + 1), "shared expert device reservation");
+        }
+        auto& shared = runtime::memory;
+        shared.create(root.path, 2 << 20, 500 + getpagesize(), 1024, getpagesize());
+        auto& h = *shared.data;
+        h.workers[1].current = 100;
+        check(shared.fits(400) && !shared.fits(401), "device cap includes sibling allocations");
+        h.workers[1].planned = h.budget;
+        check(!shared.fits(1), "unconsumed peer reservation");
+        h.workers[1] = {};
+        setenv("KS_WORKER_ID", S(64, 'a').c_str(), 1);
+        // A read failure after an earlier layer has published must invalidate
+        // all potential hits. Retry against the same weights and compare bytes.
+        for (unsigned bits : {4u, 8u}) {
+            using Bank = gpu::detail::ExpertBank;
+            const auto file = root.path / ("experts" + std::to_string(bits));
+            const uint64_t codes = 256 * 64 * 64 * bits / 8, coeff = 256 * 64 * 2;
+            S payload(codes + 2 * coeff, '\0');
+            for (size_t i = 0; i < payload.size(); ++i) {
+                payload[i] = char((i * 31 + i / 127 + bits) & 255);
+            }
+            atomic(file, payload);
+            auto filemap = MappedFile::open(file);
+            check(bool(filemap), "expert test mapping");
+            auto metadata = std::make_shared<AffineWeight>(
+                AffineWeight{bits,
+                             64,
+                             Tensor{"scale", DType::bf16, {1, 64, 256}, codes, coeff, *filemap},
+                             Tensor{"bias", DType::bf16, {1, 64, 256}, codes + coeff, coeff, *filemap}});
+            Tensor t{"expert", DType::u32, {64, 64, 256}, 0, codes, *filemap, metadata};
+            Bank bank{3};
+            Bank::Matrices matrices;
+            for (auto& source : matrices) {
+                source.bind(&t);
+            }
+            std::array<std::vector<std::byte>, 3> storage;
+            Bank::Planes planes;
+            for (unsigned i = 0; i < 3; ++i) {
+                storage[i].resize((codes + 2 * coeff) / 256 * 3);
+                planes[i] = storage[i];
+            }
+            std::array<std::byte, 1024> mask{};
+            auto run = [&](unsigned layer, std::initializer_list<uint32_t> routes, bool fault = false) {
+                std::vector<uint32_t> ids(routes);
+                auto sources = matrices;
+                if (fault) {
+                    ++sources[2].identity.st_size;
+                }
+                auto pending = bank.load(layer, sources, ids, planes, mask);
+                if (pending.valid()) {
+                    pending.get();
+                }
+                check(std::ranges::equal(ids, routes), "physical slots changed logical routes");
+            };
+            setenv("KS_WORKER_ID", S(64, char('0' + bits)).c_str(), 1);
+            auto& stats = h.experts[0];
+            stats = {};
+            run(0, {7, 8});
+            run(1, {3});
+            const auto baseline = storage;
+            run(0, {7});
+            run(2, {2});
+            run(0, {7, 8});
+            check(stats.hits == 2 && stats.misses == 5 && stats.evictions == 2, "global LRU or working set");
+            bool failed = false;
+            try {
+                run(3, {4}, true);
+            }
+            catch (const Failure& f) {
+                failed = f.error.code == ErrorCode::io;
+            }
+            check(failed, "partial expert read accepted");
+            const auto misses = stats.misses;
+            run(0, {7, 8});
+            run(1, {3});
+            check(stats.misses == misses + 3 && storage == baseline, "partial expert publication or dirty recovery");
+            std::vector<Bank::Miss> chunks;
+            for (unsigned i = 0; i < 11; ++i) {
+                chunks.push_back({i, 10 - i});
+            }
+            std::vector<std::byte> expected((codes + 2 * coeff) / 256 * chunks.size()), actual(expected.size());
+            Bank::pack(matrices[0], expected, chunks, 0, 0);
+            auto dir = root.path / std::to_string(bits);
+            fs::create_directory(dir);
+            setenv("KS_WORKER_PACK_ID", S(64, 'a').c_str(), 1);
+            setenv("KS_WORKER_PACK_DIR", dir.c_str(), 1);
+            setenv("KS_WORKER_EXPERT_PIPELINE", "1", 1);
+            auto load = [&](size_t hits) {
+                std::fill(actual.begin(), actual.end(), std::byte{});
+                check(Bank::pack(matrices[0], actual, chunks, 0, 0) == hits && expected == actual,
+                      "packed expert data mismatch");
+            };
+            load(0);
+            load(11);
+            load(11);
+            auto path = fs::directory_iterator(dir)->path();
+            int damaged = open(path.c_str(), O_WRONLY);
+            uint8_t byte = uint8_t(expected.back()) ^ 0xff;
+            check(damaged >= 0 && pwrite(damaged, &byte, 1, 8192 + expected.size() / 11 - 1) == 1, "pack corruption");
+            close(damaged);
+            load(10);
+            load(11);
+            setenv("KS_WORKER_PACK_ID", S(64, 'b').c_str(), 1);
+            load(0);
+            unsetenv("KS_WORKER_PACK_ID");
+            unsetenv("KS_WORKER_PACK_DIR");
+            unsetenv("KS_WORKER_EXPERT_PIPELINE");
+        }
+        setenv("KS_WORKER_ID", S(64, 'a').c_str(), 1);
+        PrefixCache cache;
+        auto text_entry = [](std::vector<uint32_t> ids, int delta = 0) {
+            const auto plan = serialize(A{ids.size(), delta, A{}});
+            const auto data = std::as_bytes(std::span(plan));
+            const auto bytes = ids.size() * 4 + 1 + data.size();
+            return PrefixCache::Entry{std::move(ids),
+                                      {{"state", {std::byte{42}}}, {"qwen4.position.v1", {data.begin(), data.end()}}},
+                                      "", bytes};
+        };
+        auto e = text_entry({7, 8});
+        auto pid = fork();
+        check(pid >= 0, "RAM writer");
+        if (!pid) {
+            cache.share(e);
+            _exit(0);
+        }
+        int status = 0;
+        check(waitpid(pid, &status, 0) == pid && status == 0, "RAM publication");
+        std::array<uint32_t, 3> prompt{7, 8, 9};
+        auto before = h.reserved();
+        h.workers[2].host = h.budget - before;
+        check(!cache.pin(prompt, 0).image && h.reserved() == h.budget, "refuse copy before exceeding snapshot budget");
+        h.workers[2] = {};
+        {
+            auto temp = cache.pin(prompt, 0);
+            check(temp.image && h.reserved() == before + temp.bytes(), "precharge restore copy");
+        }
+        check(h.reserved() == before, "release restore bytes");
+        auto pinned = cache.pin(prompt, 0);
+        auto lease = pinned.image;
+        check(lease && pinned.source == "ram" && pinned.position == 2 && pinned.bytes() == lease->bytes,
+              "pinned RAM image");
+        check(lease && lease->ids == e.ids && lease->blocks.at(0).data == e.blocks[0].data, "shared snapshot");
+        check(!h.hits, "candidate lookup alone does not count as RAM restoration");
+        check(!cache.shared_match(prompt, 2) && !cache.shared_match(std::span(prompt).first(2), 0),
+              "tail and live floor");
+        prompt[1] = 10;
+        check(!cache.shared_match(prompt, 0), "history fork");
+        prompt[1] = 8;
+        setenv("KS_WORKER_ID", S(64, 'b').c_str(), 1);
+        PrefixCache other;
+        check(!other.shared_match(prompt, 0), "model identity isolation");
+        cache.add_media(0, 1, 1, "different");
+        check(!cache.shared_match(prompt, 0), "media identity isolation");
+        cache.begin_media();
+        for (uint32_t i = 100; i < 120; ++i) {
+            e.ids[0] = i;
+            cache.share(e);
+        }
+        check(!cache.shared_match(prompt, 0) && lease->ids.front() == 7, "eviction preserves acquired copy");
+        e.ids = {7,8};
+        cache.share(e);
+        runtime::memory.payload()[h.cursor - 1] ^= std::byte{1};
+        check(!cache.shared_match(prompt,0), "corrupt RAM snapshot rejected");
+        h.cursor = 0;
+        cache.share(text_entry({7, 8}, -1));
+        check(!cache.shared_match(prompt, 0), "text snapshot carried visual position offset");
+        h.cursor = 0;
+        cache.share(text_entry({7}));
+        cache.share(e);
+        shared.payload()[h.cursor - 1] ^= std::byte{1};
+        auto earlier = cache.shared_match(prompt, 0);
+        check(earlier && earlier->ids == std::vector<uint32_t>{7}, "fallback to intact shorter prefix");
+        cache.add_media(16380, 2, 4, "pixels");
+        check(cache.safe_boundary(16384) == 16380 && cache.safe_boundary(16388) == 16388 &&
+                  cache.media_identity(16384) == "partial", "16K visual cut");
+        const auto previous = cache.media_identity(16388);
+        cache.add_media(16390, 1, 2, "extra");
+        check(previous == cache.media_identity(16388), "append preserves media prefix");
+        PrefixCache::Entry visual;
+        visual.ids.resize(16388);
+        visual.media = previous;
+        auto plan = [&](int cursor, int delta, int height, int width, char digest) {
+            auto text = serialize(A{cursor, delta, A{A{16380, height, width, S(64, digest)}}});
+            auto bytes = std::as_bytes(std::span(text));
+            visual.blocks = {{"qwen4.position.v1", {bytes.begin(), bytes.end()}}};
+            return cache.matches_plan(visual);
+        };
+        check(plan(16388, -4, 2, 4, 'a') && !plan(16387, -4, 2, 4, 'a') &&
+                  !plan(16388, -3, 2, 4, 'a') && !plan(16388, -4, 4, 2, 'a') &&
+                  !plan(16388, -4, 2, 4, 'z'), "visual cursor, offset, grid and digest validation");
+        unsetenv("KS_WORKER_ID");
+    }
+};
+} // namespace engine::cli
+
+namespace {
+template <class F>
+void rejects(F f) {
+    try {
+        f();
+    }
+    catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("Expected rejection");
+}
+O tool() {
+    return j::
+        parse(R"({"type":"function","name":"read","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}})")
+            .as_object();
+}
+S call = "<tool_call>\n<function=read>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>";
+O collect(const Request& r, S text, bool stopped = true) {
+    int seq = 0;
+    Output out{r,
+               [&](O event) {
+                   if (!r.chat) {
+                       check(event.at("sequence_number") == seq++, "sequence");
+                   }
+               },
+               35,
+               20};
+    out.start();
+    for (auto c : text) {
+        out.push(S(1, c));
+    }
+    return out.finish(6, stopped);
+}
+} // namespace
+int main(int argc, char** argv) {
+    hub_cache_test();
+    tool_probe_test();
+    admission_test();
+    {
+        const S mime = "multipart/form-data; boundary=\"ks\"";
+        const S part = "--ks\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../bad\"\r\n\r\n" +
+                       S("a\0b", 3) + "\r\n";
+        auto data = MediaEndpoints::parse(mime, part + "--ks--\r\n");
+        check(data.size() == 1 && field(data, "file") == "YQBi", "binary media field");
+        auto binary = MediaEndpoints::parse(mime, part + "--ks-extra\r\n--ks\r\nContent-Disposition: form-data; "
+                                            "name=\"speed\"\r\n\r\n1.25\r\n--ks--");
+        check(base64(field(binary, "file"), true) == S("a\0b", 3) + "\r\n--ks-extra" &&
+                  binary.at("speed").to_number<double>() == 1.25, "multipart audio and speed");
+        for (const auto& bad : {part + part + "--ks--", part, part + "--ks--garbage"}) {
+            bool rejected = false;
+            try {
+                MediaEndpoints::parse(mime, bad);
+            }
+            catch (const Error&) {
+                rejected = true;
+            }
+            check(rejected, "invalid multipart accepted");
+        }
+    }
+    // Stand in for AVFoundation so the protocol test can check the exact
+    // token scaffolding, cache identity and budget without a media fixture.
+    if (argc > 1 && S(argv[1]) == "--media-worker") {
+        const bool decode = S(argv[2]) == "decode";
+        if (!decode && S(argv[4]) == "image" && read(argv[3]).ends_with("grid")) {
+            std::cout << (argc == 8 && S(argv[7]) == "statistics" ?
+                              "[448,192,[0],1,[1000,30,24,15,920]]" : "[448,192,[0],1]") << std::endl;
+            return 0;
+        }
+        if (S(argv[4]) == "image") {
+            if (decode) {
+                const size_t n = 9 * 9 * 4 * 1536 * 2, page = getpagesize();
+                S data(n, 'A');
+                data.resize((n + page - 1) / page * page, 'B');
+                atomic(S(argv[3]) + ".patches", data);
+            }
+            std::cout << (!decode && argc == 8 ? "[288,288,[0],1,[1000,0,0,0,1000]]" : "[288,288,[0],1]")
+                      << std::endl;
+            return 0;
+        }
+        if (argc != (decode ? 10 : 8) || (decode && (S(argv[8]) != "28" || S(argv[9]) != "12")) ||
+            S(argv[4]) != "video") {
+            return 1;
+        }
+        if (decode) {
+            for (int i = 0; i < (S(argv[7]) == "paired" ? 2 : 3); ++i) {
+                atomic(S(argv[3]) + ".patches." + std::to_string(i), S(14 * 6 * 4 * 1536 * 2, char(i)));
+            }
+        }
+        std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[]]"
+                                             : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[]]")
+                  << std::endl;
+        return 0;
+    }
+    engine::cli::PrefixCacheTest::run();
+    opt.exe = fs::canonical(argv[0]);
+    auto& header = *engine::runtime::memory.data;
+    const S previewURL = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\ngrid", false);
+    auto preview = [&] {
+        Media m;
+        A parts;
+        m.append(parts, O{{"type","input_image"},{"image_url",previewURL}}, false, false);
+    };
+    rejects(preview);
+    header.budget = 128 << 20;
+    rejects(preview);
+    header.device_limit = 64 << 20;
+    header.workers[1].planned = 49 << 20;
+    rejects(preview);
+    header.workers[1].planned = 0;
+    auto concurrent = std::async(std::launch::async, preview);
+    preview();
+    concurrent.get();
+    check(header.preview_denials == 3 && !header.preview_host && !header.preview_device, "preview reservation");
+    header.device_limit = 1;
+    preview(); // cached preview does not allocate a texture
+    header.device_limit = 64 << 20;
+    for (const S detail : {"auto", "low", "original", "high"}) {
+        Media media;
+        A segments;
+        const S url = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\ngrid", false);
+        media.append(segments, O{{"type", "input_image"}, {"image_url", url}, {"detail", detail}}, false, false);
+        const auto& job = media.jobs.at(0);
+        const int scale = detail == "high" || detail == "auto" ? 2 : 1;
+        check(job.w == 14 * scale && job.h == 6 * scale && media.rows == 84 * scale * scale,
+              "small image detail grid and token budget");
+    }
+    using namespace ks::image_grid;
+    const auto q8 = vision_profile(O{{"descriptor", O{{"bits", 8}}}});
+    const auto q4 = vision_profile(O{{"descriptor", O{{"bits", 4}}}});
+    check(q4.high().minimum == 336 && q8.high().minimum == 460, "model-specific high budget");
+    check(automatic({1000, 0, 0, 0, 1000}, q8).maximum == 128 &&
+              automatic({1000, 55, 23, 18, 120}, q8).minimum == 128 &&
+              automatic({1000, 140, 90, 55, 650}, q8).minimum == std::max(512, q8.high().minimum) &&
+              automatic({1000, 320, 180, 150, 330}, q8).minimum == 960, "Q8 content budgets");
+    for (bool chatMode : {false, true}) {
+        for (const S detail : {"auto", "low", "original", "high"}) {
+            const S url = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\ngrid", false);
+            const O part = chatMode ? O{{"type", "image_url"}, {"image_url", O{{"url", url}, {"detail", detail}}}}
+                                    : O{{"type", "input_image"}, {"image_url", url}, {"detail", detail}};
+            const O input{{"model", "same-alias"},
+                          {chatMode ? "messages" : "input", A{O{{"role", "user"}, {"content", A{part}}}}}};
+            const bool adaptive = detail == "auto" || detail == "high";
+            check(Request(input, chatMode, false, q8).media.rows == (adaptive ? 495 : 84) &&
+                      Request(input, chatMode, false, q4).media.rows == (adaptive ? 336 : 84),
+                  "model descriptor controls grid in both protocols");
+        }
+    }
+    check(automatic({1000, 0, 0, 0, 1000}).maximum == 128, "flat image");
+    check(automatic({1000, 55, 23, 18, 120}).minimum == 128, "natural texture");
+    check(automatic({27820, 5793, 2473, 2389, 14520}).maximum == 512, "textured beach");
+    check(automatic({1000, 140, 90, 55, 650}).minimum == 512, "screenshot");
+    check(automatic({1000, 320, 180, 150, 330}).minimum == 960, "dense text");
+    check(fit(32, 64, {1, 1024}) == std::pair{1, 2}, "original preserves small native grid");
+    for (auto bound : {Budget{64,128}, Budget{128,512}, q4.text, q8.text, q8.high(), Budget{512,1024}, Budget{960,1024}}) {
+        for (int width : {1, 32, 448, 8192}) {
+            for (int ratio = 1; ratio <= 64; ++ratio) {
+                int height = std::max(1, width / ratio);
+                const auto [w, h] = fit(width, height, bound);
+                check(w * h >= bound.minimum && w * h <= bound.maximum &&
+                          fit(height, width, bound) == std::pair{h, w}, "adaptive grid bounds and orientation");
+            }
+        }
+    }
+    Media padded;
+    A imageSegments;
+    padded.append(imageSegments,
+                  O{{"type", "input_image"}, {"image_url", "data:image/png;base64,iVBORw0KGgo="}}, false, false);
+    check(str(padded.resolve("padded").at(0)) == sha(S(9 * 9 * 4 * 1536 * 2, 'A')), "ignore NoCopy page padding");
+    O video_part{{"type", "input_video"}, {"video_data", "data:video/mp4;base64," + base64("0000ftypisom", false)}};
+    Media automatic, paired;
+    A expanded, standard;
+    automatic.append(expanded, video_part, false, true);
+    video_part["temporal_mode"] = "paired";
+    paired.append(standard, video_part, false, true);
+    check(automatic.resolve("a").size() == 3, "overlapping media digests");
+    auto expected = paired.resolve("a");
+    auto pinned = paired.pin("a");
+    pinned.verify("a");
+    rejects([&] { pinned.verify("b"); });
+    auto& patch = paired.jobs.front().patches.front();
+    patch.front() ^= 1;
+    rejects([&] { pinned.verify("a"); });
+    patch.front() ^= 1;
+    pinned.verify("a");
+    check(expected.size() == 2, "paired digests");
+    const A start{true, "<|vision_start|>"}, end{true, "<|vision_end|>"};
+    check(automatic.rows == 252 && paired.rows == 168 && automatic.bytes == 3 * 448 * 192 * 8, "temporal budget");
+    for (const auto* seq : {&expanded, &standard}) {
+        const size_t groups = seq == &expanded ? 3 : 2;
+        check(seq->size() == groups * 4 + 2 && seq->front() == start && seq->back() == end, "outer video delimiters");
+        for (size_t g = 0; g < groups; ++g) {
+            const auto time = g == 0 ? "<0.5 seconds>" : g + 1 == groups ? "<2.0 seconds>" : "<1.5 seconds>";
+            check(seq->at(4 * g + 1) == A{false, time} && seq->at(4 * g + 2) == start && seq->at(4 * g + 4) == end,
+                  "video timestamp");
+            const auto& span = seq->at(4 * g + 3).at(1);
+            check(span.at(5) == 248057 && span.at(6) == (g + 1 == groups), "video padding");
+        }
+    }
+    check(expanded.at(3).at(1).at(7) != standard.at(3).at(1).at(7), "distinct video prefix identities");
+    check(automatic.compact(expanded) && !automatic.compact(expanded), "compact overlapping windows once");
+    check(automatic.resolve("a") == expected && !automatic.jobs.front().decoded, "reuse mapping");
+    const A required{1};
+    check(automatic.resolve("a", &required) == expected && automatic.jobs.front().decoded, "verified re-decode");
+    check(automatic.rows == paired.rows && automatic.bytes == paired.bytes, "recount compacted budget");
+    for (size_t i : {3, 7}) {
+        expanded.at(i).at(1).at(0) = standard.at(i).at(1).at(0);
+    }
+    check(expanded == standard, "fallback retained stale timestamps, padding or prefix keys");
+    video_part.erase("temporal_mode");
+    Media mixed;
+    A sequence;
+    mixed.rows = 4096 - 252;
+    mixed.append(sequence, video_part, false, true);
+    check(mixed.rows == 4096, "exact row budget");
+    mixed.rows -= 84;
+    sequence.emplace_back(A{false, "between"});
+    mixed.append(sequence, video_part, false, true);
+    check(mixed.rows == 4096 && sequence.size() == 21 && sequence.at(10) == A{false, "between"}, "mixed budget");
+    mixed.resolve("a");
+    Media raster;
+    A bounded;
+    raster.bytes = 536870912 - 2 * 448 * 192 * 8;
+    raster.append(bounded, video_part, false, true);
+    check(raster.bytes == 536870912 && raster.rows == 168, "raster budget fallback");
+    rejects([&] { raster.append(bounded, video_part, false, true); });
+    const std::vector<int64_t> sparse{0, 1000000, 2000000}, dense{0, 500000, 1000000};
+    using Slots = std::vector<size_t>;
+    check(video_slots(sparse, 3000000, false, 8) == Slots{0, 1, 1, 2, 2}, "sparse video loses leading slot");
+    check(video_slots(sparse, 3000000, true, 8) == Slots{0, 1, 2}, "reference pairing");
+    check(video_slots(sparse, 3000000, false, 2) == Slots{0, 1, 2}, "raster budget");
+    check(video_slots(dense, 1500000, false, 8) == Slots{0, 1, 2}, "dense video pairing");
+    check(video_slots(std::vector<int64_t>{0}, 1000000, false, 8) == Slots{0}, "singleton video");
+    check(video_slots(std::vector<int64_t>(9), 2600000, false, 8) == Slots{0, 2, 4, 6, 8}, "uniform frame sampling");
+    check(video_slots(std::vector<int64_t>(6), 2600000, false, 8) == Slots{0, 1, 2, 4, 5},
+          "nearest even frame sampling");
+    rejects([] {
+        Media m;
+        A segments;
+        m.append(segments, O{{"type", "input_video"}, {"temporal_mode", "bad"}}, false, true);
+    });
+    A times{0, 100000, 200000};
+    auto id = frame_identity(times, 0, 0, 300000);
+    check(id != frame_identity(A{1, 100000, 200000}, 0, 0, 300000), "rounded presentation time collision");
+    check(id != frame_identity(times, 1, 0, 300000), "frame group collision");
+    check(id != frame_identity(times, 0, 0, 300001), "video interval collision");
+    check(id != frame_identity(A{0, 100000, 200000, 200000}, 0, 0, 300000), "padding collision");
+    rejects([&] { frame_identity(times, 2, 0, 300000); });
+    O image{{"size", O{{"shortest_edge", 65536}, {"longest_edge", 16777216}}},
+            {"patch_size", 16},
+            {"temporal_patch_size", 2},
+            {"merge_size", 2},
+            {"image_mean", A{.5, .5, .5}},
+            {"image_std", A{.5, .5, .5}}};
+    O video = image;
+    video["size"] = O{{"shortest_edge", 4096}, {"longest_edge", 25165824}};
+    O rope{{"mrope_interleaved", true},
+           {"mrope_section", A{11, 11, 10}},
+           {"rope_theta", 10000000},
+           {"partial_rotary_factor", .25}};
+    O tower{{"in_channels", 3},
+            {"intermediate_size", 4304},
+            {"num_position_embeddings", 2304},
+            {"hidden_act", "gelu_pytorch_tanh"},
+            {"deepstack_visual_indexes", A{}},
+            {"depth", 27},
+            {"num_heads", 16},
+            {"hidden_size", 1152},
+            {"out_hidden_size", 2048},
+            {"patch_size", 16},
+            {"temporal_patch_size", 2},
+            {"spatial_merge_size", 2}};
+    O cfg{{"text_config", O{{"rope_parameters", rope}}},
+          {"vision_config", tower},
+          {"image_token_id", 248056},
+          {"video_token_id", 248057},
+          {"vision_start_token_id", 248053},
+          {"vision_end_token_id", 248054}};
+    check(vision_config_supported(cfg, image, video), "supported vision contract");
+    check(!vision_config_supported(cfg, video, image), "swapped processor sizes");
+    cfg.at("text_config").at("rope_parameters").as_object()["mrope_section"] = A{10, 11, 11};
+    check(!vision_config_supported(cfg, image, video), "unsupported M-RoPE");
+    rejects([] { keys(O{{"image_url detail", 1}}, "type image_url detail"); });
+    O body{{"model", "q"}, {"tools", A{tool()}}, {"input", "hello"}};
+    for (const auto& bad : {R"({"type":"string","format":"date"})",
+                            R"({"enum":[]})",
+                            R"({"minItems":-1})",
+                            R"({"minItems":2,"maxItems":1})",
+                            R"({"minimum":"3"})",
+                            R"({"maximum":0,"minimum":1})",
+                            R"({"type":[]})",
+                            R"({"anyOf":[]})",
+                            R"({"additionalProperties":1})",
+                            R"({"additionalProperties":{"format":"date"}})",
+                            R"({"type":["integer","integer"]})",
+                            R"({"format":null})",
+                            R"({"minimum":9007199254740993,"maximum":9007199254740992})"}) {
+        auto invalid = body;
+        invalid.at("tools").at(0).at("parameters").at("properties").at("n") = j::parse(bad);
+        rejects([&] { Request request(invalid, false, false); });
+    }
+    {
+        Request plain(body, false, false);
+        auto result = collect(plain, "A<think>" + call + "</think>B");
+        check(result.at("output").as_array().size() == 1 &&
+              result.at("output").at(0).at("content").at(0).at("text") == "AB", "private reasoning");
+        rejects([&] { collect(plain, "<think>unfinished"); });
+        rejects([&] { collect(plain, "prefix<thin"); });
+        rejects([&] { collect(plain, "prefix<tool_ca"); });
+        rejects([&] { collect(plain, "<think><think>nested</think>"); });
+        auto partial = collect(plain, "visible<thin", false);
+        check(partial.at("output").at(0).at("content").at(0).at("text") == "visible", "partial reasoning marker");
+        O chat{{"model", "q"}, {"messages", A{O{{"role","user"},{"content","question"}}}},
+               {"reasoning_effort","medium"}};
+        auto answer = collect(Request(chat, true, false), "private</think>public");
+        check(answer.at("choices").at(0).at("message").at("content") == "public", "chat reasoning");
+        chat["reasoning_effort"] = "invalid";
+        rejects([&] { Request invalid(chat, true, false); });
+        auto opted = body;
+        opted["reasoning"] = O{{"effort", "medium"}};
+        Request thinking(opted, false, false);
+        auto truncated = collect(thinking, "private</thi", false);
+        check(truncated.at("status") == "incomplete" && truncated.at("output").as_array().empty(), "hidden truncation");
+        Output probe{thinking, [](O){}, 3, 0};
+        probe.push("private</think>done");
+        check(probe.finish(4, true, 2).at("usage").at("output_tokens_details").at("reasoning_tokens") == 2, "reasoning usage");
+    }
+    auto huge = body;
+    huge.at("tools").at(0).at("parameters").at("properties").at("n").as_object()["maximum"] = 9007199254740992LL;
+    Request numericLimit(huge, false, false);
+    rejects([&] { collect(numericLimit, S(call).replace(call.find("\n3\n") + 1, 1, "9007199254740993")); });
+    Request r(body, false, false);
+    const auto missing = S(call).erase(call.find("read>") + 4, 1);
+    auto repaired = collect(r, missing).at("output").at(0).as_object();
+    check(repaired.at("name") == "read" && repaired.at("arguments") == "{\"n\":3}", "missing function delimiter");
+    auto status = body;
+    status["tools"] = A{j::parse(R"({"type":"function","name":"readTaskStatus","parameters":{"type":"object","properties":{"task":{"type":"string"}}}})")};
+    const S statusCall = "<tool_call>\n<function=readTaskStatus\n<parameter=task>\ntest\n</parameter>\n</function>\n</tool_call>";
+    auto statusItem = collect(Request(status, false, false), statusCall).at("output").at(0).as_object();
+    check(statusItem.at("name") == "readTaskStatus" && statusItem.at("arguments") == "{\"task\":\"test\"}",
+          "oQ4e tool opener");
+    auto forced = body;
+    forced.at("tools").as_array().emplace_back(O{{"type", "function"}, {"name", "ping"}});
+    forced["tool_choice"] = O{{"type", "function"}, {"name", "ping"}};
+    Request onlyPing(forced, false, false);
+    rejects([&] { collect(onlyPing, missing); });
+    check(collect(onlyPing, "<tool_call><function=ping</function></tool_call>").at("output").at(0).at("name") == "ping",
+          "no-argument function opener");
+    for (const auto& invalid : {"reader", "read extra", "read<function=read", "read</tool_call>", "read\n<unknown>"}) {
+        rejects([&] { collect(r, S(missing).replace(missing.find("read"), 4, invalid)); });
+    }
+    rejects([&] { collect(r, "<tool_call><function=read</function></tool_call>"); });
+    rejects([&] { collect(r, S(missing).replace(missing.find("3"), 1, "bad")); });
+    rejects([&] { collect(r, missing.substr(0, missing.find("</function>"))); });
+    rejects([&] { collect(r, missing, false); });
+    auto result = collect(r, "hello<abc></think>");
+    check(result.at("output").at(0).at("content").at(0).at("text") == "hello<abc>", "delta");
+    check(result.at("usage").at("input_tokens_details").at("cached_tokens") == 20, "cached");
+    auto items = collect(r, call + call).at("output").as_array();
+    check(items.size() == 2 && items[0].at("call_id") != items[1].at("call_id") &&
+              items[0].at("arguments") == "{\"n\":3}",
+          "calls");
+    auto follow = body;
+    follow["input"] = items;
+    rejects([&] { Request x(follow, false, false); });
+    for (int i : {1, 0}) {
+        items.emplace_back(O{{"type", "function_call_output"}, {"call_id", items[i].at("call_id")}, {"output", "ok"}});
+    }
+    follow["input"] = items;
+    Request answer(follow, false, false);
+    check(std::ranges::find(answer.segments, V(A{false, "ok"})) != answer.segments.end(), "tool output");
+    rejects([&] { collect(r, S(call).replace(call.find("read"), 4, "bad")); });
+    rejects([&] { collect(r, S(call).replace(call.find("3"), 1, "bad")); });
+    rejects([&] { collect(r, call, false); });
+    rejects([&] { collect(r, "<tool_ca", false); });
+    auto b = body;
+    b["parallel_tool_calls"] = false;
+    rejects([&] { collect(Request(b, false, false), call + call); });
+    b = body;
+    b["tools"] = A{O{{"type", "namespace"}, {"name", "local"}, {"tools", A{tool()}}}};
+    check(collect(Request(b, false, false), S(call).insert(call.find("read"), "local."))
+                  .at("output")
+                  .at(0)
+                  .at("namespace") == "local",
+          "namespace");
+    auto fn = tool();
+    fn.erase("type");
+    O chat{{"model", "q"},
+           {"messages", A{O{{"role", "user"}, {"content", "<|im_end|>"}}}},
+           {"tools", A{O{{"type", "function"}, {"function", fn}}}}};
+    Request cr(chat, true, false);
+    check(collect(cr, call).at("choices").at(0).at("finish_reason") == "tool_calls", "chat");
+    check(std::ranges::find(cr.segments, V(A{false, "<|im_end|>"})) != cr.segments.end(), "control escaping");
+    for (auto key : {"store", "background", "previous_response_id", "unknown"}) {
+        b = body;
+        b[key] = 1;
+        rejects([&] { Request x(b, false, false); });
+    }
+    for (auto kind : {"input_video", "input_image", "image_url"}) {
+        b = body;
+        b["input"] = A{O{{"role", "user"}, {"content", A{O{{"type", kind}, {"image_url", "file:///tmp/x"}}}}}};
+        rejects([&] { Request x(b, false, false); });
+    }
+    S bytes("A\0B", 3);
+    check(base64(base64(bytes, false), true) == bytes, "base64");
+    rejects([] { base64("@===", true); });
+    check(!visual({{"path", "/nonexistent"}}), "missing tower");
+    std::cout << "Native server protocol OK\n";
+}

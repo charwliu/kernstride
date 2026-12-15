@@ -1,0 +1,685 @@
+// Included after the private worker transport. Each slot owns one process and
+// one writable history. Only the lease holder may access the transport.
+using SharedMemory = engine::runtime::WorkerMemory;
+auto& shared_memory = engine::runtime::memory;
+bool evict_idle_speech();
+struct Resident {
+    size_t index = 0;
+    uint64_t denied = 0;
+    Child child;
+    std::shared_ptr<const Model> model;
+    bool busy = false;
+    std::atomic<const char*> phase{"idle"};
+    std::atomic<unsigned> retries{0};
+    std::atomic<const char*> retryStage{""};
+    std::atomic<const char*> retryReason{""};
+    S failure, target;
+    uint64_t committed = 0, pinned_position = 0, pinned_bytes = 0;
+    S pinned_source;
+    double queue_ms = 0, memory_ms = 0, execution_ms = 0;
+    uint64_t generation = 0;
+    std::chrono::steady_clock::time_point last{};
+    void close() {
+        child.close();
+        if (shared_memory.data) {
+            SharedMemory::Lease ledger(shared_memory, 0);
+            auto& w = shared_memory.data->workers[index];
+            denied = w.denied;
+            w = {};
+        }
+        model.reset();
+        target.clear();
+        committed = 0;
+        phase = "idle";
+        ++generation;
+    }
+    void open() {
+        retries = 0;
+        retryStage = "";
+        retryReason = "";
+        for (;;) {
+            try {
+                open_once();
+                return;
+            }
+            catch (const Error& e) {
+                // No request payload has crossed the transport yet. Never
+                // replay generation or retry model, budget or protocol errors.
+                const std::string_view reason(e.what());
+                const bool transient = e.status == 503 && (reason == "worker read" || reason == "worker unavailable" ||
+                                                           reason == "worker timeout");
+                if (!transient || stopping || !model->unchanged()) {
+                    throw;
+                }
+                if (retries >= 2) {
+                    throw Error("worker startup failed", 503, "worker_recovery_exhausted");
+                }
+                retryStage = phase.load();
+                retryReason = reason == "worker read"      ? "worker_exit"
+                              : reason == "worker timeout" ? "worker_timeout"
+                                                           : "spawn";
+                phase = "recovering";
+                if (child.pid > 0) {
+                    kill(child.pid, SIGKILL);
+                }
+                child.close();
+                {
+                    SharedMemory::Lease ledger(shared_memory, 0);
+                    auto& w = shared_memory.data->workers[index];
+                    w.current = 0;
+                    w.denied = 0;
+                }
+                auto delay = std::chrono::milliseconds(100 << retries.load());
+                ++retries;
+                std::cerr << "recovery model=" << model->digest << " slot=" << index << " stage=" << retryStage.load()
+                          << " reason=" << retryReason.load() << " attempt=" << retries.load()
+                          << " delay_ms=" << delay.count() << std::endl;
+                std::this_thread::sleep_until(std::min(child.deadline, std::chrono::steady_clock::now() + delay));
+                child.check_service();
+                check(!stopping, "shutdown", 503);
+            }
+        }
+    }
+    void open_once() {
+        auto& m = model->entry;
+        auto root = field(m, "path");
+        check(model->unchanged(), "model changed", 503);
+        if (child.pid > 0) {
+            pid_t result;
+            do {
+                result = waitpid(child.pid, nullptr, WNOHANG);
+            }
+            while (result < 0 && errno == EINTR);
+            if (!result) {
+                return;
+            }
+            check(result == child.pid || errno == ECHILD, "worker status", 503);
+            child.pid = -1;
+            SharedMemory::Lease ledger(shared_memory, 0);
+            auto& w = shared_memory.data->workers[index];
+            w.planned = std::max(w.current, w.planned);
+            w.current = w.denied = 0;
+        }
+        phase = child.fd >= 0 || retries ? "recovering" : "loading";
+        child.close();
+        std::map<S, S> vars{{"DRAFT", opt.mode}, {"KV", opt.kv},
+                            {"ROWS", std::to_string(opt.rows)},
+                            {"RAM", std::to_string(opt.ram)},
+                            {"RESTORE_BYTES", std::to_string(model->restore_budget)},
+                            {"FEATURE_RAM", std::to_string(opt.features)}};
+        {
+            vars["SHARED"] = std::to_string(shared_memory.fd);
+            vars["LOCK"] = std::to_string(shared_memory.lock);
+            vars["SLOT"] = std::to_string(index);
+            if (opt.compile_mib) {
+                vars["COMPILE_MIB"] = std::to_string(opt.compile_mib);
+            }
+            if (auto cap = expert_rows(m)) {
+                vars["PREFILL_ROWS"] = std::to_string(cap);
+            }
+            if (opt.expert_mib) {
+                vars["EXPERT_SLOTS"] = std::to_string(expert_slots(m));
+                if (opt.expert_pipeline) {
+                    vars["EXPERT_PIPELINE"] = "1";
+                }
+                if (!opt.expert_pack.empty()) {
+                    vars["PACK_DIR"] = opt.expert_pack.string();
+                    vars["PACK_ID"] = sha(serialize(m.at("manifest")));
+                }
+            }
+            if (opt.warmup) {
+                vars["WARMUP"] = "1";
+            }
+            if (opt.overlap) {
+                vars["OVERLAP"] = "1";
+            }
+            if (!opt.plans.empty()) {
+                vars["PLANS"] = opt.plans.string();
+            }
+            if (!opt.capture.empty()) {
+                vars["CAPTURE"] = opt.capture.string();
+                vars["ROUND"] = std::to_string(opt.capture_round);
+                vars["ENGINE"] = engine_identity();
+                vars["PROFILE"] = sha(serialize(m.at("manifest")));
+                A weights;
+                for (auto& f : m.at("manifest").at("files").as_array()) {
+                    if (str(f.at(0)).ends_with(".safetensors")) {
+                        weights.emplace_back(O{{"filename", f.at(0)}, {"bytes", f.at(1)}, {"sha256", f.at(2)}});
+                    }
+                }
+                vars["WEIGHTS"] = serialize(O{{"files", weights}});
+            }
+
+            A manifest{3,
+                       getuid(),
+                       opt.scope,
+                       sha(opt.key),
+                       m.at("context"),
+                       opt.mode,
+                       opt.rows,
+                       opt.kv,
+                       model->digest,
+                       expert_rows(m),
+                       engine_identity()};
+            vars["ID"] = sha(serialize(manifest));
+        }
+        if (opt.disk) {
+            vars["CACHE"] = cache();
+            vars["DISK"] = std::to_string(opt.disk);
+            vars["GLOBAL"] = std::to_string(opt.global);
+            vars["FEATURE_DISK"] = std::to_string(opt.visual_disk);
+        }
+        check(hash_file(opt.exe) == engine_identity(), "executable changed", 503);
+        child.start({"--resident-worker", root, serialize(m.at("context"))}, vars);
+        phase = "warming";
+        auto message = child.receive();
+        while (message.is_string() && message != "ready") {
+            if (message == "compiling") {
+                phase = "compiling";
+                message = child.receive();
+                continue;
+            }
+            check(message == "prefill" || message == "decode" || message == "verify", "warmup stage", 503);
+            phase = message == "prefill"  ? "warming_prefill"
+                    : message == "decode" ? "warming_decode"
+                                          : "warming_verify";
+            message = child.receive();
+        }
+        if (message == false) {
+            SharedMemory::Lease ledger(shared_memory, 0);
+            if (shared_memory.data->workers[index].denied) {
+                throw Error("device memory budget", 503, "device_memory_limit");
+            }
+            throw Error("worker initialization failed", 503, "worker_initialization_failed");
+        }
+        check(message == "ready" && model->unchanged(), "model changed", 503);
+    }
+};
+struct Runtime {
+    using Clock = std::chrono::steady_clock;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<Resident, 8> slots;
+    AdmissionQueue queue;
+    bool draining = false;
+    bool media_busy[2]{};
+    double media_queue_ms[2]{}, media_memory_ms[2]{};
+    bool unavailable(const S& digest, const S& target) const {
+        if (digest == "@speech") {
+            return media_busy[1];
+        }
+        if (digest == "@image") {
+            return media_busy[0];
+        }
+        auto active = std::span(slots).first(opt.sessions);
+        return std::ranges::all_of(active, [](const auto& s) { return s.busy; }) ||
+               (!target.empty() && std::ranges::any_of(active, [&](const auto& s) {
+                   return s.busy && s.target == target && s.model->digest == digest;
+               }));
+    }
+    // Zero wait preserves the nonblocking embedded one-shot API.
+    template <class Reserve>
+    void admit_media(bool speech, std::chrono::milliseconds wait, const std::function<void()>& connected,
+                     Reserve reserve) {
+        const auto start = Clock::now(), end = wait.count() ? start + wait : Clock::time_point::max();
+        const S name = speech ? "@speech" : "@image";
+        std::unique_lock lock(mutex);
+        const auto id = queue.push(name, name, end);
+        Clock::duration memory{};
+        try {
+            for (;;) {
+                connected();
+                check(!stopping, "shutdown", 503);
+                auto now = Clock::now();
+                if (now >= end) {
+                    throw Error("media queue timeout", 429, "queue_timeout");
+                }
+                bool pressure = false;
+                if (!draining &&
+                    queue.eligible(id, now, [&](auto& model, auto& target) { return unavailable(model, target); })) {
+                    try {
+                        reserve();
+                        media_busy[speech] = true;
+                        media_memory_ms[speech] = std::chrono::duration<double, std::milli>(memory).count();
+                        media_queue_ms[speech] =
+                            std::chrono::duration<double, std::milli>(now - start - memory).count();
+                        queue.grant(id);
+                        changed.notify_all();
+                        return;
+                    }
+                    catch (const Error& e) {
+                        if (!wait.count() || e.code != "memory_busy") {
+                            throw;
+                        }
+                        pressure = true;
+                        queue.pressure(id, Clock::now());
+                        changed.notify_all();
+                    }
+                }
+                if (!wait.count()) {
+                    throw Error("media busy", 429);
+                }
+                const auto before = Clock::now();
+                // Releases wake waiters immediately. Only the peer liveness check needs a timeout.
+                changed.wait_until(lock, std::min(end, before + std::chrono::milliseconds(100)));
+                if (pressure) {
+                    memory += Clock::now() - before;
+                }
+            }
+        }
+        catch (...) {
+            queue.cancel(id);
+            changed.notify_all();
+            throw;
+        }
+    }
+    // Called with the admission mutex held and without a ledger lease.
+    bool evict_language() {
+        auto idle = std::ranges::find_if(slots, [](const auto& s) { return s.model && !s.busy; });
+        if (idle == slots.end()) {
+            return false;
+        }
+        idle->close();
+        return true;
+    }
+    struct Permit {
+        Runtime& owner;
+        Resident& slot;
+        const uint64_t generation;
+        Clock::time_point expiry;
+        bool consumed = false, healthy = false;
+        const uint64_t position;
+        uint64_t next, temporary = 0;
+        Media::Lease media;
+        Clock::time_point started = Clock::now(), activated{};
+        Permit(Runtime& o, Resident& s, uint64_t bytes) :
+            owner(o), slot(s), generation(s.generation), expiry(Clock::now() + std::chrono::seconds(60)),
+            position(s.committed), next(position), temporary(bytes) {
+        }
+        Permit(const Permit&) = delete;
+        Child& begin() {
+            check(!consumed && generation == slot.generation && position == slot.committed && Clock::now() < expiry,
+                  "expired permit",
+                  503);
+            media.verify(slot.model->digest);
+            if (Clock::now() >= slot.child.deadline) {
+                throw Error("session service timeout", 504, "service_timeout");
+            }
+            consumed = true;
+            const auto previous = slot.child.pid;
+            slot.open();
+            if (previous != slot.child.pid) {
+                next = 0;
+            }
+            slot.child.check_service();
+            slot.phase = "ready";
+            return slot.child;
+        }
+        bool pinned = false;
+        void pin(uint64_t at, uint64_t bytes, S source, int tokens) {
+            check(at <= uint64_t(tokens) &&
+                      (source == "ram" || source == "ssd" || source == "live" || source == "cold"),
+                  "invalid prefix lease",
+                  503);
+            std::lock_guard lock(owner.mutex);
+            check(generation == slot.generation && slot.committed == position, "stale prefix lease", 409);
+            // The worker has already reserved the payload before copying it.
+            slot.pinned_source = std::move(source);
+            slot.pinned_position = at;
+            slot.pinned_bytes = bytes;
+            pinned = true;
+            expiry = Clock::now() + std::chrono::seconds(60);
+        }
+        Child& activate() {
+            check(pinned && generation == slot.generation && slot.committed == position && Clock::now() < expiry,
+                  "expired prefix lease",
+                  409);
+            media.verify(slot.model->digest);
+            check(slot.model->unchanged(), "model changed", 409);
+            slot.child.check_service();
+            pinned = false;
+            if (activated == Clock::time_point{}) {
+                activated = Clock::now();
+            }
+            slot.child.send("begin");
+            return slot.child;
+        }
+        ~Permit() {
+            slot.child.cancelled = {};
+            if (pinned && activated == Clock::time_point{}) {
+                try {
+                    slot.child.send("drop");
+                    // Only recycle the slot after the worker has released its private snapshot and charge.
+                    healthy = slot.child.line(1000) == "dropped";
+                }
+                catch (...) {
+                }
+            }
+            slot.child.deadline = Clock::time_point::max();
+            if (consumed && !healthy) {
+                slot.child.close();
+            }
+            std::lock_guard lock(owner.mutex);
+            if (consumed && !healthy) {
+                slot.failure = slot.phase.load();
+                slot.close();
+                slot.phase = "failed";
+            } else if (healthy) {
+                slot.committed = next;
+                slot.denied = 0;
+                {
+                    SharedMemory::Lease ledger(shared_memory, 0);
+                    auto& w = shared_memory.data->workers[slot.index];
+                    w.host -= temporary;
+                    if (w.current) {
+                        w.planned = 0;
+                    }
+                }
+                slot.failure.clear();
+                slot.phase = "idle";
+            } else if (slot.child.pid <= 0) {
+                slot.close();
+            } else {
+                SharedMemory::Lease ledger(shared_memory, 0);
+                shared_memory.data->workers[slot.index].host -= temporary;
+            }
+            slot.last = Clock::now();
+            slot.execution_ms = activated == Clock::time_point{}
+                                    ? 0
+                                    : std::chrono::duration<double, std::milli>(slot.last - activated).count();
+            std::cerr << "execution_ms " << slot.execution_ms << std::endl;
+            slot.busy = false;
+            owner.queue.released();
+            slot.pinned_bytes = slot.pinned_position = 0;
+            slot.pinned_source.clear();
+            owner.changed.notify_all();
+        }
+    };
+    Permit admit(std::shared_ptr<const Model> model, S target = {}, std::function<void()> connected = {},
+                 uint64_t temporary = 0, std::chrono::milliseconds wait = std::chrono::seconds(120)) {
+        const auto start = Clock::now();
+        auto& h = *shared_memory.data;
+        // The expert pool is permanent. Use the same ceiling for a cold
+        // admission and for deciding when to discard an oversized warm slot.
+        const auto maximum = h.budget - h.capacity - sizeof(h) - h.workers[10].charge();
+        check(temporary <= maximum && model->bytes <= maximum - temporary, "media memory budget", 503);
+
+        std::unique_lock lock(mutex);
+        const auto expiry = start + wait;
+        const auto id = queue.push(model->digest, target, expiry);
+        bool queued = true;
+        Clock::duration memory_wait{};
+        auto busy = [&](const S& digest, const S& session) { return unavailable(digest, session); };
+        try {
+            for (;;) {
+                if (connected) {
+                    connected();
+                }
+                check(!stopping, "shutdown", 503);
+                auto now = Clock::now();
+                for (auto& s : slots) {
+                    if (s.busy && s.model->digest == model->digest && s.retries &&
+                        std::string_view(s.phase.load()) != "ready") {
+                        throw Error("worker recovering", 503, "worker_recovering");
+                    }
+                }
+                if (now >= expiry) {
+                    throw Error("admission timeout", 429, "queue_timeout");
+                }
+                if (!draining && queue.eligible(id, now, busy)) {
+                    Resident* selected = nullptr;
+                    uint64_t live = 0;
+                    std::array<uint64_t, 8> charge{};
+                    {
+                        SharedMemory::Lease ledger(shared_memory, 0);
+                        live = h.workers[8].charge() + h.workers[9].charge();
+                        for (size_t i = 0; i < 8; ++i) {
+                            charge[i] = h.workers[i].charge();
+                        }
+                    }
+                    for (int i = 0; i < opt.sessions; i++) {
+                        auto& s = slots[i];
+                        if (s.busy) {
+                            live += charge[s.index];
+                        } else if (!selected ||
+                                   (s.model == model &&
+                                    (selected->model != model || (s.target == target && selected->target != target)))) {
+                            selected = &s;
+                        }
+                    }
+                    auto requested = selected && selected->model == model ? charge[selected->index] : model->bytes;
+                    if (selected && selected->model == model && requested > maximum - temporary) {
+                        selected->close();
+                        requested = model->bytes;
+                    }
+                    requested += temporary;
+                    if (selected && (live > maximum || requested > maximum - live) && evict_idle_speech()) {
+                        continue;
+                    }
+                    if (selected && live <= maximum && requested <= maximum - live) {
+                        if (selected->model != model) {
+                            selected->close();
+                        }
+                        auto available = maximum - live - requested;
+                        for (auto& s : slots) {
+                            if (&s != selected && !s.busy && s.model) {
+                                if (charge[s.index] > available) {
+                                    s.close();
+                                } else {
+                                    available -= charge[s.index];
+                                }
+                            }
+                        }
+                        if (!selected->model) {
+                            bool shortage;
+                            {
+                                SharedMemory::Lease ledger(shared_memory, 0);
+                                auto used = h.preview_device;
+                                for (auto& w : h.workers) {
+                                    used += std::max(w.current, w.planned);
+                                }
+                                const auto device = requested - model->host - temporary;
+                                check(device <= h.device_limit - h.expert_size, "device memory budget", 503);
+                                shortage = used > h.device_limit - device;
+                            }
+                            if (shortage) {
+                                if (!evict_idle_speech() && !evict_language()) {
+                                    const auto before = Clock::now();
+                                    queue.pressure(id, before);
+                                    changed.notify_all();
+                                    changed.wait_until(lock, std::min(expiry, before + std::chrono::milliseconds(100)));
+                                    memory_wait += Clock::now() - before;
+                                }
+                                continue;
+                            }
+                        }
+                        {
+                            SharedMemory::Lease ledger(shared_memory, 0);
+                            if (Clock::now() >= expiry) {
+                                throw Error("admission timeout", 429, "queue_timeout");
+                            }
+                            auto extra = selected->model ? temporary : requested;
+                            check(h.reserved() <= h.budget - extra, "concurrent memory reservation", 503);
+                            auto& w = h.workers[selected->index];
+                            if (!selected->model) {
+                                const auto device = requested - model->host - temporary;
+                                uint64_t used = h.preview_device;
+                                for (auto& allocation : h.workers) {
+                                    used += std::max(allocation.current, allocation.planned);
+                                }
+                                check(device <= h.device_limit && used <= h.device_limit - device,
+                                      "device memory budget", 503);
+                                h.experts[selected->index] = {};
+                                w.host = model->host;
+                                w.planned = requested - w.host - temporary;
+                            }
+                            w.host += temporary;
+                        }
+                        selected->model = std::move(model);
+                        selected->target = std::move(target);
+                        selected->retries = 0;
+                        selected->busy = true;
+                        selected->pinned_bytes = selected->pinned_position = 0;
+                        selected->pinned_source.clear();
+                        selected->execution_ms = 0;
+                        selected->memory_ms = std::chrono::duration<double, std::milli>(memory_wait).count();
+                        selected->queue_ms =
+                            std::chrono::duration<double, std::milli>(Clock::now() - start - memory_wait).count();
+                        ++selected->generation;
+                        queue.grant(id);
+                        queued = false;
+                        changed.notify_all();
+                        std::cerr << "session " << (selected - slots.data()) << " generation " << selected->generation
+                                  << " reserved_bytes " << selected->model->bytes << " queue_ms " << selected->queue_ms
+                                  << " memory_wait_ms " << selected->memory_ms << std::endl;
+                        return Permit(*this, *selected, temporary);
+                    }
+                }
+                const bool waiting_memory =
+                    !draining && queue.eligible(id, now, busy) &&
+                    std::ranges::any_of(std::span(slots).first(opt.sessions), [](const auto& s) { return !s.busy; });
+                const auto t = Clock::now();
+                if (waiting_memory) {
+                    queue.pressure(id, t);
+                    changed.notify_all();
+                }
+                changed.wait_until(lock, std::min(expiry, t + std::chrono::milliseconds(100)));
+                if (waiting_memory) {
+                    memory_wait += Clock::now() - t;
+                }
+            }
+        }
+        catch (...) {
+            if (queued) {
+                queue.cancel(id);
+            }
+            changed.notify_all();
+            throw;
+        }
+    }
+    void release(S name = {}, bool clear = false) {
+        std::unique_lock lock(mutex);
+        draining = true;
+        changed.wait(lock, [&] { return std::ranges::none_of(slots, [](auto& s) { return s.busy; }); });
+        draining = false;
+        changed.notify_all();
+        for (auto& s : slots) {
+            if (s.model && (name.empty() || field(s.model->entry, "id") == name)) {
+                s.close();
+            }
+        }
+        if (clear) {
+            {
+                SharedMemory::Lease ram(shared_memory, 1);
+                for (auto& e : shared_memory.data->entries) {
+                    e = {};
+                }
+                shared_memory.data->cursor = 0;
+            }
+            Media::clear();
+            clean(true);
+        }
+    }
+    V report() {
+        std::lock_guard lock(mutex);
+        A sessions;
+        uint64_t hits;
+        {
+            SharedMemory::Lease ram(shared_memory, 1);
+            hits = shared_memory.data->hits;
+        }
+        SharedMemory::Lease ledger(shared_memory, 0);
+        auto& h = *shared_memory.data;
+        uint64_t reserved = h.reserved(), device = 0;
+        for (auto& s : slots) {
+            if (!s.model && s.failure.empty()) {
+                continue;
+            }
+            auto& w = h.workers[s.index];
+            auto charge = w.charge();
+            auto stats = h.experts[s.index];
+            device += w.current;
+            sessions.emplace_back(O{{"slot", &s - slots.data()},
+                                    {"generation", s.generation},
+                                    {"expert_slots", s.model ? expert_slots(s.model->entry) : 0u},
+                                    {"prefill_row_limit", s.model ? expert_rows(s.model->entry) : 0u},
+                                    {"expert_hits", stats.hits},
+                                    {"expert_misses", stats.misses},
+                                    {"expert_evictions", stats.evictions},
+                                    {"expert_cross_session_hits", stats.shared_hits},
+                                    {"expert_read_bytes", stats.reads},
+                                    {"expert_packed_planes", stats.pack_hits},
+                                    {"expert_load_ns", stats.load_ns},
+                                    {"expert_worker_disk_bytes", stats.disk_bytes},
+                                    {"expert_disk_unavailable", stats.disk_unavailable},
+                                    {"expert_independent_gpu_ns", stats.gpu_ns},
+                                    {"expert_overlap_ns", stats.overlap_ns},
+                                    {"expert_gpu_unavailable", stats.gpu_unavailable},
+                                    {"expert_staging_bound", stats.peak_staging},
+                                    {"expert_wait_ns", stats.wait_ns},
+                                    {"position", s.committed},
+                                    {"pinned_source", s.pinned_source},
+                                    {"pinned_position", s.pinned_position},
+                                    {"pinned_bytes", s.pinned_bytes},
+                                    {"queue_ms", s.queue_ms},
+                                    {"memory_wait_ms", s.memory_ms},
+                                    {"execution_ms", s.execution_ms},
+                                    {"busy", s.busy},
+                                    {"phase", s.phase.load()},
+                                    {"failure", s.failure},
+                                    {"recovery_attempts", s.retries.load()},
+                                    {"recovery_stage", s.retryStage.load()},
+                                    {"recovery_reason", s.retryReason.load()},
+                                    {"reserved_bytes", charge},
+                                    {"device_bytes", w.current},
+                                    {"device_peak_bytes", w.peak},
+                                    {"denied_bytes", s.denied},
+                                    {"identity", s.model ? s.model->digest : S{}},
+                                    {"model", s.model ? field(s.model->entry, "id") : S{}},
+                                    {"capacity", s.model ? s.model->entry.at("context") : V{}}});
+        }
+        O media;
+        for (size_t i : {8, 9}) {
+            auto& w = h.workers[i];
+            device += w.current;
+            media[i == 8 ? "image" : "speech"] = O{{"queue_ms", media_queue_ms[i - 8]},
+                                                   {"memory_wait_ms", media_memory_ms[i - 8]},
+                                                   {"reserved_bytes", w.charge()},
+                                                   {"device_bytes", w.current},
+                                                   {"device_peak_bytes", w.peak},
+                                                   {"denied_bytes", w.denied}};
+        }
+        return O{{"sessions", sessions},
+                 {"media", media},
+                 {"queued", queue.size()},
+                 {"admission_policy", "session_round_robin"},
+                 {"device_bytes", device},
+                 {"preview_host_bytes", h.preview_host},
+                 {"preview_device_bytes", h.preview_device},
+                 {"preview_denials", h.preview_denials},
+                 {"device_limit_bytes", h.device_limit},
+                 {"shared_ram_bytes", h.capacity},
+                 {"shared_expert_bytes", h.expert_size},
+                 {"ram_hits", hits},
+                 {"budget_bytes", budget()},
+                 {"reserved_bytes", reserved},
+                 {"mode", opt.mode}, {"kv_format", opt.kv}};
+    }
+    V status(bool expire = false) {
+        std::lock_guard lock(mutex);
+        O result;
+        for (auto& s : slots) {
+            if (s.model) {
+                if (expire && !s.busy && Clock::now() - s.last > std::chrono::minutes(5)) {
+                    s.close();
+                } else if (!expire && (!s.busy || std::string_view(s.phase.load()) == "ready")) {
+                    auto& m = s.model->entry;
+                    result[field(m, "id")] =
+                        O{{"path", m.at("path")}, {"context", m.at("context")}, {"bits", m.at("bits")}};
+                }
+            }
+        }
+        return result;
+    }
+};
+Runtime runtime;

@@ -1,0 +1,405 @@
+#include "../../src/runtime/worker_memory.hpp"
+#include "model.hpp"
+#include "admission.hpp"
+#include "media_endpoints.hpp"
+#include <condition_variable>
+#include <deque>
+#include <boost/beast/core/flat_buffer.hpp>
+#include "native.hpp"
+#include "kernstride/json.hpp"
+#include <boost/beast/http.hpp>
+#include <boost/asio.hpp>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <sys/file.h>
+#include <poll.h>
+#include <crt_externs.h>
+#include <thread>
+#include <mutex>
+#include <semaphore>
+#include <signal.h>
+namespace ks {
+namespace net=boost::asio;
+namespace http=boost::beast::http;
+using Socket=net::ip::tcp::socket;
+using Local=net::local::stream_protocol;
+namespace {
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> stopping=false;
+auto shutdown_deadline(){
+ static const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);return end;
+}
+struct Child{
+ AdmissionClock::time_point deadline = AdmissionClock::time_point::max();
+ std::function<bool()> cancelled;
+ void check_service() {
+     if (cancelled && cancelled()) {
+         if(pid>0) kill(pid,SIGKILL);
+         throw Error("cancelled",499,"cancelled");
+     }
+     if (AdmissionClock::now() >= deadline) {
+         if (pid > 0) kill(pid, SIGKILL);
+         throw Error("session service timeout", 504, "service_timeout");
+     }
+ }
+ int fd=-1;pid_t pid=-1;S pending;int slot=-1;
+ ~Child(){close();}
+ void close(){
+ if(fd>=0)::close(fd);fd=-1;pending.clear();
+ if(pid<=0)return;
+ for(int i=0;i<600;i++){
+ auto r=waitpid(pid,nullptr,WNOHANG);
+ if(r==pid||(r<0&&errno==ECHILD)){pid=-1;return;}
+ usleep(10000);
+ }
+ kill(pid,SIGKILL);waitpid(pid,nullptr,0);pid=-1;
+ }
+ void start(std::vector<S> args,std::map<S,S> vars={},const S& executable=opt.exe){
+ args.insert(args.begin(),executable);
+ std::vector<S> envs;
+ for(char**p=*_NSGetEnviron();*p;++p)if(!std::string_view(*p).starts_with("KS_WORKER_"))envs.emplace_back(*p);
+ for(auto&[k,v]:vars)envs.push_back("KS_WORKER_"+k+"="+v);
+ auto argv=[](auto&v){std::vector<char*>a;for(auto&x:v)a.push_back(x.data());a.push_back(nullptr);return a;};
+ auto a=argv(args),e=argv(envs);
+ int f[2];check(!socketpair(AF_UNIX,SOCK_STREAM,0,f),"socketpair",503);
+ int no_pipe=1;setsockopt(f[0],SOL_SOCKET,SO_NOSIGPIPE,&no_pipe,sizeof no_pipe);
+ posix_spawn_file_actions_t act;posix_spawn_file_actions_init(&act);
+ posix_spawn_file_actions_adddup2(&act,f[1],0);posix_spawn_file_actions_adddup2(&act,f[1],1);
+ posix_spawn_file_actions_addinherit_np(&act,2);
+ if(vars.contains("SHARED")){
+ slot=std::stoi(vars.at("SLOT"));
+ auto& shared=engine::runtime::memory;
+ posix_spawn_file_actions_addinherit_np(&act,shared.fd);
+ posix_spawn_file_actions_addinherit_np(&act,shared.lock);
+ }
+ posix_spawnattr_t attr;posix_spawnattr_init(&attr);posix_spawnattr_setflags(&attr,POSIX_SPAWN_CLOEXEC_DEFAULT);
+ pid_t child=-1;int err=posix_spawn(&child,executable.c_str(),&act,&attr,a.data(),e.data());
+ posix_spawnattr_destroy(&attr);posix_spawn_file_actions_destroy(&act);::close(f[1]);fd=f[0];
+ check(!err,"worker unavailable",503);pid=child;
+ }
+ void send(S s){
+     s += '\n';
+     const bool timed = bool(cancelled) || deadline != AdmissionClock::time_point::max();
+     for (size_t i = 0; i < s.size();) {
+         if (timed) check_service();
+         auto n = ::send(fd, s.data() + i, s.size() - i, timed ? MSG_DONTWAIT : 0);
+         if (n < 0 && errno == EINTR) continue;
+         if (timed && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+             pollfd p{fd, POLLOUT, 0};
+             auto left = deadline == AdmissionClock::time_point::max() ? 100 : std::chrono::ceil<std::chrono::milliseconds>(deadline - AdmissionClock::now()).count();
+             auto rc = poll(&p, 1, int(std::clamp<int64_t>(left, 0, 250)));
+             check(rc >= 0 || errno == EINTR, "worker send", 503);
+             continue;
+         }
+         check(n > 0, "worker write", 503);
+         i += n;
+     }
+ }
+ S line(int ms=600000,const std::atomic<bool>* cancel=nullptr){
+ using Clock=std::chrono::steady_clock;
+ auto until=std::min(deadline,Clock::now()+std::chrono::milliseconds(ms));
+ while(true){
+ check_service();
+ if(cancel && *cancel)throw Error("cancelled",499);
+ auto end=pending.find('\n');if(end!=S::npos){auto s=pending.substr(0,end);pending.erase(0,end+1);return s;}
+ pollfd p{fd,POLLIN,0};
+ if(stopping)until=std::min(until,shutdown_deadline());
+ auto left=std::chrono::ceil<std::chrono::milliseconds>(until-Clock::now()).count();
+ auto rc=poll(&p,1,int(std::clamp<int64_t>(left,0,250)));
+ check_service();
+ if(rc<0&&errno==EINTR)continue;
+ if(!rc&&Clock::now()<until)continue;
+ if(rc<=0){if(pid>0)kill(pid,SIGKILL);throw Error("worker timeout",503);}
+ char b[8192];auto n=::read(fd,b,sizeof b);if(n<=0&&slot>=0){
+ auto& m=engine::runtime::memory;engine::runtime::WorkerMemory::Lease ledger(m,0);
+ if(m.data->workers[slot].denied)throw Error("device memory budget",503,"device_memory_limit");
+ }
+ check(n>0,"worker read",503);
+ check(pending.size()<1048576,"worker protocol limit",503);pending.append(b,n);
+ }}
+ V receive(){
+    auto v=j::parse(line());
+    if(v.is_object() && v.as_object().contains("worker_failure")) throw Error("worker execution failed",503,"worker_execution_failed");
+    return v;
+ }
+};
+struct Lock{
+ int fd=-1;
+ explicit Lock(P path){fs::create_directories(path);struct stat st{};
+ check(!lstat(path.c_str(),&st)&&S_ISDIR(st.st_mode)&&st.st_uid==getuid()&&!(st.st_mode&077),"cache permissions");
+ fd=open((path/".lock").c_str(),O_WRONLY|O_CREAT|O_NOFOLLOW,0600);
+ if(fd<0||flock(fd,LOCK_EX)){if(fd>=0)::close(fd);throw Error("cache lock",503);}}
+ ~Lock(){::close(fd);}
+};
+P cache(){return opt.home/"prefix-v1";}
+void clean(bool all){
+ Lock l(cache());std::regex match(all?R"(\.writing-\d+|[a-f0-9]{64}-[a-f0-9]{64}\.ks[pv])":R"(\.writing-\d+)");
+ for(auto&f:fs::directory_iterator(cache()))if(std::regex_match(f.path().filename().string(),match))fs::remove(f);
+}
+#include "runtime.hpp"
+void pin_prefix(Runtime::Permit& permit,Request& r,const PreparedRequest& prepared,const Model& model){
+ auto& child=permit.begin();
+ child.send(prepared.payload);
+ check(child.receive().at(0).to_number<int>()==prepared.tokens,"prepared input",503);
+ const auto& scope=model.digest;
+ if (r.media.jobs.empty()) {
+     child.send("go");
+ } else {
+     auto patches = r.media.resolve(scope);
+     // Cold inputs acquire their verified patch digests during the first decode.
+     // Keep the original scope and previously pinned digests for activate() to verify.
+     for (size_t i = 0; i < permit.media.digests.size(); ++i) {
+         auto& pinned = permit.media.digests[i];
+         if (pinned.empty()) pinned = r.media.jobs.at(i).patches;
+     }
+     child.send(serialize(patches));
+ }
+ auto reply=child.receive();
+ const auto& pin=reply.as_array();
+ permit.pin(pin.at(0).to_number<uint64_t>(),pin.at(1).to_number<uint64_t>(),str(pin.at(2)),prepared.tokens);
+}
+V prepare_prefix(Runtime::Permit& permit,Request& r,const Model& model){
+ auto& child=permit.activate();
+ const auto& scope=model.digest;
+ auto prefix=child.receive();
+ while(prefix.is_array()){
+    const auto& replacement=prefix.as_array();
+    const auto at=replacement.at(0).to_number<uint64_t>();
+    check(at<permit.slot.pinned_position,"invalid replacement prefix",503);
+    permit.pin(at,replacement.at(1).to_number<uint64_t>(),str(replacement.at(2)),int(permit.slot.pinned_position));
+    permit.activate();
+    prefix=child.receive();
+ }
+ if(auto* needed=prefix.as_object().if_contains("decode")){
+    r.media.resolve(scope,&needed->as_array());
+    child.send("go");
+    prefix=child.receive();
+ }
+ return prefix;
+}
+void stop(int){stopping=1;}
+void timeout(int fd,int seconds){
+ timeval tv{seconds,0};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv);setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv);
+}
+template<class T> S readline(T&s){
+ net::streambuf b(65536);net::read_until(s,b,"\n");S line;std::getline(std::istream(&b),line);return line;
+}
+void manage(Local::socket s,MediaEndpoints& media){
+ timeout(s.native_handle(),30);V result;
+ try{
+ auto a=j::parse(readline(s));auto op=str(a.at(0));
+ if((op=="load"||op=="stop") && media.registry.contains(str(a.at(1)))) {
+    auto id=str(a.at(1));
+    if(op=="load") media.load(id); else media.stop(id);
+    result=media.status();
+ }
+ else if(op=="load"||op=="capabilities"){auto model=Model::resolve(models().at(str(a.at(1))).as_object());
+ auto permit=runtime.admit(model);permit.begin();permit.healthy=true;result=model->entry;
+ if(op=="capabilities"){
+   auto& m=model->entry;
+   const bool vision=visual(m);
+   O profile{{"identity",model->digest},{"mode",opt.mode},{"kv_format",opt.kv},{"verify_rows",opt.rows},{"image",vision},{"video",vision&&opt.video},{"max_visual_tokens",4096},{"max_media_bytes",536870912},{"context",m.at("context")},{"revision",m.at("revision")}};
+   profile["profile"]=sha(serialize(profile));result=profile;
+ }}
+ else if(op=="clear")runtime.release({},true);
+ else if(op=="stop")runtime.release(str(a.at(1)));
+ else if(op=="runtime"){result=runtime.report();result.as_object()["media_models"]=media.status();}
+ else result=runtime.status();
+ }catch(...){result=O{{"error","model not available"}};}
+ net::write(s,net::buffer(serialize(result)+"\n"));
+}
+void handle(Socket s, MediaEndpoints& media){
+ timeout(s.native_handle(),30);bool streaming=false,chat=false,media_stream=false;
+ auto write=[&](const S& x){net::write(s,net::buffer(x));};
+ auto reply=[&](O data,int status=200){
+ auto body=serialize(data);write("HTTP/1.1 "+std::to_string(status)+(status==200?" OK":" Error")+"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body);};
+ auto event=[&](O data){if(streaming)write((chat?S{}:"event: "+field(data,"type")+"\n")+"data: "+serialize(data)+"\n\n");};
+ auto fail=[&](const Error&e){
+ O error{{"code",e.code},{"type",e.status>=500?"server_error":"invalid_request_error"},{"message",e.what()},{"param",e.what()}};
+ if(!streaming)reply({{"error",error}},e.status);
+ else if(media_stream)event({{"type","error"},{"error",error}});
+ else if(chat)event({{"error",error}});
+ else event({{"type","response.failed"},{"response",O{{"status","failed"},{"error",error}}}});
+ };
+ try{
+ boost::beast::flat_buffer buffer;http::request_parser<http::string_body> parser;
+ parser.body_limit(32*1024*1024);parser.header_limit(65536);
+ boost::system::error_code ec;http::read_header(s,buffer,parser,ec);
+ if(ec==http::error::body_limit)throw Error("body",413);
+ check(!ec,"headers");auto&req=parser.get();auto host=S(req[http::field::host]);
+ check(std::regex_match(host,std::regex(R"((localhost|127\.0\.0\.1)(:\d+)?)"))&&!req.count(http::field::origin),"host",403);
+ if(!opt.key.empty()&&sha(S(req[http::field::authorization]))!=sha("Bearer "+opt.key))throw Error("API key",401,"invalid_api_key");
+ S path(req.target());path=path.substr(0,path.find('?'));
+ if(req.method()==http::verb::get){
+ A list;auto registry=models();
+ for(const auto& name:media.names()){
+    check(!registry.contains(name),"duplicate model id",409);
+    O x{{"object","model"},{"id",name},{"owned_by","kernstride"},{"created",0}};
+    if(path=="/v1/models/"+name){reply(x);return;}list.emplace_back(x);
+ }
+ for(auto&[name,m]:registry){
+ O x{{"object","model"},{"id",name},{"owned_by","kernstride"},{"created",m.at("created")}};
+ if(path=="/v1/models/"+S(name)){reply(x);return;}list.emplace_back(x);
+ }
+ check(path=="/v1/models","endpoint",404);reply({{"object","list"},{"data",list}});return;
+ }
+ auto limit = [&](const char* key, unsigned maximum, unsigned fallback) {
+     check(req.count(key) <= 1, "duplicate timeout");
+     return req.count(key) ? request_limit(S(req[key]), maximum) : std::chrono::milliseconds(fallback);
+ };
+ auto wait=limit("X-KernStride-Queue-Ms",120000,120000);
+ auto service=limit("X-KernStride-Service-Ms",3600000,0);
+ chat=path=="/v1/chat/completions";bool video=opt.video&&path=="/kernstride/v1/responses";
+ if(req.method()==http::verb::post && MediaEndpoints::matches(path)){
+     check(media.enabled(path),"endpoint",404);
+     check(!req.count(http::field::transfer_encoding)&&parser.content_length().value_or(0)>0,"body");
+     if(req[http::field::expect]=="100-continue")write("HTTP/1.1 100 Continue\r\n\r\n");
+     http::read(s,buffer,parser);
+     auto input=MediaEndpoints::parse(S(req[http::field::content_type]),req.body());
+     media_stream=get(input,"stream",false).as_bool();
+     auto emit=[&](const O& item){
+         if(!streaming){
+             write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+             streaming=true;
+         }
+         event(item);
+     };
+     auto [mime,data]=media.handle(path,input,{[&] {
+         pollfd p{s.native_handle(),POLLIN,0};
+         check(!stopping && poll(&p,1,0)==0,"disconnected",499);
+     },emit,wait,service,media_stream});
+     if(media_stream) {
+         auto result=j::parse(data).as_object();
+         result["type"]=path.starts_with("/v1/images/")?"image.completed":"speech.completed";
+         emit(result);
+         return;
+     }
+     write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "+mime+"\r\nContent-Length: "+std::to_string(data.size())+"\r\n\r\n");
+     write(data);
+     return;
+ }
+ check(req.method()==http::verb::post&&(video||chat||path=="/v1/responses"),"endpoint",404);
+
+ check(req.count("X-KernStride-Session")<=1,"duplicate session");
+ check(!req.count(http::field::transfer_encoding)&&parser.content_length().value_or(0)>0,"body");
+ if(req[http::field::expect]=="100-continue")write("HTTP/1.1 100 Continue\r\n\r\n");
+ http::read(s,buffer,parser);check(bool(engine::json::parse(req.body())),"JSON");
+ auto body=j::parse(req.body());auto model=field(body.as_object(),"model");auto registry=models();
+ if(!registry.contains(model))throw Error("model",404,"model_not_found");
+ auto&m=registry.at(model).as_object();
+ Request r(body.as_object(),chat,video,vision_profile(m));
+ check(r.media.jobs.empty()||visual(m),"visual backend");
+ auto descriptor=Model::resolve(m);const auto prepared=descriptor->prepare(r);
+ auto connected=[&]{check(!stopping||std::chrono::steady_clock::now()<shutdown_deadline(),"shutdown",503);pollfd p{s.native_handle(),POLLIN,0};if(poll(&p,1,0)>0){char c;check(recv(p.fd,&c,1,MSG_PEEK|MSG_DONTWAIT)>0,"disconnected",499);}};
+ S target(req["X-KernStride-Session"]);check(target.size()<=128,"session");
+ auto deadline=AdmissionClock::time_point::max();
+ for(unsigned attempt=0;;++attempt) {
+ bool replayable=false;
+ try {
+ connected();auto permit=runtime.admit(descriptor,target.empty()?S{}:sha(target),connected,r.media.reservation(),wait);
+ if(service.count()){
+     deadline=std::min(deadline,permit.started+service);
+     permit.slot.child.deadline=deadline;
+ }
+ permit.slot.child.cancelled=[&]{ connected();return false; };
+ permit.media=r.media.pin(descriptor->digest);connected();
+ pin_prefix(permit,r,prepared,*descriptor);connected();
+ replayable=r.temperature==0 && r.media.jobs.empty() && opt.capture.empty() && !std::getenv("KS_VISION_AUDIT_DIR");
+ auto&child=permit.slot.child;const int tokens=prepared.tokens;auto prefix=prepare_prefix(permit,r,*descriptor);int cached=prefix.at("cached").to_number<int>();
+ std::cerr<<"prefix "<<field(prefix.as_object(),"source")<<" "<<cached<<" restore_ms "<<prefix.at("restore_ms")<<std::endl;
+ // Hold back SSE headers until prefill succeeds. No external calls or
+ // user-visible events have been issued before this boundary.
+ V part;
+ for(;;){
+     part=child.receive();connected();child.check_service();
+     if(!part.is_null()) break;
+     child.send("go");
+ }
+ replayable=false;
+ Output out{r,event,tokens,cached};connected();child.check_service();
+ if(r.stream){write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");streaming=true;}
+ out.start();
+ while(true){
+ connected();child.check_service();
+ if(part.is_array()){
+ permit.next=part.at(2).to_number<uint64_t>();
+ int count=part.at(0).to_number<int>();auto response=out.finish(count,part.at(1).as_bool(),part.at(3).to_number<int>());
+ std::cerr<<model<<" input "<<tokens<<" cached "<<cached<<" output "<<count<<std::endl;
+ if(!streaming)reply(response);else if(chat)write("data: [DONE]\n\n");break;
+ }
+ out.push(str(part));
+ part=child.receive();
+ }
+ permit.healthy=true;
+ break;
+ } catch(const Error& e) {
+    if(attempt || !replayable || streaming || e.status!=503 ||
+       std::string_view(e.what())!="worker read" || !descriptor->unchanged() || stopping) throw;
+    connected();
+    if(deadline!=AdmissionClock::time_point::max()){
+        auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-AdmissionClock::now());
+        if(left.count()<=0)throw Error("service timeout",504,"service_timeout");
+        wait=std::min(wait,left);
+    }
+    std::cerr<<"prefill recovery model="<<descriptor->digest<<" attempt=1"<<std::endl;
+ }
+ }
+ }catch(const Error&e){fail(e);}catch(...){fail(Error("Malformed request"));}
+}
+}
+S process(const std::vector<S>&args){
+ Child p;p.start(args);
+ try{return p.line(45000);}catch(...){throw Error("media decode");}
+}
+V control(S op,S name){
+ net::io_context ctx;Local::socket s(ctx);s.connect(Local::endpoint(opt.admin.string()));
+ net::write(s,net::buffer(serialize(A{op,name})+"\n"));auto v=j::parse(readline(s));check(!v.is_object()||!v.as_object().contains("error"),"management");return v;
+}
+int serve(){
+ umask(077);fs::create_directories(opt.home);
+ struct stat st{};check(!lstat(opt.home.c_str(),&st)&&S_ISDIR(st.st_mode)&&st.st_uid==getuid()&&!(st.st_mode&022),"home");
+ net::io_context ctx;
+ net::ip::tcp::acceptor http(ctx,{net::ip::address_v4::loopback(),static_cast<unsigned short>(opt.port)});
+ auto& shared=engine::runtime::memory;
+ shared.create(opt.home.string(),budget(),opt.device_memory?uint64_t(opt.device_memory)<<20:budget(),uint64_t(opt.ram)<<20,uint64_t(opt.expert_mib)<<20);
+ shared.slot=8;
+ MediaEndpoints media;
+ for(size_t i=0;i<runtime.slots.size();++i)runtime.slots[i].index=i;
+ if(opt.disk)clean(false);
+ if(fs::is_socket(opt.admin))fs::remove(opt.admin);
+ Local::acceptor admin(ctx,Local::endpoint(opt.admin.string()));
+ signal(SIGTERM,stop);signal(SIGINT,stop);
+ std::cerr<<"KernStride http://"<<opt.host<<"/v1\n";
+ net::thread_pool pool(8),admin_pool(1);std::counting_semaphore<8> slots(8);
+ while(!stopping){
+ pollfd p[]={{http.native_handle(),POLLIN,0},{admin.native_handle(),POLLIN,0}};
+ runtime.status(true);
+ if(poll(p,2,500)>0){
+ if(p[0].revents&POLLIN){
+ auto socket=http.accept();
+ if(!slots.try_acquire()){
+ boost::system::error_code ec;
+ net::write(socket,net::buffer("HTTP/1.0 429 Busy\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"queue_full\",\"message\":\"queue full\",\"type\":\"server_error\",\"param\":null}}"s),ec);
+ }
+ else net::post(pool,[x=std::move(socket),&slots,&media]()mutable{try{handle(std::move(x),media);}catch(...){}slots.release();});
+ }
+ if(p[1].revents&POLLIN){auto s=admin.accept();net::post(admin_pool,[x=std::move(s),&media]()mutable{try{manage(std::move(x),media);}catch(...){}});}
+ }
+ }
+ fs::remove(opt.admin);pool.join();admin_pool.join();runtime.release();return 0;
+}
+}
+
+#include "embedded.hpp"
+
+namespace ks {
+namespace {
+bool evict_idle_speech() {
+    using Speech = embedded::QwenSpeech;
+    std::lock_guard guard(Speech::slotMutex);
+    if (Speech::busy || !Speech::resident) return false;
+    Speech::evict();
+    return true;
+}
+} // namespace
+} // namespace ks

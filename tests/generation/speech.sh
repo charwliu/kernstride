@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+build=$(cd "$1" && pwd)
+shift
+case $# in
+    0) audit=speech ;;
+    2) audit=qwen_tts ;;
+    *) echo "usage: speech.sh BUILD [CUSTOM_VOICE BASE]" >&2; exit 2 ;;
+esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/ks-speech-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+swiftc -I swift swift/Inference.swift swift/Image.swift "tests/generation/$audit.swift" \
+    -L"$build" -lks_inference -Xlinker -rpath -Xlinker "$build" -o "$work/audit"
+"$work/audit" "$build/kernstride" "$@"

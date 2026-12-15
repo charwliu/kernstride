@@ -1,0 +1,148 @@
+import Foundation
+import FoundationModels
+
+@Generable
+struct StatusQuery {
+    var task: String
+}
+actor Counter {
+    var calls = 0
+    func invoke() -> String {
+        calls += 1
+        return "KS_VERIFIED_5821"
+    }
+}
+@main
+struct LocalInferenceAudit {
+    static func main() async throws {
+        var typed = ChatRequest(input:[
+            .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
+                             .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),
+            .call(id:"a",name:"read",arguments:["position":.integer(9007199254740993)]),
+            .result(id:"a",output:"ok")])
+        typed.tools = [.init(name:"read",description:"read",parameters:["type":.string("object")])]
+        typed.toolChoice = .named("read")
+        guard let wire = try JSONSerialization.jsonObject(with:typed.encode()) as? [String:Any],
+              let items = wire["input"] as? [[String:Any]], items.count == 3,
+              let parts = items[0]["content"] as? [[String:Any]], parts.count == 3,
+              parts[1]["detail"] as? String == "high", parts[2]["start_us"] as? Int == 10,
+              parts[2]["end_us"] as? Int == 20, parts[2]["temporal_mode"] as? String == "paired",
+              items[1]["arguments"] as? String == "{\"position\":9007199254740993}",
+              items[2]["call_id"] as? String == "a",
+              (wire["tool_choice"] as? [String:Any])?["name"] as? String == "read"
+        else { throw InferenceError("Typed request encoding") }
+        let args = CommandLine.arguments
+        if args.count == 6 && args[1] == "--interrupt" {
+            let l = try KernstrideToolLedger(session:UUID(uuidString:args[3])!,directory:URL(fileURLWithPath:args[2]))
+            try await l.start(request:UUID(uuidString:args[4])!,scope:"read-only")
+            _ = try await l.dispatch(name:"readTaskStatus", arguments:args[5]) { _ in
+                _exit(77)
+            }
+            throw InferenceError("Failed to simulate interrupted tool")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let id = UUID(), request = UUID()
+        let ledger = try KernstrideToolLedger(session:id,directory:root)
+        let count = Counter()
+        let tool = try KernstrideTool(name:"readTaskStatus",description:"Look up task status using its name.",
+            schema:StatusQuery.generationSchema,ledger:ledger) { call in
+            guard call.scope == "read-only" else { throw InferenceError("Unauthorized") }
+            return await count.invoke()
+        }
+        try await ledger.start(request:request,scope:"read-only")
+        if args.count == 1 {
+            let payload = try await ledger.authorize(callID:"one",name:tool.name,arguments:#"{"task":"test"}"#)
+            let input = try GeneratedContent(json:payload)
+            async let a = tool.call(arguments:input)
+            async let b = tool.call(arguments:input)
+            let values = try await [a,b]
+            guard values[0] == values[1], await count.calls == 1 else { throw InferenceError("Duplicate execution") }
+            let next = try await ledger.authorize(callID:"two",name:tool.name,arguments:#"{"task":"test"}"#)
+            _ = try await tool.call(arguments:GeneratedContent(json:next))
+            guard await count.calls == 2 else { throw InferenceError("Distinct calls coalesced") }
+            let reopened = try KernstrideToolLedger(session:id,directory:root)
+            try await reopened.start(request:request,scope:"read-only")
+            let restored = try await reopened.dispatch(name:tool.name, arguments:payload) { _ in await count.invoke() }
+            guard restored == values[0], await count.calls == 2 else { throw InferenceError("Lost result") }
+            async let first = ledger.authorize(callID:"parallel", name:"readTaskStatus", arguments:"{}")
+            async let second = reopened.authorize(callID:"parallel", name:"readTaskStatus", arguments:"{}")
+            let credentials = try await [first,second]
+            guard credentials[0] == credentials[1] else { throw InferenceError("Duplicate registration") }
+            if (try? await reopened.authorize(callID:"one",name:tool.name,arguments:"{}")) != nil {
+                throw InferenceError("Conflicting replay")
+            }
+            let interrupted = try await ledger.authorize(callID:"crash", name:tool.name, arguments:"{}")
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath:args[0])
+            child.arguments = ["--interrupt",root.path,id.uuidString,request.uuidString,interrupted]
+            try child.run()
+            child.waitUntilExit()
+            guard child.terminationStatus == 77, try await reopened.unresolved().first?.callID == "crash" else {
+                throw InferenceError("Missing interrupted call")
+            }
+            if (try? await reopened.dispatch(name:tool.name,arguments:interrupted) { _ in await count.invoke() }) != nil {
+                throw InferenceError("Blind retry")
+            }
+            do {
+                _ = try await reopened.reconcile(callID:"crash") { _ in .unknown }
+                throw CancellationError()
+            } catch is InferenceError {}
+            guard try await reopened.unresolved().first?.callID == "crash" else {
+                throw InferenceError("Lost unknown outcome")
+            }
+            _ = try await reopened.reconcile(callID:"crash") { _ in .completed("receipt") }
+            let receipt = try await ledger.resume(callID:"crash") { _ in await count.invoke() }
+            guard receipt == "receipt", await count.calls == 2 else { throw InferenceError("Reconciliation failed") }
+            let retry = try await ledger.authorize(callID:"retry", name:tool.name, arguments:"{}")
+            _ = try? await ledger.dispatch(name:tool.name, arguments:retry) { _ in throw InferenceError("Not executed") }
+            _ = try await reopened.reconcile(callID:"retry") { _ in .notExecuted }
+            async let c = ledger.dispatch(name:tool.name, arguments:retry) { _ in await count.invoke() }
+            async let d = reopened.dispatch(name:tool.name, arguments:retry) { _ in await count.invoke() }
+            let pair = try await [c,d]
+            guard pair[0] == pair[1], await count.calls == 3 else { throw InferenceError("Duplicate retry") }
+            let key = try await ledger.authorize(callID:"stable",name:tool.name,arguments:"{}")
+            _ = try? await ledger.dispatch(name:tool.name,arguments:key) { _ in throw InferenceError("Timeout") }
+            _ = try await reopened.reconcile(callID:"stable") { _ in .retryWithSameIdempotencyKey }
+            _ = try await reopened.resume(callID:"stable") { call in
+                guard call.request == request, call.callID == "stable" else { throw InferenceError("Changed key") }
+                return await count.invoke()
+            }
+            guard await count.calls == 4 else { throw InferenceError("Idempotent retry") }
+            let invalid = try KernstrideToolLedger(session:id,directory:root)
+            if (try? await invalid.start(request:request,scope:"other")) != nil { throw InferenceError("Scope replay") }
+            try await ledger.finish(request:request)
+            try await ledger.start(request:UUID(),scope:"read-only")
+            if (try? await tool.call(arguments:input)) != nil { throw InferenceError("Replay") }
+            print("Tool credential and concurrent duplicate checks passed")
+            return
+        }
+        guard args.count == 4 else { throw InferenceError("Expected executable checkpoint mode") }
+        let runtime = try KernstrideRuntime(executable:URL(fileURLWithPath:args[1]),checkpoint:args[2],
+                                            context:8192,mode:args[3])
+        let model = try KernstrideLanguageModel(runtime:runtime,session:id,ledger:ledger)
+        print("Tool probes parallel=\(model.parallelTools) required=\(model.requiredTools) named=\(model.namedTools)")
+        var question = ChatRequest(input:[.message(.user,[.text("What is 7+5? Respond only with the number.")])])
+        question.reasoning = true
+        question.maxOutputTokens = 512
+        var answer = ""
+        var reasoningCount = 0
+        for try await data in runtime.events(.chat(question), session:"reasoning") {
+            let event = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+            if let text = event?["delta"] as? String { answer += text }
+            if let response = event?["response"] as? [String:Any], let usage = response["usage"] as? [String:Any],
+               let details = usage["output_tokens_details"] as? [String:Any] {
+                reasoningCount = details["reasoning_tokens"] as? Int ?? 0
+            }
+        }
+        guard reasoningCount > 0, answer.contains("12"), !answer.contains("<think>") else {
+            throw InferenceError("Reasoning isolation or usage")
+        }
+        print("Reasoning tokens \(reasoningCount), answer verified")
+        let session = LanguageModelSession(model:model, tools:[tool])
+        let reply = try await session.respond(to:"Call readTaskStatus exactly once for task test. Return the exact status received.")
+        guard reply.content.contains("KS_VERIFIED_5821"), await count.calls == 1 else { throw InferenceError("Tool result missing") }
+        try await ledger.finish(request:request)
+        print("Foundation Models tool result verified")
+    }
+}

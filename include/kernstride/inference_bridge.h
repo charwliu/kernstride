@@ -1,0 +1,74 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+// Owned handles. String results are borrowed until the next call on their owner.
+// Errors are local to the calling thread. Cancel may race with next or pending admission. Concurrent begin calls consume at most one permit. Keep handles alive until calls return.
+typedef struct KSModel KSModel;
+typedef struct KSPrepared KSPrepared;
+typedef struct KSPermit KSPermit;
+typedef struct KSGeneration KSGeneration;
+const char* ks_error_message(void);
+int ks_error_code(void);
+KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv);
+KSModel* ks_speech_open(const char* executable);
+const char* ks_model_descriptor(const KSModel*);
+// Runs a synthetic call and continuation on this checkpoint, without invoking host tools.
+enum { KS_PROBE_AUTO, KS_PROBE_PARALLEL, KS_PROBE_REQUIRED, KS_PROBE_NAMED };
+int ks_model_probe_tools(const KSModel*, int probe);
+uint32_t ks_context_limit(const KSModel*);
+// Exactly one payload is borrowed during prepare. Image tasks use a null session.
+typedef enum {
+    KS_CHAT,
+    KS_IMAGE_GENERATE,
+    KS_IMAGE_EDIT,
+    KS_SPEECH_RECOGNIZE,
+    KS_SPEECH_SYNTHESIZE
+} KSTask;
+typedef struct {
+    const char *output, *prompt, *negative_prompt, *noise_f32;
+    const char* const* images;
+    size_t image_count;
+    uint32_t width, height, reference_resolution, steps;
+    uint64_t seed;
+    float guidance;
+    int rgba;
+    const float* sigmas;
+    size_t sigma_count;
+} KSImageRequest;
+KSPrepared* ks_prepare(const KSModel*, KSTask, const char* responses_json, const KSImageRequest*);
+// input is an audio file for recognition, UTF-8 text for synthesis.
+// A null or empty output selects PCM streaming. No chat session is used.
+KSPrepared* ks_prepare_speech(const KSModel*, KSTask, const char* input, const char* locale,
+                              const char* voice, double speed, const char* output);
+KSPrepared* ks_prepare_voice_clone(const KSModel*, const char* text, const char* locale, const char* reference,
+                                   const char* transcript, const char* output);
+typedef struct {
+    uint64_t estimated_bytes;
+    uint32_t input_tokens, steps, latent_tokens, references;
+} KSResources;
+KSResources ks_resources(const KSPrepared*);
+// Keep KSResources' by-value ABI unchanged. Zero for tasks without audio input.
+typedef struct {
+    uint64_t audio_frames;
+    uint32_t sample_rate, channels;
+} KSAudioFormat;
+KSAudioFormat ks_audio_format(const KSPrepared*);
+// Sticky cancellation for admission and activation. Cancel a running generation with ks_cancel.
+void ks_cancel_prepared(KSPrepared*);
+KSPermit* ks_admit(KSPrepared*, const char* session);
+// Lifetime starts after admission. Range 1..60000 ms. Close expired handles normally.
+KSPermit* ks_admit_for(KSPrepared*, const char* session, uint32_t permit_ms);
+KSGeneration* ks_begin(KSPrepared*, KSPermit*);
+const char* ks_next(KSGeneration*);
+void ks_cancel(KSGeneration*);
+int ks_reset(const KSModel*, const char* session);
+void ks_model_close(KSModel*);
+void ks_prepared_close(KSPrepared*);
+void ks_permit_close(KSPermit*);
+void ks_generation_close(KSGeneration*);
+#ifdef __cplusplus
+}
+#endif

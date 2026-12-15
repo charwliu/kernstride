@@ -1,0 +1,97 @@
+# 原始工具输出按字节归档，保留工具自己的行末空格与末尾空行。
+tests/metal_command_completion_v1/**/*.stdout -text -whitespace
+tests/metal_command_completion_v1/**/*.stderr -text -whitespace
+tests/muse_resident/command_completion_integration_v1/**/*.stdout -text -whitespace
+tests/muse_resident/command_completion_integration_v1/**/*.stderr -text -whitespace
+tests/result_error_forwarding_v1/**/*.stdout -text -whitespace
+tests/result_error_forwarding_v1/**/*.stderr -text -whitespace
+tests/muse_resident/result_error_forwarding_integration_v1/**/*.stdout -text -whitespace
+tests/muse_resident/result_error_forwarding_integration_v1/**/*.stderr -text -whitespace
+tests/error_diagnostic_allocation_v1/**/*.stdout -text -whitespace
+tests/error_diagnostic_allocation_v1/**/*.stderr -text -whitespace
+tests/muse_resident/error_diagnostic_allocation_integration_v2/**/*.stdout -text -whitespace
+tests/muse_resident/error_diagnostic_allocation_integration_v2/**/*.stderr -text -whitespace
+tests/error_diagnostic_header_v2/**/*.stdout -text -whitespace
+tests/error_diagnostic_header_v2/**/*.stderr -text -whitespace
+tests/mapped_file_lifetime_v2/**/*.stdout -text -whitespace
+tests/mapped_file_lifetime_v2/**/*.stderr -text -whitespace
+tests/muse_resident/mapped_file_lifetime_integration_v2/**/*.stdout -text -whitespace
+tests/muse_resident/mapped_file_lifetime_integration_v2/**/*.stderr -text -whitespace
+tests/metal_sdk_creation_v1/**/*.stdout -text -whitespace
+tests/metal_sdk_creation_v1/**/*.stderr -text -whitespace
+tests/metal_sdk_creation_v1/production.diff -text -whitespace
+tests/muse_resident/sdk_creation_integration_v1/**/*.stdout -text -whitespace
+tests/muse_resident/sdk_creation_integration_v1/**/*.stderr -text -whitespace
+tests/muse_legacy_completion_v1/*.stdout -text -whitespace
+tests/muse_legacy_completion_v1/*.stderr -text -whitespace
+tests/muse_legacy_completion_v1/changes.diff -text -whitespace
+tests/metal_library_preflight_v2/**/*.stdout -text -whitespace
+tests/metal_library_preflight_v2/**/*.stderr -text -whitespace
+tests/muse_resident/preflight_legacy_integration_v1/**/*.stdout -text -whitespace
+tests/muse_resident/preflight_legacy_integration_v1/**/*.stderr -text -whitespace
+tests/muse_resident/independent_fixtures_v2/**/*.stdout -text -whitespace
+tests/muse_resident/independent_fixtures_v2/**/*.stderr -text -whitespace
+tests/muse_resident/main_integration_cpu_v1/**/*.stdout -text -whitespace
+tests/muse_resident/main_integration_cpu_v1/**/*.stderr -text -whitespace
+tests/muse_resident/full4096_parent_v2/**/stdout -text -whitespace
+tests/muse_resident/full4096_parent_v2/**/stderr -text -whitespace
+tests/muse_resident/full4096_parent_v2/**/*.stdout -text -whitespace
+tests/muse_resident/full4096_parent_v2/**/*.stderr -text -whitespace
+
+# 实际执行控制源按原始字节保留，包括已冻结的末尾空行。
+tests/muse_generation/chat_eot_55cbcb8_v1/read_eot.py -whitespace
+tests/muse_generation/chat_eot_55cbcb8_v1/run_eot.py -whitespace
+tests/muse_comparison/short6_real_55cbcb8_v1/run_compare.py -whitespace
+tests/qwen/short13_real_main_v1/run_compare.py -whitespace
+
+# 故障探针准备回执保持原始工具输出及CMake缓存字节。
+tests/muse_resident/command_fault_preparation_v1/**/*.stdout -text -whitespace
+tests/muse_resident/command_fault_preparation_v1/**/*.stderr -text -whitespace
+tests/muse_resident/command_fault_preparation_v1/**/CMakeCache.txt -text -whitespace
+tests/muse_resident/command_fault_rebuild_v1/run_fault.py -whitespace
+tests/muse_resident/command_fault_rebuild_v1/*.stdout -text -whitespace
+tests/muse_resident/command_fault_rebuild_v1/*.stderr -text -whitespace
+
+# 输出路径修复的旧/新原始回执，不规范化工具日志和CMake缓存。
+tests/generation/output_path_nul_v1/**/*.stdout -text -whitespace
+tests/generation/output_path_nul_v1/**/*.stderr -text -whitespace
+tests/generation/output_path_nul_v1/**/CMakeCache.txt -text -whitespace
+
+# 手动trap探针原始CPU/离线准备记录。
+tests/metal/command_trap_preparation_v2/**/*.stdout -text -whitespace
+tests/metal/command_trap_preparation_v2/**/*.stderr -text -whitespace
+tests/metal/command_trap_preparation_v2/**/CMakeCache.txt -text -whitespace
+
+# 空环境/隔离交付核查保留真实工具输出和缓存字节。
+tests/deployment/isolated_clean_v2/**/*.stdout -text -whitespace
+tests/deployment/isolated_clean_v2/**/*.stderr -text -whitespace
+tests/deployment/isolated_clean_v2/**/CMakeCache.txt -text -whitespace
+
+
+# Qwen长比较真实控制与日志按原始字节保存。
+tests/qwen/long4096_real_main_v1/*.stdout -text -whitespace
+tests/qwen/long4096_real_main_v1/*.stderr -text -whitespace
+tests/qwen/long4096_real_main_v1/run_compare.py -whitespace
+
+# 小trap失败原文及已实际执行控制保留原始字节。
+tests/metal/command_trap_real_v1/**/*.stdout -text -whitespace
+tests/metal/command_trap_real_v1/**/*.stderr -text -whitespace
+tests/metal/command_trap_real_v1/common.py -whitespace
+
+# Muse正式long4096实际日志保持原始字节。
+tests/muse_comparison/long4096_real_23f1_v1/*.stdout -text -whitespace
+tests/muse_comparison/long4096_real_23f1_v1/*.stderr -text -whitespace
+
+# 统一Qwen实际CLI/LSan原文按原始字节保留。
+tests/generation/unified_qwen_real_8a4b_v1/*.stdout -text -whitespace
+tests/generation/unified_qwen_real_8a4b_v1/*.stderr -text -whitespace
+
+# 有限timeout单次真实失败原文按字节保留。
+tests/metal/command_timeout_real_v1/*.stdout -text -whitespace
+tests/metal/command_timeout_real_v1/*.stderr -text -whitespace
+
+# 真实CLI ENOSPC的原始日志/plist/旧构建回执保持原始字节。
+tests/generation/cli_enospc_real_v1/**/*.stdout -text -whitespace
+tests/generation/cli_enospc_real_v1/**/*.stderr -text -whitespace
+tests/generation/cli_enospc_real_v1/build-bindings/*.log -text -whitespace
+tests/generation/cli_enospc_real_v1/build-bindings/*.diff -text -whitespace

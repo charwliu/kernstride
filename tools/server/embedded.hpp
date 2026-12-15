@@ -1,0 +1,615 @@
+// Local CLI and application entry points. Reuse the server transport, renderer,
+// scheduler and cache protocol without opening a network listener.
+#include "kernstride/inference_bridge.h"
+#include "speech_task.hpp"
+#include "tool_probe.hpp"
+#ifdef ENGINE_HAS_METAL_PROJECTION
+#include "image_task.hpp"
+#endif
+namespace embedded {
+using namespace ks;
+thread_local int code = 0;
+thread_local char message[512]{};
+template <class T, class F>
+T boundary(F fn) noexcept {
+    code = 0;
+    message[0] = 0;
+    try {
+        return fn();
+    }
+    catch (const Error& e) {
+        code = e.status;
+        std::snprintf(message, sizeof message, "%s", e.what());
+    }
+    catch (const engine::Failure& e) {
+        code = e.error.code == engine::ErrorCode::resource_limit ? 503 : 400;
+        std::snprintf(message, sizeof message, "%s", e.what());
+    }
+    catch (const std::exception& e) {
+        code = 500;
+        std::snprintf(message, sizeof message, "%s", e.what());
+    }
+    catch (...) {
+        code = 500;
+        std::snprintf(message, sizeof message, "Unknown runtime error");
+    }
+    return {};
+}
+struct Input {
+    std::shared_ptr<const Model> model;
+    Request request;
+    PreparedRequest prepared;
+    std::atomic<bool> leased{false};
+    Input(std::shared_ptr<const Model> m, const O& o) :
+        model(std::move(m)), request(o, false, true, vision_profile(model->entry)), prepared(model->prepare(request)) {
+        check(request.media.jobs.empty() || visual(model->entry), "visual backend");
+    }
+};
+struct Lease {
+    std::shared_ptr<Input> input;
+    std::unique_ptr<Runtime::Permit> permit;
+    std::mutex mutex;
+    std::atomic<bool> cancelled{false};
+    bool started = false;
+    std::deque<S> events;
+    std::unique_ptr<Output> output;
+    S current;
+    ~Lease() {
+        permit.reset();
+        if (input) {
+            input->leased = false;
+        }
+    }
+};
+struct Slot {
+    std::mutex mutex;
+    uint64_t epoch = 0;
+    std::weak_ptr<Lease> active;
+};
+std::mutex registry, setup;
+void initialize_memory() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (shared_memory.data) return; // HTTP host already owns the ledger.
+        Temp tmp;
+        shared_memory.create(tmp.path, budget(), budget(), uint64_t(opt.ram) << 20);
+        shared_memory.slot = 8;
+        for (size_t i = 0; i < runtime.slots.size(); ++i) {
+            runtime.slots[i].index = i;
+        }
+    });
+}
+std::map<S, std::weak_ptr<Slot>> sessions;
+auto slot(const S& id) {
+    std::lock_guard lock(registry);
+    std::erase_if(sessions, [](auto& p) { return p.second.expired(); });
+    auto& weak = sessions[id];
+    auto ptr = weak.lock();
+    if (!ptr) {
+        weak = ptr = std::make_shared<Slot>();
+    }
+    return ptr;
+}
+S key(const Model& m, const char* session) {
+    check(session && *session && std::strlen(session) <= 128, "session");
+    return sha(serialize(A{m.digest, m.entry.at("context"), session}));
+}
+} // namespace embedded
+struct KSModel {
+    std::shared_ptr<const ks::Model> model;
+    std::string description;
+    uint32_t context;
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    std::optional<engine::image::Model> image{};
+#endif
+    std::string speech{};
+    std::shared_ptr<const embedded::QwenSpeech> qwenSpeech{};
+};
+struct KSPrepared {
+    std::shared_ptr<embedded::Input> input;
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    std::shared_ptr<const engine::image::Plan> image{};
+#endif
+    std::shared_ptr<const embedded::SpeechPlan> speech{};
+    std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
+    std::stop_source revoke{};
+};
+struct KSPermit {
+    std::shared_ptr<embedded::Slot> slot;
+    std::shared_ptr<embedded::Lease> lease;
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    std::unique_ptr<embedded::ImageTask> image{};
+#endif
+    std::unique_ptr<embedded::SpeechTask> speech{};
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool closed = false;
+    std::jthread timer;
+    void disarm() {
+        closed = true;
+        wake.notify_all();
+    }
+    void revoke() {
+        std::lock_guard guard(mutex);
+        if (closed) {
+            return;
+        }
+        disarm();
+        lease.reset();
+        speech.reset();
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        image.reset();
+#endif
+    }
+    void arm(uint32_t ms, KSPrepared& request) {
+        auto expiry = speech ? speech->expiry :
+#ifdef ENGINE_HAS_METAL_PROJECTION
+                      image ? image->expiry
+                            :
+#endif
+                            lease->permit->expiry;
+        expiry = std::min(expiry, std::chrono::steady_clock::now() + std::chrono::milliseconds(ms));
+        limit = expiry;
+        timer = std::jthread([this, expiry] {
+            std::unique_lock lock(mutex);
+            if (wake.wait_until(lock, expiry, [&] { return closed; })) {
+                return;
+            }
+            lock.unlock();
+            revoke();
+        });
+        cancellation.emplace(request.revoke.get_token(), [this] { revoke(); });
+        ks::check(!request.revoke.stop_requested(), "cancelled", 499);
+    }
+    std::chrono::steady_clock::time_point limit;
+    std::optional<std::stop_callback<std::function<void()>>> cancellation;
+    ~KSPermit() {
+        std::lock_guard lock(mutex);
+        disarm();
+    }
+};
+struct KSGeneration {
+    std::shared_ptr<embedded::Slot> slot;
+    std::shared_ptr<embedded::Lease> lease;
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    std::unique_ptr<embedded::ImageTask> image{};
+#endif
+    std::unique_ptr<embedded::SpeechTask> speech{};
+};
+static KSPermit*
+media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const std::function<void()>& probe) {
+    auto ticket = std::make_unique<KSPermit>();
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    if (p->image) {
+        p->image->verify();
+    }
+#endif
+    ks::runtime.admit_media(bool(p->speech), wait, probe, [&] {
+        if (p->speech) {
+            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech);
+        }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        else if (p->image)
+            ticket->image = std::make_unique<embedded::ImageTask>(p->image);
+#endif
+        else
+            throw ks::Error("media plan");
+    });
+    ticket->arm(ms, *p);
+    return ticket.release();
+}
+KSPermit* ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
+    return media_permit(p, 60000, transfer.wait, transfer.connected);
+}
+extern "C" {
+const char* ks_error_message() {
+    return embedded::message;
+}
+int ks_error_code() {
+    return embedded::code;
+}
+KSModel* ks_speech_open(const char* executable) {
+    using namespace ks;
+    return embedded::boundary<KSModel*>([&] {
+        check(executable && fs::is_regular_file(executable), "speech executable");
+        auto worker = fs::canonical(executable).parent_path() / "ks_speech_worker";
+        check(fs::is_regular_file(worker) && access(worker.c_str(), X_OK) == 0, "speech worker unavailable", 503);
+        embedded::initialize_memory();
+        auto m = std::make_unique<KSModel>();
+        m->speech = worker.string();
+        m->description = serialize(O{{"architecture", "AppleSpeech"},
+                                     {"backend", "on-device"},
+                                     {"tasks", A{"speech.recognize", "speech.synthesize"}},
+                                     {"inputs", A{"audio", "text"}},
+                                     {"outputs", A{"text", "pcm_s16le", "wav"}},
+                                     {"timestamps", "segment_us"},
+                                     {"max_audio_seconds", 600},
+                                     {"max_input_bytes", 128 << 20},
+                                     {"max_text_bytes", 8192},
+                                     {"min_speed", 0.5},
+                                     {"max_speed", 2.0}});
+        return m.release();
+    });
+}
+KSPrepared* ks_prepare_speech(const KSModel* m, KSTask task, const char* input, const char* locale, const char* voice,
+                              double speed, const char* output) {
+    using namespace ks;
+    return embedded::boundary<KSPrepared*>([&] {
+        check(m && !m->speech.empty(), "expected speech model");
+        auto p = std::make_unique<KSPrepared>();
+        p->speech = std::make_shared<embedded::SpeechPlan>(
+            m->speech, task, input, locale, voice ? voice : "", speed, output ? output : "", m->qwenSpeech);
+        return p.release();
+    });
+}
+KSPrepared* ks_prepare_voice_clone(const KSModel* m, const char* text, const char* locale, const char* reference,
+                                   const char* transcript, const char* output) {
+    using namespace ks;
+    return embedded::boundary<KSPrepared*>([&] {
+        check(m && m->qwenSpeech && m->qwenSpeech->base && reference && *reference,
+              "expected Qwen3-TTS Base and reference audio");
+        auto p = std::make_unique<KSPrepared>();
+        p->speech = std::make_shared<embedded::SpeechPlan>(m->speech,
+                                                           KS_SPEECH_SYNTHESIZE,
+                                                           text,
+                                                           locale,
+                                                           "",
+                                                           1.,
+                                                           output ? output : "",
+                                                           m->qwenSpeech,
+                                                           reference,
+                                                           transcript ? transcript : "");
+        return p.release();
+    });
+}
+KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv) {
+    using namespace ks;
+    return embedded::boundary<KSModel*>([&] {
+        check(checkpoint && *checkpoint, "checkpoint");
+        check(kv && (S(kv) == "bf16" || (context && S(kv) == "int8")), "KV format");
+        const auto root = checkpoint_path(checkpoint);
+        if (!context && fs::is_regular_file(root / "config.json")) {
+            auto cfg = object(root / "config.json");
+            if (get(cfg, "model_type") == "qwen3_tts") {
+                check(executable && fs::is_regular_file(executable) && mode && S(mode) == "native",
+                      "Qwen3-TTS configuration");
+                auto worker = fs::canonical(executable).parent_path() / "ks_speech_worker";
+#ifndef ENGINE_HAS_METAL_PROJECTION
+                check(false, "Qwen3-TTS requires Metal", 503);
+#endif
+                if (field(cfg, "tts_model_type") == "base") {
+                    check(fs::is_regular_file(worker) && access(worker.c_str(), X_OK) == 0,
+                          "Missing speech worker",
+                          503);
+                }
+                embedded::initialize_memory();
+                auto m = std::make_unique<KSModel>();
+                m->speech = worker.string();
+                m->qwenSpeech = std::make_shared<embedded::QwenSpeech>(root, cfg, fs::canonical(executable).string());
+                m->description = m->qwenSpeech->descriptor();
+                return m.release();
+            }
+        }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        if (fs::is_regular_file(root / "model_index.json")) {
+            check(mode && S(mode) == "native" && !context, "image model requires native mode and context 0");
+            embedded::initialize_memory();
+            const auto start = std::chrono::steady_clock::now();
+            auto files = inventory(root);
+            auto identity = sha(serialize(seal(root, files)));
+            auto verify = [root, files = std::move(files)] {
+                check(inventory(root) == files, "image artifact changed", 409);
+            };
+            auto model =
+                engine::image::open(root,
+                                    identity,
+                                    verify,
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+            verify();
+            auto desc = serialize(O{{"architecture", "Qwen-Image-2.1"},
+                                    {"identity", model.identity},
+                                    {"backend", "metal"},
+                                    {"tasks", A{"image.generate", "image.edit"}},
+                                    {"inputs", A{"text", "image"}},
+                                    {"outputs", A{"png"}},
+                                    {"bits", model.quantized ? 4 : 16},
+                                    {"max_references", 8},
+                                    {"max_latent_tokens", engine::image::max_latent_tokens}});
+            return new KSModel{nullptr, desc, 0, std::move(model)};
+        }
+#endif
+        check(executable && checkpoint && mode && context && context <= 131072, "configuration");
+        auto binary = fs::canonical(executable);
+        check(access(binary.c_str(), X_OK) == 0 && (S(mode) == "native" || S(mode) == "dflash2" || S(mode) == "mtp"),
+              "backend");
+        std::lock_guard lock(embedded::setup);
+        // Only a successful language open pins process-wide execution settings.
+        static bool bound = false;
+        if (bound) {
+            check(opt.exe == binary && opt.mode == mode && opt.kv == kv, "process runtime configuration already bound", 409);
+        } else {
+            opt.exe = binary;
+            opt.mode = mode;
+            opt.kv = kv;
+            embedded::initialize_memory();
+        }
+        auto descriptor = describe(root);
+        auto manifest = seal(root, inventory(root));
+        auto m = Model::resolve(O{{"descriptor", descriptor},
+                                  {"manifest", manifest},
+                                  {"context", context},
+                                  {"path", root.string()},
+                                  {"id", "embedded"},
+                                  {"bits", get(descriptor, "bits", "GGUF")}});
+        descriptor["identity"] = m->digest;
+        descriptor["context"] = context;
+        descriptor["mode"] = mode;
+        descriptor["kv_format"] = opt.kv;
+        descriptor["visual"] = visual(m->entry);
+        descriptor["tasks"] = A{"chat"};
+        descriptor["inputs"] = visual(m->entry) ? A{"text", "image", "video"} : A{"text"};
+        descriptor["outputs"] = A{"text"};
+        descriptor["tool_probe"] = true;
+        auto* opened = new KSModel{m, serialize(descriptor), context};
+        bound = true;
+        return opened;
+    });
+}
+const char* ks_model_descriptor(const KSModel* model) {
+    return model ? model->description.c_str() : "";
+}
+uint32_t ks_context_limit(const KSModel* model) {
+    return model ? model->context : 0;
+}
+KSPrepared* ks_prepare(const KSModel* m, KSTask task, const char* body, const KSImageRequest* image) {
+    using namespace ks;
+    return embedded::boundary<KSPrepared*>([&] {
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        if (m && m->image) {
+            check(image && !body, "expected image request");
+            return new KSPrepared{
+                nullptr, std::make_shared<engine::image::Plan>(embedded::prepare_image(*m->image, task, *image))};
+        }
+#endif
+        check(m && m->model && body && !image && task == KS_CHAT, "expected chat request");
+        auto obj = j::parse(body).as_object();
+        obj["model"] = "embedded";
+        obj["stream"] = true;
+        return new KSPrepared{std::make_shared<embedded::Input>(m->model, obj)};
+    });
+}
+KSAudioFormat ks_audio_format(const KSPrepared* p) {
+    return p && p->speech ? p->speech->audio : KSAudioFormat{};
+}
+KSResources ks_resources(const KSPrepared* p) {
+    if (!p) {
+        return {};
+    }
+    if (p->speech) {
+        return p->speech->resources;
+    }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    if (p->image) {
+        auto& i = *p->image;
+        return {i.bytes, i.tokens, i.steps, i.latent_tokens, i.references};
+    }
+#endif
+    return {
+        p->input->model->bytes + p->input->request.media.reservation(), uint32_t(p->input->prepared.tokens), 0, 0, 0};
+}
+void ks_cancel_prepared(KSPrepared* p) {
+    if (p) {
+        *p->cancelled = true;
+        p->revoke.request_stop();
+        ks::runtime.changed.notify_all();
+    }
+}
+KSPermit* ks_admit(KSPrepared* p, const char* session) {
+    return ks_admit_for(p, session, 60000);
+}
+KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
+    using namespace ks;
+    return embedded::boundary<KSPermit*>([&] {
+        check(p, "request");
+        check(ms && ms <= 60000, "permit lifetime");
+        auto probe = [flag = p->cancelled] { check(!*flag, "cancelled", 499); };
+        probe();
+        if (!p->input) {
+            check(!session, "media requires a one-shot target");
+            return media_permit(p, ms, std::chrono::milliseconds(0), probe);
+        }
+        auto ticket = std::make_unique<KSPermit>();
+        auto& input = *p->input;
+        auto id = embedded::key(*input.model, session);
+        auto slot = embedded::slot(id);
+        auto lease = std::make_shared<embedded::Lease>();
+        check(!input.leased.exchange(true), "prepared request already leased", 409);
+        lease->input = p->input;
+        std::unique_lock guard(slot->mutex);
+        auto epoch = slot->epoch;
+        guard.unlock();
+        auto& media = input.request.media;
+        lease->permit.reset(new Runtime::Permit(runtime.admit(input.model, id, probe, media.reservation())));
+        lease->permit->media = media.pin(input.model->digest);
+        lease->permit->slot.child.cancelled = [flag = p->cancelled] { return flag->load(); };
+        pin_prefix(*lease->permit, input.request, input.prepared, *input.model);
+        probe();
+        guard.lock();
+        check(epoch == slot->epoch, "session reset", 409);
+        slot->active = lease;
+        ticket->slot = slot;
+        ticket->lease = lease;
+        ticket->arm(ms, *p);
+        return ticket.release();
+    });
+}
+KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
+    using namespace ks;
+    return embedded::boundary<KSGeneration*>([&] {
+        check(input && ticket, "permit", 409);
+        std::lock_guard consume(ticket->mutex);
+        check(!ticket->closed && std::chrono::steady_clock::now() < ticket->limit, "expired or consumed permit", 409);
+        check(!*input->cancelled, "cancelled", 499);
+        if (ticket->speech) {
+            check(input->speech == ticket->speech->plan && std::chrono::steady_clock::now() < ticket->speech->expiry,
+                  "speech permit mismatch or expired", 409);
+            auto g = std::make_unique<KSGeneration>();
+            ticket->disarm();
+            g->speech = std::move(ticket->speech);
+            return g.release();
+        }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        if (input && ticket && ticket->image) {
+            check(input->image == ticket->image->plan && std::chrono::steady_clock::now() < ticket->image->expiry,
+                  "image permit mismatch or expired",
+                  409);
+            input->image->verify();
+            ticket->disarm();
+            return new KSGeneration{nullptr, nullptr, std::move(ticket->image)};
+        }
+#endif
+        check(input && ticket && ticket->lease, "permit", 409);
+        auto lease = ticket->lease;
+        std::lock_guard guard(lease->mutex);
+        check(lease->input == input->input && lease->permit && !lease->started && !lease->cancelled,
+              "permit mismatch",
+              409);
+        ticket->disarm();
+        lease->started = true;
+        auto generation = std::make_unique<KSGeneration>(KSGeneration{ticket->slot, std::move(ticket->lease)});
+        auto& p = *lease->input;
+        lease->permit->slot.child.cancelled = [l = lease.get(), flag = input->cancelled] {
+            return l->cancelled.load() || flag->load();
+        };
+        auto prefix = prepare_prefix(*lease->permit, p.request, *p.model);
+        check(!*input->cancelled && !lease->cancelled, "cancelled", 499);
+        lease->permit->slot.child.cancelled = [l = lease.get()] { return l->cancelled.load(); };
+        auto emit = [l = lease.get()](O event) { l->events.push_back(serialize(event)); };
+        lease->output.reset(new Output{p.request, emit, p.prepared.tokens, prefix.at("cached").to_number<int>()});
+        lease->output->start();
+        return generation.release();
+    });
+}
+const char* ks_next(KSGeneration* g) {
+    using namespace ks;
+    return embedded::boundary<const char*>([&]() -> const char* {
+        check(g, "generation");
+        if (g->speech) {
+            return g->speech->next();
+        }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        if (g->image)
+            return g->image->next();
+#endif
+        auto& l = *g->lease;
+        std::lock_guard guard(l.mutex);
+        try {
+            while (true) {
+                check(!l.cancelled, "cancelled", 499);
+                if (!l.events.empty()) {
+                    l.current = std::move(l.events.front());
+                    l.events.pop_front();
+                    return l.current.c_str();
+                }
+                check(bool(l.permit), "finished", 410);
+                auto& child = l.permit->slot.child;
+                auto part = child.receive();
+                if (part.is_null()) {
+                    child.send("go");
+                    continue;
+                }
+                if (part.is_array()) {
+                    l.permit->next = part.at(2).to_number<uint64_t>();
+                    l.output->finish(part.at(0).to_number<int>(), part.at(1).as_bool(), part.at(3).to_number<int>());
+                    l.permit->healthy = true;
+                    l.permit.reset();
+                } else {
+                    l.output->push(str(part));
+                }
+            }
+        }
+        catch (...) {
+            l.permit.reset();
+            throw;
+        }
+    });
+}
+int ks_model_probe_tools(const KSModel* model, int probe) {
+    using namespace ks;
+    return embedded::boundary<int>([&] {
+        check(model && model->model && model->model->unchanged(), "tool probe requires a current chat model");
+        const auto session = uid("tool-probe-");
+        auto send = [&](const O& body) -> V {
+            std::unique_ptr<KSPrepared, decltype(&ks_prepared_close)> input(
+                ks_prepare(model, KS_CHAT, serialize(body).c_str(), nullptr), ks_prepared_close);
+            check(bool(input), "probe prepare");
+            std::unique_ptr<KSPermit, decltype(&ks_permit_close)> permit(ks_admit(input.get(), session.c_str()),
+                                                                         ks_permit_close);
+            check(bool(permit), "probe admission");
+            std::unique_ptr<KSGeneration, decltype(&ks_generation_close)> generation(
+                ks_begin(input.get(), permit.get()), ks_generation_close);
+            check(bool(generation), "probe activation");
+            while (auto raw = ks_next(generation.get())) {
+                auto event = j::parse(raw);
+                if (event.at("type") == "response.completed") {
+                    return event.at("response");
+                }
+                if (event.at("type") == "response.incomplete") {
+                    break;
+                }
+            }
+            throw Error("incomplete tool probe");
+        };
+        return int(probe_tools("embedded", probe, send) && model->model->unchanged());
+    });
+}
+void ks_cancel(KSGeneration* g) {
+    if (g) {
+        if (g->speech) {
+            g->speech->cancelled = true;
+            return;
+        }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+        if (g->image) {
+            g->image->cancelled = true;
+            return;
+        }
+#endif
+        g->lease->cancelled = true;
+    }
+}
+int ks_reset(const KSModel* m, const char* session) {
+    using namespace ks;
+    return embedded::boundary<int>([&] {
+        check(m && m->model, "expected chat model");
+        auto id = embedded::key(*m->model, session);
+        auto slot = embedded::slot(id);
+        std::lock_guard guard(slot->mutex);
+        ++slot->epoch;
+        if (auto l = slot->active.lock()) {
+            l->cancelled = true;
+            std::lock_guard state(l->mutex);
+            l->permit.reset();
+        }
+        std::lock_guard lock(runtime.mutex);
+        for (auto& resident : runtime.slots) {
+            if (!resident.busy && resident.target == id) {
+                resident.close();
+            }
+        }
+        return 1;
+    });
+}
+void ks_model_close(KSModel* p) {
+    delete p;
+}
+void ks_prepared_close(KSPrepared* p) {
+    delete p;
+}
+void ks_permit_close(KSPermit* p) {
+    delete p;
+}
+void ks_generation_close(KSGeneration* p) {
+    delete p;
+}
+}

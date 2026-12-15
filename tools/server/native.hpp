@@ -1,0 +1,194 @@
+#pragma once
+#include <boost/json.hpp>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "image_grid.hpp"
+namespace engine::cli {
+int media_command(int, char**);
+int serve_worker(const char*, const char*);
+int server_command(int, char**);
+} // namespace engine::cli
+namespace ks {
+namespace j = boost::json;
+namespace fs = std::filesystem;
+using V = j::value;
+using O = j::object;
+using A = j::array;
+using S = std::string;
+using P = fs::path;
+inline image_grid::VisionProfile vision_profile(const O& entry) {
+    const auto& descriptor = entry.at("descriptor").as_object();
+    return image_grid::for_bits(descriptor.at("bits").to_number<unsigned>());
+}
+using namespace std::string_literals;
+struct Error : std::runtime_error {
+    int status;
+    S code;
+    Error(S field, int n = 400, S c = "invalid_request") : std::runtime_error(field), status(n), code(c) {
+    }
+};
+inline void check(bool yes, S field, int status = 400) {
+    if (!yes) {
+        throw Error(field, status);
+    }
+}
+inline S str(const V& v) {
+    return S(v.as_string());
+}
+inline V get(const O& o, std::string_view k, V d = nullptr) {
+    auto p = o.if_contains(k);
+    return p && !p->is_null() ? *p : d;
+}
+inline S field(const O& o, std::string_view k, S d = "") {
+    return str(get(o, k, V(d)));
+}
+inline S trim(S s) {
+    auto i = s.find_first_not_of(" \n\t\r");
+    return i == S::npos ? "" : s.substr(i, s.find_last_not_of(" \n\t\r") - i + 1);
+}
+inline S uid(S prefix) {
+    unsigned char b[16];
+    arc4random_buf(b, sizeof b);
+    for (auto x : b) {
+        prefix += "0123456789abcdef"[x / 16];
+        prefix += "0123456789abcdef"[x % 16];
+    }
+    return prefix;
+}
+inline S env(const char* k, S d = "") {
+    auto a = getenv(k);
+    return a ? a : d;
+}
+inline S read(const P& p) {
+    std::ifstream f(p, std::ios::binary);
+    check(bool(f), "file");
+    return S(std::istreambuf_iterator<char>(f), {});
+}
+inline O object(const P& p) {
+    return j::parse(read(p)).as_object();
+}
+inline S join(const std::vector<S>& a, S sep) {
+    S r;
+    for (auto& x : a) {
+        if (!r.empty()) {
+            r += sep;
+        }
+        r += x;
+    }
+    return r;
+}
+inline void keys(const O& o, S list) {
+    const S allowed = " " + list + " ";
+    for (auto& [k, v] : o) {
+        check(v.is_null() || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")), S(k));
+    }
+}
+struct Options {
+    int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = 8, ram = 512, disk = 0, global = 32768, features = 128, visual_disk = 1024;
+    bool video = false;
+    S mode = "native", kv = "bf16", scope = fs::current_path().string(), key = env("KERNSTRIDE_API_KEY"), exe, host;
+    P capture, plans, expert_pack;
+    bool expert_pipeline = false;
+    std::map<S, std::pair<S, P>> media_models;
+    bool speech = false;
+    bool warmup = false, overlap = false;
+    int compile_mib = 0, expert_mib = 0, prefill_rows=0;
+    int capture_round = 1;
+    P home = env("KERNSTRIDE_HOME", env("HOME") + "/.kernstride"), admin;
+};
+inline Options opt;
+struct Temp {
+    P path;
+    Temp() {
+        S t = fs::temp_directory_path() / "ks-XXXXXX";
+        check(mkdtemp(t.data()), "temporary directory", 503);
+        path = t;
+    }
+    ~Temp() {
+        std::error_code e;
+        fs::remove_all(path, e);
+    }
+};
+struct Media {
+    Temp root;
+    struct Job {
+        std::vector<S> args;
+        A plan;
+        size_t offset, length;
+        int w, h;
+        S digest;
+        std::vector<S> patches;
+        bool decoded = false;
+        void render(A& segments) const;
+    };
+    std::vector<Job> jobs;
+    size_t rows = 0, bytes = 0;
+    // A permit owns copies of verified digests. Missing files still reserve
+    // their full decode cost, including the NoCopy pages and a verifier copy.
+    struct Lease {
+        const Media* owner = nullptr;
+        std::vector<S> keys;
+        std::vector<std::vector<S>> digests;
+        void verify(const S& scope) const;
+    };
+    uint64_t reservation() const;
+    Lease pin(const S& scope);
+    void append(A&, const O&, bool, bool, image_grid::VisionProfile = {});
+    bool compact(A&);
+    A resolve(const S& scope, const A* missing = nullptr);
+    static void clear();
+};
+bool visual(const O&);
+bool vision_config_supported(const O&, const O&, const O&);
+S frame_identity(const A&, size_t, int64_t, int64_t);
+S base64(S, bool);
+struct Request {
+    bool chat, stream, parallel, usage, required = false, reasoning = false;
+    S model, forced;
+    O tools;
+    std::set<S> namespaces;
+    A segments;
+    Media media;
+    int limit;
+    double temperature, top;
+    Request(const O&, bool, bool, image_grid::VisionProfile = {});
+    A calls(S) const;
+};
+struct Output {
+    const Request& r;
+    std::function<void(O)> emit;
+    int tokens, cached;
+    S text, pending, raw, id = uid(r.chat ? "chatcmpl-" : "resp_"), mid = uid("msg_");
+    long created = time(nullptr);
+    int seq = 0;
+    A items;
+    bool thinking = r.reasoning;
+    void start();
+    void push(S);
+    void append(S);
+    O finish(int, bool, int reasoningTokens = 0);
+    O response(S, V = nullptr, V = nullptr);
+    O chat(A, V = nullptr, bool = true);
+    void chunk(O, V = nullptr);
+    void event(S, O);
+};
+void atomic(const P&, const S&);
+S sha(const S&);
+S hash_file(const P&);
+O models();
+V control(S, S = "");
+int main_cli(int, char**);
+int serve();
+S process(const std::vector<S>&);
+
+} // namespace ks

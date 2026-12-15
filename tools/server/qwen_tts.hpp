@@ -1,0 +1,128 @@
+#pragma once
+#include <future>
+#include "kernstride/container.hpp"
+
+namespace embedded {
+using namespace ks;
+
+// A Qwen3-TTS snapshot has two independently versioned safetensors bundles.
+// Bind both (including symlink targets) before reporting synthesis capabilities.
+struct QwenSpeech {
+    static inline std::mutex slotMutex;
+    static inline const QwenSpeech* resident = nullptr;
+    static inline bool busy = false;
+    mutable Child worker;
+    // Caller holds slotMutex. Only idle workers can be replaced.
+    static void evict() {
+        if (resident) {
+            resident->worker.close();
+            resident = nullptr;
+            SharedMemory::Lease ledger(shared_memory, 0);
+            shared_memory.data->workers[9] = {};
+            runtime.changed.notify_all();
+        }
+    }
+    ~QwenSpeech() {
+        std::lock_guard guard(slotMutex);
+        if (resident == this) {
+            evict();
+        }
+    }
+    P root, codec;
+    S executable;
+    Files mainFiles, codecFiles;
+    S identity;
+    bool base;
+    A voices;
+    uint64_t deviceBytes = 0;
+
+    QwenSpeech(P model, const O& config, S binary) :
+        root(fs::canonical(model)), codec(root / "speech_tokenizer"), executable(std::move(binary)),
+        mainFiles(inventory(root)), codecFiles(inventory(codec)), base(field(config, "tts_model_type") == "base") {
+        check(field(config, "model_type") == "qwen3_tts" && field(config, "tts_model_size") == "1b7" &&
+                  (base || field(config, "tts_model_type") == "custom_voice"),
+              "expected Qwen3-TTS 12Hz 1.7B Base or CustomVoice");
+        for (auto name : {"model.safetensors", "vocab.json", "merges.txt", "tokenizer_config.json", "config.json"}) {
+            check(mainFiles.contains(name), "missing Qwen3-TTS file: "s + name);
+        }
+        check(codecFiles.contains("model.safetensors") && codecFiles.contains("config.json"),
+              "missing speech tokenizer");
+        const auto cfg = object(codec / "config.json");
+        check(field(cfg, "model_type") == "qwen3_tts_tokenizer_12hz" && get(cfg, "output_sample_rate") == 24000,
+              "expected Qwen3-TTS 12Hz tokenizer");
+        auto& talker = config.at("talker_config").as_object();
+        check(get(talker, "hidden_size") == 2048, "unsupported Qwen3-TTS hidden size");
+        if (!base) {
+            check(get(talker, "spk_id").is_object(), "missing Qwen3-TTS voices");
+            for (auto& [name, id] : talker.at("spk_id").as_object()) {
+                check(id.is_int64() && id.as_int64() >= 0 && id.as_int64() < 3072, "invalid speaker id");
+                voices.emplace_back(name);
+            }
+            check(!voices.empty(), "empty Qwen3-TTS voice set");
+        }
+        auto inspect = [](const P& directory, const Files& files, engine::DType dtype) {
+            for (const auto& [name, _] : files) {
+                check(!name.ends_with(".safetensors") || name == "model.safetensors",
+                      "expected one weight file per component");
+            }
+            auto weights = engine::read_safetensors(directory / "model.safetensors");
+            check(bool(weights), "invalid Qwen3-TTS weights");
+            for (const auto& [name, tensor] : weights->tensors) {
+                check(tensor.dtype == dtype, "invalid Qwen3-TTS precision");
+            }
+            return std::move(*weights);
+        };
+        auto main = inspect(root, mainFiles, engine::DType::bf16);
+        auto tokenizer = inspect(codec, codecFiles, engine::DType::f32);
+        auto count = [](const auto& weights, S prefix) {
+            return std::ranges::count_if(weights.tensors,
+                                         [&](const auto& entry) { return entry.first.starts_with(prefix); });
+        };
+        check(count(main, "talker.") == 404 && count(main, "speaker_encoder.") == (base ? 76 : 0) &&
+                  main.tensors.contains("talker.model.codec_embedding.weight") &&
+                  (!base || main.tensors.contains("speaker_encoder.fc.weight")) &&
+                  count(tokenizer, "decoder.") == 271 && count(tokenizer, "encoder.") == 225,
+              "incomplete Qwen3-TTS talker, speaker encoder or codec");
+        // Match TTS::weight expansion and page rounding. The audio allocator
+        // retains up to 512 MiB. Reserve room for growing K/V and live tiles.
+        const uint64_t page = getpagesize();
+        for (auto& [key, t] : main.tensors) {
+            auto bytes = t.bytes * (t.shape.size() == 2 ? 1 : 2);
+            deviceBytes += (bytes + page - 1) / page * page;
+            if (key.starts_with("talker.model.layers.") && key.ends_with("self_attn.k_proj.weight")) {
+                check(t.shape.size() == 2 && t.shape[1] <= 2048, "speech KV shape");
+                deviceBytes += 2 * 2 * 8704 * t.shape[1] * sizeof(float);
+            }
+        }
+        for (auto& [key, t] : tokenizer.tensors) {
+            if (base || key.starts_with("decoder.")) {
+                deviceBytes += (t.bytes + page - 1) / page * page;
+            }
+        }
+        deviceBytes += (512ULL + 256ULL) << 20;
+        // Hash the two independent bundles concurrently, preserving manifest order.
+        auto codecSeal = std::async(std::launch::async, [this] { return seal(codec, codecFiles); });
+        auto mainSeal = seal(root, mainFiles);
+        identity = sha(serialize(A{std::move(mainSeal), codecSeal.get()}));
+        check(object(root / "config.json") == config, "Qwen3-TTS config changed", 409);
+        verify();
+    }
+    void verify() const {
+        check(inventory(root) == mainFiles && inventory(codec) == codecFiles, "Qwen3-TTS snapshot changed", 409);
+    }
+    S descriptor() const {
+        return serialize(O{{"architecture", "Qwen3-TTS"},
+                           {"backend", "metal-tensor"},
+                           {"identity", identity},
+                           {"variant", base ? "base" : "custom_voice"},
+                           {"sample_rate", 24000},
+                           {"tasks", A{"speech.synthesize"}},
+                           {"inputs", base ? A{"text", "audio"} : A{"text"}},
+                           {"outputs", A{"pcm_s16le", "wav"}},
+                           {"voices", voices},
+                           {"clone_modes", base ? A{"x-vector", "icl", "icl-auto"} : A{}},
+                           {"device_reservation_bytes", deviceBytes},
+                           {"max_text_bytes", 8192}});
+    }
+};
+} // namespace embedded

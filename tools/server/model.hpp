@@ -1,0 +1,259 @@
+#pragma once
+#include <mutex>
+#include <sys/sysctl.h>
+#include "../../src/runtime/worker_memory.hpp"
+#include "kernstride/model_config.hpp"
+#include "kernstride/container.hpp"
+#include "kernstride/qwen_tokenizer.hpp"
+#include "native.hpp"
+
+namespace ks {
+using Files = std::map<S, A>;
+
+inline P checkpoint_path(const P& source) {
+    auto resolved = engine::resolve_model_directory(source);
+    if (!resolved) {
+        throw Error(resolved.error().message);
+    }
+    return fs::canonical(*resolved);
+}
+
+// Use lexical names in the manifest. HF snapshots may symlink into a blob store.
+inline Files inventory(const P& root) {
+    Files files;
+    auto add = [&](const P& p, S name) {
+        struct stat st{};
+        check(!stat(p.c_str(), &st) && S_ISREG(st.st_mode) && st.st_size >= 0, "artifact", 503);
+        files.emplace(name,
+                      A{st.st_size,
+                        st.st_dev,
+                        st.st_ino,
+                        st.st_mtimespec.tv_sec,
+                        st.st_mtimespec.tv_nsec,
+                        st.st_ctimespec.tv_sec,
+                        st.st_ctimespec.tv_nsec});
+    };
+    if (!fs::is_directory(root)) {
+        add(root, root.filename().string());
+    } else {
+        std::vector<S> dirs{"","dflash2","tokenizer-compat"};
+        if(fs::is_regular_file(root/"model_index.json"))dirs={"","processor","text_encoder","transformer","vae","scheduler"};
+        for (const S& dir : dirs) {
+            if (!fs::is_directory(root / dir)) {
+                continue;
+            }
+            for (auto& f : fs::directory_iterator(root / dir)) {
+                auto ext = f.path().extension();
+                if (f.is_regular_file() && (ext == ".json" || ext == ".safetensors" || ext == ".jinja" ||
+                                            ext == ".model" || ext == ".tiktoken" || ext == ".txt" || ext == ".tmpl")) {
+                    add(f.path(), f.path().lexically_relative(root).string());
+                }
+            }
+        }
+    }
+    check(!files.empty(), "empty artifact", 503);
+    return files;
+}
+inline O seal(const P& root, const Files& files, const O* expected = nullptr) {
+    A main, draft;
+    for (auto& [name, stamp] : files) {
+        auto file = fs::is_directory(root) ? root / name : root;
+        const bool external = name.starts_with("dflash2/");
+        auto& list = external ? draft : main;
+        list.emplace_back(A{name, stamp.at(0), hash_file(file)});
+        if (expected) {
+            auto& known = expected->at(external ? "draft" : "files").as_array();
+            check(known.size() >= list.size() && known[list.size() - 1] == list.back(), "artifact identity", 503);
+        }
+    }
+    check(inventory(root) == files, "artifact changed", 503);
+    return {{"files", main},
+            {"draft", draft},
+            {"draft_root", draft.empty() ? S{} : fs::canonical(root / "dflash2").string()}};
+}
+inline O describe(const P& path) {
+    auto model = engine::inspect_model(path);
+    check(bool(model), "invalid model structure", 503);
+    return j::parse(engine::json::dump(engine::describe_model(*model).describe())).as_object();
+}
+inline S engine_identity() {
+    // The prompt renderer and Metal library are embedded in the executable.
+    static const S digest = hash_file(opt.exe);
+    return digest;
+}
+inline uint64_t budget() {
+    if (opt.memory) {
+        return uint64_t(opt.memory) << 20;
+    }
+    uint64_t bytes = 0;
+    size_t length = sizeof(bytes);
+    check(sysctlbyname("hw.memsize", &bytes, &length, nullptr, 0) == 0, "memory budget", 503);
+    return bytes / 4 * 3;
+}
+inline uint32_t expert_slots(const O& entry) {
+    if (!opt.expert_mib) {
+        return 0;
+    }
+    const auto bits = entry.at("descriptor").at("bits").to_number<unsigned>();
+    return std::min(40u * 256u, unsigned(opt.expert_mib) * 256u / (bits == 4 ? 432u : 816u));
+}
+inline uint32_t expert_rows(const O& entry) {
+    auto n = expert_slots(entry);
+    const unsigned requested = opt.prefill_rows;
+    if (n && n < 256) {
+        return requested ? std::min(requested, n / 8) : n / 8;
+    }
+    return requested;
+}
+// Check actual shard ranges before subtracting anything from the cold budget.
+inline uint64_t streamed_savings(const P& root, const O& entry) {
+    if (!opt.expert_mib) {
+        return 0;
+    }
+#ifndef ENGINE_HAS_METAL_PROJECTION
+    throw Error("streamed experts require Metal", 503);
+#endif
+    auto bits = entry.at("descriptor").at("bits").to_number<unsigned>();
+    check((bits == 4 || bits == 8) && fs::is_directory(root), "expected Q4 or Q8 checkpoint");
+    const unsigned rows = opt.mode == "native" ? 1u : opt.mode == "mtp" ? 9u : unsigned(opt.rows);
+    check(expert_slots(entry) >= 8 * rows, "expert pool smaller than verification working set");
+    auto source = engine::read_safetensors_index(root);
+    check(bool(source), "expert shard index");
+    uint64_t total = 0;
+    for (unsigned layer = 0; layer < 40; ++layer) {
+        for (S projection : {"down", "up", "gate"}) {
+            auto key =
+                "language_model.model.layers." + std::to_string(layer) + ".mlp.switch_mlp." + projection + "_proj.";
+            const auto rows = projection == "down" ? 2048u : 512u, cols = 1048576u / rows;
+            check(source->tensors.contains(key + "weight"), "missing expert weights");
+            const auto& codes = source->tensors.at(key + "weight");
+            for (S part : {"weight", "scales", "biases"}) {
+                check(source->tensors.contains(key + part), "missing expert plane");
+                const auto& t = source->tensors.at(key + part);
+                bool weight = part == "weight";
+                check(t.owner == codes.owner &&
+                          t.shape == std::vector<uint64_t>{256, rows, cols / (weight ? 32u / bits : 64u)} &&
+                          t.bytes == ((weight ? 32ULL * bits : 8ULL) << 20) &&
+                          t.dtype == (weight ? engine::DType::u32 : engine::DType::bf16),
+                      "expected contiguous Q4/Q8 G64 expert planes");
+                total += t.bytes;
+            }
+        }
+    }
+    return total; // Shared pool is charged separately, once per server.
+}
+struct PreparedRequest {
+    S payload;
+    int tokens;
+};
+struct Model {
+    O entry;
+    Files files;
+    engine::QwenTokenizer tokenizer;
+    uint64_t bytes, host, restore_budget;
+    S digest;
+    PreparedRequest prepare(Request& r) const {
+        const int capacity = entry.at("context").to_number<int>();
+        for (;;) {
+            int count = 0;
+            A parts;
+            for (auto& segment : r.segments) {
+                auto& v = segment.at(1);
+                if (v.is_array()) {
+                    count += v.at(1).to_number<int>() * v.at(2).to_number<int>();
+                    parts.emplace_back(segment);
+                } else {
+                    auto ids = tokenizer.encode(str(v), segment.at(0).as_bool());
+                    check(bool(ids), "tokenization");
+                    count += int(ids->size());
+                    A encoded;
+                    if (count <= capacity) {
+                        for (auto id : *ids) {
+                            encoded.emplace_back(id);
+                        }
+                    }
+                    parts.emplace_back(A{nullptr, std::move(encoded)});
+                }
+                if (count > capacity) {
+                    break;
+                }
+            }
+            check(count > 0, "empty input");
+            if (count <= capacity - std::max(1, r.limit)) {
+                return {serialize(A{parts, r.limit, r.temperature, r.top, r.reasoning}), count};
+            }
+            if (!r.media.compact(r.segments)) {
+                throw Error("context", 400, "context_length_exceeded");
+            }
+        }
+    }
+    bool unchanged() const {
+        P root = field(entry, "path");
+        auto& manifest = entry.at("manifest");
+        return inventory(root) == files && (manifest.at("draft").as_array().empty() ||
+                                            fs::canonical(root / "dflash2").string() == str(manifest.at("draft_root")));
+    }
+    static std::shared_ptr<const Model> resolve(const O& m) {
+        static std::mutex mutex;
+        static std::shared_ptr<const Model> current;
+        std::lock_guard guard(mutex);
+        P root = field(m, "path");
+        if (current && current->entry == m && current->unchanged()) {
+            return current;
+        }
+        auto files = inventory(root);
+        check(m.contains("manifest"), "missing artifact identity, re-register model", 503);
+        auto& manifest = m.at("manifest").as_object();
+        check(opt.mode != "dflash2" || !manifest.at("draft").as_array().empty(), "missing DFlash2");
+        // Charge each isolated process for its own resident weights. KV covers 10
+        // layers x K/V x 2 heads x (256 elements + one FP32 scale for INT8).
+        const bool int8 = opt.kv == "int8";
+        check(!int8 || m.at("descriptor").at("metal_graph").as_bool(), "INT8 KV requires affine weights");
+        const uint64_t kvBytes = 10 * 2 * 2 * (int8 ? 256 + sizeof(float) : 512);
+        const auto maximum = budget();
+        const auto capacity = m.at("context").to_number<uint64_t>();
+        check(capacity > 0 && capacity <= 131072, "capacity");
+        // One restore image and one immutable snapshot being published.
+        // Shared RAM capacity is charged only once in the service ledger.
+        uint64_t state = capacity * (kvBytes + 10 * (256 + 64)) + uint64_t(30) * 2 * 32 * 128 * 128 * 4;
+        if (opt.mode == "dflash2") {
+            state += capacity * 8192;
+        }
+        auto savings = streamed_savings(root, m);
+        const uint64_t host =
+            ((uint64_t(opt.features) + opt.compile_mib + (opt.expert_pipeline ? 26 : opt.expert_mib ? 4 : 0)) << 20) + state * (opt.disk ? 2 : 1);
+        uint64_t bytes = host;
+        // Include logical index keys and summaries as well as the K/V payload.
+        bytes += state;
+        const auto page = uint64_t(getpagesize());
+        auto aligned = [&](uint64_t n) { return ((n + page - 1) / page) * page; };
+        bytes = aligned(bytes);
+        for (auto& [name, s] : files) {
+            if (name.starts_with("dflash2/") && opt.mode != "dflash2") {
+                continue;
+            }
+            auto size = aligned(s.at(0).to_number<uint64_t>());
+            auto discount = std::min(size, savings);
+            savings -= discount;
+            size -= discount;
+            check(bytes <= maximum && size <= maximum - bytes, "memory budget", 503);
+            bytes += size;
+        }
+        check(!savings && bytes <= maximum &&
+                  (uint64_t(opt.ram) << 20) + sizeof(engine::runtime::WorkerMemory::Header) <= maximum - bytes,
+              "memory budget",
+              503);
+        check(seal(root, files, &manifest) == manifest, "artifact identity", 503);
+        auto description = describe(root);
+        check(m.contains("descriptor") && m.at("descriptor") == description, "model descriptor", 503);
+        check(m.at("context").to_number<uint64_t>() <= description.at("context").to_number<uint64_t>(), "capacity");
+        check(opt.mode != "mtp" || description.at("mtp").as_bool(), "MTP unavailable");
+        check(opt.mode != "dflash2" || description.at("dflash2_backend").as_bool(), "DFlash2 unavailable");
+        auto tokenizer = engine::QwenTokenizer::load(root);
+        check(bool(tokenizer) && files == inventory(root), "tokenizer identity", 503);
+        current = std::make_shared<Model>(
+            Model{m, files, std::move(*tokenizer), bytes, host, state, sha(serialize(A{manifest, engine_identity()}))});
+        return current;
+    }
+};
+} // namespace ks

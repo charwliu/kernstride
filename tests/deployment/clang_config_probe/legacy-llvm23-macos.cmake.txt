@@ -1,0 +1,100 @@
+# Native arm64 macOS toolchain example for the C++ inference-engine design.
+# CMake >= 3.25. Use a fresh build directory for every profile change.
+set(KS_LLVM_ROOT "/opt/llvm/23.1" CACHE PATH "LLVM 23 installation root")
+option(KS_ENABLE_LIBCXX_EXPERIMENTAL "Enable LLVM libc++ experimental APIs" OFF)
+
+if(NOT KS_LLVM_ROOT)
+    message(FATAL_ERROR "Set KS_LLVM_ROOT to the LLVM 23 installation")
+endif()
+file(REAL_PATH "${KS_LLVM_ROOT}" KS_LLVM_ROOT)
+if(NOT CMAKE_OSX_SYSROOT)
+    execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+        RESULT_VARIABLE _sdk_result OUTPUT_VARIABLE _sdk_path
+        ERROR_VARIABLE _sdk_error OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(NOT _sdk_result EQUAL 0)
+        message(FATAL_ERROR "Cannot locate macOS SDK using xcrun: ${_sdk_error}")
+    endif()
+    set(CMAKE_OSX_SYSROOT "${_sdk_path}" CACHE PATH "macOS SDK" FORCE)
+endif()
+if(NOT IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
+    message(FATAL_ERROR "Set CMAKE_OSX_SYSROOT to an existing macOS SDK path")
+endif()
+
+foreach(_file IN ITEMS
+        bin/clang bin/clang++ include/c++/v1/__config
+        lib/c++/libc++.dylib lib/c++/libc++abi.dylib
+        lib/unwind/libunwind.dylib)
+    if(NOT EXISTS "${KS_LLVM_ROOT}/${_file}")
+        message(FATAL_ERROR "Missing LLVM toolchain file: ${_file}")
+    endif()
+endforeach()
+if(KS_ENABLE_LIBCXX_EXPERIMENTAL AND
+        NOT EXISTS "${KS_LLVM_ROOT}/lib/c++/libc++experimental.a")
+    message(FATAL_ERROR "Missing LLVM libc++experimental.a")
+endif()
+
+execute_process(COMMAND "${KS_LLVM_ROOT}/bin/clang++" --version
+    RESULT_VARIABLE _compiler_result OUTPUT_VARIABLE _compiler_version
+    ERROR_VARIABLE _compiler_error)
+if(NOT _compiler_result EQUAL 0 OR NOT _compiler_version MATCHES "clang version 23\\.")
+    message(FATAL_ERROR "A working LLVM 23 clang++ is required: ${_compiler_error}")
+endif()
+file(STRINGS "${KS_LLVM_ROOT}/include/c++/v1/__config" _libcpp_version_line
+    REGEX "^#[ \t]*define[ \t]+_LIBCPP_VERSION[ \t]+[0-9]+")
+string(REGEX MATCH "[0-9]+" _libcpp_version "${_libcpp_version_line}")
+if(NOT _libcpp_version MATCHES "^23[0-9]+$")
+    message(FATAL_ERROR "LLVM 23 libc++ headers are required")
+endif()
+
+set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "Target architecture")
+set(CMAKE_OSX_DEPLOYMENT_TARGET 27.0 CACHE STRING "Minimum macOS version")
+if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+    message(FATAL_ERROR "This example supports arm64 only")
+endif()
+if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 27.0)
+    message(FATAL_ERROR "The validated LLVM runtime build requires macOS 27.0")
+endif()
+
+set(_profile "${KS_LLVM_ROOT}|${_compiler_version}|${_libcpp_version}|${CMAKE_OSX_SYSROOT}|${CMAKE_OSX_ARCHITECTURES}|${CMAKE_OSX_DEPLOYMENT_TARGET}|${KS_ENABLE_LIBCXX_EXPERIMENTAL}")
+set(_profile_libraries lib/c++/libc++.dylib lib/c++/libc++abi.dylib
+    lib/unwind/libunwind.dylib)
+if(KS_ENABLE_LIBCXX_EXPERIMENTAL)
+    list(APPEND _profile_libraries lib/c++/libc++experimental.a)
+endif()
+foreach(_runtime IN LISTS _profile_libraries)
+    file(SHA256 "${KS_LLVM_ROOT}/${_runtime}" _runtime_hash)
+    string(APPEND _profile "|${_runtime_hash}")
+endforeach()
+string(SHA256 _profile "${_profile}")
+if(DEFINED KS_LLVM_PROFILE AND NOT KS_LLVM_PROFILE STREQUAL _profile)
+    message(FATAL_ERROR "LLVM runtime profile changed; use a new build directory")
+endif()
+set(KS_LLVM_PROFILE "${_profile}" CACHE INTERNAL "Frozen LLVM runtime profile")
+
+# This toolchain owns the runtime-selection flags. Build-type flags remain
+# available through CMAKE_CXX_FLAGS_DEBUG / CMAKE_CXX_FLAGS_RELEASE, etc.
+set(CMAKE_C_COMPILER "${KS_LLVM_ROOT}/bin/clang" CACHE FILEPATH "" FORCE)
+set(CMAKE_CXX_COMPILER "${KS_LLVM_ROOT}/bin/clang++" CACHE FILEPATH "" FORCE)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(_flags "-nostdinc++ -isystem \"${KS_LLVM_ROOT}/include/c++/v1\" -nostdlib++")
+set(_libs "")
+if(KS_ENABLE_LIBCXX_EXPERIMENTAL)
+    string(APPEND _flags " -fexperimental-library")
+    string(APPEND _libs "\"${KS_LLVM_ROOT}/lib/c++/libc++experimental.a\" ")
+endif()
+foreach(_runtime IN ITEMS
+        lib/c++/libc++.dylib lib/c++/libc++abi.dylib
+        lib/unwind/libunwind.dylib)
+    string(APPEND _libs "\"${KS_LLVM_ROOT}/${_runtime}\" ")
+endforeach()
+set(CMAKE_CXX_FLAGS "${_flags}" CACHE STRING "LLVM runtime selection" FORCE)
+set(CMAKE_CXX_STANDARD_LIBRARIES "${_libs}" CACHE STRING "LLVM runtime libraries" FORCE)
+set(CMAKE_BUILD_RPATH "${KS_LLVM_ROOT}/lib/c++;${KS_LLVM_ROOT}/lib/unwind"
+    CACHE STRING "LLVM build runtime paths" FORCE)
+
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
+    KS_LLVM_ROOT KS_ENABLE_LIBCXX_EXPERIMENTAL)
+list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)

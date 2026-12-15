@@ -1,0 +1,190 @@
+#include "qwen_mlx_vocab.hpp"
+
+#include <array>
+#include <charconv>
+#include <fstream>
+
+namespace engine::detail {
+namespace {
+    std::string bytelevel_token(std::string_view encoded) {
+        static constexpr auto alphabet = [] {
+            std::array<uint16_t, 256> result{};
+            uint16_t extra = 256;
+            for (uint16_t i = 0; i < 256; ++i) {
+                result[i] = ((i >= 33 && i <= 126) || (i >= 161 && i <= 172) || i >= 174) ? i : extra++;
+            }
+            return result;
+        }();
+        constexpr std::string_view base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string token;
+        uint32_t buffer = 0, bits = 0;
+        require(!encoded.empty() && encoded.size() % 4 == 0, ErrorCode::invalid_format, "Qwen4 base64 token");
+        while (!encoded.empty() && encoded.back() == '=') {
+            encoded.remove_suffix(1);
+        }
+        for (const char digit : encoded) {
+            const auto value = base64.find(digit);
+            require(value != base64.npos, ErrorCode::invalid_format, "Qwen4 base64 digit");
+            buffer = (buffer << 6) | uint32_t(value);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                const auto cp = alphabet[(buffer >> bits) & 255];
+                if (cp >= 128) {
+                    token.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+                    token.push_back(static_cast<char>(0x80 | (cp & 63)));
+                } else {
+                    token.push_back(static_cast<char>(cp));
+                }
+            }
+        }
+        require(!token.empty() && bits < 6 && !(buffer & ((1u << bits) - 1)), ErrorCode::invalid_format,
+                "Qwen4 base64 padding");
+        return token;
+    }
+
+    uint32_t token_id(std::string_view text) {
+        uint32_t id;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
+        require(error == std::errc{} && end == text.data() + text.size(), ErrorCode::invalid_format,
+                "Qwen4 token ID");
+        return id;
+    }
+
+    json::Value read_qwen4_tiktoken(const std::filesystem::path& directory) {
+        constexpr uint32_t base_size = 248044, special_count = 33;
+        using V = json::Value;
+        V::Array tokens(248320), types(248320, json::number(uint64_t{5}));
+        const auto path = directory / "tiktoken.model";
+        std::error_code error;
+        const auto bytes = std::filesystem::file_size(path, error);
+        require(!error, ErrorCode::io, "Cannot stat Qwen4 tiktoken.model");
+        require(bytes <= 16 * 1024 * 1024, ErrorCode::resource_limit, "Qwen4 vocabulary size");
+        std::ifstream file(path);
+        require(file.is_open(), ErrorCode::io, "Cannot open Qwen4 tiktoken.model");
+        uint32_t count = 0;
+        for (std::string line; std::getline(file, line); ++count) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            const auto pos = line.find(' ');
+            require(pos != line.npos, ErrorCode::invalid_format, "Qwen4 vocabulary record");
+            const std::string_view record(line);
+            const auto id = token_id(record.substr(pos + 1));
+            require(id < base_size && std::holds_alternative<std::nullptr_t>(tokens[id].data),
+                    ErrorCode::invalid_format, "Qwen4 vocabulary rank");
+            tokens[id] = V(bytelevel_token(record.substr(0, pos)));
+            types[id] = json::number(uint64_t{1});
+        }
+        require(file.eof() && count == base_size, ErrorCode::invalid_format, "Incomplete Qwen4 vocabulary");
+        auto config = read_json_file(directory / "tokenizer_config.json");
+        if (!config) {
+            fail_owned(std::move(config).error());
+        }
+        const auto& added = config->at("added_tokens_decoder").object();
+        require(added.size() == special_count, ErrorCode::unsupported, "Qwen4 special token count");
+        for (const auto& [rank, token] : added) {
+            const auto id = token_id(rank);
+            require(id >= base_size && id < base_size + special_count &&
+                        std::holds_alternative<std::nullptr_t>(tokens[id].data),
+                    ErrorCode::invalid_format, "Qwen4 special token rank");
+            tokens[id] = V(token.at("content").string());
+            types[id] = json::number(uint64_t{3});
+        }
+        for (uint32_t id = base_size + special_count; id < tokens.size(); ++id) {
+            tokens[id] = V("[PAD" + std::to_string(id) + "]");
+        }
+        return V(V::Object{{"tokenizer.ggml.model", V(std::string("gpt2"))},
+                           {"tokenizer.ggml.pre", V(std::string("qwen4"))},
+                           {"tokenizer.ggml.tokens", V(std::move(tokens))},
+                           {"tokenizer.ggml.token_type", V(std::move(types))},
+                           {"tokenizer.ggml.merges", V(V::Array{})},
+                           {"tokenizer.ggml.eos_token_id", json::number(uint64_t{248046})},
+                           {"tokenizer.ggml.padding_token_id", json::number(uint64_t{248044})}});
+    }
+
+    Result<json::Value> read_qwen_vocab(const std::filesystem::path& directory) {
+        auto tokenizer = read_json_file(directory / "tokenizer-compat" / "tokenizer.json");
+        if (!tokenizer) {
+            return std::unexpected(std::move(tokenizer).error());
+        }
+        return attempt([&] {
+            using V = json::Value;
+            const auto& model = tokenizer->at("model");
+            const auto& pre = tokenizer->at("pre_tokenizer");
+            const auto& steps = pre.at("pretokenizers").array();
+            constexpr std::string_view pattern =
+                R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+            const auto& normalizer = tokenizer->at("normalizer");
+            const bool valid_normalizer = std::holds_alternative<std::nullptr_t>(normalizer.data);
+            require(
+                model.at("type").string() == "BPE" && !model.at("byte_fallback").boolean() &&
+                    model.at("ignore_merges").boolean() && valid_normalizer &&
+                    pre.at("type").string() == "Sequence" && steps.size() == 2 &&
+                    steps[0].at("type").string() == "Split" && steps[0].at("pattern").at("Regex").string() == pattern &&
+                    steps[0].at("behavior").string() == "Isolated" && !steps[0].at("invert").boolean() &&
+                    steps[1].at("type").string() == "ByteLevel" && !steps[1].at("add_prefix_space").boolean() &&
+                    !steps[1].at("use_regex").boolean() && tokenizer->at("decoder").at("type").string() == "ByteLevel",
+                ErrorCode::unsupported,
+                "Unsupported Qwen directory tokenizer");
+            const auto& base = model.at("vocab").object();
+            const auto& added = tokenizer->at("added_tokens").array();
+            require(base.size() == 248044 && added.size() == 33, ErrorCode::unsupported, "MLX Qwen vocabulary size");
+            V::Array tokens(248320), types(248320, json::number(uint64_t{5}));
+            const auto put = [&](uint64_t id, const std::string& text, uint64_t type) {
+                require(std::holds_alternative<std::nullptr_t>(tokens[id].data),
+                        ErrorCode::invalid_format,
+                        "Duplicate MLX token ID");
+                tokens[id] = V(text);
+                types[id] = json::number(type);
+            };
+            for (const auto& [token, value] : base) {
+                const auto id = value.u64();
+                require(id < base.size(), ErrorCode::invalid_format, "MLX BPE token ID");
+                put(id, token, 1);
+            }
+            for (const auto& token : added) {
+                const auto id = token.at("id").u64();
+                require(id >= base.size() && id < base.size() + added.size() && !token.at("lstrip").boolean() &&
+                            !token.at("rstrip").boolean() && !token.at("single_word").boolean() &&
+                            !token.at("normalized").boolean(),
+                        ErrorCode::unsupported,
+                        "MLX added token properties");
+                put(id, token.at("content").string(), 3);
+            }
+            for (auto id = base.size() + added.size(); id < tokens.size(); ++id) {
+                tokens[id] = V("[PAD" + std::to_string(id) + "]");
+            }
+            return V(V::Object{{"tokenizer.ggml.model", V(std::string("gpt2"))},
+                               {"tokenizer.ggml.pre", V(std::string("qwen4"))},
+                               {"tokenizer.ggml.tokens", V(std::move(tokens))},
+                               {"tokenizer.ggml.token_type", V(std::move(types))},
+                               {"tokenizer.ggml.eos_token_id", json::number(uint64_t{248046})},
+                               {"tokenizer.ggml.padding_token_id", json::number(uint64_t{248044})}});
+        });
+    }
+} // namespace
+
+Result<json::Value> read_qwen_directory_vocab(const std::filesystem::path& directory) {
+    return attempt([&] {
+        auto resolved = resolve_model_directory(directory);
+        if (!resolved) {
+            fail_owned(std::move(resolved).error());
+        }
+        const auto config = read_json_file(*resolved / "config.json");
+        const auto* type =
+            config && std::holds_alternative<json::Value::Object>(config->data) ? config->find("model_type") : nullptr;
+        const bool qwen4 = type && std::get_if<std::string>(&type->data) && type->string() == "qwen4_moe";
+        std::error_code error;
+        require(qwen4, ErrorCode::unsupported, "Expected Qwen4 tokenizer configuration");
+        if (std::filesystem::is_regular_file(*resolved / "tiktoken.model", error)) {
+            return read_qwen4_tiktoken(*resolved);
+        }
+        auto tables = read_qwen_vocab(*resolved);
+        if (!tables) {
+            fail_owned(std::move(tables).error());
+        }
+        return std::move(*tables);
+    });
+}
+} // namespace engine::detail

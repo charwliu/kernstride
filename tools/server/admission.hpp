@@ -1,0 +1,105 @@
+#pragma once
+#include "native.hpp"
+#include <charconv>
+#include <list>
+
+namespace ks {
+using AdmissionClock = std::chrono::steady_clock;
+
+inline std::chrono::milliseconds request_limit(std::string_view field, unsigned maximum) {
+    unsigned ms = 0;
+    check(!field.empty(), "empty request timeout");
+    auto [end, error] = std::from_chars(field.data(), field.data() + field.size(), ms);
+    check(error == std::errc{} && end == field.data() + field.size() && ms && ms <= maximum, "request timeout");
+    return std::chrono::milliseconds(ms);
+}
+
+// The runtime mutex protects all iterators. One turn per named session,
+// FIFO within each session. Anonymous requests each have their own turn.
+class AdmissionQueue {
+    struct Entry {
+        S model, session;
+        AdmissionClock::time_point expiry;
+        AdmissionClock::time_point retry{};
+        unsigned bypasses = 0;
+    };
+    std::list<Entry> pending;
+    S lastModel, lastSession;
+
+public:
+    using Ticket = std::list<Entry>::iterator;
+    Ticket push(const S& model, const S& session, AdmissionClock::time_point expiry) {
+        return pending.emplace(pending.end(), Entry{model, session, expiry});
+    }
+    size_t size() const {
+        return pending.size();
+    }
+    // Only a failed reservation can yield a turn. After three intervening grants
+    // retain priority until the reservation succeeds, is cancelled or expires.
+    void pressure(Ticket ticket, AdmissionClock::time_point now) {
+        ticket->retry = now + std::chrono::milliseconds(100);
+    }
+    void released() {
+        for (auto& entry : pending) {
+            if (entry.retry != AdmissionClock::time_point{}) {
+                entry.retry = AdmissionClock::time_point::min();
+            }
+        }
+    }
+    template<class Busy>
+    bool eligible(Ticket ticket, AdmissionClock::time_point now, Busy busy) const {
+        auto repeat = pending.end();
+        auto first = pending.end();
+        for (auto it = pending.begin(); it != pending.end(); ++it) {
+            if (it->expiry <= now || busy(it->model, it->session)) {
+                continue;
+            }
+            if (!it->session.empty() && std::any_of(pending.begin(), it, [&](const Entry& prior) {
+                    return prior.expiry > now && prior.model == it->model && prior.session == it->session;
+                })) {
+                continue;
+            }
+            if (it->bypasses >= 3) {
+                return it == ticket;
+            }
+            if (it->retry > now) {
+                continue;
+            }
+            // Requests can arrive during a turn, after grant rotated the backlog.
+            if (!it->session.empty() && it->model == lastModel && it->session == lastSession) {
+                if (repeat == pending.end()) {
+                    repeat = it;
+                }
+                continue;
+            }
+            if (first == pending.end()) {
+                first = it;
+            }
+        }
+        return (first == pending.end() ? repeat : first) == ticket;
+    }
+    void cancel(Ticket ticket) {
+        pending.erase(ticket);
+    }
+    void grant(Ticket ticket) {
+        for (auto& entry : pending) {
+            if (entry.retry != AdmissionClock::time_point{} && entry.bypasses < 3) {
+                ++entry.bypasses;
+            }
+        }
+        if (!ticket->session.empty()) {
+            std::list<Entry> later;
+            for (auto it = std::next(ticket); it != pending.end();) {
+                auto candidate = it++;
+                if (candidate->model == ticket->model && candidate->session == ticket->session) {
+                    later.splice(later.end(), pending, candidate);
+                }
+            }
+            pending.splice(pending.end(), later);
+        }
+        lastModel = std::move(ticket->model);
+        lastSession = std::move(ticket->session);
+        pending.erase(ticket);
+    }
+};
+} // namespace ks

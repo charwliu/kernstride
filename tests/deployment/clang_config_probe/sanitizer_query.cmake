@@ -1,0 +1,4 @@
+set(CMAKE_CXX_COMPILER "${TEST_DRIVER}")
+set(KS_LLVM_ROOT "${LLVM_ROOT}")
+include("${SANITIZER_HELPER}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/selected-runtime.txt" "${KS_ORIGINAL_ASAN_RUNTIME}\n")

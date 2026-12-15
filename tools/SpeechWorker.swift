@@ -1,0 +1,189 @@
+// Private newline-delimited IPC. No network recognition or asset installation.
+import AVFoundation
+import Speech
+import Foundation
+
+struct Failure: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
+}
+
+
+func emit(_ event: [String: Any]) throws {
+    var payload = event
+    if event["type"] as? String == "speech.completed" {
+        var usage = rusage()
+        if getrusage(RUSAGE_SELF, &usage) == 0 { payload["worker_peak_rss_bytes"] = usage.ru_maxrss }
+    }
+    var bytes = try JSONSerialization.data(withJSONObject: payload)
+    bytes.append(10)
+    try FileHandle.standardOutput.write(contentsOf: bytes)
+}
+
+struct Request: Decodable {
+    let task: String
+    let model: String?
+    let reference: String?
+    let transcript: String?
+    let locale: String
+    let path: String?
+    let text: String?
+    let voice: String?
+    let speed: Double?
+}
+
+func audio(_ path: String) throws -> AVAudioFile {
+    let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+    let f = file.processingFormat
+    guard (1...2).contains(f.channelCount), (8000...96000).contains(f.sampleRate),
+          file.length > 0, Double(file.length) <= 600 * f.sampleRate else {
+        throw Failure("Expected up to 10 minutes, mono or stereo, 8–96 kHz")
+    }
+    return file
+}
+
+func recognize(_ file: AVAudioFile, _ locale: Locale, segments: Bool) async throws -> String {
+    let module = SpeechTranscriber(locale: locale, transcriptionOptions: [],
+                                   reportingOptions: [], attributeOptions: [.audioTimeRange])
+    let analyzer = SpeechAnalyzer(modules: [module])
+    async let processing: Void = startAnalysis(analyzer, file)
+    var transcript = ""
+    for try await result in module.results where result.isFinal {
+        let text = String(result.text.characters)
+        let start = result.range.start.seconds
+        let end = result.range.end.seconds
+        guard start.isFinite, end.isFinite, start >= 0, end >= start else {
+            throw Failure("Invalid speech time range")
+        }
+        transcript += text
+        if segments {
+            try emit(["type": "speech.segment", "text": text,
+                      "start_us": Int64((start * 1e6).rounded()), "end_us": Int64((end * 1e6).rounded())])
+        }
+    }
+    try await processing
+    return transcript
+}
+
+func startAnalysis(_ analyzer: SpeechAnalyzer, _ file: AVAudioFile) async throws {
+    do {
+        try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
+    } catch {
+        await analyzer.cancelAndFinishNow()
+        throw error
+    }
+}
+
+// Some system voices end with a single sample and signal completion only
+// through the delegate. Preserve that sample and settle exactly once.
+// Convert each buffer independently, without accumulating the utterance.
+final class Sink: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    var frames = 0
+    var rate = 0
+    var finish: CheckedContinuation<Void, Error>?
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let completion = finish else { return }
+        finish = nil
+        if frames > 0 { completion.resume() }
+        else { completion.resume(throwing: Failure("Voice produced no audio")) }
+    }
+    func receive(_ buffer: AVAudioBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let completion = finish else { return }
+        do {
+            guard let pcm = buffer as? AVAudioPCMBuffer else { throw Failure("Missing PCM") }
+            if pcm.frameLength == 0 {
+                guard frames > 0 else { throw Failure("Voice produced no audio") }
+                finish = nil
+                completion.resume()
+                return
+            }
+            let hz = Int(pcm.format.sampleRate)
+            guard pcm.format.channelCount == 1, (8000...96000).contains(hz), rate == 0 || rate == hz else {
+                throw Failure("Unexpected voice format")
+            }
+            rate = hz
+            for offset in stride(from: 0, to: Int(pcm.frameLength), by: 4096) {
+                let count = min(4096, Int(pcm.frameLength) - offset)
+                var data = Data(capacity: count * 2)
+                if let source = pcm.floatChannelData?[0] {
+                    for i in offset..<(offset + count) {
+                        guard source[i].isFinite else { throw Failure("Invalid sample") }
+                        var v = Int16(clamping: Int((min(1, max(-1, source[i])) * 32768).rounded()))
+                        withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+                    }
+                } else if let source = pcm.int16ChannelData?[0] {
+                    data.append(Data(bytes: source + offset, count: count * 2))
+                } else { throw Failure("Unsupported voice format") }
+                try emit(["type": "speech.audio", "format": "pcm_s16le", "channels": 1,
+                          "sample_rate": rate, "start_frame": frames, "frames": count,
+                          "audio": data.base64EncodedString()])
+                frames += count
+            }
+        } catch {
+            finish = nil
+            completion.resume(throwing: error)
+        }
+    }
+}
+
+@MainActor
+func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
+    let synth = AVSpeechSynthesizer()
+    let sentence = AVSpeechUtterance(string: q.text ?? "")
+    sentence.voice = voice
+    sentence.rate = AVSpeechUtteranceDefaultSpeechRate * Float(q.speed ?? 1)
+    let sink = Sink()
+    synth.delegate = sink
+    try await withCheckedThrowingContinuation { continuation in
+        sink.finish = continuation
+        synth.write(sentence) { sink.receive($0) }
+    }
+    withExtendedLifetime(synth) {}
+    try emit(["type": "speech.completed", "frames": sink.frames, "sample_rate": sink.rate,
+              "channels": 1, "voice": voice.identifier])
+}
+
+@main struct SpeechWorker {
+    static func main() async {
+        do {
+            guard let line = readLine() else { throw Failure("Missing request") }
+            let q = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
+            if q.model != nil {
+                try await qwenSpeech(q)
+                return
+            }
+            if let path = q.path {
+                guard q.task == "recognize" else { throw Failure("Expected recognition request") }
+                guard let selected = await SpeechTranscriber.installedLocales.first(where: {
+                    $0.identifier.replacingOccurrences(of: "_", with: "-") == q.locale
+                }) else { throw Failure("No installed offline recognizer for " + q.locale) }
+                let file = try audio(path)
+                try emit(["type": "ready", "sample_rate": Int(file.processingFormat.sampleRate),
+                          "channels": file.processingFormat.channelCount, "frames": file.length])
+                if readLine() == "begin" {
+                    let transcript = try await recognize(file, selected, segments: true)
+                    try emit(["type": "speech.completed", "text": transcript])
+                }
+            } else {
+                guard q.task == "synthesize" else { throw Failure("Expected synthesis request") }
+                let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == q.locale }
+                let name = q.voice ?? ""
+                let chosen = name.isEmpty ? AVSpeechSynthesisVoice(language: q.locale) :
+                    voices.first { $0.identifier == name || $0.name == name }
+                guard let voice = chosen, voice.language == q.locale else {
+                    throw Failure("No matching local voice for " + q.locale + " " + name)
+                }
+                try emit(["type": "ready", "voice": voice.identifier])
+                if readLine() == "begin" { try await synthesize(q, voice: voice) }
+            }
+        } catch {
+            try? emit(["type": "speech.error", "message": String(describing: error)])
+            exit(1)
+        }
+    }
+}

@@ -1,0 +1,484 @@
+#include <algorithm>
+#include <boost/beast/core/detail/base64.hpp>
+#include <format>
+#include <mutex>
+#include <sys/utsname.h>
+#include "../../src/runtime/worker_memory.hpp"
+#include "image_grid.hpp"
+#include "native.hpp"
+namespace ks {
+S base64(S s, bool decode) {
+    namespace b = boost::beast::detail::base64;
+    if (!decode) {
+        S out(b::encoded_size(s.size()), 0);
+        out.resize(b::encode(out.data(), s.data(), s.size()));
+        return out;
+    }
+    check(s.size() >= 4 && s.size() % 4 == 0, "base64");
+    S out(b::decoded_size(s.size()), 0);
+    auto [n, used] = b::decode(out.data(), s.data(), s.size());
+    check(used + (s.ends_with("==") ? 2 : s.ends_with("=") ? 1 : 0) == s.size(), "base64");
+    out.resize(n);
+    return out;
+}
+bool vision_config_supported(const O& cfg, const O& image, const O& video) {
+    try {
+        const auto& rope = cfg.at("text_config").at("rope_parameters");
+        if (rope.at("mrope_interleaved") != true || rope.at("mrope_section") != A{11, 11, 10} ||
+            rope.at("partial_rotary_factor") != .25 || rope.at("rope_theta") != 10000000) {
+            return false;
+        }
+        const auto& v = cfg.at("vision_config");
+        if (v.at("in_channels") != 3 || v.at("intermediate_size") != 4304 || v.at("num_position_embeddings") != 2304 ||
+            v.at("hidden_act") != "gelu_pytorch_tanh" || v.at("deepstack_visual_indexes") != A{}) {
+            return false;
+        }
+        if (v.at("depth") != 27 || v.at("num_heads") != 16 || v.at("hidden_size") != 1152 ||
+            v.at("out_hidden_size") != 2048 || v.at("patch_size") != 16 || v.at("temporal_patch_size") != 2 ||
+            v.at("spatial_merge_size") != 2) {
+            return false;
+        }
+        if (cfg.at("vision_start_token_id") != 248053 || cfg.at("vision_end_token_id") != 248054 ||
+            cfg.at("image_token_id") != 248056 || cfg.at("video_token_id") != 248057) {
+            return false;
+        }
+        auto valid_processor = [](const O& proc, int lo, int hi) {
+            A norm{.5, .5, .5};
+            if (proc.at("patch_size") != 16 || proc.at("temporal_patch_size") != 2 || proc.at("merge_size") != 2 ||
+                proc.at("image_mean") != norm || proc.at("image_std") != norm) {
+                return false;
+            }
+            const auto& size = proc.at("size");
+            return size.at("shortest_edge") == lo && size.at("longest_edge") == hi;
+        };
+        return valid_processor(image, 65536, 16777216) && valid_processor(video, 4096, 25165824);
+    }
+    catch (const std::exception&) {
+        return false;
+    }
+}
+// Include the entire sampling plan. Two distinct frame pairs can render the
+// same timestamp at the template's 0.1 s precision.
+S frame_identity(const A& times, size_t group, int64_t start, int64_t end) {
+    check(!times.empty() && times.size() <= 16 && group < (times.size() + 1) / 2, "frame group");
+    return sha(serialize(A{"video-us-v1", start, end, times, group}));
+}
+bool visual(const O& model) {
+#ifndef ENGINE_HAS_METAL_PROJECTION
+    return false;
+#else
+    try {
+        P root = field(model, "path");
+        auto cfg = object(root / "config.json");
+        if (!cfg.contains("quantization") && !cfg.contains("quantization_config")) {
+            return false;
+        }
+        if (!vision_config_supported(
+                cfg, object(root / "preprocessor_config.json"), object(root / "video_preprocessor_config.json"))) {
+            return false;
+        }
+        auto weights = object(root / "model.safetensors.index.json").at("weight_map").as_object();
+        bool official = weights.contains("model.visual.pos_embed.weight");
+        S prefix = official ? "model.visual." : "vision_tower.";
+        const S other = official ? "vision_tower." : "model.visual.";
+        for (const auto& entry : weights) {
+            if (entry.key().starts_with(other)) {
+                return false;
+            }
+        }
+        std::map<S, O> shards;
+        auto add = [&](S k, A shape) {
+            S name = prefix + k, file = str(weights.at(name));
+            check(P(file).filename() == file, "shard");
+            shards[file][name] = shape;
+        };
+        auto layer = [&](S k, A shape) {
+            add(k + ".weight", shape);
+            add(k + ".bias", A{shape[0]});
+        };
+        add("pos_embed.weight", {2304, 1152});
+        layer("patch_embed.proj", official ? A{1152, 3, 2, 16, 16} : A{1152, 2, 16, 16, 3});
+        layer("merger.norm", {1152});
+        layer("merger.linear_fc1", {4608, 4608});
+        layer("merger.linear_fc2", {2048, 4608});
+        for (int i = 0; i < 27; i++) {
+            auto p = "blocks." + std::to_string(i) + ".";
+            layer(p + "norm1", {1152});
+            layer(p + "norm2", {1152});
+            layer(p + "attn.qkv", {3456, 1152});
+            layer(p + "attn.proj", {1152, 1152});
+            layer(p + "mlp.linear_fc1", {4304, 1152});
+            layer(p + "mlp.linear_fc2", {1152, 4304});
+        }
+        for (auto& [file, tensors] : shards) {
+            std::ifstream f(root / file, std::ios::binary);
+            uint64_t n;
+            if (!f.read(reinterpret_cast<char*>(&n), 8) || !n || n > 64 * 1024 * 1024) {
+                return false;
+            }
+            S text(n, 0);
+            if (!f.read(text.data(), n)) {
+                return false;
+            }
+            auto header = j::parse(text);
+            const auto file_size = fs::file_size(root / file);
+            if (file_size < 8 + n) {
+                return false;
+            }
+            for (const auto& entry : header.as_object()) {
+                if (entry.key().starts_with(other) ||
+                    (entry.key().starts_with(prefix) && !tensors.contains(entry.key()))) {
+                    return false;
+                }
+            }
+            std::vector<std::pair<uint64_t, uint64_t>> ranges;
+            for (auto& [name, dims] : tensors) {
+                auto& t = header.at(name);
+                auto& a = t.at("data_offsets").as_array();
+                if (a.size() != 2 || t.at("dtype") != "BF16" || t.at("shape") != dims) {
+                    return false;
+                }
+                auto lo = a[0].to_number<uint64_t>(), hi = a[1].to_number<uint64_t>();
+                size_t bytes = 2;
+                for (auto& x : dims.as_array()) {
+                    bytes *= x.to_number<unsigned>();
+                }
+                if (lo % 2 || hi <= lo || hi - lo != bytes || hi > file_size - 8 - n) {
+                    return false;
+                }
+                ranges.emplace_back(lo, hi);
+            }
+            std::ranges::sort(ranges);
+            for (size_t i = 1; i < ranges.size(); ++i) {
+                if (ranges[i - 1].second > ranges[i].first) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    catch (...) {
+        return false;
+    }
+#endif
+}
+namespace {
+    std::mutex mappingMutex;
+    std::map<S, std::vector<S>> mappings;
+    std::map<S, A> previews;
+    std::timed_mutex previewGate;
+    // Reserve the worst-case decoded source, preview raster and upload fallback.
+    // This lease ends before requesting a resident slot (no nested admission).
+    struct PreviewLease {
+        using Memory = engine::runtime::WorkerMemory;
+        Memory& memory = engine::runtime::memory;
+        explicit PreviewLease(uint64_t pixels) {
+            check(memory.data && pixels && pixels <= 16777216, "preview admission", 503);
+            Memory::Lease lock(memory, 0);
+            auto& h = *memory.data;
+            const uint64_t host = pixels * 8 + (8ull << 20), device = 16ull << 20;
+            uint64_t used = 0;
+            for (auto& worker : h.workers)
+                used += std::max(worker.current, worker.planned);
+            if (h.preview_device || device > h.device_limit || used > h.device_limit - device ||
+                host + device > h.budget || h.reserved() > h.budget - host - device) {
+                ++h.preview_denials;
+                throw Error("preview memory budget", 503, "preview_memory_limit");
+            }
+            h.preview_host = host;
+            h.preview_device = device;
+        }
+        ~PreviewLease() {
+            Memory::Lease lock(memory, 0);
+            memory.data->preview_host = memory.data->preview_device = 0;
+        }
+        PreviewLease(const PreviewLease&) = delete;
+    };
+    const S& decoder_identity() {
+        static const S value = [] {
+            struct utsname info{};
+            check(uname(&info) == 0, "decoder environment", 503);
+            return sha(serialize(A{"imageio-avf-srgb-bgra-v1", info.release, info.version, image_grid::version}));
+        }();
+        return value;
+    }
+
+    A preview(std::vector<S> args, const S& digest) {
+        const auto key = decoder_identity() + digest;
+        std::unique_lock gate(previewGate, std::defer_lock);
+        check(gate.try_lock_for(std::chrono::seconds(10)), "preview busy", 429);
+        {
+            std::lock_guard lock(mappingMutex);
+            if (auto it = previews.find(key); it != previews.end())
+                return it->second;
+        }
+        auto metadata = j::parse(process(args)).as_array();
+        PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>());
+        args.emplace_back("statistics");
+        auto plan = j::parse(process(args)).as_array();
+        check(plan.size() == 5 && metadata.size() == 4 && std::equal(metadata.begin(), metadata.end(), plan.begin()),
+              "preview plan changed", 503);
+        const auto& counts = plan.back().as_array();
+        const auto pixels = counts.at(0).to_number<unsigned>();
+        check(counts.size() == 5 && pixels && pixels <= 1024 * 1024, "image preview size");
+        for (const auto& count : counts)
+            check(count.to_number<unsigned>() <= pixels, "image statistics");
+        std::lock_guard lock(mappingMutex);
+        if (previews.size() >= 4096)
+            previews.erase(previews.begin());
+        previews.emplace(key, plan);
+        return plan;
+    }
+}
+void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile) {
+    check(jobs.size() < 16, "media count", 413);
+    bool video = native && field(o, "type") == "input_video";
+    S url, detail = "auto", temporal = "auto";
+    int64_t start = 0, end = -1;
+    if (video) {
+        keys(o, "type video_data start_us end_us temporal_mode");
+        temporal = field(o, "temporal_mode", "auto");
+        check(temporal == "auto" || temporal == "paired", "temporal_mode");
+        url = field(o, "video_data");
+        if (o.contains("start_us") || o.contains("end_us")) {
+            start = o.at("start_us").as_int64();
+            end = o.at("end_us").as_int64();
+            check(start >= 0 && start < end && end <= 600000000, "video interval");
+        }
+    } else {
+        check(field(o, "type") == (chat ? "image_url" : "input_image"), "content.type");
+        if (chat) {
+            keys(o, "type image_url");
+        }
+        auto& data = chat ? o.at("image_url").as_object() : o;
+        keys(data, chat ? "url detail" : "type image_url detail");
+        detail = field(data, "detail", "auto");
+        check(detail == "auto" || detail == "low" || detail == "high" || detail == "original", "detail");
+        url = field(data, chat ? "url" : "image_url");
+    }
+    auto pos = url.find(";base64,");
+    check(pos != S::npos && url.starts_with("data:"), "media URL");
+    auto mime = url.substr(5, pos - 5);
+    auto raw = base64(url.substr(pos + 8), true);
+    check(video ? ((mime == "video/mp4" || mime == "video/quicktime") && raw.size() >= 12 && raw.substr(4, 4) == "ftyp")
+                : ((mime == "image/png" && raw.starts_with("\x89PNG\r\n\x1a\n")) ||
+                   (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
+                   (mime == "image/webp" && raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP")),
+          "media format");
+    S file = root.path / (std::to_string(jobs.size()) + (video ? ".mp4" : ".img"));
+    atomic(file, raw);
+    std::vector<S> args{
+        "--media-worker", "probe", file, video ? "video" : "image", std::to_string(start), std::to_string(end)};
+    if (video) {
+        args.push_back(temporal);
+    }
+    const auto digest = sha(raw);
+    const bool adaptive = !video && detail == "auto";
+    auto plan = adaptive ? preview(args, digest) : j::parse(process(args)).as_array();
+    args[1] = "decode";
+    auto sw = plan.at(0).to_number<int>(), sh = plan.at(1).to_number<int>();
+    auto& times = plan.at(2).as_array();
+    check(!times.empty() && times.size() <= 16, "media frame count");
+    auto groups = (times.size() + 1) / 2;
+    bytes += size_t(sw) * sh * 8 * groups;
+    auto budget = profile.high();
+    if (video) {
+        budget = {4, 512};
+    } else if (adaptive) {
+        const auto& n = plan.back().as_array();
+        const image_grid::Statistics stats{n[0].to_number<unsigned>(), n[1].to_number<unsigned>(),
+                                           n[2].to_number<unsigned>(), n[3].to_number<unsigned>(),
+                                           n[4].to_number<unsigned>()};
+        budget = image_grid::automatic(stats, profile);
+        plan.pop_back(); // Decode must still match the original raster plan.
+    } else if (detail == "low") {
+        budget = {64, 256};
+    } else if (detail == "original") {
+        check(sw * sh <= 1048576, "image size", 413);
+        budget = {1, 1024};
+    }
+    const auto [w, h] = image_grid::fit(sw, sh, budget);
+    rows += w * h * groups;
+    jobs.push_back({std::move(args), std::move(plan), segments.size(), 0, w, h, digest, {}, false});
+    jobs.back().render(segments);
+    jobs.back().length = segments.size() - jobs.back().offset;
+    if (rows > 4096 || bytes > 536870912) {
+        compact(segments);
+    }
+    check(w * h <= 1024 && rows <= 4096 && bytes <= 536870912, "media budget", 413);
+}
+
+void Media::Job::render(A& segments) const {
+    const auto& times = plan.at(2).as_array();
+    const auto groups = (times.size() + 1) / 2;
+    const auto sw = plan.at(0).as_int64(), sh = plan.at(1).as_int64();
+    const auto& file = args[2];
+    const bool video = args[3] == "video";
+    const auto start = std::stoll(args[4]), end = std::stoll(args[5]);
+    // The Qwen4 template wraps a single video pad. The processor replaces
+    // only that pad with timestamped, individually wrapped temporal groups.
+    if (video) {
+        segments.emplace_back(A{true, "<|vision_start|>"});
+    }
+    for (size_t i = 0; i < groups; i++) {
+        if (video) {
+            auto t = (times[i * 2].as_int64() + times[std::min(i * 2 + 1, times.size() - 1)].as_int64()) / 2000000.;
+            segments.emplace_back(A{false, std::format("<{:.1f} seconds>", t)});
+        }
+        segments.emplace_back(A{true, "<|vision_start|>"});
+        segments.emplace_back(A{false,
+                                A{file + ".patches" + (video ? "." + std::to_string(i) : ""),
+                                  h,
+                                  w,
+                                  sh,
+                                  sw,
+                                  video ? 248057 : 248056,
+                                  video && i * 2 + 1 == times.size(),
+                                  sha(serialize(A{digest, plan, i, video ? frame_identity(times,i,start,end) : S{}})),
+                                  decoder_identity()}});
+        segments.emplace_back(A{true, "<|vision_end|>"});
+    }
+    if (video) {
+        segments.emplace_back(A{true, "<|vision_end|>"});
+    }
+}
+
+// Only the optional overlapping windows may be removed. Rewrite from the
+// last segment back so preceding offsets and interleaved text remain valid.
+bool Media::compact(A& segments) {
+    bool changed = false;
+    for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+        auto& job = *it;
+        if (job.args[3] != "video" || job.args.back() == "paired") {
+            continue;
+        }
+        auto& plan = job.plan;
+        if (!plan.at(3).as_bool()) {
+            continue;
+        }
+        const auto& slots = plan.at(2).as_array();
+        // [A,B,B,C,C,...] contains the original source PTS at 0,1,3,5,...
+        A times{slots.front()};
+        for (size_t i = 1; i < slots.size(); i += 2) {
+            times.emplace_back(slots[i]);
+        }
+        const size_t groups = (slots.size() + 1) / 2;
+        const size_t saved = groups - (times.size() + 1) / 2;
+        rows -= saved * job.w * job.h;
+        bytes -= saved * 8 * plan.at(0).as_int64() * plan.at(1).as_int64();
+        plan.at(2) = std::move(times);
+        const auto& indexes = plan.at(4).as_array();
+        A paired{indexes.front()};
+        for (size_t i=1; i<indexes.size(); i+=2) paired.emplace_back(indexes[i]);
+        plan.at(4) = std::move(paired);
+        plan.at(3) = false;
+        job.args.back() = "paired";
+        job.decoded = false;
+        job.patches.clear();
+        A replacement;
+        job.render(replacement);
+        auto first = segments.begin() + job.offset;
+        segments.erase(first, first + job.length);
+        segments.insert(segments.begin() + job.offset, replacement.begin(), replacement.end());
+        changed = true;
+    }
+    return changed;
+}
+void Media::clear() {
+    std::lock_guard gate(previewGate);
+    std::lock_guard lock(mappingMutex);
+    mappings.clear();
+    previews.clear();
+}
+namespace {
+    S mapping_key(const Media::Job& job, const S& scope) {
+        const S version = job.args[3] == "video" ? "patch-v2" : image_grid::version;
+        return sha(serialize(A{version, decoder_identity(), scope, opt.scope, sha(opt.key), job.digest,
+                               job.args[3], job.plan, job.w, job.h}));
+    }
+}
+uint64_t Media::reservation() const {
+    if (jobs.empty()) return 0;
+    uint64_t peak = 0;
+    for (const auto& job : jobs) {
+        peak = std::max(peak, uint64_t(job.w) * job.h * 4 * 1536 * 2);
+    }
+    return bytes + rows * (4 * 1536 * 2 + 2048 * 4 * 2) + peak + 16 * 8 * getpagesize();
+}
+Media::Lease Media::pin(const S& scope) {
+    Lease result{this, {}, {}};
+    for (auto& job : jobs) {
+        auto id = mapping_key(job,scope);
+        if (job.patches.empty()) {
+            std::lock_guard lock(mappingMutex);
+            if (auto it=mappings.find(id); it!=mappings.end()) job.patches=it->second;
+        }
+        result.keys.push_back(id);
+        result.digests.push_back(job.patches);
+    }
+    return result;
+}
+void Media::Lease::verify(const S& scope) const {
+    if (!owner) return;
+    check(owner->jobs.size()==keys.size(), "expired media plan", 409);
+    for (size_t i=0; i<keys.size(); ++i) {
+        const auto& job=owner->jobs[i];
+        check(keys[i]==mapping_key(job,scope) && job.patches==digests[i] &&
+                  hash_file(job.args[2])==job.digest, "expired media lease", 409);
+    }
+}
+A Media::resolve(const S& scope, const A* missing) {
+    A result;
+    size_t cursor = 0;
+    for (auto& job : jobs) {
+        const auto groups = (job.plan.at(2).as_array().size() + 1) / 2;
+        auto id = mapping_key(job,scope);
+        check(hash_file(job.args[2]) == job.digest, "media changed", 503);
+        if (job.patches.empty()) {
+            std::lock_guard lock(mappingMutex);
+            if (auto it = mappings.find(id); it != mappings.end()) {
+                job.patches = it->second;
+            }
+        }
+        const bool needed = missing && std::ranges::any_of(*missing, [&](const V& value) {
+                                auto i = value.to_number<size_t>();
+                                return i >= cursor && i < cursor + groups;
+                            });
+        if (!job.decoded && (needed || job.patches.empty())) {
+            auto args = job.args;
+            args.push_back(std::to_string(job.w * 2));
+            args.push_back(std::to_string(job.h * 2));
+            check(j::parse(process(args)) == job.plan, "media plan changed");
+            std::vector<S> verified;
+            for (size_t i = 0; i < groups; ++i) {
+                auto file = args[2] + ".patches" + (args[3] == "video" ? "." + std::to_string(i) : "");
+                // PatchMapping pads the file to a VM page for Metal NoCopy.
+                // Match the worker's logical BF16 span, excluding padding.
+                const uint64_t logical = uint64_t(job.w) * job.h * 4 * 1536 * 2;
+                const uint64_t page = getpagesize();
+                check(fs::file_size(file) == (logical + page - 1) / page * page, "media patch size");
+                auto data = read(file);
+                check(data.size() >= logical, "truncated patch");
+                data.resize(logical);
+                verified.push_back(sha(data));
+            }
+            std::lock_guard lock(mappingMutex);
+            if (!job.patches.empty() && job.patches != verified) {
+                mappings.erase(id);
+                throw Error("media verification changed", 503);
+            }
+            job.patches = verified;
+            job.decoded = true;
+            if (mappings.size() >= 4096) {
+                mappings.erase(mappings.begin());
+            }
+            mappings[id] = std::move(verified);
+        }
+        for (auto& digest : job.patches) {
+            result.emplace_back(digest);
+        }
+        cursor += groups;
+    }
+    return result;
+}
+} // namespace ks

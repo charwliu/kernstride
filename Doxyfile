@@ -1,0 +1,28 @@
+# 从 engine 仓库根目录运行：doxygen Doxyfile
+# 文档工具不参与引擎的构建、链接或运行。
+PROJECT_NAME           = "C++23 推理引擎"
+PROJECT_BRIEF          = "Qwen4 的本地推理引擎"
+OUTPUT_DIRECTORY       = build-docs
+OUTPUT_LANGUAGE        = Chinese
+INPUT_ENCODING         = UTF-8
+INPUT                  = include src docs/api.dox
+FILE_PATTERNS          = *.hpp *.cpp
+RECURSIVE              = YES
+FULL_PATH_NAMES        = YES
+STRIP_FROM_PATH        = .
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = NO
+EXTRACT_STATIC         = YES
+EXTRACT_ANON_NSPACES    = YES
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+GENERATE_XML           = YES
+HAVE_DOT               = NO
+SOURCE_BROWSER         = YES
+INLINE_SOURCES         = NO
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_IF_INCOMPLETE_DOC = YES
+WARN_NO_PARAMDOC       = YES
+WARN_AS_ERROR          = FAIL_ON_WARNINGS_PRINT

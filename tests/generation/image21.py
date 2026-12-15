@@ -1,0 +1,118 @@
+"""Run serially against a local Qwen-Image-2.1 snapshot. No Python ML dependencies."""
+import argparse
+import json
+from pathlib import Path
+import signal
+import struct
+import subprocess
+import tempfile
+import zlib
+
+
+def validate(directory, width, height, channels, steps):
+    report = json.loads((directory / "manifest.json").read_text())
+    assert report["vae_backend"] == "Metal-ordered"
+    assert report["width"] == width and report["height"] == height
+    assert 0 < report["denoise_metal_sampled_peak_bytes"] <= report["metal_sampled_peak_bytes"]
+    for key in ("process_footprint_peak_bytes", "process_resident_peak_bytes"):
+        assert report[key] is None or report[key] > 0
+    tiles = ((width + 511) // 512) * ((height + 511) // 512) if width * height > 512**2 else 0
+    assert report["vae_tiles"] == tiles
+    assert 0 < report["vae_metal_sampled_peak_bytes"] <= report["metal_sampled_peak_bytes"]
+    assert report["alpha"] == ("straight" if channels == 4 else "none")
+    assert len(report["step_seconds"]) == steps
+    assert len(report["sigmas"]) == steps + 1 and report["sigmas"][-1] == 0
+    data = (directory / "image.png").read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">IIBB", data[16:26]) == (width, height, 8, 6 if channels == 4 else 2)
+    payload = bytearray()
+    i = 8
+    while i < len(data):
+        n, kind = struct.unpack_from(">I4s", data, i)
+        end = i + 8 + n
+        assert zlib.crc32(data[i + 4:end]) == struct.unpack_from(">I", data, end)[0]
+        if kind == b"IDAT":
+            payload += data[i + 8:end]
+        i = end + 4
+    assert kind == b"IEND" and i == len(data)
+    assert len(zlib.decompress(payload)) == height * (1 + width * channels)
+    return report
+
+
+def test(cli, model, root):
+    common = ["--width", "128", "--height", "160", "--steps", "2"]
+    prompt = ["--prompt", "A flower in a vase."]
+    generate = [cli, "image", "generate", model, *common, *prompt]
+    edit = [cli, "image", "edit", model, *common, "--prompt", "把第二张图里的花放进第一张图",
+            "--reference-resolution", "288", "--rgba"]
+
+    def run(args, name, success=True):
+        output = root / name
+        proc = subprocess.run([*args, "--output", output], capture_output=True, timeout=600)
+        assert proc.returncode == (0 if success else 1), proc.stderr
+        if success:
+            assert proc.stderr.count(b"Denoising ") == 2
+        else:
+            assert not output.exists()
+        return output
+
+    run([*generate, "--sigmas", "1,1,0"], "schedule", False)
+    run([*generate, "--vae", "fast"], "invalid-vae", False)
+    run(edit, "empty", False)
+    run([cli, "image", "generate", model, *prompt, "--width", "127"], "size", False)
+    run([cli, "image", "generate", model, *prompt, "--width", "2048", "--height", "2080"], "oversize", False)
+    run([cli, "image", "generate", root, *prompt], "invalid", False)
+    noise = root / "input.f32"
+    noise.write_bytes(struct.pack("<f", 0.25) * (128 * 160 // 4))
+    a = run([*generate, "--noise-f32", noise], "a")
+    report = validate(a, 128, 160, 3, 2)
+    assert report["references"] == []
+    config = json.loads((model / "transformer/config.json").read_text())
+    if config.get("mlx_format"):
+        assert report["weight_format"] == "mlx-affine"
+        assert report["bits"] == 4 and report["group_size"] == 64
+        assert report["precision"] == "bf16" and report["vae"] == "fp32"
+        invalid = root / "wrong-bits"
+        invalid.mkdir()
+        for name in ("model_index.json", "processor", "scheduler", "text_encoder", "vae"):
+            (invalid / name).symlink_to((model / name).resolve())
+        (invalid / "transformer").mkdir()
+        config["quantization"]["bits"] = 8
+        (invalid / "transformer/config.json").write_text(json.dumps(config))
+        proc = subprocess.run([cli, "image", "generate", invalid, *common, *prompt, "--output", root / "bad"],
+                              capture_output=True, timeout=30)
+        assert proc.returncode == 1 and b"Unsupported image model field bits" in proc.stderr
+        assert not (root / "bad").exists()
+    else:
+        assert "weight_format" not in report
+    b = run([*generate, "--noise-f32", noise, "--seed", "92", "--sigmas", ",".join(map(str, report["sigmas"]))], "b")
+    assert (a / "image.png").read_bytes() == (b / "image.png").read_bytes()
+    reject = subprocess.run([*generate, "--output", a], capture_output=True)
+    assert reject.returncode == 1 and (a / "image.png").read_bytes() == (b / "image.png").read_bytes()
+    c = run([cli, "image", "generate", model, "--prompt", "一枝梅花", "--steps", "2",
+             "--width", "160", "--height", "128", "--negative-prompt", "blurry", "--guidance", "2"], "c")
+    exact = validate(c, 160, 128, 3, 2)
+    assert len(exact["condition_tokens"]) == 2 and exact["vae_backend"] == "Metal-ordered"
+    for name, paths, expected in [("ac", [a, c], [[256, 320], [320, 256]]),
+                                  ("ca", [c, a], [[320, 256], [256, 320]])]:
+        output = run([*edit, "--image", paths[0] / "image.png", "--image", paths[1] / "image.png"], name)
+        assert validate(output, 128, 160, 4, 2)["references"] == expected
+    assert (root / "ac/image.png").read_bytes() != (root / "ca/image.png").read_bytes()
+    tiled = run([cli, "image", "generate", model, *prompt, "--steps", "2",
+                 "--width", "544", "--height", "544", "--rgba"], "tiled")
+    validate(tiled, 544, 544, 4, 2)
+    with subprocess.Popen([cli, "image", "generate", model, *prompt, "--width", "256", "--height", "256",
+                           "--output", root / "abort"], stderr=subprocess.PIPE) as process:
+        assert process.stderr.readline().startswith(b"Denoising 1/")
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=120) == 130
+    assert not (root / "abort").exists() and not list(root.glob("*.partial.*"))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("model", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        test(args.executable.resolve(), args.model, Path(directory))

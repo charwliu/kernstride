@@ -1,0 +1,324 @@
+#include "native.hpp"
+#include "model.hpp"
+#include "tool_probe.hpp"
+#ifdef ENGINE_HAS_METAL_PROJECTION
+#include "../../src/metal/streamed_experts.hpp"
+#endif
+#include <CommonCrypto/CommonDigest.h>
+#include <curl/curl.h>
+#include <mach-o/dyld.h>
+#include <iomanip>
+#include <fcntl.h>
+#include <signal.h>
+namespace ks{
+namespace {
+S hex(const unsigned char*b){
+ S s;for(int i=0;i<32;i++){s+="0123456789abcdef"[b[i]/16];s+="0123456789abcdef"[b[i]%16];}return s;
+}
+P tag(S name){
+ if(engine::is_hub_model_id(name))return opt.home/("model-hf@"+sha(name)+".json");
+ check(std::regex_match(name,std::regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")),"model");
+ return opt.home/("model-"+name+".json");
+}
+void reg(S name,P source,int cap){
+ check(cap>0&&cap<=131072&&!source.empty(),"model context");
+ auto path=checkpoint_path(source);
+ auto files=inventory(path);
+ auto descriptor=describe(path);
+ check(uint64_t(cap)<=descriptor.at("context").to_number<uint64_t>(),"capacity");
+ V bits=fs::is_directory(path)?descriptor.at("bits"):V("GGUF");
+ auto manifest=seal(path,files);
+ atomic(tag(name),serialize(O{{"descriptor",descriptor},{"manifest",manifest},{"id",name},{"path",path.string()},{"context",cap},{"bits",bits},{"created",time(nullptr)},{"revision",uid("rev_")}}));
+}
+// Only local CLI actions can register cached repos. HTTP clients see the registry alone.
+void ensure_cached(const S& name){
+ if(engine::is_hub_model_id(name)&&!fs::exists(tag(name)))reg(name,name,65536);
+}
+#ifdef ENGINE_HAS_METAL_PROJECTION
+void pack_experts(const P& source, const P& output) {
+    using Bank = engine::gpu::detail::ExpertBank;
+    const auto root = checkpoint_path(source);
+    const auto files = inventory(root);
+    const auto manifest = seal(root, files);
+    auto model = engine::inspect_model(root);
+    check(model && model->config.layers == 40, "expected a Qwen4 checkpoint");
+    fs::create_directories(output);
+    struct stat st{};
+    check(!lstat(output.c_str(), &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077),
+          "private expert pack directory");
+    const auto key = sha(serialize(manifest));
+    check(!setenv("KS_WORKER_PACK_DIR", output.c_str(), 1) && !setenv("KS_WORKER_PACK_ID", key.c_str(), 1) &&
+              !setenv("KS_WORKER_EXPERT_PIPELINE", "1", 1), "expert cache configuration");
+    size_t reused = 0;
+    const std::array<S,3> names{"gate", "up", "down"};
+    std::array<Bank::Miss, 8> batch{};
+    for (unsigned layer = 0; layer < 40; ++layer) {
+        for (unsigned plane = 0; plane < names.size(); ++plane) {
+            const auto name = "blk." + std::to_string(layer) + ".ffn_" + names[plane] + "_exps.weight";
+            const auto& t = model->qwen_text_views.at(name);
+            check(t.affine && (t.affine->bits == 4 || t.affine->bits == 8) && t.affine->group_size == 64 &&
+                  t.shape.size() == 3 && t.shape[2] == 256, "expected Q4/Q8 G64 routed experts");
+            Bank::Source src;
+            src.bind(&t);
+            std::vector<std::byte> scratch((t.bytes + 2 * t.affine->scales.bytes) / 256 * batch.size());
+            for (unsigned i = 0; i < 256; i += batch.size()) {
+                for (unsigned j = 0; j < batch.size(); ++j) batch[j] = {i+j, j};
+                reused += Bank::pack(src, scratch, batch, layer, plane);
+            }
+        }
+        check(inventory(root) == files, "checkpoint changed during prepacking");
+    }
+    std::cout << "expert_planes=30720 reused=" << reused << " identity=" << key << '\n';
+}
+#endif
+struct Curl{
+ CURL*p=curl_easy_init();curl_slist*headers=nullptr;
+ Curl(){check(p,"curl");curl_easy_setopt(p,CURLOPT_NOSIGNAL,1L);curl_easy_setopt(p,CURLOPT_TIMEOUT,600L);}
+ ~Curl(){curl_slist_free_all(headers);curl_easy_cleanup(p);}
+ void header(S s){headers=curl_slist_append(headers,s.c_str());curl_easy_setopt(p,CURLOPT_HTTPHEADER,headers);}
+ void go(S url){curl_easy_setopt(p,CURLOPT_URL,url.c_str());auto rc=curl_easy_perform(p);long status=0;curl_easy_getinfo(p,CURLINFO_RESPONSE_CODE,&status);check(rc==CURLE_OK&&status==200,"HTTP "+std::to_string(status));}
+};
+void pull(S name){
+ tag(name);auto entry=object(opt.home/"sources.json").at(name).as_object();S repo=field(entry,"repo"),rev=field(entry,"revision");
+ check(std::regex_match(repo,std::regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"))&&std::regex_match(rev,std::regex("[a-f0-9]{40}")),"source");
+ auto dest=opt.home/"snapshots"/sha(repo+rev);fs::create_directories(dest);
+ for(auto&[k,v]:entry.at("files").as_object()){
+ S file(k);check(file!="."&&file!=".."&&std::regex_match(file,std::regex("[A-Za-z0-9_.-]+")),"file");
+ auto path=dest/file;if(fs::is_regular_file(path)&&hash_file(path)==str(v))continue;
+ auto tmp=dest/uid(".download-");try{
+ std::unique_ptr<FILE,decltype(&fclose)> f(fopen(tmp.c_str(),"wbx"),fclose);check(bool(f),"download");
+ Curl curl;curl_easy_setopt(curl.p,CURLOPT_WRITEDATA,f.get());curl_easy_setopt(curl.p,CURLOPT_FOLLOWLOCATION,1L);
+ curl_easy_setopt(curl.p,CURLOPT_REDIR_PROTOCOLS_STR,"https");
+ curl.go("https://huggingface.co/"+repo+"/resolve/"+rev+"/"+file);f.reset();
+ check(hash_file(tmp)==str(v),"checksum");fs::rename(tmp,path);
+ }catch(...){fs::remove(tmp);throw;}
+ }
+ reg(name,dest,get(entry,"context",65536).to_number<int>());
+}
+V probe_response(const O& request);
+// A local Responses probe ties the catalog to a live image path. No user media
+// or remote service is involved. Offline catalogs intentionally advertise text.
+bool image_probe(const S& name){
+ static constexpr char image[]="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAB+0lEQVR42u3TQQkAAAjAwPUvrX8reHAJBmsK3pIAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgAJMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAyAASTAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADADHAllMDvLkz2XNAAAAAElFTkSuQmCC";
+ A content{O{{"type","input_image"},{"image_url",image}},O{{"type","input_text"},{"text","What color fills this image? Answer in one English word."}}};
+ auto result=probe_response(O{{"model",name},{"input",A{O{{"role","user"},{"content",content}}}},{"max_output_tokens",16},{"temperature",0}});
+ auto answer=str(result.at("output").at(0).at("content").at(0).at("text"));
+ return std::regex_search(answer,std::regex(R"(\bred\b)",std::regex::icase))&&result.at("usage").at("input_tokens").to_number<int>()>64;
+}
+V probe_response(const O& request){
+ auto body=serialize(request);
+ Curl curl;S response;curl.header("Content-Type: application/json");curl.header("Expect:");
+ if(!opt.key.empty())curl.header("Authorization: Bearer "+opt.key);
+ curl_easy_setopt(curl.p,CURLOPT_PROXY,"");curl_easy_setopt(curl.p,CURLOPT_POSTFIELDS,body.c_str());
+ auto sink=+[](char*p,size_t a,size_t b,void*ctx)->size_t{try{static_cast<S*>(ctx)->append(p,a*b);return a*b;}catch(...){return 0;}};
+ curl_easy_setopt(curl.p,CURLOPT_WRITEFUNCTION,sink);curl_easy_setopt(curl.p,CURLOPT_WRITEDATA,&response);
+ curl.go("http://"+opt.host+"/v1/responses");
+ return j::parse(response);
+}
+void launch(S name,bool config,std::vector<S> args){
+ ensure_cached(name);
+ auto all=models();if(name.empty()&&!all.empty())name=all.begin()->key();
+ check(all.contains(name),"model");auto m=all.at(name).as_object();
+ bool images=false,parallel=false;S profileID="offline";
+ if(!config||fs::is_socket(opt.admin)){
+ auto profile=control("capabilities",name);
+ check(profile.at("revision")==m.at("revision")&&profile.at("context")==m.at("context")&&
+      str(profile.at("identity"))==sha(serialize(A{m.at("manifest"),engine_identity()})),"model changed");
+ profileID=str(profile.at("profile"));
+ if(profile.at("image").as_bool()&&visual(m)){
+   try{images=image_probe(name);}catch(...){images=false;}
+   if(!images)std::cerr<<"Responses image probe failed, advertising text only\n";
+ }
+ check(probe_tools(name,false,probe_response),"model failed tool call and continuation probe",503);
+ auto probe=[&](int mode){try{return probe_tools(name,mode,probe_response);}catch(const std::exception&){return false;}};
+ parallel=probe(1);
+ std::cerr<<"tool_probe auto=1 parallel="<<parallel<<" required="<<probe(2)<<" named="<<probe(3)<<"\n";
+ check(control("capabilities",name)==profile,"server capabilities changed");
+ }
+ auto root=fs::absolute(env("CODEX_HOME",env("HOME")+"/.codex"));auto profile=root/"kernstride.config.toml";
+ S mark="# Managed by KernStride\n";
+ check(!fs::is_symlink(profile)&&(!fs::exists(profile)||read(profile).starts_with(mark)),"unmanaged profile");
+ auto cap=m.at("context").to_number<int>();
+ O info{{"slug",name},{"display_name",name},{"context_window",cap},{"priority",0},{"visibility","list"},{"supported_in_api",true},{"supported_reasoning_levels",A{}},{"supports_reasoning_summaries",false},{"support_verbosity",false},{"supports_parallel_tool_calls",parallel},{"input_modalities",images?A{"text","image"}:A{"text"}},{"shell_type","shell_command"},{"experimental_supported_tools",A{}},{"truncation_policy",O{{"mode","tokens"},{"limit",std::min(10000,cap/4)}}},{"base_instructions","You are a coding assistant. Use available functions to inspect the workspace, make requested changes and verify them. Report results accurately."}};
+ auto payload=serialize(O{{"models",A{info}}});auto catalog=root/("kernstride-models-"+sha(profileID+payload)+".json");
+ check(!fs::is_symlink(catalog)&&(!fs::exists(catalog)||read(catalog)==payload),"unmanaged catalog");
+ auto toml=mark+"model_provider = \"kernstride\"\nmodel = "+serialize(V(name))+"\nmodel_catalog_json = "+serialize(V(catalog.string()))+"\nmodel_context_window = "+std::to_string(cap)+"\nmodel_auto_compact_token_limit = "+std::to_string(cap*8/10)+R"(
+web_search = "disabled"
+
+[model_providers.kernstride]
+name = "KernStride"
+base_url = "http://)"+opt.host+R"(/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+request_max_retries = 0
+stream_max_retries = 0
+stream_idle_timeout_ms = 600000
+)";
+ if(!opt.key.empty())toml+="env_key = \"KERNSTRIDE_API_KEY\"\n";
+ if(!fs::exists(catalog))atomic(catalog,payload);atomic(profile,toml);
+ if(config){std::cout<<profile.string()<<'\n';return;}
+ args.insert(args.begin(),{"codex","--profile","kernstride"});std::vector<char*> a;for(auto&x:args)a.push_back(x.data());a.push_back(nullptr);execvp("codex",a.data());throw Error("codex launch");
+}
+struct Stream{
+ S pending,text;bool done=false;
+ static size_t write(char*ptr,size_t a,size_t b,void*ctx){
+ auto&self=*static_cast<Stream*>(ctx);
+ try{
+ self.pending.append(ptr,a*b);size_t i;
+ while((i=self.pending.find('\n'))!=S::npos){
+ auto line=trim(self.pending.substr(0,i));self.pending.erase(0,i+1);if(!line.starts_with("data: "))continue;
+ if(line=="data: [DONE]"){self.done=true;continue;}
+ auto v=j::parse(line.substr(6));if(v.as_object().contains("error"))return 0;
+ S delta;
+ if(auto choices=v.as_object().if_contains("choices")){if(!choices->as_array().empty())delta=field(choices->at(0).at("delta").as_object(),"content");}
+ else if(v.at("type")=="response.output_text.delta")delta=str(v.at("delta"));
+ else if(v.at("type")=="response.completed"||v.at("type")=="response.incomplete")self.done=true;
+ self.text+=delta;std::cout<<delta<<std::flush;
+ }
+ return a*b;
+ }catch(...){return 0;}
+ }
+};
+void run(S name,std::vector<S> args){
+ A parts,messages;bool video=false;std::vector<S>words;
+ for(size_t i=0;i<args.size();i++){
+ auto arg=args[i];if(!arg.starts_with("--")){words.push_back(arg);continue;}
+ check(++i<args.size(),"argument");auto x=args[i];
+ if(arg=="--text"){parts.emplace_back(O{{"type","input_text"},{"text",x}});continue;}
+ bool vid=arg=="--video";video|=vid;check(vid||arg=="--image","argument");
+ auto ext=P(x).extension().string();for(auto&c:ext)c=tolower((unsigned char)c);
+ std::map<S,S> mime{{".jpg","image/jpeg"},{".jpeg","image/jpeg"},{".png","image/png"},{".webp","image/webp"},{".mov","video/quicktime"},{".mp4","video/mp4"}};
+ check(mime.contains(ext)&&fs::is_regular_file(x)&&fs::file_size(x)<=24*1024*1024,"media");
+ parts.emplace_back(O{{"type",vid?"input_video":"input_image"},{vid?"video_data":"image_url","data:"+mime.at(ext)+";base64,"+base64(read(x),false)}});
+ }
+ bool media=!parts.empty(),interactive=!media&&words.empty()&&isatty(0);check(!media||words.empty(),"use --text");
+ ensure_cached(name);
+ do{
+ S line=join(words," ");
+ if(interactive){std::cout<<">>> "<<std::flush;if(!std::getline(std::cin,line)||line=="/exit"||line=="/quit"||line=="/bye")return;
+ if(line=="/reset"){messages.clear();continue;}}
+ else if(!media&&!isatty(0)){S input(std::istreambuf_iterator<char>(std::cin),{});if(!input.empty())line+=(line.empty()?"":"\n")+input;}
+ messages.emplace_back(O{{"role","user"},{"content",media?V(parts):V(line)}});
+ S body=serialize(O{{"model",name},{media?"input":"messages",messages},{"stream",true}});
+ Curl curl;Stream stream;curl.header("Content-Type: application/json");curl.header("Expect:");
+ if(!opt.key.empty())curl.header("Authorization: Bearer "+opt.key);
+ curl_easy_setopt(curl.p,CURLOPT_PROXY,"");curl_easy_setopt(curl.p,CURLOPT_POSTFIELDS,body.c_str());
+ curl_easy_setopt(curl.p,CURLOPT_WRITEFUNCTION,Stream::write);curl_easy_setopt(curl.p,CURLOPT_WRITEDATA,&stream);
+ curl.go("http://"+opt.host+(media?video?"/kernstride/v1/responses":"/v1/responses":"/v1/chat/completions"));
+ check(stream.done,"incomplete stream");std::cout<<'\n';messages.emplace_back(O{{"role","assistant"},{"content",stream.text}});
+ }while(interactive);
+}
+}
+S sha(const S&s){unsigned char b[32];CC_SHA256(s.data(),CC_LONG(s.size()),b);return hex(b);}
+S hash_file(const P&p){
+ std::ifstream f(p,std::ios::binary);std::vector<char>b(1024*1024);CC_SHA256_CTX ctx;CC_SHA256_Init(&ctx);
+ while(f){f.read(b.data(),b.size());CC_SHA256_Update(&ctx,b.data(),CC_LONG(f.gcount()));}
+ check(f.eof(),"file hash");unsigned char d[32];CC_SHA256_Final(d,&ctx);return hex(d);
+}
+void atomic(const P&p,const S&s){
+ fs::create_directories(p.parent_path());auto tmp=p.parent_path()/uid(".tmp-");int fd=open(tmp.c_str(),O_WRONLY|O_EXCL|O_CREAT,0600);check(fd>=0,"file create");
+ size_t i=0;while(i<s.size()){auto n=write(fd,s.data()+i,s.size()-i);if(n<=0)break;i+=n;}
+ if(close(fd)||i<s.size()||rename(tmp.c_str(),p.c_str())){unlink(tmp.c_str());throw Error("file write");}
+}
+O models(){
+ O out;if(!fs::is_directory(opt.home))return out;
+ std::set<P>files;
+ for(auto&f:fs::directory_iterator(opt.home))if(f.path().filename().string().starts_with("model-")&&f.path().extension()==".json")files.insert(f.path());
+ for(auto&p:files){auto m=object(p);out[field(m,"id")]=m;}return out;
+}
+int main_cli(int argc,char**argv){
+ S cmd=argv[1];std::vector<S>args(argv+2,argv+argc);
+ signal(SIGPIPE,SIG_IGN);umask(077);
+ uint32_t size=0;_NSGetExecutablePath(nullptr,&size);std::vector<char> exe(size);check(!_NSGetExecutablePath(exe.data(),&size),"executable");opt.exe=fs::canonical(exe.data());
+ opt.host=env("KERNSTRIDE_HOST","127.0.0.1:11435");
+ if(opt.host.starts_with("http://"))opt.host.erase(0,7);
+ check(std::regex_match(opt.host,std::regex(R"((localhost|127\.0\.0\.1):[0-9]{1,5})")),"host");
+ opt.port=std::stoi(opt.host.substr(opt.host.find(':')+1));check(opt.port>0&&opt.port<65536,"port");
+ opt.admin=opt.home/("control-"+std::to_string(opt.port)+".sock");
+ auto next=[&](){check(!args.empty(),"argument");auto x=args.front();args.erase(args.begin());return x;};
+#ifdef ENGINE_HAS_METAL_PROJECTION
+ if(cmd=="pack-experts"){
+     auto model=next();check(next()=="--output" && args.size()==1 && !args.front().empty(),"pack-experts MODEL --output DIR");
+     pack_experts(model,fs::absolute(next()));
+     return 0;
+ }
+#endif
+ if(cmd=="serve"){
+ std::map<S,int*>limits{{"--compile-memory-mib",&opt.compile_mib},{"--expert-cache-mib",&opt.expert_mib},{"--prefill-rows",&opt.prefill_rows},{"--device-memory-mib",&opt.device_memory},{"--capture-round",&opt.capture_round},{"--sessions",&opt.sessions},{"--memory-mib",&opt.memory},{"--cache-ram-mib",&opt.ram},{"--cache-ssd-mib",&opt.disk},{"--feature-ram-mib",&opt.features},{"--feature-ssd-mib",&opt.visual_disk},{"--cache-global-mib",&opt.global},{"--verify-rows",&opt.rows}};
+ bool rows=false;
+ while(!args.empty()){
+ auto x=next();if(x=="--video")opt.video=true;
+ else if(x=="--speech")opt.speech=true;
+ else if(x=="--tts-model"||x=="--image-model"){
+     const bool speech=x=="--tts-model";
+     auto value=next();
+     S id=speech?"qwen3-tts":"qwen-image-2.1";
+     auto eq=value.find('=');
+     if(eq!=S::npos && eq<value.find('/')){id=value.substr(0,eq);value.erase(0,eq+1);}
+     check(std::regex_match(id,std::regex("[a-zA-Z0-9_.:-]{1,96}"))&&id!="apple-speech"&&!value.empty(),"media id");
+     check(opt.media_models.emplace(id,std::make_pair(speech?"Qwen3-TTS":"Qwen-Image-2.1",checkpoint_path(value))).second,"duplicate media id");
+ }
+ else if(x=="--kv-format"){opt.kv=next();check(opt.kv=="bf16"||opt.kv=="int8","kv format");}
+ else if(x=="--mtp"||x=="--dflash2"){check(opt.mode=="native","draft mode");opt.mode=x.substr(2);}
+ else if(x=="--warmup")opt.warmup=true;
+ else if(x=="--warmup-all"){opt.warmup=true;if(!opt.compile_mib)opt.compile_mib=256;}
+ else if(x=="--overlap")opt.overlap=true;
+ else if(x=="--expert-pipeline")opt.expert_pipeline=true;
+ else if(x=="--expert-pack-dir")opt.expert_pack=fs::absolute(next());
+ else if(x=="--dispatch-log")opt.plans=fs::absolute(next());
+ else if(x=="--capture-verification")opt.capture=fs::absolute(next());
+ else if(x=="--cache-scope")opt.scope=next();
+ else{check(limits.contains(x),"option");auto v=next();check(std::regex_match(v,std::regex("[0-9]+")),"budget");*limits.at(x)=std::stoi(v);rows|=x=="--verify-rows";
+ if(x=="--prefill-rows")check(opt.prefill_rows>=1&&opt.prefill_rows<=2048,"prefill rows");
+ if(x=="--compile-memory-mib"||x=="--expert-cache-mib")check(*limits.at(x)>0,"positive budget");}
+ }
+ if(opt.compile_mib){check(opt.compile_mib>=64&&opt.compile_mib<=4096,"compile memory");opt.warmup=true;}
+ if(opt.expert_mib)check(opt.expert_mib>=14&&opt.expert_mib<=32640,"expert cache");
+ check(opt.sessions>=1&&opt.sessions<=8&&opt.ram<=65536&&opt.disk<=opt.global&&opt.global<=1048576&&opt.features<=4096&&opt.visual_disk<=1048576,"budget");
+ check(!rows||(opt.mode=="dflash2"&&(opt.rows==4||opt.rows==8||opt.rows==16)),"verify rows");
+ check(opt.capture.empty()||opt.kv=="bf16","verification capture requires BF16 KV");
+ check(opt.capture_round>0&&(opt.capture.empty()||opt.mode!="native"),"verification capture");
+ check(opt.expert_mib||(!opt.expert_pipeline&&opt.expert_pack.empty()),"expert cache required");
+ for(const auto& dir:{opt.capture,opt.plans,opt.expert_pack})if(!dir.empty()){
+ fs::create_directories(dir);
+ struct stat st{};
+ check(!lstat(dir.c_str(),&st)&&S_ISDIR(st.st_mode)&&st.st_uid==getuid()&&!(st.st_mode&077),
+       dir==opt.expert_pack?"private expert pack directory":dir==opt.plans?"private plan directory":"private capture directory");
+ }
+ return serve();
+ }
+ if(cmd=="ps"&&args==std::vector<S>{"--json"}){std::cout<<serialize(control("runtime"))<<"\n";return 0;}
+ if(cmd=="launch"){
+ check(next()=="codex","client");S model;bool config=false;
+ while(!args.empty()){auto x=next();if(x=="--")break;if(x=="--model")model=next();else if(x=="--config")config=true;else throw Error("argument");}
+ launch(model,config,args);
+ }else if(cmd=="clear-cache")control("clear");
+ else if(cmd=="run"){auto name=next();run(name,args);}
+ else if(cmd=="create"){
+ auto name=next();P file="Modelfile";if(!args.empty()){check(next()=="-f","argument");file=next();}
+ std::istringstream input(read(file));S line,source;int context=65536;
+ while(std::getline(input,line)){
+ std::istringstream row(line);S key,arg,extra;if(!(row>>key)||key.starts_with('#'))continue;
+ for(auto&c:key)c=toupper((unsigned char)c);
+ if(key=="FROM"){row>>std::ws;auto quote=row.peek()=='\''?'\'':'"';row>>std::quoted(source,quote);}
+ else if(key=="PARAMETER"){row>>arg>>context;check(arg=="num_ctx","num_ctx");}
+ else throw Error("Modelfile");
+ check(bool(row)&&(!(row>>extra)||extra.starts_with("#")),"Modelfile");
+ }
+ check(!source.empty(),"FROM");if(source.starts_with("~/"))source=env("HOME")+source.substr(1);
+ auto candidate=file.parent_path()/source;
+ if(engine::is_hub_model_id(source)&&!fs::exists(candidate)&&!fs::is_symlink(candidate))candidate=source;
+ reg(name,candidate,context);
+ }else if(cmd=="pull")pull(next());
+ else if(cmd=="rm")check(fs::remove(tag(next())),"model");
+ else if(cmd=="stop")control("stop",next());
+ else if(cmd=="load"){auto name=next();ensure_cached(name);control("load",name);}
+ else{
+ O all=cmd=="ps"?control("ps").as_object():models();
+ auto name=cmd=="show"?next():S{};check(name.empty()||all.contains(name),"model");
+ for(auto&[k,v]:all)if(name.empty()||name==k)std::cout<<k<<'\t'<<(v.at("bits").is_string()?str(v.at("bits")):serialize(v.at("bits")))<<'\t'<<v.at("context")<<'\t'<<str(v.at("path"))<<'\n';
+ }
+ return 0;
+}
+}

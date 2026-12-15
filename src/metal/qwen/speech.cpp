@@ -1,0 +1,550 @@
+#include "speech.hpp"
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <random>
+#include <set>
+#include "../tensor_audio.hpp"
+#include "kernstride/container.hpp"
+#include "kernstride/qwen_tokenizer.hpp"
+
+namespace engine::gpu {
+namespace {
+    using S = std::string;
+    using std::to_string;
+    using Frame = std::array<unsigned, 16>;
+    using Codes = std::vector<Frame>;
+    using Cache = std::vector<AudioTensor::KV>;
+    // Qwen3-TTS 12Hz, native checkpoint order. Conditioning and codec topology
+    // checked against speech-swift (1f54e56cf137078ed681a03e0955e777f7314610),
+    // via the local Qwen3ASR package. Independent C++ and Metal implementation.
+    struct TTS : AudioTensor {
+#ifdef KS_TTS_AUDIT
+        bool tracing = false;
+        bool profile = false;
+        bool detail = false;
+        double gpuMs = 0;
+        void sync() {
+            auto* submitted = commands;
+            finish();
+            gpuMs = (submitted->GPUEndTime() - submitted->GPUStartTime()) * 1000;
+            pool.reset();
+        }
+        std::chrono::steady_clock::time_point last;
+        void tap(const S& label, X x) {
+            if (profile) {
+                sync();
+                auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - last).count();
+                std::cout << (detail ? "detail " : "layer ") << label << " " << ms << " " << gpuMs << std::endl;
+                last = std::chrono::steady_clock::now();
+                start();
+            }
+            if (tracing) {
+                sync();
+                compareAudio(label, {x.data(), size_t(x.n) * x.c});
+                start();
+            }
+        }
+#else
+        void tap(const S&, const X&) {
+        }
+#endif
+        Container model, codec;
+        std::map<S, Buffer> weights;
+        std::map<S, ConvFilter> filters;
+        std::map<S, Matrix> views;
+        std::mt19937 random{42};
+        Cache talker{28}, predictor{5};
+        TTS(const std::filesystem::path& root) {
+            auto a = read_safetensors(root / "model.safetensors"),
+                 b = read_safetensors(root / "speech_tokenizer/model.safetensors");
+            ensure(a && b, "Invalid speech weights");
+            model = std::move(*a);
+            codec = std::move(*b);
+        }
+        const Tensor& tensor(const S& key) {
+            auto& map = (key.starts_with("talker.") || key.starts_with("speaker_encoder.") ? model : codec).tensors;
+            auto it = map.find(key);
+            if (it == map.end()) {
+                throw std::runtime_error("Missing " + key);
+            }
+            auto& t = it->second;
+            ensure(t.dtype == (&map == &model.tensors ? DType::bf16 : DType::f32), "Speech dtype");
+            return t;
+        }
+        static float bf(const Tensor& t, size_t j) {
+            uint16_t b;
+            memcpy(&b, t.data().data() + 2 * j, 2);
+            return std::bit_cast<float>(unsigned(b) << 16);
+        }
+        Buffer weight(const S& key) {
+            auto& b = weights[key];
+            if (!b.get()) {
+                auto& t = tensor(key);
+                bool expand = t.dtype == DType::bf16 && t.shape.size() != 2;
+                b = buffer(t.bytes * (expand ? 2 : 1));
+                if (expand) {
+                    for (size_t i = 0; i < t.bytes / 2; ++i) {
+                        static_cast<float*>(b->contents())[i] = bf(t, i);
+                    }
+                } else {
+                    memcpy(b->contents(), t.data().data(), t.bytes);
+                }
+                if (t.dtype == DType::bf16 && !expand) {
+                    views[key] = matrix(b, t.shape[0], t.shape[1]);
+                }
+            }
+            return b;
+        }
+        Buffer vector(const S& key, unsigned c) {
+            ensure(tensor(key).shape == std::vector<uint64_t>{c}, "Speech vector extent");
+            return weight(key);
+        }
+        X row(const S& key, unsigned c) {
+            return {std::make_shared<Buffer>(vector(key, c)), 1, c};
+        }
+        X conv(X x, const S& key, unsigned stride = 1, unsigned dilation = 1, bool tr = false, bool centered = false,
+               bool dw = false, bool bias = true, bool edge = false) {
+            auto& a = tensor(key + ".weight").shape;
+            ensure((a.size() == 3 || a.size() == 2) && a[0] <= 16384 && a[1] <= 16384 &&
+                       a[tr ? 0 : 1] == (dw ? 1 : x.c) && (a.size() == 2 || a[2] <= 32),
+                   "Speech conv extent");
+            unsigned out = a[tr ? 1 : 0];
+            auto it = filters.find(key);
+            if (it == filters.end()) {
+                auto name = key + ".weight";
+                auto filter = prepareConv(weight(name), x.c, out, a.size() == 2 ? 1 : a[2], tr, dw);
+                it = filters.emplace(key, std::move(filter)).first;
+                weights.erase(name);
+            }
+            ensure(it->second.transposed == tr && it->second.depthwise == dw, "Inconsistent convolution layout");
+            return convolution(
+                x, it->second, bias ? vector(key + ".bias", out) : Buffer{}, stride, dilation, centered, edge);
+        }
+        X fc(X x, const S& key, bool bias = false) {
+            if (!key.starts_with("talker.")) {
+                return conv(x, key, 1, 1, false, false, false, bias);
+            }
+            S k = key + ".weight";
+            auto& a = tensor(k).shape;
+            ensure(a.size() == 2 && a[1] == x.c && x.c % 4 == 0 && a[0] <= 16384, "Speech dense extent");
+            weight(k);
+            auto y = denseBF16(x, views.at(k), a[0]);
+            return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
+        }
+        X norm(X x, const S& key, unsigned width = 0, bool ln = false) {
+            if (!width) {
+                width = x.c;
+            }
+            return normRows(x,
+                            vector(key + ".weight", width),
+                            ln ? vector(key + ".bias", width) : Buffer{},
+                            width,
+                            key.starts_with("talker.") ? 1e-6f : 1e-5f);
+        }
+        X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit) {
+            bool lang = prefix.starts_with("talker."), enc = prefix.starts_with("encoder.");
+            for (unsigned i = 0; i < cache.size(); i++) {
+                S p = prefix + ".layers." + to_string(i) + ".", s = p + "self_attn.", m = p + "mlp.";
+                auto u = norm(x, p + "input_layernorm", 0, enc);
+                auto q = fc(u, s + "q_proj"), k = fc(u, s + "k_proj"), v = fc(u, s + "v_proj");
+                if (lang) {
+                    q = norm(q, s + "q_norm", 128);
+                    k = norm(k, s + "k_norm", 128);
+                }
+                auto a = attention(q, k, v, cache[i], pos, limit, lang ? 128 : 64, lang ? 1000000 : 10000, limit);
+                auto residual = [&](X delta, S name) {
+                    return lang ? point(x, Add, delta)
+                                : point(x, ScaledAdd, delta, vector(p + name + "_layer_scale.scale", x.c));
+                };
+                x = residual(fc(a, s + "o_proj"), "self_attn");
+                u = norm(x, p + "post_attention_layernorm", 0, enc);
+                auto h = enc ? fc(point(fc(u, m + "fc1"), Gelu), m + "fc2")
+                             : fc(point(fc(u, m + "gate_proj"), SwiGLU, fc(u, m + "up_proj")), m + "down_proj");
+                x = residual(h, "mlp");
+                tap(prefix + "." + to_string(i), x);
+            }
+            return enc ? x : norm(x, prefix + ".norm");
+        }
+        F embedding(unsigned id, int group = 0) {
+            S key = group < 0    ? "talker.model.text_embedding.weight"
+                    : group == 0 ? "talker.model.codec_embedding.weight"
+                                 : "talker.code_predictor.model.codec_embedding." + to_string(group - 1) + ".weight";
+            auto& t = tensor(key);
+            ensure(t.shape.size() == 2 && t.shape[1] == 2048 && id < t.shape[0], "Speech embedding extent");
+            F f(2048);
+            for (unsigned i = 0; i < 2048; i++) {
+                f[i] = bf(t, id * 2048 + i);
+            }
+            return f;
+        }
+        static void add(F& a, const F& b) {
+            ensure(a.size() == b.size(), "Speech embedding size");
+            for (unsigned i = 0; i < a.size(); i++) {
+                a[i] += b[i];
+            }
+        }
+        unsigned sample(X logits, const std::set<unsigned>* history = nullptr, bool allowEnd = false) {
+            ensure(logits.c == (history ? 3072 : 2048), "Speech logits extent");
+            auto v = logits.data() + (logits.n - 1) * logits.c;
+            std::vector<unsigned> ids(2048);
+            std::iota(ids.begin(), ids.end(), 0);
+            if (history) {
+                if (allowEnd) {
+                    ids.push_back(2150);
+                }
+                for (auto j : *history) {
+                    v[j] *= v[j] < 0 ? 1.05f : 1 / 1.05f;
+                }
+            }
+            for (auto j : ids) {
+                ensure(std::isfinite(v[j]), "Nonfinite speech logits");
+            }
+            std::partial_sort(ids.begin(), ids.begin() + 50, ids.end(), [&](auto a, auto b) { return v[a] > v[b]; });
+            float w[50];
+            for (unsigned i = 0; i < 50; i++) {
+                w[i] = std::exp((v[ids[i]] - v[ids[0]]) / 0.9f);
+            }
+            return ids[std::discrete_distribution<unsigned>(w, w + 50)(random)];
+        }
+        F predict(Frame& frame, X hidden) {
+            ensure(hidden.c == 2048, "Speech hidden extent");
+            auto h = hidden.data() + (hidden.n - 1) * 2048;
+            F sum = embedding(frame[0]), input(h, h + 2048);
+            input.insert(input.end(), sum.begin(), sum.end());
+            S p = "talker.code_predictor.";
+            for (unsigned g = 1; g < 16; g++) {
+                start();
+                auto x = fc(upload(input, 2048), p + "small_to_mtp_projection", true);
+                x = transformer(x, p + "model", predictor, g == 1 ? 0 : g, 16);
+                auto logits = fc(x, p + "lm_head." + to_string(g - 1));
+                sync();
+                frame[g] = sample(logits);
+                input = embedding(frame[g], g);
+                add(sum, input);
+            }
+            return sum;
+        }
+        F speaker(std::span<const float>);
+        Codes encode(std::span<const float>);
+        X snake(X x, const S& key) {
+            return point(x, Snake, row(key + ".alpha", x.c), vector(key + ".beta", x.c));
+        }
+        struct Stream {
+            Cache kv{8};
+            unsigned position = 0;
+            X latents;
+        };
+        // Keep the Transformer prefix independently of the finite convolution
+        // history. Only the last two codes are needed before the three-tap conv.
+        X decode(std::span<const Frame> codes, Stream& state, unsigned requested) {
+            ensure(codes.size() > state.position && requested && requested <= codes.size() - state.position,
+                   "Invalid speech stream position");
+            unsigned history = std::min(2u, state.position);
+            codes = codes.subspan(state.position - history);
+            S p = "decoder.";
+            X x;
+            for (auto& frame : codes) {
+                for (unsigned id : frame) {
+                    ensure(id < 2048, "Speech code");
+                }
+            }
+            auto ids = buffer(codes.size_bytes());
+            memcpy(ids->contents(), codes.data(), codes.size_bytes());
+            for (unsigned g = 0; g < 16;) {
+                S a = p + "quantizer.rvq_" + (g ? "rest" : "first");
+                auto values = allocate(codes.size(), 256);
+                unsigned end = g ? 16 : 1;
+                for (; g < end; g++) {
+                    S b = a + ".vq.layers." + to_string(g ? g - 1 : 0) + "._codebook.";
+                    ensure(tensor(b + "embedding_sum").shape == std::vector<uint64_t>{2048, 256},
+                           "Speech codebook extent");
+                    run("audio_dequantize",
+                        {ids, weight(b + "embedding_sum"), vector(b + "cluster_usage", 2048), values.buf()},
+                        {256, 16, g, unsigned(g > 1)},
+                        values.n * 256);
+                }
+                auto y = fc(values, a + ".output_proj");
+                x = x.storage ? point(x, Add, y) : y;
+            }
+            x = conv(x, p + "pre_conv.conv");
+            tap("preconv", x);
+            if (history) {
+                auto fresh = allocate(x.n - history, x.c);
+                run("audio_store",
+                    {x.buf(), fresh.buf()},
+                    {0},
+                    fresh.n * fresh.c,
+                    128,
+                    0,
+                    0,
+                    {},
+                    0,
+                    size_t(history) * x.c * 4);
+                x = fresh;
+            }
+            x = fc(x, p + "pre_transformer.input_proj", true);
+            x = transformer(x, p + "pre_transformer", state.kv, state.position, 8704);
+            state.position += x.n;
+            x = fc(x, p + "pre_transformer.output_proj", true);
+            // The first chunk can contain hundreds of reference frames. Never
+            // materialize their entire waveform just to discard its samples.
+            if (state.latents.storage) {
+                auto& past = state.latents;
+                ensure(x.c == past.c, "Decoder history width");
+                auto joined = allocate(past.n + x.n, x.c);
+                run("audio_store", {past.buf(), joined.buf()}, {0}, past.n * past.c);
+                run("audio_store", {x.buf(), joined.buf()}, {past.n * past.c}, x.n * x.c);
+                x = joined;
+            }
+            auto tail = [&](unsigned count) {
+                if (x.n <= count) {
+                    return x;
+                }
+                auto y = allocate(count, x.c);
+                run("audio_store",
+                    {x.buf(), y.buf()},
+                    {0},
+                    count * x.c,
+                    128,
+                    0,
+                    0,
+                    {},
+                    0,
+                    size_t(x.n - count) * x.c * 4);
+                return y;
+            };
+            state.latents = tail(16);
+            x = tail(16 + requested);
+            for (int i = 0; i < 2; i++) {
+                auto s = p + "upsample." + to_string(i) + ".";
+                x = conv(x, s + "0.conv", 2, 1, true);
+                s += "1.";
+                auto y = norm(conv(x, s + "dwconv.conv", 1, 1, false, false, true), s + "norm", 0, true);
+                y = fc(point(fc(y, s + "pwconv1", true), Gelu), s + "pwconv2", true);
+                x = point(x, ScaledAdd, y, vector(s + "gamma", x.c));
+                tap("up." + to_string(i), x);
+            }
+            p += "decoder.";
+            x = conv(x, p + "0.conv");
+#ifdef KS_TTS_AUDIT
+            if (detail) {
+                tap("entry", x);
+            }
+#endif
+            int i = 0;
+            for (auto stride : {8, 5, 4, 3}) {
+                S s = p + to_string(++i) + ".block.";
+                x = conv(snake(x, s + "0"), s + "1.conv", stride, 1, true);
+#ifdef KS_TTS_AUDIT
+                if (detail && i == 1) {
+                    tap("transpose", x);
+                }
+#endif
+                int r = 1;
+                for (auto d : {1, 3, 9}) {
+                    S u = s + to_string(++r) + ".";
+                    auto y = conv(snake(x, u + "act1"), u + "conv1.conv", 1, d);
+#ifdef KS_TTS_AUDIT
+                    if (detail && i == 1) {
+                        tap("dilated." + to_string(d), y);
+                    }
+#endif
+                    x = point(x, Add, conv(snake(y, u + "act2"), u + "conv2.conv"));
+#ifdef KS_TTS_AUDIT
+                    if (detail && i == 1) {
+                        tap("pointwise." + to_string(d), x);
+                    }
+#endif
+                }
+                tap("wave." + to_string(i), x);
+            }
+            return conv(snake(x, p + "5"), p + "6.conv");
+        }
+    };
+    AudioTensor::F TTS::speaker(std::span<const float> ref) {
+        start();
+        S p = "speaker_encoder.";
+        auto tdnn = [&](X a, S s, unsigned d = 1) { return point(conv(a, s + ".conv", 1, d, false, true), Relu); };
+        auto mel = logMel(ref, 128);
+        tap("mel", mel);
+        auto x = tdnn(mel, p + "blocks.0");
+        tap("speaker.0", x);
+        auto all = allocate(x.n, 1536);
+        for (unsigned i = 1; i <= 3; i++) {
+            S s = p + "blocks." + to_string(i) + ".";
+            auto h = tdnn(x, s + "tdnn1"), y = allocate(x.n, 512);
+            X last;
+            for (unsigned j = 0; j < 8; j++) {
+                auto u = allocate(x.n, 64);
+                slice(h, u, j * 64, 0, 64);
+                if (j > 1) {
+                    u = point(u, Add, last);
+                }
+                last = j ? tdnn(u, s + "res2net_block.blocks." + to_string(j - 1), i + 1) : u;
+                slice(last, y, 0, j * 64, 64);
+            }
+            y = tdnn(y, s + "tdnn2");
+            auto gate = conv(point(conv(stats(y, false), s + "se_block.conv1"), Relu), s + "se_block.conv2");
+            x = point(x, Add, point(y, SigmoidGate, gate));
+            tap("speaker." + to_string(i), x);
+            slice(x, all, 0, (i - 1) * 512, 512);
+        }
+        x = tdnn(all, p + "mfa");
+        auto a = conv(point(conv(stats(x, true), p + "asp.tdnn.conv"), Tanh), p + "asp.conv");
+        auto y = conv(stats(x, false, a), p + "fc");
+        sync();
+        ensure(y.c == 2048, "Speaker embedding extent");
+        return F(y.data(), y.data() + y.c);
+    }
+
+    Codes TTS::encode(std::span<const float> ref) {
+        start();
+        S p = "encoder.encoder.layers.";
+        auto x = conv(upload(ref, 1), p + "0.conv");
+#ifdef KS_TTS_AUDIT
+        if (detail) {
+            tap("inputConv", x);
+        }
+#endif
+        unsigned layer = 1;
+        for (auto stride : {4, 5, 6, 8}) {
+            S s = p + to_string(layer) + ".block.";
+            auto y = conv(point(x, Elu), s + "1.conv");
+            x = point(x, Add, conv(point(y, Elu), s + "3.conv"));
+            x = conv(point(x, Elu), p + to_string(layer + 2) + ".conv", stride);
+#ifdef KS_TTS_AUDIT
+            if (detail) {
+                tap("stride." + to_string(stride), x);
+            }
+#endif
+            layer += 3;
+        }
+        x = conv(point(x, Elu), p + "14.conv");
+        tap("seanet", x);
+        Cache cache(8);
+        x = transformer(x, "encoder.encoder_transformer", cache, 0, x.n);
+        x = conv(x, "encoder.downsample.conv", 2, 1, false, false, false, false, true);
+        tap("downsample", x);
+        auto ids = allocate(x.n, 16);
+        for (unsigned g = 0; g < 16;) {
+            S a = S("encoder.quantizer.") + (g ? "acoustic" : "semantic") + "_residual_vector_quantizer.";
+            auto residual = fc(x, a + "input_proj");
+            unsigned end = g ? 16 : 1;
+            for (; g < end; g++) {
+                S b = a + "layers." + to_string(g ? g - 1 : 0) + ".codebook.";
+                quantize(residual, weight(b + "embed_sum"), vector(b + "cluster_usage", 2048), ids, g);
+            }
+        }
+        sync();
+        Codes result(x.n);
+        memcpy(result.data(), ids.data(), result.size() * sizeof(Frame));
+        return result;
+    }
+    void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, unsigned id,
+                  std::span<const float> ref, const S& transcript,
+                  const std::function<void(std::span<const float>)>& emit) {
+        using F = AudioTensor::F;
+        auto target = tokenizer.encode(text);
+        ensure(target && !target->empty(), "Invalid speech text");
+        std::vector<unsigned> ids{151644, 77091, 198, 151671, 151672};
+        Codes codes;
+        if (!transcript.empty()) {
+            auto t = tokenizer.encode(transcript);
+            ensure(t && !t->empty() && !ref.empty(), "Invalid voice reference");
+            ids.insert(ids.end(), t->begin(), t->end());
+            codes = m.encode(ref);
+        }
+        ids.insert(ids.end(), target->begin(), target->end());
+        ids.push_back(151673);
+        F spk = ref.empty() ? m.embedding(id) : m.speaker(ref);
+        F in;
+        for (auto i : ids) {
+            auto e = m.embedding(i, -1);
+            in.insert(in.end(), e.begin(), e.end());
+        }
+        m.start();
+        auto t = m.fc(m.point(m.fc(m.upload(in, 2048), "talker.text_projection.linear_fc1", true), AudioTensor::Silu),
+                      "talker.text_projection.linear_fc2",
+                      true);
+        m.sync();
+        ensure(t.c == 2048, "Text projection extent");
+        auto textRow = [&](unsigned i) {
+            auto a = t.data() + (i < t.n ? i : 3) * 2048;
+            return F(a, a + 2048);
+        };
+        in.assign(t.data(), t.data() + 3 * 2048);
+        auto append = [&](F e, unsigned i) {
+            TTS::add(e, textRow(i));
+            in.insert(in.end(), e.begin(), e.end());
+        };
+        for (unsigned token : {2154u, 2156u, language, 2157u}) {
+            append(m.embedding(token), 3);
+        }
+        append(spk, 3);
+        append(m.embedding(2148), 4);
+        unsigned textIndex = 5;
+        append(m.embedding(2149), textIndex++);
+        for (auto& frame : codes) {
+            auto e = m.embedding(frame[0]);
+            for (unsigned g = 1; g < 16; g++) {
+                TTS::add(e, m.embedding(frame[g], g));
+            }
+            append(e, textIndex++);
+        }
+        unsigned pos = 0, pending = 0;
+        TTS::Stream stream;
+        std::set<unsigned> history;
+        auto flush = [&] {
+            if (!pending) {
+                return;
+            }
+            unsigned n = std::min<size_t>(codes.size(), pending + 16);
+            m.start();
+            auto y = m.decode(codes, stream, pending);
+            m.sync();
+            ensure(y.c == 1 && y.n == 1920 * n, "Invalid waveform shape");
+            emit({y.data() + (n - pending) * 1920, pending * 1920});
+            pending = 0;
+        };
+        for (unsigned step = 0; step < 8192; step++) {
+            m.start();
+            auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, 8704);
+            pos += x.n;
+            auto logits = m.fc(x, "talker.codec_head");
+            m.sync();
+            Frame f{};
+            f[0] = m.sample(logits, &history, step >= 2);
+            if (f[0] == 2150) {
+                flush();
+                return;
+            }
+            history.insert(f[0]);
+            in = m.predict(f, x);
+            TTS::add(in, textRow(textIndex++));
+            codes.push_back(f);
+            if (++pending == (step < 4 ? 4 : 8)) {
+                flush();
+            }
+        }
+        throw std::runtime_error("Qwen3-TTS generation limit exceeded");
+    }
+} // namespace
+void speech(const std::filesystem::path& root, const S& text, unsigned language, unsigned id,
+            std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit) {
+    auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    // The dedicated worker is bound to one verified snapshot. Any exception
+    // terminates it, so a partially encoded stream is never reused.
+    static const auto snapshot = root;
+    ensure(root == snapshot, "Speech checkpoint changed");
+    static auto tokenizer = QwenTokenizer::load_qwen3_vl(root);
+    ensure(bool(tokenizer), "Invalid Qwen tokenizer");
+    static TTS model(root);
+    model.random.seed(42);
+    generate(model, *tokenizer, text, language, id, ref, transcript, emit);
+    model.talker = Cache(28);
+    model.predictor = Cache(5);
+    model.freeBuffers.clear();
+    model.cached = 0;
+}
+} // namespace engine::gpu
