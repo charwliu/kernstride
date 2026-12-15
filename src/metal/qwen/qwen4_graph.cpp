@@ -2444,7 +2444,7 @@ namespace {
                                             std::optional<std::array<Id, 2>> branch = {},
                                             bool bf16_branch = false, bool bf16_output = false) {
             std::optional<Id> normalized;
-            if (!(inject && branch && bf16_branch && width == 8))
+            if (!(inject && branch && bf16_branch && (width == 8 || (mtp_ && width == 3))))
                 normalized = tensor_.floats(uint64_t{width} * residual_width);
             const auto bf16 = bf16_rows(width, residual_width);
             const auto gain = weight(name + "_norm.weight");
@@ -2468,7 +2468,7 @@ namespace {
             }
             // The column mixer already rounds to BF16. Only draft capture and
             // non-native index projections still require the expanded row.
-            const bool direct = width == 8 && (!dflash2_ || !dflash2_->capture_slot(index)) &&
+            const bool direct = (width == 8 || (mtp_ && width == 3)) && (!dflash2_ || !dflash2_->capture_slot(index)) &&
                 (index % 4 != 3 || !sparse_history() ||
                  (tensor_.supports_tiled_float_af8g64(weight(p + "indexer.k_proj.weight"), 128, hidden) &&
                   (inputs.dense_verification ||
@@ -2527,43 +2527,35 @@ namespace {
             window.ahead.emplace(tensor_.compile(device_, desc, arena_budget));
         }
 
-        // Keep autoregressive candidates on device. Only the draft head uses vocabulary bands.
-        Id mtp_device_proposals(PrefillPlan& inputs, Id anchor, uint32_t width, Qwen4DraftVocabulary mode) {
+        // Project once. Siblings share the anchor, and lookup can extend a matching branch.
+        void mtp_device_tree(PrefillPlan& inputs, const VerifyWindow::DeviceInputs& device,
+                             uint32_t width, Qwen4DraftVocabulary mode) {
             using Bands = Qwen4DraftVocabularyBands;
-            const auto table = weight("token_embd.weight"), lm = weight("output.weight");
             const auto saved_position = position_, saved_embedding = embedding_;
-            const auto leading = mode == Qwen4DraftVocabulary::full ? vocab : Bands::leading(mode);
-            Wide proposals;
-            std::optional<Id> previous;
             window_width_ = 0;
-            for (uint32_t i = 0; i + 1 < width; ++i) {
-                position_ = inputs.positions[i];
-                embedding_ = tensor_.gather_affine_rows_f32(table, i ? proposals.back() : anchor,
-                                                            numerical_status(), vocab, hidden, 1);
-                fast_verification_ = true;
-                previous = draft(previous);
-                fast_verification_ = false;
-                const auto x = mix("mtp.output_hc", *previous, false).input;
-                const auto packed = tensor_.pack_affine_bf16(tensor_.read(x));
-                const auto logits = tensor_.affine_column_vocab_head(device_, lm, packed, vocab, hidden, 1, 0, leading);
-                const auto best = tensor_.resource("MTP prefix winner", 4);
-                tensor_.argmax_rows(tensor_.read(logits), tensor_.write(best), leading, 1);
-                if (leading == vocab) {
-                    proposals.push_back(best);
-                } else {
-                    const auto special = tensor_.affine_column_vocab_head(device_, lm, packed, vocab, hidden, 1,
-                                                                         Bands::trailing, vocab - Bands::trailing);
-                    const auto selected = tensor_.resource("MTP candidate", 4);
-                    linear("qwen4_mtp_band_select", 1, {tensor_.read(logits), tensor_.read(best),
-                           tensor_.read(special), tensor_.write(selected)},
-                           {tensor_.arg(4, std::array{Bands::trailing, vocab - Bands::trailing})});
-                    proposals.push_back(selected);
-                }
-            }
+            position_ = inputs.positions.front();
+            embedding_ = tensor_.gather_affine_rows_f32(weight("token_embd.weight"), device.anchor,
+                                                        numerical_status(), vocab, hidden, 1);
+            fast_verification_ = true;
+            const auto previous = draft();
+            fast_verification_ = false;
+            const auto x = mix("mtp.output_hc", previous, false).input;
             position_ = saved_position;
             embedding_ = saved_embedding;
             window_width_ = width;
-            return proposals.size() == 1 ? proposals.front() : tensor_.pack_rows(proposals, 1);
+            const auto packed = tensor_.pack_affine_bf16(tensor_.read(x));
+            const auto lm = weight("output.weight");
+            const auto leading = mode == Qwen4DraftVocabulary::full ? vocab : Bands::leading(mode);
+            const auto trailing = leading == vocab ? 0u : vocab - Bands::trailing;
+            const auto logits = tensor_.affine_column_vocab_head(device_, lm, packed, vocab, hidden, 1, 0, leading);
+            const auto special = trailing ? tensor_.affine_column_vocab_head(device_, lm, packed, vocab, hidden, 1,
+                                                                             Bands::trailing, trailing) : logits;
+            const auto [partial, shards] = tensor_.top16_shards(logits, special, 1, leading, trailing, vocab);
+            static_assert((vocab + 2047) / 2048 <= 128);
+            linear("qwen4_mtp_select_tree", 1,
+                   {tensor_.read(partial), tensor_.read(device.anchor), tensor_.read(device.eog),
+                    tensor_.write(device.tokens), tensor_.write(*inputs.tree), tensor_.write(device.length),
+                    tensor_.read(device.lookup)}, {tensor_.arg(7, std::array{width, shards})}, 32);
         }
 
         void verification_window_plan(VerifyWindow& window, uint32_t width, bool dense_history,
@@ -2584,8 +2576,8 @@ namespace {
             window.selected = tensor_.resource("Verified token IDs", width * sizeof(uint32_t), Kind::output);
             window.committed = tensor_.resource("Committed verification length", sizeof(uint32_t), Kind::output);
             Wide residuals(width), heads(width);
-            const bool use_tree = use_short_register_decode(width) && dflash2_ && vocabulary;
-            const bool chain = mtp_ && use_short_register_decode(width);
+            const bool use_tree = use_short_register_decode(width) && vocabulary;
+            const bool chain = mtp_ && !vocabulary && use_short_register_decode(width);
             if (chain) {
                 // MTP proposals are a single path. Physical and logical rows coincide.
                 std::vector<std::array<uint32_t, 4>> nodes(width);
@@ -2620,8 +2612,8 @@ namespace {
                 const auto table = weight("token_embd.weight");
                 const auto tree = use_tree ? std::optional(Qwen4Dflash2::VerifyTree{
                     device.tokens, *inputs.tree, device.length, device.eog, device.lookup, width}) : std::nullopt;
-                if (chain) {
-                    window.proposals = mtp_device_proposals(inputs, device.anchor, width, *vocabulary);
+                if (mtp_) {
+                    mtp_device_tree(inputs, device, width, *vocabulary);
                 } else {
                     const auto residual = window.ahead ? window.residual :
                         draft_layers(table, inputs.positions.front(), device.anchor);
@@ -2638,8 +2630,7 @@ namespace {
                 const auto embeddings = tensor_.gather_affine_rows_f32(table, device.tokens, numerical_status(),
                                                                       vocab, hidden, width);
                 const auto ngrams = draft_ngram_rows(device.tokens, device.predecessors, width, inputs.tree);
-                if (use_tree || chain) {
-                    if (chain) tensor_.unpack_rows(embeddings, inputs.embeddings, hidden);
+                if (use_tree) {
                     inputs.packed_embeddings = embeddings;
                     inputs.packed_ngrams = ngrams;
                 } else {
@@ -2654,7 +2645,7 @@ namespace {
             const auto lm = weight("output.weight");
             const auto row_bytes = uint64_t{vocab} * sizeof(float);
             fast_verification_ = true;
-            if (chain && !vocabulary) {
+            if (chain) {
                 inputs.packed_embeddings = tensor_.pack_rows(inputs.embeddings, hidden);
                 inputs.packed_ngrams = tensor_.pack_rows(inputs.ngrams, hidden);
             }
@@ -2725,11 +2716,9 @@ namespace {
                     tensor_.export_output(*window.accepted_path, "Verification rows");
                 }
             } else if (chain) {
-                const auto length = window.device ? window.device->length :
-                    tensor_.constant("MTP window width", std::as_bytes(std::span(&width, 1)));
                 linear("qwen4_accept_chain", 1,
                        {tensor_.read(window.selected), tensor_.read(window.proposals), tensor_.write(window.committed),
-                        tensor_.update(gdn_decision()), tensor_.read(length)}, {}, 32);
+                        tensor_.update(gdn_decision())}, {tensor_.arg(4, width)}, 32);
             } else if (window.device) {
                 linear("qwen4_accept_device_draft", 1,
                        {tensor_.read(window.selected), tensor_.read(window.device->tokens),
@@ -2741,11 +2730,21 @@ namespace {
             }
             append_dflash_context(inputs.positions.front(), width, window.committed, window.accepted_path);
 
+            if (mtp_ && use_tree) {
+                // The accepted sibling need not be physical row one. Reconstruct the linear
+                // draft history in logical order before publishing the next hidden state.
+                packed_residual = tensor_.select_accepted_rows(*packed_residual, *window.accepted_path,
+                                                               window.committed, width);
+                residuals = separate_rows(*packed_residual, width, residual_width);
+                const auto accepted = tensor_.select_accepted_rows(*inputs.packed_embeddings, *window.accepted_path,
+                                                                   window.committed, width);
+                tensor_.unpack_rows(accepted, inputs.embeddings, hidden);
+            }
             // Replace tentative draft KV with KV built from the verified backbone hidden states.
             if (mtp_) {
                 const auto saved_position = position_;
                 // The first proposal already wrote the anchor from the committed hidden state.
-                for (uint32_t i = chain ? 1 : 0; i < width; ++i) {
+                for (uint32_t i = inputs.tree ? 1 : 0; i < width; ++i) {
                     position_ = inputs.positions[i];
                     window_row_ = i;
                     append_draft_kv(inputs.embeddings[i], i ? residuals[i - 1] : *previous_hidden_);
@@ -2802,12 +2801,12 @@ namespace {
             }
             // Once the accepted path is visible, independent layers can publish
             // their state concurrently. The planner still guards arena reuse.
-            if (use_tree && width == 8) {
+            if (use_tree && (width == 8 || mtp_)) {
                 for (size_t i = commit_begin; i < desc.nodes.size(); ++i) {
                     if (auto* op = std::get_if<graph::Kernel>(&desc.nodes[i].operation)) op->concurrent = true;
                 }
             }
-            if (vocabulary && (std::getenv("KS_WORKER_CAPTURE") || std::getenv("KS_VISION_AUDIT_DIR"))) {
+            if (vocabulary && (window.audit_logits || std::getenv("KS_VISION_AUDIT_DIR"))) {
                 tensor_.export_output(window.device->tokens, "Verification candidates");
                 if (use_tree) tensor_.export_output(*inputs.tree, "Verification ancestors");
             }
@@ -3111,7 +3110,7 @@ namespace {
                                                          std::span<const uint32_t> eog,
                                                          Qwen4DraftVocabulary vocabulary, const Qwen4LookupChain& chain, uint32_t tree_rows) {
             const auto mode = static_cast<size_t>(vocabulary);
-            const auto max_rows = mtp_ ? Qwen4GraphBackend::max_draft_depth + 1 : Qwen4GraphBackend::max_tree_rows;
+            const auto max_rows = mtp_ ? 3u : Qwen4GraphBackend::max_tree_rows;
             require(supports_device_draft_window() && width >= 2 && width <= max_rows &&
                         position <= capacity_ && width <= capacity_ - position && anchor < vocab && mode < 3,
                     ErrorCode::invalid_argument, "Qwen4 device draft window shape");
@@ -3134,7 +3133,7 @@ namespace {
                 std::memcpy(tensor_.idle_state(device_, window.next_anchor).data(), &anchor, 4);
                 tensor_graph_take(window.ahead->execute(window.ahead->plan().key(), {}, {}));
             }
-            const bool tree = !mtp_ && window.inputs.tree.has_value();
+            const bool tree = window.inputs.tree.has_value();
             const auto& device = *window.device;
             std::array<uint32_t, eog_words> eog_mask{};
             for (const auto id : eog) {

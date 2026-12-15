@@ -28,29 +28,10 @@ kernel void qwen4_accept_window(const device uint* selected [[buffer(0)]],
     if (!lane) committed = qwen4_accepted_prefix(selected, proposals, width);
 }
 
-// Compare the winning prefix logit with the special-token band in original ID order.
-kernel void qwen4_mtp_band_select(const device float* prefix [[buffer(0)]],
-                                  const device uint& winner [[buffer(1)]],
-                                  const device float* tail [[buffer(2)]], device uint& selected [[buffer(3)]],
-                                  constant uint2& band [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],
-                                  uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint2 partials[4];
-    uint id = winner;
-    float best = id < band.x ? prefix[id] : -INFINITY;
-    for (uint i = tid; i < band.y; i += 128) {
-        if (tail[i] > best) {
-            best = tail[i];
-            id = band.x + i;
-        }
-    }
-    const auto result = tensor_argmax_row_reduce(best, id, simd, lane, partials);
-    if (!tid) selected = result.y;
-}
-
 kernel void qwen4_accept_chain(const device uint* selected [[buffer(0)]],
                                const device uint* proposals [[buffer(1)]],
                                device uint& committed [[buffer(2)]], device uint& decision [[buffer(3)]],
-                               const device uint& length [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
+                               constant uint& length [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
     if (lane) return;
     const uint count = qwen4_accepted_prefix(selected, proposals, length);
     committed = count;
@@ -446,6 +427,62 @@ kernel void qwen4_dflash2_next_input(const device uint& first [[buffer(0)]],
                                       device uint& anchor [[buffer(4)]]) {
     position = first + committed;
     anchor = path[committed - 1];
+}
+
+// One SIMD merges the same sorted vocabulary shards used by DFlash2.
+// Only the root has MTP logits. Deeper predictions require a matching history.
+kernel void qwen4_mtp_select_tree(
+    const device TensorCandidate* partial [[buffer(0)]], const device uint& anchor [[buffer(1)]],
+    const device uint* eog [[buffer(2)]], device uint* tokens [[buffer(3)]],
+    device uint4* tree [[buffer(4)]], device uint* outcome [[buffer(5)]],
+    const device DflashLookup& lookup [[buffer(6)]], constant uint2& shape [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint ids[16] = {anchor};
+    uint4 nodes[16];
+    nodes[0] = uint4(1, 0, 0, 0);
+    uint live = 1, parent = 0, matched = 0, agreements = 0;
+    uint cursor[4] = {};
+    for (uint rank = 0; rank < 16 && live < shape.x; ++rank) {
+        TensorCandidate best{-INFINITY, UINT_MAX};
+        uint stream = 0;
+        for (uint i = 0; i < 4; ++i) {
+            const uint shard = lane + i * 32;
+            if (shard >= shape.y) break;
+            const auto item = partial[shard * 16 + cursor[i]];
+            if (tensor_candidate_precedes(item, best)) { best = item; stream = i; }
+        }
+        const float high = simd_max(best.score);
+        const uint token = simd_min(best.score == high ? best.token : UINT_MAX);
+        if (best.token == token) ++cursor[stream];
+        if (token >= dflash_vocab) break;
+        if (eog[token / 32] & (1u << (token % 32))) continue;
+        ids[live] = token;
+        nodes[live] = uint4(1u | (1u << live), 0, 1, 0);
+        if (lookup.count && token == lookup.tokens[0]) {
+            parent = live;
+            matched = 1;
+            agreements = rank ? 1 : 0;
+        }
+        ++live;
+        if (parent && lookup.count > 1) break;
+    }
+    while (parent && live < shape.x && matched < lookup.count) {
+        const uint token = lookup.tokens[matched];
+        if (token >= dflash_vocab || (eog[token / 32] & (1u << (token % 32)))) break;
+        ids[live] = token;
+        nodes[live] = uint4(nodes[parent].x | (1u << live), parent, matched + 1, 0);
+        agreements |= 3u << (2 * matched);
+        ++matched;
+        parent = live++;
+    }
+    if (lane) return;
+    for (uint i = 0; i < shape.x; ++i) {
+        tokens[i] = i < live ? ids[i] : anchor;
+        tree[i] = i < live ? nodes[i] : nodes[0];
+    }
+    outcome[0] = live;
+    outcome[1] = matched;
+    outcome[2] = agreements;
 }
 
 kernel void qwen4_accept_verify_tree(

@@ -1005,7 +1005,8 @@ struct Qwen4Session::Impl {
     void mark_draft_history(std::span<const uint32_t> tokens) {
         if (!graph->parallel_draft() && !mtp) return;
         // The current anchor was indexed before constructing the verification tree.
-        if (graph->parallel_draft()) lookup.append(tokens.subspan(lookup.tokens().size() > position ? 1 : 0));
+        if (graph->parallel_draft() || graph->supports_device_draft_window())
+            lookup.append(tokens.subspan(lookup.tokens().size() > position ? 1 : 0));
         using Bands = Qwen4DraftVocabularyBands;
         // Like Splash, consider the pending anchor and the preceding 63 committed tokens.
         for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1373,11 +1374,12 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
         return unexpected_error(ErrorCode::unsupported, "Qwen4 DFlash2 capture requires native token selection");
     }
     const bool adaptive = !capture && impl_->graph->supports_adaptive_verification();
-    // GPU DFlash2 already scores all seven positions. Keep the tree budget
-    // stable across rounds, capped by the caller and remaining KV capacity.
-    const bool tree = parallel && impl_->graph->supports_device_draft_window();
+    const bool tree = (parallel || adaptive) && impl_->graph->supports_device_draft_window();
+    const bool mtp_tree = tree && !parallel;
     if (tree && (tree_rows < 2 || tree_rows > Qwen4GraphBackend::max_tree_rows))
         return unexpected_error(ErrorCode::invalid_argument, "Qwen4 verification tree width");
+    // One MTP projection supplies two siblings, or a child and its lookup continuation.
+    if (mtp_tree) tree_rows = std::min(tree_rows, 3u);
     const auto min_depth = parallel ? 3u : 1u;
     const auto max_depth = parallel ? impl_->graph->parallel_draft_depth_limit() : Qwen4GraphBackend::max_draft_depth;
     const auto depth = std::min({uint64_t{tree ? std::min(max_depth, tree_rows - 1) : std::min(impl_->draft_depth, max_depth)}, max_steps - 1,
@@ -1417,8 +1419,7 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             impl_->full_draft_streak = 0;
         }
     };
-    const bool device_chain = !parallel && adaptive && impl_->graph->supports_device_draft_window();
-    if (!parallel && !device_chain && (!adaptive || depth == 1)) {
+    if (!parallel && !mtp_tree && (!adaptive || depth == 1)) {
         auto paired = verify_next(token, eog, capture);
         if (!paired) {
             return std::unexpected(std::move(paired.error()));
@@ -1433,7 +1434,7 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
     return impl_->consume(token, [&] {
         constexpr uint32_t width = Qwen4GraphBackend::max_tree_rows;
         const auto start = static_cast<uint32_t>(impl_->position);
-        const auto finish = [&](Qwen4VerificationBatch verified, std::span<const uint32_t> ids, uint32_t used) {
+        const auto finish = [&](Qwen4VerificationBatch verified, std::span<const uint32_t> ids, uint32_t used, uint32_t lookup_rows = 0) {
             const auto committed = static_cast<uint32_t>(verified.steps.size());
             require(committed && committed <= used + 1 && ids.size() >= committed,
                     ErrorCode::numerical, "Qwen4 invalid window commit count");
@@ -1445,7 +1446,9 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             if (used || !parallel) {
                 impl_->draft_stats.proposed += used;
                 impl_->draft_stats.accepted += committed - 1;
-                impl_->draft_stats.max_draft_depth = std::max(impl_->draft_stats.max_draft_depth, used);
+                // Siblings count separately for acceptance, but share the same logical depth.
+                const auto levels = mtp_tree ? std::max(std::min(used, 1u), lookup_rows) : used;
+                impl_->draft_stats.max_draft_depth = std::max(impl_->draft_stats.max_draft_depth, levels);
                 ++impl_->draft_stats.verification_batches;
                 impl_->draft_stats.verified_tokens += committed;
                 observe(used, committed - 1);
@@ -1458,15 +1461,6 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
         };
         std::array<uint32_t, width> ids{};
         ids[0] = token;
-        if (device_chain) {
-            auto round = take(impl_->graph->verify_device_draft_window(start, token, static_cast<uint32_t>(depth + 1),
-                impl_->predecessors, eog, impl_->draft_vocabulary(token), {}, 0));
-            require(round.proposed <= depth && round.verification.steps.size() <= depth + 1,
-                    ErrorCode::numerical, "Qwen4 device MTP window width");
-            for (size_t i = 1; i < round.verification.steps.size(); ++i)
-                ids[i] = round.verification.steps[i - 1].selected;
-            return finish(std::move(round.verification), ids, round.proposed);
-        }
         if (tree) {
             auto& lookup = impl_->lookup;
             if (lookup.tokens().size() == start) lookup.append(std::span(&token, 1));
@@ -1484,14 +1478,15 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             }
             auto round = take(impl_->graph->verify_device_draft_window(start, token, static_cast<uint32_t>(depth + 1),
                               impl_->predecessors, eog, impl_->draft_vocabulary(token), chain, tree_rows));
-            require(round.verification.steps.size() <= width, ErrorCode::numerical, "Qwen4 device draft window width");
+            require(round.verification.steps.size() <= depth + 1 && round.proposed < width &&
+                        (!mtp_tree || round.proposed <= depth), ErrorCode::numerical, "Qwen4 device draft window width");
             // Each accepted proposal equals the previous row's selected ID.
             for (size_t i = 1; i < round.verification.steps.size(); ++i) {
                 ids[i] = round.verification.steps[i - 1].selected;
             }
             // The GPU reports only lookup nodes actually selected into the
             // tree. Label their accepted prefix and at most one rejection.
-            require(round.lookup_rows <= chain.count, ErrorCode::numerical, "Invalid DFlash2 lookup outcome");
+            require(round.lookup_rows <= chain.count, ErrorCode::numerical, "Invalid draft lookup outcome");
             const auto verified = std::min<size_t>(round.lookup_rows, round.verification.steps.size());
             std::array<qwen4_lookup::LookupAgreement, Qwen4LookupChain::capacity> labels;
             uint32_t accepted = 0, count = 0;
@@ -1501,7 +1496,7 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
                 ++accepted;
             }
             const auto length = lookup.match().length;
-            auto result = finish(std::move(round.verification), ids, round.proposed);
+            auto result = finish(std::move(round.verification), ids, round.proposed, round.lookup_rows);
             if (learn_lookup && count)
                 impl_->lookup_acceptance.observe(length, std::span(labels).first(count), accepted);
             impl_->draft_stats.lookup_verified += count;

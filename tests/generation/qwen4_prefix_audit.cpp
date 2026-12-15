@@ -21,6 +21,7 @@
 #include "kernstride/qwen4_model.hpp"
 #include "kernstride/text_decoder.hpp"
 #include "qwen/qwen4_graph.hpp"
+#include "../../src/runtime/verification_trace.hpp"
 
 namespace {
 using namespace engine;
@@ -273,6 +274,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         ++index;
     };
     check(take(session->consume_prefill_tail(prompt, true)));
+    size_t siblings = 0, alternate = 0;
     while (index < positions) {
         const auto token = top(rows[index - 1]);
         if (index + 1 == positions) {
@@ -282,13 +284,30 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
             ++index;
             break;
         }
+        runtime::VerificationTrace trace;
+        runtime::VerificationTrace::Scope capture(mtp ? &trace : nullptr);
         const auto batch = take(session->verify_adaptive(token, {}, std::min<size_t>(8, positions - index), false, 8));
         require(!batch.steps.empty(), ErrorCode::numerical, "Empty verification batch");
+        if (!trace.parents.empty()) {
+            require(trace.accepted.size() == batch.steps.size() && trace.accepted.front() == 0,
+                    ErrorCode::numerical, "Invalid accepted path");
+            for (size_t i = 1; i < trace.accepted.size(); ++i) {
+                const auto row = trace.accepted[i];
+                require(row < trace.parents.size() && trace.parents[row] == trace.accepted[i - 1] &&
+                            trace.tokens.at(row) == batch.steps[i - 1].selected,
+                        ErrorCode::numerical, "Accepted token outside its branch");
+            }
+            if (trace.parents.size() == 3 && trace.parents[2] == 0) {
+                ++siblings;
+                alternate += trace.accepted.size() > 1 && trace.accepted[1] == 2;
+            }
+        }
         for (const auto& step : batch.steps) check(step);
     }
     std::println("native vs {} tokens and FP32 logits {}/{} bitwise OK", mtp ? "MTP" : "DFlash2", index, positions);
     if (mtp) {
-        std::println("MTP max depth={}", session->mtp_stats().max_draft_depth);
+        std::println("MTP max depth={} sibling rounds={} second sibling accepted={}",
+                     session->mtp_stats().max_draft_depth, siblings, alternate);
         // Force every draft to terminate before its first candidate. The next window
         // must see only the committed anchor in its N-gram history and recurrent state.
         take(session->reset());
@@ -296,7 +315,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         check(take(session->consume_prefill_tail(prompt, true)));
         std::vector<uint32_t> stop(vocabulary);
         for (uint32_t i = 0; i < vocabulary; ++i) stop[i] = i;
-        const auto stopped = take(session->verify_adaptive(top(rows[0]), stop, 2));
+        const auto stopped = take(session->verify_adaptive(top(rows[0]), stop, 3));
         require(stopped.steps.size() == 1 && session->mtp_stats().accepted == 0,
                 ErrorCode::numerical, "MTP accepted an end-of-generation candidate");
         check(stopped.steps.front());

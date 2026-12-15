@@ -2056,10 +2056,11 @@ public:
         const auto formats = tiled_routed_expert_formats(routed);
         const auto bits = [&](size_t i) { return formats[i] == GGUF_FMT_AF8G64 ? 8u : 4u; };
         const bool verify8 = serial_math && tokens == 8;
-        const bool column_q4 = verify8 && bits(0) == 4 && bits(1) == 4 && bits(2) == 4;
+        const bool column = verify8 || (serial_math && tokens == 3);
+        const bool column_q4 = column && bits(0) == 4 && bits(1) == 4 && bits(2) == 4;
         const bool chained = column_q4 && device.apple_gpu_family() == 9 && hidden / 64 <= 64;
-        const bool column_q8 = verify8 && bits(0) == 8 && bits(1) == 8 && bits(2) == 8;
-        const bool mpp_q8 = column_q8 && device.apple_gpu_family() == 9;
+        const bool column_q8 = column && bits(0) == 8 && bits(1) == 8 && bits(2) == 8;
+        const bool mpp_q8 = verify8 && column_q8 && device.apple_gpu_family() == 9;
         // Bound both indirect grids even when every route is distinct.
         const uint32_t tile_rows =
             (serial_math && !mpp_q8) || tokens <= GGUF_COLUMN_ROWS ? GGUF_COLUMN_ROWS : GGUF_TABLE16_ROWS;
@@ -4571,9 +4572,9 @@ public:
         const uint32_t mode = static_cast<uint32_t>(write_coefficients) |
                               (static_cast<uint32_t>(read_coefficients) << 1) | (static_cast<uint32_t>(loaded) << 2);
         if (!output) {
-            require(branch && bf16_branch && width == 2048 && tokens == 8,
+            require(branch && bf16_branch && width == 2048 && (tokens == 8 || tokens == 3),
                     ErrorCode::unsupported,
-                    "Packed-only stream RMS requires eight BF16 branch rows and four 2048-wide streams");
+                    "Packed-only stream RMS requires three or eight BF16 branch rows and four 2048-wide streams");
             const auto parts = floats(tokens * streams * streams);
             const auto bytes = tokens * sizeof(uint32_t);
             const auto counters = resource("stream injection arrivals", bytes, Kind::state);
