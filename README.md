@@ -2,7 +2,7 @@
 
 KernStride 是面向 Apple Silicon 的 C++23 本地推理引擎。可以直接在终端运行模型，启动兼容 OpenAI API 的本地服务，或通过 C++ 和 Swift 在应用中使用同一套推理运行时。
 
-[构建](#构建) · [本地对话](#本地对话) · [图像生成与编辑](#图像生成与编辑) · [语音](#离线语音识别与合成) · [服务与 Codex](#本地推理服务与-codex) · [测试](#测试与验证)
+[构建](#构建) · [本地对话](#本地对话) · [图像生成与编辑](#图像生成与编辑) · [语音](#离线语音识别与合成) · [服务与 Codex](#本地推理服务与-codex) · [性能实测](#性能实测) · [测试](#测试与验证)
 
 | 任务 | 模型或后端 | 输入与运行方式 |
 | --- | --- | --- |
@@ -258,6 +258,86 @@ build/swiftaudit
 build/ks_inference_audit build/kernstride "$MODEL" native
 build/swiftaudit build/kernstride "$MODEL" native
 ```
+
+## 性能实测
+
+Apple M4 Max（40 核 GPU、128 GiB 统一内存），macOS 27.3，LLVM 23.1.8，Release 构建。
+
+### Qwen4-35B-A3B 文本生成
+
+在这条英译中提示上，DFlash2 相对逐词模式的解码速度提升约 **36%（oQ4e）** 和 **26%（8bit）**。MTP 在两种权重下都更慢，且输出与逐词解码不同。
+
+使用[英译中提示](tests/assets/emerson/1024.txt)，输入 1,024 个词元，贪心生成 128 个词元。Metal 整图使用 BF16 KV，上下文容量为 4,096。每种配置预跑一次后测三轮，每次启动独立进程，未控制系统文件缓存。表中为三轮中位数，括号内为解码速度的最小值和最大值。
+
+| 权重 | 解码方式 | 至首词（ms） | 预填充（词元/秒） | 解码（词元/秒） | 生成总耗时（秒） | 与同权重逐词输出对比 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| oQ4e | 逐词 | 549.5 | 1,864 | 80.9（80.4–81.6） | 2.117 | 基线 |
+| oQ4e | MTP | 619.8 | 1,652 | 70.5（70.3–71.8） | 2.419 | 首处分叉在第 17 个词元 |
+| oQ4e | DFlash2（8 行） | 561.7 | 1,823 | 110.2（107.9–111.5） | 1.714 | 三轮均一致 |
+| 8bit | 逐词 | 558.2 | 1,834 | 74.7（73.3–74.8） | 2.257 | 基线 |
+| 8bit | MTP | 644.2 | 1,590 | 63.4（63.4–63.5） | 2.647 | 首处分叉在第 19 个词元 |
+| 8bit | DFlash2（8 行） | 577.9 | 1,772 | 94.3（82.0–97.3） | 1.925 | 三轮均一致 |
+
+首词时间从开始消费提示算起。首词计入预填充，解码速度按剩余 127 个词元计算。计时均不含加载模型和分词。输出对比检查三轮的词元 ID，位置从 1 开始。未读回完整 logits。推测解码的收益会随提示和候选接受率变化。
+
+<details>
+<summary>复现文本测试</summary>
+
+使用 `Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16`（`4fa35060`）和 `Synomancer/Qwen4-35B-A3B-8bit-mtp-bf16`（`8937a164`）。将 `MODEL` 设为对应的本地快照目录。提示文件已含聊天模板，下面演示一轮正序测试，先取出用户消息，再由 CLI 套用一次模板。预跑用正序，正式测试依次用反序、正序、反序。
+
+```sh
+prompt=$(sed '1d; /<|im_end|>$/s/<|im_end|>$//; /<|im_start|>assistant/,$d' tests/assets/emerson/1024.txt)
+out=$(mktemp -d)
+(
+  for mode in native mtp dflash2; do
+    case "$mode" in
+      native)  set -- ;;
+      mtp)     set -- --mtp ;;
+      dflash2) set -- --draft-model "$MODEL/dflash2" --verify-rows 8 ;;
+    esac
+    build/kernstride "$MODEL" --input-mode chat --prompt "$prompt" --capacity 4096 \
+      --kv-format bf16 --max-tokens 128 --metrics --output "$out/$mode" "$@"
+  done
+)
+```
+
+核对各目录 `manifest.json` 的 `prompt_ids` 与 [1024.ids](tests/assets/emerson/1024.ids)，再比较 `selected_ids`。计时取自 `performance` 中的 `prefill_until_first_selection_ns`、`decode_wall_ns` 和 `generation_wall_ns`。详见[计时边界](docs/design.md#时间边界与分母)。
+
+</details>
+
+### Qwen-Image 2.1 文生图
+
+使用 `Synomancer/Qwen-Image-2.1-KS-BF16-MMA`（`5ea60677`）生成一张 **512×512** 图像，40 步全程耗时 **75.46 秒**。这是一次独立进程的实测，包含模型加载、条件准备、去噪、解码和 PNG 写入。文件缓存状态未控制。
+
+| 模型加载 | 条件准备 | DiT 去噪合计 | 第 1 步 | 第 2–40 步中位数 | VAE 解码 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 19.79 秒 | 2.34 秒 | 52.43 秒 | 1.16 秒 | 1.35 秒 | 0.69 秒 |
+
+单步时间已包含在去噪合计中。全程耗时取 `time` 的 `real`，各阶段取输出目录下 `manifest.json` 的 `seconds` 和 `step_seconds`。
+
+```sh
+/usr/bin/time -p build/kernstride image generate Synomancer/Qwen-Image-2.1-KS-BF16-MMA \
+  --prompt "A single bright red apple on a white table, studio photograph." \
+  --width 512 --height 512 --steps 40 --seed 42 --guidance 1 --output apple-512
+```
+
+<details>
+<summary>DiT 注意力 GPU 耗时</summary>
+
+固定 32 个头、每头 128 维和 21 个前缀词元。两条路径各运行 5 次，取 Metal 命令缓冲区的 GPU 耗时中位数。优化路径包含 KV 重排，三组输出均与基线逐位一致。加速比仅适用于该算子。
+
+| 图像词元 | 有序长序列基线 | 优化路径 | 加速比 |
+| ---: | ---: | ---: | ---: |
+| 256 | 0.821 ms | 0.324 ms | 2.54× |
+| 1,024 | 12.597 ms | 3.792 ms | 3.32× |
+| 4,096 | 245.726 ms | 78.541 ms | 3.13× |
+
+```sh
+cmake --build build --target ks_image_tensor_tests
+build/ks_image_tensor_tests --ordered-dit
+```
+
+</details>
 
 ## 测试与验证
 
