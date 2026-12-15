@@ -95,6 +95,7 @@ namespace {
         std::array<DraftProposalPlan, 3> dflash_proposals_;
         Id second_position_, second_embedding_, second_ple_, proposal_, allow_bonus_, accepted_;
         Id draft_selected_;
+        bool device_mtp_head_ = false;
         std::array<Id, 2> verified_selected_, verified_logits_;
         using Wide = std::vector<Id>;
         bool affine_model_ = false;
@@ -2526,6 +2527,45 @@ namespace {
             window.ahead.emplace(tensor_.compile(device_, desc, arena_budget));
         }
 
+        // Keep autoregressive candidates on device. Only the draft head uses vocabulary bands.
+        Id mtp_device_proposals(PrefillPlan& inputs, Id anchor, uint32_t width, Qwen4DraftVocabulary mode) {
+            using Bands = Qwen4DraftVocabularyBands;
+            const auto table = weight("token_embd.weight"), lm = weight("output.weight");
+            const auto saved_position = position_, saved_embedding = embedding_;
+            const auto leading = mode == Qwen4DraftVocabulary::full ? vocab : Bands::leading(mode);
+            Wide proposals;
+            std::optional<Id> previous;
+            window_width_ = 0;
+            for (uint32_t i = 0; i + 1 < width; ++i) {
+                position_ = inputs.positions[i];
+                embedding_ = tensor_.gather_affine_rows_f32(table, i ? proposals.back() : anchor,
+                                                            numerical_status(), vocab, hidden, 1);
+                fast_verification_ = true;
+                previous = draft(previous);
+                fast_verification_ = false;
+                const auto x = mix("mtp.output_hc", *previous, false).input;
+                const auto packed = tensor_.pack_affine_bf16(tensor_.read(x));
+                const auto logits = tensor_.affine_column_vocab_head(device_, lm, packed, vocab, hidden, 1, 0, leading);
+                const auto best = tensor_.resource("MTP prefix winner", 4);
+                tensor_.argmax_rows(tensor_.read(logits), tensor_.write(best), leading, 1);
+                if (leading == vocab) {
+                    proposals.push_back(best);
+                } else {
+                    const auto special = tensor_.affine_column_vocab_head(device_, lm, packed, vocab, hidden, 1,
+                                                                         Bands::trailing, vocab - Bands::trailing);
+                    const auto selected = tensor_.resource("MTP candidate", 4);
+                    linear("qwen4_mtp_band_select", 1, {tensor_.read(logits), tensor_.read(best),
+                           tensor_.read(special), tensor_.write(selected)},
+                           {tensor_.arg(4, std::array{Bands::trailing, vocab - Bands::trailing})});
+                    proposals.push_back(selected);
+                }
+            }
+            position_ = saved_position;
+            embedding_ = saved_embedding;
+            window_width_ = width;
+            return proposals.size() == 1 ? proposals.front() : tensor_.pack_rows(proposals, 1);
+        }
+
         void verification_window_plan(VerifyWindow& window, uint32_t width, bool dense_history,
                                       std::optional<Qwen4DraftVocabulary> vocabulary = {}) {
             window_width_ = width;
@@ -2580,10 +2620,14 @@ namespace {
                 const auto table = weight("token_embd.weight");
                 const auto tree = use_tree ? std::optional(Qwen4Dflash2::VerifyTree{
                     device.tokens, *inputs.tree, device.length, device.eog, device.lookup, width}) : std::nullopt;
-                const auto residual = window.ahead ? window.residual :
-                    draft_layers(table, inputs.positions.front(), device.anchor);
-                window.proposals = dflash2_->select(tensor_, device_, residual, device.anchor, weight("output.weight"),
-                                                   *vocabulary, numerical_status(), tree);
+                if (chain) {
+                    window.proposals = mtp_device_proposals(inputs, device.anchor, width, *vocabulary);
+                } else {
+                    const auto residual = window.ahead ? window.residual :
+                        draft_layers(table, inputs.positions.front(), device.anchor);
+                    window.proposals = dflash2_->select(tensor_, device_, residual, device.anchor, weight("output.weight"),
+                                                       *vocabulary, numerical_status(), tree);
+                }
                 window.draft_submit_before = static_cast<graph::NodeId>(desc.nodes.size());
                 if (!use_tree) {
                     linear("qwen4_draft_window_tokens", 1,
@@ -2594,7 +2638,8 @@ namespace {
                 const auto embeddings = tensor_.gather_affine_rows_f32(table, device.tokens, numerical_status(),
                                                                       vocab, hidden, width);
                 const auto ngrams = draft_ngram_rows(device.tokens, device.predecessors, width, inputs.tree);
-                if (use_tree) {
+                if (use_tree || chain) {
+                    if (chain) tensor_.unpack_rows(embeddings, inputs.embeddings, hidden);
                     inputs.packed_embeddings = embeddings;
                     inputs.packed_ngrams = ngrams;
                 } else {
@@ -2609,7 +2654,7 @@ namespace {
             const auto lm = weight("output.weight");
             const auto row_bytes = uint64_t{vocab} * sizeof(float);
             fast_verification_ = true;
-            if (chain) {
+            if (chain && !vocabulary) {
                 inputs.packed_embeddings = tensor_.pack_rows(inputs.embeddings, hidden);
                 inputs.packed_ngrams = tensor_.pack_rows(inputs.ngrams, hidden);
             }
@@ -2680,9 +2725,11 @@ namespace {
                     tensor_.export_output(*window.accepted_path, "Verification rows");
                 }
             } else if (chain) {
+                const auto length = window.device ? window.device->length :
+                    tensor_.constant("MTP window width", std::as_bytes(std::span(&width, 1)));
                 linear("qwen4_accept_chain", 1,
                        {tensor_.read(window.selected), tensor_.read(window.proposals), tensor_.write(window.committed),
-                        tensor_.update(gdn_decision())}, {tensor_.arg(4, width)}, 32);
+                        tensor_.update(gdn_decision()), tensor_.read(length)}, {}, 32);
             } else if (window.device) {
                 linear("qwen4_accept_device_draft", 1,
                        {tensor_.read(window.selected), tensor_.read(window.device->tokens),
@@ -2885,13 +2932,12 @@ namespace {
                 dflash2_->bind(tensor_, capacity);
             }
             device_ngrams_ = device_ngram_layout();
-            std::optional<Id> draft_residual;
-            if (mtp_) {
-                previous_hidden_ = state("MTP previous residual", residual_width * sizeof(float));
-                draft_residual = draft();
-            }
+            device_mtp_head_ = mtp_ && capacity_ > 1 && use_retained_gdn() &&
+                               tensor_.supports_affine_vocab_head(weight("output.weight"), vocab, hidden);
+            // Bind the same N-gram shards to the initial graph so the first
+            // verification window does not have to establish GPU residency.
             const auto host_embedding = embedding_, host_ngram = ple_input_;
-            if (device_ngrams_ && !mtp_) {
+            if (device_ngrams_ && (!mtp_ || device_mtp_head_)) {
                 const auto begin = tensor_.description.nodes.size();
                 decode_token_ = tensor_.resource("Decode token", 4, Kind::input);
                 decode_history_ = tensor_.resource("Decode predecessors", 8, Kind::input);
@@ -2899,6 +2945,11 @@ namespace {
                                                              numerical_status(), vocab, hidden, 1);
                 ple_input_ = draft_ngram_rows(*decode_token_, *decode_history_, 1);
                 gathered_.emplace(GatherInputs{begin, tensor_.description.nodes.size(), embedding_, ple_input_, {}, {}});
+            }
+            std::optional<Id> draft_residual;
+            if (mtp_) {
+                previous_hidden_ = state("MTP previous residual", residual_width * sizeof(float));
+                draft_residual = draft();
             }
             const auto residual = residual_input(embedding_);
             start_dflash_capture(1);
@@ -3051,21 +3102,24 @@ namespace {
                 ? Qwen4GraphBackend::max_tree_rows - 1 : Qwen4GraphBackend::dflash2_proposal_count;
         }
 
-        bool supports_device_draft_window() const noexcept { return dflash2_ && device_ngrams_.has_value(); }
+        bool supports_device_draft_window() const noexcept {
+            return device_ngrams_ && (dflash2_ || device_mtp_head_);
+        }
 
         Qwen4DeviceDraftBatch verify_device_draft_window(uint32_t position, uint32_t anchor, uint32_t width,
                                                          std::array<uint32_t, 2> predecessors,
                                                          std::span<const uint32_t> eog,
                                                          Qwen4DraftVocabulary vocabulary, const Qwen4LookupChain& chain, uint32_t tree_rows) {
             const auto mode = static_cast<size_t>(vocabulary);
-            require(supports_device_draft_window() && width >= 2 && width <= Qwen4GraphBackend::max_tree_rows &&
+            const auto max_rows = mtp_ ? Qwen4GraphBackend::max_draft_depth + 1 : Qwen4GraphBackend::max_tree_rows;
+            require(supports_device_draft_window() && width >= 2 && width <= max_rows &&
                         position <= capacity_ && width <= capacity_ - position && anchor < vocab && mode < 3,
                     ErrorCode::invalid_argument, "Qwen4 device draft window shape");
             const bool dense_history = sparse_history() && position + width <= qsa_dense_limit;
             // Reuse an already warm verification tree for the tail. Bound
             // physical slots by KV capacity and keep the same QSA regime.
             const uint32_t limit = width;
-            if (tree_rows == 8 && width < tree_rows && capacity_ - position >= tree_rows &&
+            if (dflash2_ && tree_rows == 8 && width < tree_rows && capacity_ - position >= tree_rows &&
                 dense_history == (sparse_history() && position + tree_rows <= qsa_dense_limit)) {
                 const auto& full = device_verify_windows_[dense_history][mode][tree_rows - 1];
                 if (full.inputs.graph && full.inputs.tree) width = tree_rows;
@@ -3080,6 +3134,7 @@ namespace {
                 std::memcpy(tensor_.idle_state(device_, window.next_anchor).data(), &anchor, 4);
                 tensor_graph_take(window.ahead->execute(window.ahead->plan().key(), {}, {}));
             }
+            const bool tree = !mtp_ && window.inputs.tree.has_value();
             const auto& device = *window.device;
             std::array<uint32_t, eog_words> eog_mask{};
             for (const auto id : eog) {
@@ -3098,17 +3153,17 @@ namespace {
             input[count++] = {device.anchor, 0, std::as_bytes(std::span(&anchor, 1))};
             input[count++] = {device.predecessors, 0, std::as_bytes(std::span(predecessors))};
             const TreeInput tree_input{chain, limit};
-            if (window.inputs.tree) input[count++] = {device.lookup, 0, std::as_bytes(std::span(&tree_input, 1))};
+            if (tree) input[count++] = {device.lookup, 0, std::as_bytes(std::span(&tree_input, 1))};
             input[count++] = {device.eog, 0, std::as_bytes(std::span(eog_mask))};
             std::vector<MetalGraphRead> reads{
                 MetalGraphRead{window.committed, 0, sizeof(uint32_t)},
                 MetalGraphRead{window.path_output.value_or(window.selected), 0, width * sizeof(uint32_t)},
-                MetalGraphRead{device.length, 0, (window.inputs.tree ? 3u : 1u) * sizeof(uint32_t)}};
+                MetalGraphRead{device.length, 0, (tree ? 3u : 1u) * sizeof(uint32_t)}};
             auto* trace = runtime::VerificationTrace::active;
             const bool read_logits = window.audit_logits && (trace || std::getenv("KS_VISION_AUDIT"));
             if (read_logits) {
                 reads.push_back({*window.audit_logits, 0, size_t(width) * vocab * 4});
-                if (window.accepted_path) {
+                if (tree) {
                     reads.push_back({*window.accepted_path, 0, width * 4});
                 }
             }
@@ -3116,7 +3171,7 @@ namespace {
             if (trace) {
                 require(window.audit_logits.has_value(), ErrorCode::unsupported, "Missing verification head");
                 reads.push_back({device.tokens, 0, width * 4});
-                if (window.inputs.tree) {
+                if (tree) {
                     reads.push_back({*window.inputs.tree, 0, width * 16});
                 }
                 for (auto& [label, id] : window.audit_state) {
@@ -3149,24 +3204,23 @@ namespace {
                 std::memcpy(trace->tokens.data(), raw[cursor++].data(), length * 4);
                 trace->append(std::span(raw[3]).first(size_t(length) * vocab * 4));
                 require(trace->tokens.front() == anchor, ErrorCode::numerical, "Verification anchor");
-                if (window.inputs.tree) {
-                    const auto& tree = raw[cursor++];
+                if (tree) {
+                    const auto& nodes = raw[cursor++];
                     trace->parents.resize(length);
                     for (uint32_t i = 1; i < length; ++i) {
-                        std::memcpy(&trace->parents[i], tree.data() + 16 * i + 4, 4);
+                        std::memcpy(&trace->parents[i], nodes.data() + 16 * i + 4, 4);
                     }
                     trace->accepted.resize(committed);
                     std::memcpy(trace->accepted.data(), raw[4].data(), 4 * committed);
-                    for (auto& [label, id] : window.audit_state) {
-                        trace->shadow.emplace(label, raw[cursor++]);
-                    }
                 } else {
                     trace->chain({}, committed);
                 }
+                for (auto& [label, id] : window.audit_state)
+                    trace->shadow.emplace(label, raw[cursor++]);
             }
             Qwen4DeviceDraftBatch result;
             result.proposed = length - 1;
-            if (window.inputs.tree) {
+            if (tree) {
                 std::memcpy(&result.lookup_rows, raw[2].data() + 4, 4);
                 std::memcpy(&result.lookup_agreements, raw[2].data() + 8, 4);
             }
@@ -3174,7 +3228,7 @@ namespace {
             for (uint32_t i = 0; i < committed; ++i) {
                 if (read_logits) {
                     uint32_t index = i;
-                    if (window.accepted_path) {
+                    if (tree) {
                         std::memcpy(&index, raw[4].data() + 4 * i, 4);
                     }
                     require(index < width, ErrorCode::numerical, "Verification path index");

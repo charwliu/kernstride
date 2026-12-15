@@ -1003,9 +1003,9 @@ struct Qwen4Session::Impl {
     }
 
     void mark_draft_history(std::span<const uint32_t> tokens) {
-        if (!graph->parallel_draft()) return;
+        if (!graph->parallel_draft() && !mtp) return;
         // The current anchor was indexed before constructing the verification tree.
-        lookup.append(tokens.subspan(lookup.tokens().size() > position ? 1 : 0));
+        if (graph->parallel_draft()) lookup.append(tokens.subspan(lookup.tokens().size() > position ? 1 : 0));
         using Bands = Qwen4DraftVocabularyBands;
         // Like Splash, consider the pending anchor and the preceding 63 committed tokens.
         for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1352,6 +1352,8 @@ Result<Qwen4Verification> Qwen4Session::verify_next(uint32_t token, std::span<co
         ++impl_->draft_stats.verification_batches;
         const uint32_t committed = verified.second ? 2u : 1u;
         impl_->draft_stats.verified_tokens += committed;
+        const std::array consumed{token, candidate};
+        impl_->mark_draft_history(std::span(consumed).first(committed));
         impl_->predecessors = verified.second ? std::array{candidate, token}
                                              : std::array{token, impl_->predecessors[0]};
         impl_->position += committed;
@@ -1415,7 +1417,8 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             impl_->full_draft_streak = 0;
         }
     };
-    if (!parallel && (!adaptive || depth == 1)) {
+    const bool device_chain = !parallel && adaptive && impl_->graph->supports_device_draft_window();
+    if (!parallel && !device_chain && (!adaptive || depth == 1)) {
         auto paired = verify_next(token, eog, capture);
         if (!paired) {
             return std::unexpected(std::move(paired.error()));
@@ -1455,6 +1458,15 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
         };
         std::array<uint32_t, width> ids{};
         ids[0] = token;
+        if (device_chain) {
+            auto round = take(impl_->graph->verify_device_draft_window(start, token, static_cast<uint32_t>(depth + 1),
+                impl_->predecessors, eog, impl_->draft_vocabulary(token), {}, 0));
+            require(round.proposed <= depth && round.verification.steps.size() <= depth + 1,
+                    ErrorCode::numerical, "Qwen4 device MTP window width");
+            for (size_t i = 1; i < round.verification.steps.size(); ++i)
+                ids[i] = round.verification.steps[i - 1].selected;
+            return finish(std::move(round.verification), ids, round.proposed);
+        }
         if (tree) {
             auto& lookup = impl_->lookup;
             if (lookup.tokens().size() == start) lookup.append(std::span(&token, 1));

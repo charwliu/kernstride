@@ -287,7 +287,24 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         for (const auto& step : batch.steps) check(step);
     }
     std::println("native vs {} tokens and FP32 logits {}/{} bitwise OK", mtp ? "MTP" : "DFlash2", index, positions);
-    if (mtp) std::println("MTP max depth={}", session->mtp_stats().max_draft_depth);
+    if (mtp) {
+        std::println("MTP max depth={}", session->mtp_stats().max_draft_depth);
+        // Force every draft to terminate before its first candidate. The next window
+        // must see only the committed anchor in its N-gram history and recurrent state.
+        take(session->reset());
+        index = 0;
+        check(take(session->consume_prefill_tail(prompt, true)));
+        std::vector<uint32_t> stop(vocabulary);
+        for (uint32_t i = 0; i < vocabulary; ++i) stop[i] = i;
+        const auto stopped = take(session->verify_adaptive(top(rows[0]), stop, 2));
+        require(stopped.steps.size() == 1 && session->mtp_stats().accepted == 0,
+                ErrorCode::numerical, "MTP accepted an end-of-generation candidate");
+        check(stopped.steps.front());
+        const auto resumed = take(session->verify_adaptive(top(rows[1]), {}, 2));
+        require(!resumed.steps.empty(), ErrorCode::numerical, "Empty MTP window after stop");
+        for (const auto& step : resumed.steps) check(step);
+        std::println("MTP stop and resume bitwise OK");
+    }
 }
 } // namespace
 

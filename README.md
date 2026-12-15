@@ -58,7 +58,7 @@ build/kernstride "$MODEL" --input-mode chat --prompt "你好" \
 | 选项 | 适用条件 |
 | --- | --- |
 | `--kv-format int8` | 量化 Qwen4 Metal 整图默认使用 BF16 KV。INT8 为每个词元的每个 KV 头保存独立的 FP32 缩放因子，GDN 递推状态仍为 FP32。 |
-| `--mtp` | 快照须包含 MTP 权重。 |
+| `--mtp` | 快照须包含 MTP 权重。支持的 Apple9 设备上，Q6／Q8 G64 词表头和兼容的 N-gram 权重可启用 GPU 草稿交接。自适应解码按近期词元缩小草稿词表，主模型始终验证完整词表。 |
 | `--draft-model DIR` | 使用本地 BF16 DFlash2 草稿快照，可加 `--verify-rows 4`、`8` 或 `16`。草稿 KV 保持 BF16。 |
 
 `--mtp` 和 `--draft-model` 二选一。量化模型的预填充按最多 2,048 个词元分块。详见[Metal 整图](docs/design.md#qwen4-metal-整图)和[推测解码](docs/design.md#qwen4-dflash2)。

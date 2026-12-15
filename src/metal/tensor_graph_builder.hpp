@@ -5823,17 +5823,28 @@ public:
 
 
     Id affine_column_vocab_head(MetalMatvec& device, Id weights, Id input, uint32_t rows, uint32_t columns,
-                                uint32_t tokens) {
+                                uint32_t tokens, uint32_t first = 0, uint32_t count = 0) {
         require(
             supports_affine_vocab_head(weights, rows, columns), ErrorCode::unsupported, "Metal Q6/Q8 G64 column head");
         const bool q6 = weights_.at(weights)->affine->bits == 6;
-        const auto planes = [&] {
+        auto planes = [&] {
             if (q6) {
                 return tiled_q6_head_planes(device, weights, rows, columns);
             }
             const auto q8 = pack_tiled_affine_planes(device, weights, rows, columns);
             return std::array{q8.codes, q8.codes, q8.metadata};
         }();
+        // Aligned row ranges share the prepacked code and coefficient planes.
+        if (count || first) {
+            require(first <= rows && count && count <= rows - first && first % QUANT_TILE_ROWS == 0 &&
+                        count % GGUF_TILE_COLUMNS == 0, ErrorCode::invalid_argument, "Column head row range");
+            for (auto& plane : planes) {
+                const auto stride = plane.bytes / rows;
+                plane.offset += stride * first;
+                plane.bytes = stride * count;
+            }
+            rows = count;
+        }
         const auto result = floats(uint64_t{tokens} * rows, "column logits", Kind::output);
         if (tokens == 8 && columns == 2048 && rows >= 8192 && device.apple_gpu_family() == 9 &&
             DispatchPolicy{device.device_name(), device.gpu_core_count()}.tiled_column_splits(

@@ -28,12 +28,31 @@ kernel void qwen4_accept_window(const device uint* selected [[buffer(0)]],
     if (!lane) committed = qwen4_accepted_prefix(selected, proposals, width);
 }
 
+// Compare the winning prefix logit with the special-token band in original ID order.
+kernel void qwen4_mtp_band_select(const device float* prefix [[buffer(0)]],
+                                  const device uint& winner [[buffer(1)]],
+                                  const device float* tail [[buffer(2)]], device uint& selected [[buffer(3)]],
+                                  constant uint2& band [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],
+                                  uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint2 partials[4];
+    uint id = winner;
+    float best = id < band.x ? prefix[id] : -INFINITY;
+    for (uint i = tid; i < band.y; i += 128) {
+        if (tail[i] > best) {
+            best = tail[i];
+            id = band.x + i;
+        }
+    }
+    const auto result = tensor_argmax_row_reduce(best, id, simd, lane, partials);
+    if (!tid) selected = result.y;
+}
+
 kernel void qwen4_accept_chain(const device uint* selected [[buffer(0)]],
                                const device uint* proposals [[buffer(1)]],
                                device uint& committed [[buffer(2)]], device uint& decision [[buffer(3)]],
-                               constant uint& width [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
+                               const device uint& length [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
     if (lane) return;
-    const uint count = qwen4_accepted_prefix(selected, proposals, width);
+    const uint count = qwen4_accepted_prefix(selected, proposals, length);
     committed = count;
     // A linear path always accepts the low 'count' rows of the newly written tape.
     decision = ((decision ^ 0x80000000u) & 0x80000000u) | ((1u << count) - 1);

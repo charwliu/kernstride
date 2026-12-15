@@ -79,7 +79,7 @@ struct Qwen4PrefillNgrams {
     std::array<uint32_t, 2> history{};
 };
 
-/** @brief Contiguous leading and trailing token bands used by DFlash2. */
+/** @brief Contiguous leading and trailing token bands used by DFlash2 and MTP. */
 enum class Qwen4DraftVocabulary : uint32_t { full, multilingual, narrow };
 
 struct Qwen4LookupChain {
@@ -159,7 +159,7 @@ public:
     virtual Result<Qwen4DeviceDraftBatch>
     verify_device_draft_window(uint32_t, uint32_t, uint32_t, std::array<uint32_t, 2>,
                                std::span<const uint32_t>, Qwen4DraftVocabulary, const Qwen4LookupChain&, uint32_t) {
-        return unexpected_error(ErrorCode::unsupported, "Qwen4 device DFlash2 verification");
+        return unexpected_error(ErrorCode::unsupported, "Qwen4 device draft verification");
     }
     /** @brief Advance the draft state for the current input, followed by verification of that same input. */
     virtual Result<uint32_t> propose(uint32_t, std::span<const float>) {
