@@ -15,17 +15,28 @@ kernel void qwen4_accept_draft(const device uint& selected [[buffer(0)]],
     }
 }
 
+inline uint qwen4_accepted_prefix(const device uint* selected, const device uint* proposals, uint width) {
+    uint count = 1;
+    while (count < width && selected[count - 1] == proposals[count - 1]) ++count;
+    return count;
+}
+
 kernel void qwen4_accept_window(const device uint* selected [[buffer(0)]],
                                const device uint* proposals [[buffer(1)]],
                                device uint& committed [[buffer(2)]], constant uint& width [[buffer(3)]],
                                uint lane [[thread_index_in_simdgroup]]) {
-    if (!lane) {
-        uint count = 1;
-        while (count < width && selected[count - 1] == proposals[count - 1]) {
-            ++count;
-        }
-        committed = count;
-    }
+    if (!lane) committed = qwen4_accepted_prefix(selected, proposals, width);
+}
+
+kernel void qwen4_accept_chain(const device uint* selected [[buffer(0)]],
+                               const device uint* proposals [[buffer(1)]],
+                               device uint& committed [[buffer(2)]], device uint& decision [[buffer(3)]],
+                               constant uint& width [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
+    if (lane) return;
+    const uint count = qwen4_accepted_prefix(selected, proposals, width);
+    committed = count;
+    // A linear path always accepts the low 'count' rows of the newly written tape.
+    decision = ((decision ^ 0x80000000u) & 0x80000000u) | ((1u << count) - 1);
 }
 
 kernel void qwen4_draft_window_tokens(

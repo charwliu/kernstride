@@ -2,6 +2,17 @@
 
 详见[数值与性能对照](../../docs/design.md#qwen4-数值与性能对照)。
 
+## MTP 与逐词解码
+
+用随附 MTP 权重的模型分别运行两条提示。工具先保存 Native 的 128 行完整 FP32 logits，释放模型后加载 MTP，使用 BF16 KV 和自适应草稿深度重新生成。检查每个已提交词元及整行 logits，遇到差异时报告首个位置并失败。检查输出中的最大草稿深度，确认覆盖了多步验证。
+
+```sh
+cmake --build build-release --target ks_qwen4_prefix_audit
+for n in 1024 2052; do
+  build-release/ks_qwen4_prefix_audit "$MODEL" --mtp-parity "tests/assets/emerson/$n.ids"
+done
+```
+
 ## Splash 逐词基准与 DFlash2
 
 [英译中基准提示](../assets/emerson/README.md) 提供 1,024 和 2,052 词元的完整文本及预分词输入。每条提示需配套使用对应的参考 logits。

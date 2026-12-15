@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <print>
 #include <ranges>
 #include <span>
@@ -197,92 +198,110 @@ void checkpoint_audit(const std::filesystem::path& model, std::string_view mode,
     }
 }
 // Teacher-force Splash's greedy choices for cross-engine comparison. Restart
-// on the native trajectory to check accepted DFlash2 rows against native FP32.
+// on the native trajectory to check accepted speculative rows against native FP32.
 void reference_audit(const std::filesystem::path& model, const std::filesystem::path& prompt_file,
-                     const std::filesystem::path& reference_file) {
+                     const std::filesystem::path& reference_file, bool mtp = false) {
     constexpr size_t positions = 128, row_bytes = vocabulary * sizeof(float);
     std::ifstream input(prompt_file);
     std::vector<uint32_t> prompt{std::istream_iterator<uint32_t>(input), {}};
     require(input.eof() && !prompt.empty() && prompt.size() <= capacity - positions &&
                 std::ranges::all_of(prompt, [](auto id) { return id < vocabulary; }),
             ErrorCode::invalid_argument, "Invalid reference prompt");
-    std::ifstream reference(reference_file, std::ios::binary | std::ios::ate);
-    require(reference && reference.tellg() == std::streamoff(positions * row_bytes),
-            ErrorCode::io, "Expected 128 complete FP32 reference rows");
-    reference.seekg(0);
     // The device verification graph exports accepted logits only in audit mode.
     require(::setenv("KS_VISION_AUDIT", "1", 1) == 0, ErrorCode::io, "Cannot enable verification logits");
-    auto session = take(Qwen4Session::create(model, prompt.size() + positions <= 4096 ? 4096 : capacity, {}, false,
-        gpu::detail::create_qwen4_graph(model / "dflash2", Qwen4KvFormat::bf16)));
+    const auto window = prompt.size() + positions <= 4096 ? 4096u : capacity;
+    const auto open = [&](bool draft) {
+        return take(Qwen4Session::create(model, window, {}, mtp && draft,
+            gpu::detail::create_qwen4_graph(mtp ? std::filesystem::path{} : model / "dflash2", Qwen4KvFormat::bf16)));
+    };
+    std::optional session{open(false)};
     const auto top = [](std::span<const float> row) {
         require(row.size() == vocabulary && std::ranges::all_of(row, [](float x) { return std::isfinite(x); }),
                 ErrorCode::numerical, "Invalid logits row");
         return uint32_t(std::ranges::max_element(row) - row.begin());
     };
-    std::vector<float> expected(vocabulary);
-    auto actual = take(session.consume_prefill_tail(prompt, true)).logits;
-    size_t matches = 0, equal = 0, identical_rows = 0;
-    double squared = 0, maximum = 0;
-    for (size_t i = 0; i < positions; ++i) {
-        require(bool(reference.read(reinterpret_cast<char*>(expected.data()), row_bytes)),
-                ErrorCode::io, "Cannot read reference logits");
-        const auto target = top(expected), choice = top(actual);
-        if (target == choice) ++matches;
-        else std::println("position={} reference={} native={}", i + 1, target, choice);
-        const auto before = equal;
-        for (size_t j = 0; j < vocabulary; ++j) {
-            const double delta = double(actual[j]) - expected[j];
-            squared += delta * delta;
-            maximum = std::max(maximum, std::abs(delta));
-            if (!std::memcmp(&actual[j], &expected[j], sizeof(float))) ++equal;
-            else if (equal == i * vocabulary + j)
-                std::println("first mismatch position={} vocab_id={} reference={} native={}",
-                             i + 1, j, expected[j], actual[j]);
+    if (!mtp) {
+        std::ifstream reference(reference_file, std::ios::binary | std::ios::ate);
+        require(reference && reference.tellg() == std::streamoff(positions * row_bytes),
+                ErrorCode::io, "Expected 128 complete FP32 reference rows");
+        reference.seekg(0);
+        std::vector<float> expected(vocabulary);
+        auto actual = take(session->consume_prefill_tail(prompt, true)).logits;
+        size_t matches = 0, equal = 0, identical_rows = 0;
+        double squared = 0, maximum = 0;
+        for (size_t i = 0; i < positions; ++i) {
+            require(bool(reference.read(reinterpret_cast<char*>(expected.data()), row_bytes)),
+                    ErrorCode::io, "Cannot read reference logits");
+            const auto target = top(expected), choice = top(actual);
+            if (target == choice) ++matches;
+            else std::println("position={} reference={} native={}", i + 1, target, choice);
+            const auto before = equal;
+            for (size_t j = 0; j < vocabulary; ++j) {
+                const double delta = double(actual[j]) - expected[j];
+                squared += delta * delta;
+                maximum = std::max(maximum, std::abs(delta));
+                if (!std::memcmp(&actual[j], &expected[j], sizeof(float))) ++equal;
+                else if (equal == i * vocabulary + j)
+                    std::println("first mismatch position={} vocab_id={} reference={} native={}",
+                                 i + 1, j, expected[j], actual[j]);
+            }
+            if (equal - before == vocabulary) ++identical_rows;
+            if (!i) std::println("prefill bitwise={}/{}", equal, vocabulary);
+            if (i + 1 < positions) actual = take(session->consume(target, true)).logits;
         }
-        if (equal - before == vocabulary) ++identical_rows;
-        if (!i) std::println("prefill bitwise={}/{}", equal, vocabulary);
-        if (i + 1 < positions) actual = take(session.consume(target, true)).logits;
+        std::println("fixed top1={}/{} bitwise={}/{} max_abs={} rmse={}", matches, positions, equal,
+                     positions * vocabulary, maximum, std::sqrt(squared / (positions * vocabulary)));
+        std::println("complete rows bitwise={}/{}", identical_rows, positions);
     }
-    std::println("fixed top1={}/{} bitwise={}/{} max_abs={} rmse={}", matches, positions, equal,
-                 positions * vocabulary, maximum, std::sqrt(squared / (positions * vocabulary)));
-    std::println("complete rows bitwise={}/{}", identical_rows, positions);
-    take(session.reset());
+    take(session->reset());
     std::vector<std::vector<float>> rows;
-    rows.push_back(take(session.consume_prefill_tail(prompt, true)).logits);
+    rows.push_back(take(session->consume_prefill_tail(prompt, true)).logits);
     while (rows.size() < positions)
-        rows.push_back(take(session.consume(top(rows.back()), true)).logits);
-    take(session.reset());
+        rows.push_back(take(session->consume(top(rows.back()), true)).logits);
+    if (mtp) {
+        // Release the Native weights before opening the model with its draft head.
+        session.reset();
+        session.emplace(open(true));
+    } else {
+        take(session->reset());
+    }
     size_t index = 0;
     const auto check = [&](const Qwen4GraphStep& step) {
         require(index < positions && step.selected == top(rows[index]) && step.logits.size() == vocabulary &&
                     !std::memcmp(step.logits.data(), rows[index].data(), row_bytes),
-                ErrorCode::numerical, "DFlash2 mismatch at " + std::to_string(index + 1));
+                ErrorCode::numerical, std::string(mtp ? "MTP" : "DFlash2") + " mismatch at " + std::to_string(index + 1));
         ++index;
     };
-    check(take(session.consume_prefill_tail(prompt, true)));
+    check(take(session->consume_prefill_tail(prompt, true)));
     while (index < positions) {
         const auto token = top(rows[index - 1]);
         if (index + 1 == positions) {
-            const auto tail = take(session.consume(token, true));
+            const auto tail = take(session->consume(token, true));
             require(top(tail.logits) == top(rows[index]) && !std::memcmp(tail.logits.data(), rows[index].data(), row_bytes),
                     ErrorCode::numerical, "Single-token tail mismatch");
             ++index;
             break;
         }
-        const auto batch = take(session.verify_adaptive(token, {}, std::min<size_t>(8, positions - index), false, 8));
+        const auto batch = take(session->verify_adaptive(token, {}, std::min<size_t>(8, positions - index), false, 8));
         require(!batch.steps.empty(), ErrorCode::numerical, "Empty verification batch");
         for (const auto& step : batch.steps) check(step);
     }
-    std::println("native vs DFlash2 tokens and FP32 logits {}/{} bitwise OK", index, positions);
+    std::println("native vs {} tokens and FP32 logits {}/{} bitwise OK", mtp ? "MTP" : "DFlash2", index, positions);
+    if (mtp) std::println("MTP max depth={}", session->mtp_stats().max_draft_depth);
 }
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --checkpoint native|mtp|dflash2 [--short]");
+        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --mtp-parity PROMPT_IDS");
         return 2;
     }
     try {
+        if (std::string_view(argv[2]) == "--mtp-parity") {
+            require(argc == 4, ErrorCode::invalid_argument, "Expected --mtp-parity PROMPT_IDS");
+            reference_audit(argv[1], argv[3], {}, true);
+            return 0;
+        }
         if (std::string_view(argv[2]) == "--reference") {
             require(argc == 5, ErrorCode::invalid_argument, "Expected --reference PROMPT_IDS LOGITS_F32");
             reference_audit(argv[1], argv[3], argv[4]);

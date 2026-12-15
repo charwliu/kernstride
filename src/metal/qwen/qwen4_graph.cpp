@@ -700,7 +700,7 @@ namespace {
             const auto packed_mixed = pack_result ? std::optional(bf16_rows(tokens, hidden)) : std::nullopt;
             std::optional<MetalTensorGraphBuilder::AffineRegisterInput> register_input;
             const auto bf16 = norm_bf16 ? *norm_bf16 : tensor_.pack_affine_bf16(tensor_.read(*packed));
-            if (tokens <= GGUF_COLUMN_ROWS || (window_width_ && dflash2_)) {
+            if (tokens <= GGUF_COLUMN_ROWS || batched_verification()) {
                 using Segment = MetalTensorGraphBuilder::AffineProjectionSegment;
                 const auto low = tensor_.tiled_q8_columns(device_, bf16, std::array{Segment{down, rank, {}}},
                                                            tokens, residual_width, rank, false, true);
@@ -875,9 +875,13 @@ namespace {
 
         DispatchPolicy policy() const {return {device_.device_name(),device_.gpu_core_count()};}
 
+        bool batched_verification() const {
+            return window_width_ && (dflash2_ || (mtp_ && policy().apple9_register()));
+        }
+
         bool use_short_register_decode(uint32_t tokens) const {
             return policy().short_register(
-                tokens, Qwen4GraphBackend::max_tree_rows, dflash2_ && window_width_ == tokens);
+                tokens, Qwen4GraphBackend::max_tree_rows, batched_verification() && window_width_ == tokens);
         }
 
         bool supports_tiled_gdn_projection(const std::array<Id, 4>& weights) const {
@@ -998,7 +1002,7 @@ namespace {
         }
 
         bool use_retained_gdn() const {
-            return use_short_register_decode(1) && dflash2_ && capacity_ >= 2;
+            return use_short_register_decode(1) && (dflash2_ || mtp_) && capacity_ >= 2;
         }
 
         Id gdn_decision() {
@@ -1671,11 +1675,11 @@ namespace {
                 tensor_.stream_experts(std::stoul(p.substr(4)), ids, routed_weights, std::stoul(slots));
             }
             const bool q8_experts = std::ranges::find(formats, GGUF_FMT_AF8G64) != formats.end();
-            if ((window_width_ && dflash2_ && tokens <= Qwen4GraphBackend::max_tree_rows) || tokens <= 4 || (device_.apple_gpu_family() == 9 && tokens <= 8)) {
+            if ((batched_verification() && tokens <= Qwen4GraphBackend::max_tree_rows) || tokens <= 4 || (device_.apple_gpu_family() == 9 && tokens <= 8)) {
                 tensor_.short_affine_experts(device_, routed_weights, shared_weights,
                     input, ids, probabilities, shared_gate, residual, mixed.inject, numerical_status(),
                     tokens, routed, experts, hidden,
-                    expert_width, deferred, window_width_ && dflash2_);
+                    expert_width, deferred, batched_verification());
                 return;
             }
             const auto gate = routed_weights[0], up = routed_weights[1];
@@ -2328,7 +2332,11 @@ namespace {
                 const auto residual = draft(previous);
                 fast_verification_ = false;
                 const auto x = mix("mtp.output_hc", residual, false).input;
-                const auto draft_logits = project("output.weight", x, vocab, hidden);
+                const auto lm = weight("output.weight");
+                const auto draft_logits = use_short_register_decode(1) && tensor_.supports_affine_vocab_head(lm, vocab, hidden)
+                    ? tensor_.affine_column_vocab_head(device_, lm, tensor_.pack_affine_bf16(tensor_.read(x)),
+                                                       vocab, hidden, 1)
+                    : project("output.weight", x, vocab, hidden);
                 tensor_.argmax(tensor_.read(draft_logits), tensor_.write(draft_selected_));
                 if (draft_hidden_) {
                     tensor_.copy(residual, *draft_hidden_, residual_width * sizeof(float));
@@ -2354,6 +2362,7 @@ namespace {
                 two_position_layer(i, residuals, true);
             }
             fast_verification_ = false;
+            clear_gdn_decision();
             sync_draft_kv(residuals[0]);
             const auto lm = weight("output.weight");
             const bool column = use_short_register_decode(1) && tensor_.supports_affine_vocab_head(lm, vocab, hidden);
@@ -2458,7 +2467,7 @@ namespace {
             }
             // The column mixer already rounds to BF16. Only draft capture and
             // non-native index projections still require the expanded row.
-            const bool direct = width == 8 && !dflash2_->capture_slot(index) &&
+            const bool direct = width == 8 && (!dflash2_ || !dflash2_->capture_slot(index)) &&
                 (index % 4 != 3 || !sparse_history() ||
                  (tensor_.supports_tiled_float_af8g64(weight(p + "indexer.k_proj.weight"), 128, hidden) &&
                   (inputs.dense_verification ||
@@ -2536,6 +2545,18 @@ namespace {
             window.committed = tensor_.resource("Committed verification length", sizeof(uint32_t), Kind::output);
             Wide residuals(width), heads(width);
             const bool use_tree = use_short_register_decode(width) && dflash2_ && vocabulary;
+            const bool chain = mtp_ && use_short_register_decode(width);
+            if (chain) {
+                // MTP proposals are a single path. Physical and logical rows coincide.
+                std::vector<std::array<uint32_t, 4>> nodes(width);
+                std::vector<uint32_t> path(width);
+                for (uint32_t i = 0; i < width; ++i) {
+                    nodes[i] = {(2u << i) - 1, i ? i - 1 : 0, i, 0};
+                    path[i] = i;
+                }
+                inputs.tree = tensor_.constant("MTP ancestors", std::as_bytes(std::span(nodes)));
+                window.accepted_path = tensor_.constant("MTP row order", std::as_bytes(std::span(path)));
+            }
             if (use_tree) {
                 inputs.tree = tensor_.resource("DFlash2 verify tree", width * 4 * sizeof(uint32_t));
                 window.accepted_path = tensor_.resource("DFlash2 accepted row indices", width * sizeof(uint32_t));
@@ -2588,12 +2609,19 @@ namespace {
             const auto lm = weight("output.weight");
             const auto row_bytes = uint64_t{vocab} * sizeof(float);
             fast_verification_ = true;
-            if (use_tree) {
+            if (chain) {
+                inputs.packed_embeddings = tensor_.pack_rows(inputs.embeddings, hidden);
+                inputs.packed_ngrams = tensor_.pack_rows(inputs.ngrams, hidden);
+            }
+            std::optional<Id> packed_residual;
+            if (inputs.tree) {
                 const auto residual = residual_input(*inputs.packed_embeddings, width);
+                packed_residual = residual;
                 std::optional<std::array<Id, 2>> previous;
                 for (uint32_t i = 0; i < layers; ++i) {
                     verification_tree_layer(i, residual, inputs, width, previous);
                 }
+                if (chain && width > 1) residuals = separate_rows(residual, width, residual_width);
                 const bool register_head = tensor_.supports_affine_vocab_head(lm, vocab, hidden);
                 const auto head = verification_mix("output_hc", residual, width, false, register_head);
                 const auto logits = register_head
@@ -2601,7 +2629,7 @@ namespace {
                         : tensor_.affine_column_vocab_head(device_, lm, tensor_.pack_affine_bf16(tensor_.read(head.input)), vocab, hidden, width))
                     : tensor_.affine_fp16_vocab_head(lm, tensor_.pack_affine_bf16(tensor_.read(head.input)),
                                                  numerical_status(), vocab, hidden, width);
-                if ((std::getenv("KS_VISION_AUDIT") && vocabulary) || std::getenv("KS_WORKER_CAPTURE")) {
+                if (std::getenv("KS_VISION_AUDIT") || std::getenv("KS_WORKER_CAPTURE")) {
                     window.audit_logits = tensor_.export_output(logits, "Verification logits");
                 }
                 tensor_.argmax_rows(tensor_.read(logits, 0, row_bytes * width),
@@ -2621,7 +2649,7 @@ namespace {
                     const auto packed = tensor_.pack_rows(heads, hidden);
                     const auto logits = tensor_.affine_fp16_vocab_head(lm, tensor_.pack_affine_bf16(tensor_.read(packed)),
                                                      numerical_status(), vocab, hidden, width);
-                    if ((std::getenv("KS_VISION_AUDIT") && vocabulary) || std::getenv("KS_WORKER_CAPTURE")) {
+                    if (std::getenv("KS_VISION_AUDIT") || std::getenv("KS_WORKER_CAPTURE")) {
                         window.audit_logits = tensor_.export_output(logits, "Verification logits");
                     }
                     tensor_.argmax_rows(tensor_.read(logits), tensor_.write(window.selected), vocab, width);
@@ -2633,7 +2661,7 @@ namespace {
                 }
             }
             fast_verification_ = false;
-            if (!use_tree) clear_gdn_decision();
+            if (!inputs.tree) clear_gdn_decision();
             if (use_tree) {
                 linear("qwen4_accept_verify_tree", 1,
                        {tensor_.read(window.selected), tensor_.read(window.device->tokens), tensor_.read(*inputs.tree),
@@ -2651,6 +2679,10 @@ namespace {
                 if (window.audit_logits) {
                     tensor_.export_output(*window.accepted_path, "Verification rows");
                 }
+            } else if (chain) {
+                linear("qwen4_accept_chain", 1,
+                       {tensor_.read(window.selected), tensor_.read(window.proposals), tensor_.write(window.committed),
+                        tensor_.update(gdn_decision())}, {tensor_.arg(4, width)}, 32);
             } else if (window.device) {
                 linear("qwen4_accept_device_draft", 1,
                        {tensor_.read(window.selected), tensor_.read(window.device->tokens),
@@ -2662,11 +2694,11 @@ namespace {
             }
             append_dflash_context(inputs.positions.front(), width, window.committed, window.accepted_path);
 
-            // Restore the draft index to the start of the window before replacing tentative draft KV
-            // with KV built from the verified backbone hidden states.
+            // Replace tentative draft KV with KV built from the verified backbone hidden states.
             if (mtp_) {
                 const auto saved_position = position_;
-                for (uint32_t i = 0; i < width; ++i) {
+                // The first proposal already wrote the anchor from the committed hidden state.
+                for (uint32_t i = chain ? 1 : 0; i < width; ++i) {
                     position_ = inputs.positions[i];
                     window_row_ = i;
                     append_draft_kv(inputs.embeddings[i], i ? residuals[i - 1] : *previous_hidden_);
@@ -2718,8 +2750,8 @@ namespace {
             }
             pending_gdn_.clear();
             if (previous_hidden_) {
-                tensor_.select_state(tensor_.pack_rows(residuals, residual_width), window.committed,
-                                     *previous_hidden_, width);
+                const auto rows = packed_residual ? *packed_residual : tensor_.pack_rows(residuals, residual_width);
+                tensor_.select_state(rows, window.committed, *previous_hidden_, width);
             }
             // Once the accepted path is visible, independent layers can publish
             // their state concurrently. The planner still guards arena reuse.
@@ -2731,27 +2763,27 @@ namespace {
             if (vocabulary && (std::getenv("KS_WORKER_CAPTURE") || std::getenv("KS_VISION_AUDIT_DIR"))) {
                 tensor_.export_output(window.device->tokens, "Verification candidates");
                 if (use_tree) tensor_.export_output(*inputs.tree, "Verification ancestors");
-                if (use_tree && std::getenv("KS_WORKER_CAPTURE")) {
-                    // Retained tapes describe the accepted path but the recurrent
-                    // banks still contain the prior state. Fold into private copies
-                    // so observing this boundary never advances live state twice.
-                    for (uint32_t layer = 0; layer < layers; ++layer) {
-                        if (layer % 4 == 3) {
-                            continue;
-                        }
-                        const auto p = std::format("blk.{}.", layer);
-                        auto shadow = gdn_state(p, false);
-                        auto copy = [&](Id source, std::string name) {
-                            const auto bytes = tensor_.description.resources[source].bytes;
-                            const auto id = tensor_.resource("Audit " + name, bytes);
-                            tensor_.copy(source, id, bytes);
-                            window.audit_state.emplace_back(name, id);
-                            return tensor_.export_output(id, "Audit " + name);
-                        };
-                        shadow.convolution = copy(shadow.convolution, p + "GDN convolution history");
-                        shadow.recurrent = copy(shadow.recurrent, p + "GDN recurrent state");
-                        tensor_.materialize_gdn_tree(shadow, gdn_tape(p), 16, 32, numerical_status());
+            }
+            if (inputs.tree && std::getenv("KS_WORKER_CAPTURE")) {
+                // Retained tapes describe the accepted path but the recurrent
+                // banks still contain the prior state. Fold into private copies
+                // so observing this boundary never advances live state twice.
+                for (uint32_t layer = 0; layer < layers; ++layer) {
+                    if (layer % 4 == 3) {
+                        continue;
                     }
+                    const auto p = std::format("blk.{}.", layer);
+                    auto shadow = gdn_state(p, false);
+                    auto copy = [&](Id source, std::string name) {
+                        const auto bytes = tensor_.description.resources[source].bytes;
+                        const auto id = tensor_.resource("Audit " + name, bytes);
+                        tensor_.copy(source, id, bytes);
+                        window.audit_state.emplace_back(name, id);
+                        return tensor_.export_output(id, "Audit " + name);
+                    };
+                    shadow.convolution = copy(shadow.convolution, p + "GDN convolution history");
+                    shadow.recurrent = copy(shadow.recurrent, p + "GDN recurrent state");
+                    tensor_.materialize_gdn_tree(shadow, gdn_tape(p), 16, 32, numerical_status());
                 }
             }
             desc.observables.insert(desc.observables.end(), {window.selected, window.committed});
@@ -3242,11 +3274,19 @@ namespace {
                                    MetalGraphRead{window.selected, 0, width * sizeof(uint32_t)},
                                    MetalGraphRead{window.audit_logits.value_or(0), 0, size_t(width) * vocab * 4}};
             auto* trace = runtime::VerificationTrace::active;
-            if (trace) {
+            const bool audit = window.audit_logits && std::getenv("KS_VISION_AUDIT");
+            if (trace || audit) {
                 require(window.audit_logits.has_value(), ErrorCode::unsupported, "Missing MTP verification head");
             }
-            const auto outputs = std::span(reads).first(trace ? 3 : 2);
-            const auto raw = tensor_graph_take(prefill.graph->execute(prefill.graph->plan().key(), input, outputs));
+            std::span<const MetalGraphRead> outputs = std::span(reads).first(trace || audit ? 3 : 2);
+            std::vector<MetalGraphRead> capture;
+            if (trace && !window.audit_state.empty()) {
+                capture.assign(outputs.begin(), outputs.end());
+                for (const auto& [label, id] : window.audit_state)
+                    capture.push_back({id, 0, tensor_.description.resources[id].bytes});
+                outputs = capture;
+            }
+            auto raw = tensor_graph_take(prefill.graph->execute(prefill.graph->plan().key(), input, outputs));
             uint32_t committed;
             std::memcpy(&committed, raw[0].data(), sizeof(committed));
             require(committed && committed <= width, ErrorCode::numerical, "Qwen4 invalid device commit length");
@@ -3254,11 +3294,18 @@ namespace {
             if (trace) {
                 trace->chain(proposals.first(width - 1), committed);
                 trace->append(raw[2]);
+                size_t cursor = reads.size();
+                for (const auto& [label, id] : window.audit_state)
+                    trace->shadow.emplace(label, std::move(raw[cursor++]));
             }
             Qwen4VerificationBatch result;
             result.steps.resize(committed);
             for (uint32_t i = 0; i < committed; ++i) {
                 std::memcpy(&result.steps[i].selected, raw[1].data() + i * sizeof(uint32_t), sizeof(uint32_t));
+                if (audit) {
+                    result.steps[i].logits.resize(vocab);
+                    std::memcpy(result.steps[i].logits.data(), raw[2].data() + size_t(i) * vocab * 4, vocab * 4);
+                }
             }
             return result;
         }
@@ -3266,6 +3313,11 @@ namespace {
         Qwen4Verification verify(uint32_t position, std::array<Qwen4GraphInput, 2> values, uint32_t candidate,
                                  bool allow_bonus, bool capture) {
             settle_draft();
+            if (allow_bonus && !capture && use_retained_gdn()) {
+                auto batch = verify_window(position, values, std::span(&candidate, 1));
+                return {std::move(batch.steps.front()), batch.steps.size() == 2
+                    ? std::optional(std::move(batch.steps.back())) : std::nullopt, 0};
+            }
             const uint32_t second = position + 1, allow = allow_bonus;
             const auto word = [](const uint32_t& value) { return std::as_bytes(std::span(&value, 1)); };
             const std::array inputs{MetalGraphInput{position_, 0, word(position)},
@@ -3282,8 +3334,9 @@ namespace {
                                    MetalGraphRead{verified_logits_[0], 0, vocab * sizeof(float)},
                                    MetalGraphRead{verified_logits_[1], 0, vocab * sizeof(float)}};
             auto* trace = runtime::VerificationTrace::active;
+            const bool audit_pair = std::getenv("KS_VISION_AUDIT");
             const auto raw = tensor_graph_take(
-                verify_->execute(verify_->plan().key(), inputs, std::span(reads).first(capture || trace ? 5 : 3)));
+                verify_->execute(verify_->plan().key(), inputs, std::span(reads).first(capture || audit_pair || trace ? 5 : 3)));
             uint32_t accepted;
             std::memcpy(&accepted, raw[0].data(), sizeof(accepted));
             if (trace) {
@@ -3294,7 +3347,7 @@ namespace {
             const auto step = [&](size_t i) {
                 Qwen4GraphStep result;
                 std::memcpy(&result.selected, raw[1 + i].data(), sizeof(result.selected));
-                if (capture) {
+                if (capture || audit_pair) {
                     result.logits.resize(vocab);
                     std::memcpy(result.logits.data(), raw[3 + i].data(), reads[3 + i].bytes);
                 }
