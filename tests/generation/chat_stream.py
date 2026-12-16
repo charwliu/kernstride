@@ -21,12 +21,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         mode = self.server.lookup
         self.server.lookups.append(self.path)
+        self.server.authorized = "Authorization" in self.headers
+        if mode in ("withdraw", "withdraw_hub"):
+            self.server.control.rename(self.server.saved)
+        elif mode == "restart":
+            self.server.control.rename(self.server.saved)
+            self.server.replacement.rename(self.server.control)
         result = {"object": "model", "id": self.path.removeprefix("/v1/models/"), "created": 0,
                   "owned_by": "kernstride"}
         status = 200
         if mode == "unrelated_404":
             status, result = 404, {"error": {"code": "invalid_request"}}
-        elif mode == "unknown":
+        elif mode in ("unknown", "withdraw_hub"):
             status, result = 404, {"error": {"code": "model_not_found"}}
         elif mode == "other_id":
             result["id"] = "other"
@@ -48,6 +54,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.last_path = self.path
         requests.append(body)
+        if self.server.lookup == "stop_after_turn" and len(requests) == 1:
+            self.server.control.rename(self.server.saved)
         text = body["messages"][-1]["content"] if "messages" in body else "media"
         if text in ("partial_http_error", "oversize_http_error"):
             payload = b'{"error":{"code":"ambiguous"}}'
@@ -246,12 +254,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as control, \
         http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     port = server.server_port
-    control.bind(root + f"/control-{port}.sock")
+    server.control = pathlib.Path(root) / f"control-{port}.sock"
+    server.saved = pathlib.Path(root) / "saved.sock"
+    server.replacement = pathlib.Path(root) / "next.sock"
+    control.bind(str(server.control))
     os.environ.update(KERNSTRIDE_HOME=root, KERNSTRIDE_HOST=f"127.0.0.1:{port}")
     os.environ.pop("KERNSTRIDE_API_KEY", None)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     cli = [str(pathlib.Path(sys.argv[1]).resolve() / "kernstride"), "run", "test"]
     server.lookups = []
+    # Only the original control socket identifies this run across HTTP requests.
+    keyed = dict(os.environ, KERNSTRIDE_API_KEY="fixture")
+    with socket.socket(socket.AF_UNIX) as replacement:
+        replacement.bind(str(server.replacement))
+        for server.lookup in ("withdraw", "restart", "symlink", "absent"):
+            anonymous = server.lookup in ("symlink", "absent")
+            if anonymous:
+                server.control.rename(server.saved)
+                if server.lookup == "symlink":
+                    server.control.symlink_to(server.saved)
+            result = subprocess.run(cli + ["next"], env=keyed, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=10)
+            assert result.returncode and not result.stdout and not requests, (server.lookup, result)
+            assert b"control socket" in result.stderr, result
+            assert server.authorized == (not anonymous)
+            assert server.lookups == ["/v1/models" if anonymous else "/v1/models/test"]
+            server.lookups.clear()
+            server.saved.replace(server.control)
     for server.lookup in ("unknown", "other_id", "list", "media", "error", "duplicate"):
         result = subprocess.run(cli + ["next"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and not result.stdout and not requests, (server.lookup, result, requests)
@@ -269,6 +298,12 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         assert result.returncode and b"HTTP 404" in result.stderr and not requests, result
         assert server.lookups == ["/v1/models/" + repo] * count, server.lookups
         server.lookups.clear()
+    server.lookup = "withdraw_hub"
+    result = subprocess.run(cli[:-1] + [repo, "next"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    assert result.returncode and b"control socket" in result.stderr and not requests, result
+    assert server.lookups == ["/v1/models/" + repo]
+    server.saved.replace(server.control)
+    server.lookups.clear()
     record.unlink()
     server.lookup = "ok"
     fixture = pathlib.Path(root) / "transport.png"
@@ -368,5 +403,16 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
                 proc.kill()
             os.close(master)
             os.close(slave)
+    requests.clear()
+    server.lookup = "stop_after_turn"
+    master, slave = pty.openpty()
+    try:
+        with subprocess.Popen(cli, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            os.write(master, b"next\nnext\n/exit\n")
+            out, err = proc.communicate(timeout=10)
+            assert proc.returncode and b"control socket" in err and len(requests) == 1, (out, err, requests)
+    finally:
+        os.close(master)
+        os.close(slave)
     server.shutdown()
 print("Chat and Responses stream errors and interactive cancellation passed")

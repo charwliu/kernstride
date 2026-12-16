@@ -796,12 +796,38 @@ stream_idle_timeout_ms = 600000
         check(opt.port > 0 && opt.port < 65536, "port");
         opt.admin = opt.home / ("control-" + std::to_string(opt.port) + ".sock");
     }
-    bool server_available(const S& name) {
+    // Pin the control socket identity across model lookup and interactive turns.
+    // A new service on the same port must not inherit an existing conversation.
+    struct ControlSocket {
+        dev_t device;
+        ino_t inode;
+
+        static std::optional<ControlSocket> current() {
+            struct stat info{};
+            if (lstat(opt.admin.c_str(), &info)) {
+                check(errno == ENOENT, "Cannot inspect KernStride control socket");
+                return std::nullopt;
+            }
+            if (!S_ISSOCK(info.st_mode)) {
+                return std::nullopt;
+            }
+            return ControlSocket{info.st_dev, info.st_ino};
+        }
+        void verify() const {
+            auto socket = current();
+            check(socket && device == socket->device && inode == socket->inode,
+                  "KernStride control socket changed");
+        }
+    };
+    std::optional<ControlSocket> lookup_server(const S& name) {
         const bool hub = engine::is_hub_model_id(name);
         check(valid_alias(name) || hub, "model");
-        const bool managed = fs::is_socket(opt.admin);
+        const auto managed = ControlSocket::current();
         const S url = "http://" + opt.host + "/v1/models" + (managed ? "/" + name : "");
         for (bool initial = true;; initial = false) {
+            if (managed && !initial) {
+                managed->verify();
+            }
             Curl curl;
             if (managed && !opt.key.empty()) {
                 curl.header("Authorization: Bearer " + opt.key);
@@ -818,10 +844,11 @@ stream_idle_timeout_ms = 600000
             curl_easy_getinfo(curl.p, CURLINFO_RESPONSE_CODE, &status);
             // A failed recheck after registration must never switch execution modes.
             if (initial && rc == CURLE_COULDNT_CONNECT && os_error == ECONNREFUSED) {
-                return false;
+                return std::nullopt;
             }
             check(rc == CURLE_OK, curl_easy_strerror(rc));
-            check(managed, "No matching KernStride control socket");
+            check(managed.has_value(), "No matching KernStride control socket");
+            managed->verify();
             const auto http = "HTTP " + std::to_string(status);
             check(status == 200 || (status == 404 && initial && hub), http);
             check(bool(engine::json::parse(response)), "invalid model lookup");
@@ -838,10 +865,10 @@ stream_idle_timeout_ms = 600000
             check(get(model, "object") == "model" && get(model, "id") == V(name) && get(model, "error").is_null(),
                   "invalid model lookup");
             check(!model.contains("endpoints"), "expected a language model");
-            return true;
+            return managed;
         }
     }
-    void run_remote(const S& name, const engine::cli::GenerationRequest& request) {
+    void run_remote(const S& name, const engine::cli::GenerationRequest& request, const ControlSocket& socket) {
         A parts, messages;
         bool video = false;
         size_t media_count = 0, encoded_bytes = 0;
@@ -927,6 +954,7 @@ stream_idle_timeout_ms = 600000
                         return int(ChatInterrupt::requested());
                     });
             }
+            socket.verify();
             try {
                 curl.go("http://" + opt.host +
                         (media ? video ? "/kernstride/v1/responses" : "/v1/responses" : "/v1/chat/completions"));
@@ -1029,9 +1057,9 @@ bool run_on_server(engine::cli::GenerationRequest& request) {
         fs::exists(request.model) || fs::is_symlink(request.model) || (!hub && request.model.has_parent_path());
     if (!path && !request.local_options) {
         configure_endpoint();
-        if (server_available(name)) {
+        if (auto socket = lookup_server(name)) {
             umask(077);
-            run_remote(name, request);
+            run_remote(name, request, *socket);
             return true;
         }
     }
