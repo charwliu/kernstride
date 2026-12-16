@@ -1,6 +1,7 @@
 #include <boost/asio.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
+#include <charconv>
 #include <condition_variable>
 #include <crt_externs.h>
 #include <deque>
@@ -391,6 +392,20 @@ namespace {
         }
         net::write(s, net::buffer(serialize(result) + "\n"));
     }
+    bool local_host(std::string_view authority) {
+        const auto colon = authority.find(':');
+        const auto host = authority.substr(0, colon);
+        if (host != "127.0.0.1" && !boost::beast::iequals(host, "localhost")) {
+            return false;
+        }
+        if (colon == std::string_view::npos) {
+            return true;
+        }
+        unsigned port = 0;
+        const auto end = authority.data() + authority.size();
+        auto [ptr, ec] = std::from_chars(authority.data() + colon + 1, end, port);
+        return ec == std::errc{} && ptr == end && port > 0 && port <= 65535;
+    }
     void handle(Socket s, MediaEndpoints& media) {
         const auto request_id = uid("req_");
         const auto request_header = "X-Request-ID: " + request_id + "\r\n";
@@ -436,9 +451,7 @@ namespace {
             }
             check(!ec, "headers");
             auto& req = parser.get();
-            auto host = S(req[http::field::host]);
-            check(req.count(http::field::host) == 1 &&
-                      std::regex_match(host, std::regex(R"((localhost|127\.0\.0\.1)(:\d+)?)")) &&
+            check(req.count(http::field::host) == 1 && local_host(req[http::field::host]) &&
                       !req.count(http::field::origin),
                   "host",
                   403);
@@ -446,12 +459,21 @@ namespace {
                                      sha(S(req[http::field::authorization])) != sha("Bearer " + opt.key))) {
                 throw Error("API key", 401, "invalid_api_key");
             }
+            auto check_upload_headers = [&] {
+                check(req.count(http::field::content_type) <= 1, "Content-Type");
+                const auto count = req.count(http::field::expect);
+                check(!count || (count == 1 && boost::beast::iequals(req[http::field::expect], "100-continue")),
+                      "Expect", 417);
+                return count != 0;
+            };
             S path(req.target());
             path = path.substr(0, path.find('?'));
             if (req.method() == http::verb::get) {
                 const S prefix = "/v1/models/";
                 const auto id =
                     path.starts_with(prefix) ? decode_model_id(std::string_view(path).substr(prefix.size())) : S{};
+                check(!id.empty() || path == "/v1/models", "endpoint", 404);
+                check_upload_headers();
                 auto media_model = [&](const S& name) {
                     return O{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", 0},
                              {"endpoints", media.endpoints(name)}};
@@ -472,7 +494,6 @@ namespace {
                     }
                     return;
                 }
-                check(path == "/v1/models", "endpoint", 404);
                 A list;
                 auto registry = models();
                 for (const auto& name : media.names()) {
@@ -506,11 +527,7 @@ namespace {
             auto wait = limit("X-KernStride-Queue-Ms", 120000, 120000);
             auto service = limit("X-KernStride-Service-Ms", 3600000, 0);
             check(!req.count(http::field::transfer_encoding) && parser.content_length().value_or(0) > 0, "body");
-            check(req.count(http::field::content_type) <= 1, "Content-Type");
-            if (req.count(http::field::expect)) {
-                check(req.count(http::field::expect) == 1 &&
-                          boost::beast::iequals(req[http::field::expect], "100-continue"),
-                      "Expect", 417);
+            if (check_upload_headers()) {
                 write("HTTP/1.1 100 Continue\r\n\r\n");
             }
             http::read(s, buffer, parser);

@@ -181,6 +181,20 @@ with tempfile.TemporaryDirectory() as directory:
                 error = json.loads(stream.read(int(response_headers["Content-Length"])))["error"]
                 assert error["param"] == param, error
 
+    def model_headers(authority, status, *fields, param=None, path="models/org%2Ffixture"):
+        # HTTPConnection.getresponse skips interim 100 replies. Check the first status line directly.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn, conn.makefile("rb") as stream:
+            headers = [f"GET /v1/{path} HTTP/1.1", f"Host: {authority}", "Authorization: Bearer registry-test"]
+            headers.extend(f"{name}: {value}" for name, value in fields)
+            conn.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+            line = stream.readline()
+            assert line.startswith(f"HTTP/1.1 {status} ".encode()), (authority, fields, line)
+            response = http.client.parse_headers(stream)
+            assert response["X-Request-ID"].startswith("req_")
+            data = json.loads(stream.read(int(response["Content-Length"])))
+            if param:
+                assert data["error"]["param"] == param, data
+
     def management(args):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5)
@@ -210,6 +224,19 @@ with tempfile.TemporaryDirectory() as directory:
             assert "sessions" in management(["runtime", ""])
             report = json.loads(query("ps", "--json", ok=True))
             assert report["sessions"] == [] and report["media_models"] == {}
+            for path in ("models", "models/org%2Ffixture"):
+                model_headers(host, 400, ("Content-Type", "text/plain"), ("content-type", "application/json"),
+                              param="Content-Type", path=path)
+                model_headers(host, 417, ("Expect", "unsupported"), param="Expect", path=path)
+                model_headers(host, 417, ("Expect", "100-continue"), ("expect", "100-continue"),
+                              param="Expect", path=path)
+            model_headers(host, 404, ("Expect", "unsupported"), param="endpoint", path="unknown")
+            model_headers(host, 401, ("Authorization", "Bearer duplicate"), ("Expect", "unsupported"),
+                          param="API key")
+            for authority in ("localhost:0", "127.0.0.1:65536", "localhost:+1", "localhost:", "localhost:80:80"):
+                model_headers(authority, 403, param="host")
+            for authority in ("LOCALHOST", "localhost:1", "127.0.0.1:65535"):
+                model_headers(authority, 200, ("Expect", "100-Continue"))
             expect_response("Expect: 100-Continue", 100)
             expect_response("Expect: unsupported", 417)
             expect_response("Expect: 100-continue\r\nexpect: 100-continue", 417)
