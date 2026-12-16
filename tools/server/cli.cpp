@@ -369,7 +369,7 @@ stream_idle_timeout_ms = 600000
             item_done
         };
         Phase phase = Phase::empty;
-        V completed_item;
+        V completed_part, completed_item;
         bool done = false, role = false, finished = false;
         uint64_t sequence = 0;
         long status = 0;
@@ -403,7 +403,8 @@ stream_idle_timeout_ms = 600000
         }
 
         S chat(const O& frame) {
-            check(!frame.contains("type") && get(frame, "object") == "chat.completion.chunk" &&
+            check(!frame.contains("type") && !frame.contains("response") && !frame.contains("sequence_number") &&
+                      get(frame, "object") == "chat.completion.chunk" &&
                       field(frame, "model") == model,
                   "unexpected chat response");
             // run_remote never requests stream_options.include_usage.
@@ -432,9 +433,33 @@ stream_idle_timeout_ms = 600000
             }
             return field(delta, "content");
         }
+        bool matches_failed_output(const V& output) const {
+            auto items = output.if_array();
+            if (text.empty()) {
+                return items && items->empty() && phase == Phase::empty;
+            }
+            if (phase != Phase::content || !items || items->size() != 1 || !items->front().is_object()) {
+                return false;
+            }
+            const auto& item = items->front().as_object();
+            auto content = item.if_contains("content");
+            if (get(item, "id") != V(item_id) || get(item, "type") != "message" || get(item, "role") != "assistant" ||
+                get(item, "status") != "incomplete" || !content || !content->is_array() ||
+                content->as_array().size() != 1) {
+                return false;
+            }
+            auto part = content->as_array().front().if_object();
+            auto value = part ? part->if_contains("text") : nullptr;
+            return value && get(*part, "type") == "output_text" && *value == V(text);
+        }
+
         S response(const O& frame) {
             const auto type = field(frame, "type");
             check(type.starts_with("response.") && event == type, "unexpected response event");
+            const bool envelope = type == "response.created" || type == "response.in_progress" ||
+                                  type == "response.failed" || type == "response.completed" ||
+                                  type == "response.incomplete";
+            check(!frame.contains("choices") && frame.contains("response") == envelope, "unexpected response fields");
             event.clear();
             check(get(frame, "sequence_number") == sequence, "invalid response sequence");
             if (sequence == 0) {
@@ -458,7 +483,11 @@ stream_idle_timeout_ms = 600000
                 check(get(result, "status") == "failed" && get(result, "incomplete_details").is_null() &&
                           get(result, "error").is_object(),
                       "invalid failed response");
+                auto output = result.if_contains("output");
                 failed(result.at("error"), "stream failed");
+                if (!output || !matches_failed_output(*output)) {
+                    error += " (inconsistent failed output)";
+                }
                 return {};
             }
             if (type == "response.completed" || type == "response.incomplete") {
@@ -500,7 +529,7 @@ stream_idle_timeout_ms = 600000
                 } else {
                     check((get(item, "status") == "completed" || get(item, "status") == "incomplete") &&
                               phase == Phase::part_done && field(item, "id") == item_id && parts.size() == 1 &&
-                              parts.front().at("type") == "output_text" && str(parts.front().at("text")) == text,
+                              parts.front() == completed_part,
                           "inconsistent output item");
                     completed_item = item;
                     phase = Phase::item_done;
@@ -518,12 +547,14 @@ stream_idle_timeout_ms = 600000
                 check(phase == Phase::content, "unexpected text delta");
                 return str(frame.at("delta"));
             } else if (type == "response.output_text.done") {
-                check(phase == Phase::content && str(get(frame, "text")) == text, "inconsistent output text");
+                check(phase == Phase::content && !text.empty() && str(get(frame, "text")) == text,
+                      "inconsistent output text");
                 phase = Phase::text_done;
             } else if (type == "response.content_part.done") {
                 check(phase == Phase::text_done && frame.at("part").at("type") == "output_text" &&
                           str(frame.at("part").at("text")) == text,
                       "inconsistent content part");
+                completed_part = frame.at("part");
                 phase = Phase::part_done;
             } else {
                 throw Error("unexpected response event");
@@ -559,9 +590,11 @@ stream_idle_timeout_ms = 600000
                 done = true;
                 return;
             }
+            check(bool(engine::json::parse(payload)), "invalid stream JSON");
             auto value = j::parse(payload);
             const auto& frame = value.as_object();
             if (auto e = frame.if_contains("error"); e && !e->is_null()) {
+                check(!responses && !frame.contains("choices"), "unexpected stream error envelope");
                 failed(*e, "stream failed");
                 return;
             }
@@ -585,15 +618,21 @@ stream_idle_timeout_ms = 600000
                     self.pending.append(ptr, a * b);
                     return a * b;
                 }
+                constexpr auto limit = engine::json::Limits{}.max_bytes;
+                auto offset = self.pending.size();
                 self.pending.append(ptr, a * b);
                 size_t i;
-                while ((i = self.pending.find('\n')) != S::npos) {
-                    self.line(trim(self.pending.substr(0, i)));
+                while ((i = self.pending.find('\n', offset)) != S::npos) {
+                    check(i <= limit, "stream line too long");
+                    offset = 0;
+                    auto length = i && self.pending[i - 1] == '\r' ? i - 1 : i;
+                    self.line(self.pending.substr(0, length));
                     self.pending.erase(0, i + 1);
                     if (!self.error.empty()) {
                         return 0;
                     }
                 }
+                check(self.pending.size() <= limit, "stream line too long");
                 return a * b;
             }
             catch (const Error& e) {
@@ -730,7 +769,7 @@ stream_idle_timeout_ms = 600000
                 std::cerr << "\nCancelled\n";
                 continue;
             }
-            check(stream.done && trim(stream.pending).empty(), "incomplete stream");
+            check(stream.done && stream.pending.empty(), "incomplete stream");
             std::cout << '\n';
             messages.emplace_back(O{{"role", "assistant"}, {"content", stream.text}});
         }

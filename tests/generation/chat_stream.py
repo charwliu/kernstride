@@ -66,8 +66,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if mode == "early_output":
                     start["output"] = [{}]
                 send(status, response=start)
+            if mode == "chat_error":
+                event({"error": error})
+                return
             if mode == "failed":
-                send("failed", response=dict(id="resp_a", status="failed", error=error))
+                send("failed", response=dict(id="resp_a", status="failed", error=error, output=[]))
                 return
             item = dict(id="msg", type="message", role="assistant", status="in_progress", content=[])
             if mode == "bad_item":
@@ -81,9 +84,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("output_text.delta", delta="foreign", **identity)
                 return
             part["text"] = "visible"
-            send("output_text.delta", delta="visible", **identity)
-            send("output_text.done", text="visible", **identity)
+            if mode == "mixed":
+                identity["choices"] = []
+            if mode == "embedded":
+                identity["response"] = dict(id="resp_a")
+            if mode != "no_delta":
+                send("output_text.delta", delta="visible", **identity)
+            else:
+                part["text"] = ""
+            if mode in ("failed_partial", "failed_text", "failed_id", "failed_status", "failed_type"):
+                item.update(status="incomplete", content=[part])
+                if mode == "failed_type":
+                    part["text"] = 42
+                if mode == "failed_text":
+                    part["text"] = "foreign"
+                if mode == "failed_id":
+                    item["id"] = "foreign"
+                if mode == "failed_status":
+                    item["status"] = "completed"
+                send("failed", response=dict(id="resp_a", status="failed", error=error, output=[item]))
+                return
+            send("output_text.done", text=part["text"], **identity)
             send("content_part.done", part=part, **identity)
+            if mode == "changed_part":
+                part["annotations"] = [{"type": "foreign"}]
             status = "incomplete" if mode == "length" else "completed"
             item.update(content=[part], status=status)
             send("output_item.done", output_index=0, item=item)
@@ -97,6 +121,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("output_text.delta", delta="late", **identity)
             return
         done = b"data: [DONE]\n\n"
+        if text == "oversize":
+            block = b"x" * (1024 * 1024)
+            for _ in range(64):
+                self.wfile.write(block)
+            self.wfile.write(b"x")
+            return
         if text == "bare":
             self.wfile.write(done)
             return
@@ -106,8 +136,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def chunk(delta, reason=None, name="a", index=0):
             obj = "response" if text == "wrong_object" else "chat.completion.chunk"
             model = "foreign" if text == "wrong_model" and "content" in delta else body["model"]
-            event(dict(id=name, object=obj, model=model,
-                       choices=[dict(index=index, delta=delta, finish_reason=reason)]))
+            frame = dict(id=name, object=obj, model=model,
+                         choices=[dict(index=index, delta=delta, finish_reason=reason)])
+            if "content" in delta:
+                if text == "mixed":
+                    frame["response"] = {}
+                if text == "duplicate_key":
+                    payload = json.dumps(frame).replace('"content":', '"content": "first", "content":')
+                    self.wfile.write(b"data: " + payload.encode() + b"\n\n")
+                    return
+                if text in ("spaces", "indent", "crlf"):
+                    prefix = b" data: " if text == "indent" else b"data: "
+                    ending = b"\n \n" if text == "spaces" else b"\r\n\r\n"
+                    self.wfile.write(prefix + json.dumps(frame).encode() + ending)
+                    return
+            event(frame)
 
         chunk(dict(role="assistant"))
         if text in ("tool_calls", "function_call"):
@@ -115,7 +158,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             chunk({}, "stop")
             self.wfile.write(done)
             return
-        foreign = text in ("changed_id", "changed_choice")
+        foreign = text in ("changed_id", "changed_choice", "mixed", "duplicate_key", "spaces", "indent")
         chunk(dict(content="foreign" if foreign else "visible"),
               name="b" if text == "changed_id" else "a", index=int(text == "changed_choice"))
         if text in ("usage", "duplicate_usage", "wrong_object", "wrong_model", "partial"):
@@ -133,7 +176,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.rfile.read(1)
             except ConnectionResetError:
                 pass
-        elif foreign or text in ("next", "late", "missing", "duplicate"):
+        elif foreign or text in ("next", "crlf", "late", "missing", "duplicate"):
             chunk({}, "stop")
             if text != "missing":
                 self.wfile.write(done)
@@ -160,21 +203,32 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"service_timeout" in result.stderr and b"HTTP 200" not in result.stderr, result
         assert result.stdout == (b"visible" if args == ["hi"] else b"")
-    for text in ("usage", "duplicate_usage", "wrong_model", "wrong_object", "partial",
+    result = subprocess.run(cli + ["crlf"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    assert not result.returncode and result.stdout == b"visible\n", result
+    for text in ("oversize", "spaces", "indent", "mixed", "duplicate_key", "usage", "duplicate_usage", "wrong_model", "wrong_object", "partial",
                  "tool_calls", "function_call", "changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
         result = subprocess.run(cli + [text], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"foreign" not in result.stdout and b"late" not in result.stdout, (text, result)
+        if text == "oversize":
+            assert not result.stdout and b"stream line too long" in result.stderr, result
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("joined", "partial", "wrong_model", "wrong_object",
+    for server.media in ("chat_error", "failed_type", "failed_partial", "failed_text", "failed_id", "failed_status",
+                         "mixed", "embedded", "no_delta", "changed_part", "joined", "partial", "wrong_model", "wrong_object",
                          "missing_event", "wrong_event", "failed_start", "early_output", "bad_item", "bad_details",
                          "missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
         result = subprocess.run(cli + ["--image", str(fixture)], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
         assert (result.returncode == 0) == (server.media in ("ok", "length")), (server.media, result)
         assert b"late" not in result.stdout and b"foreign" not in result.stdout, result
-        if server.media == "joined":
+        if server.media.startswith("failed_") and server.media != "failed_start":
+            assert result.stdout == b"visible", result
+            assert b"service_timeout" in result.stderr, result
+            assert (b"inconsistent failed output" in result.stderr) == (server.media != "failed_partial"), result
+        if server.media == "chat_error":
+            assert b"unexpected stream error envelope" in result.stderr, result
+        if server.media in ("joined", "mixed", "embedded"):
             assert not result.stdout, result
         if not result.returncode:
             assert result.stdout == b"visible\n", result
