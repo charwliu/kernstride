@@ -10,6 +10,7 @@
 
 #include "../chat_interrupt.hpp"
 #include "../generation_request.hpp"
+#include "control_socket.hpp"
 #include "kernstride/json.hpp"
 #include "model.hpp"
 #include "registry.hpp"
@@ -376,29 +377,6 @@ namespace {
         reg(name, dest, context, &checksums);
     }
 
-    // Pin the control socket identity across related HTTP and management requests.
-    // A new service on the same port must not inherit an existing conversation.
-    struct ControlSocket {
-        dev_t device;
-        ino_t inode;
-
-        static std::optional<ControlSocket> current() {
-            struct stat info{};
-            if (lstat(opt.admin.c_str(), &info)) {
-                check(errno == ENOENT, "Cannot inspect KernStride control socket");
-                return std::nullopt;
-            }
-            if (!S_ISSOCK(info.st_mode)) {
-                return std::nullopt;
-            }
-            return ControlSocket{info.st_dev, info.st_ino};
-        }
-        void verify() const {
-            auto socket = current();
-            check(socket && device == socket->device && inode == socket->inode,
-                  "KernStride control socket changed");
-        }
-    };
     V probe_response(const O& request, const ControlSocket& socket);
     // A local Responses probe ties the catalog to a live image path. No user media
     // or remote service is involved. Offline catalogs intentionally advertise text.

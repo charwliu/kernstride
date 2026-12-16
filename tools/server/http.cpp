@@ -17,6 +17,7 @@
 
 #include "admission.hpp"
 #include "cache_name.hpp"
+#include "control_socket.hpp"
 #include "kernstride/json.hpp"
 #include "media_endpoints.hpp"
 #include "model.hpp"
@@ -716,10 +717,14 @@ A media_plan(const std::vector<S>& args, const MediaControl& control) {
 V control(S op, S name) {
     net::io_context ctx;
     Local::socket s(ctx);
+    const auto identity = ControlSocket::required();
     s.connect(Local::endpoint(opt.admin.string()));
+    check(same_control_user(s.native_handle()), "KernStride control socket user mismatch");
+    identity.verify();
     net::write(s, net::buffer(serialize(A{op, name}) + "\n"));
     // A runtime report or registration manifest can exceed the request limit.
     const auto line = readline(s, engine::json::Limits{}.max_bytes + 1);
+    identity.verify();
     const S error = op == "ps" || op == "runtime" ? "invalid model status" : "invalid management response";
     check(bool(engine::json::parse(line)), error);
     boost::system::error_code ec;
@@ -744,6 +749,17 @@ int serve() {
     check(!lstat(opt.home.c_str(), &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 022), "home");
     net::io_context ctx;
     net::ip::tcp::acceptor http(ctx, {net::ip::address_v4::loopback(), static_cast<unsigned short>(opt.port)});
+    const Local::endpoint endpoint(opt.admin.string());
+    if (fs::exists(fs::symlink_status(opt.admin))) {
+        const auto previous = ControlSocket::required();
+        // Reclaim a stale socket only when no listener accepts connections.
+        Local::socket probe(ctx, Local());
+        probe.native_non_blocking(true);
+        check(::connect(probe.native_handle(), endpoint.data(), endpoint.size()) == -1 && errno == ECONNREFUSED,
+              "KernStride control socket in use");
+        previous.verify();
+        check(unlink(opt.admin.c_str()) == 0, "Cannot remove stale control socket");
+    }
     auto& shared = engine::runtime::memory;
     shared.create(opt.home.string(),
                   budget(),
@@ -758,10 +774,8 @@ int serve() {
     if (opt.disk) {
         clean(false);
     }
-    if (fs::is_socket(opt.admin)) {
-        fs::remove(opt.admin);
-    }
-    Local::acceptor admin(ctx, Local::endpoint(opt.admin.string()));
+    Local::acceptor admin(ctx, endpoint);
+    const auto bound = ControlSocket::required();
     signal(SIGTERM, stop);
     signal(SIGINT, stop);
     std::cerr << "KernStride http://" << opt.host << "/v1\n";
@@ -796,6 +810,9 @@ int serve() {
             }
             if (p[1].revents & POLLIN) {
                 auto s = admin.accept();
+                if (!same_control_user(s.native_handle())) {
+                    continue;
+                }
                 net::post(queries, [x = std::move(s), &media, &admin_pool]() mutable {
                     try {
                         timeout(x.native_handle(), 30);
@@ -824,7 +841,9 @@ int serve() {
             }
         }
     }
-    fs::remove(opt.admin);
+    if (bound.matches()) {
+        unlink(opt.admin.c_str());
+    }
     pool.join();
     queries.join();
     admin_pool.join();

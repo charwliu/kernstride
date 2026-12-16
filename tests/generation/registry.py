@@ -67,11 +67,16 @@ with tempfile.TemporaryDirectory() as directory:
         def handle(self):
             op, name = json.loads(self.rfile.readline())
             assert not name and op in ("ps", "runtime")
+            if self.server.withdraw:
+                control.rename(saved)
             reply = self.server.reply
             self.wfile.write((reply if isinstance(reply, bytes) else json.dumps(reply).encode()) + b"\n")
 
     control = home / f"control-{port}.sock"
+    saved = home / "saved.sock"
     with socketserver.UnixStreamServer(str(control), Status) as admin:
+        admin.withdraw = False
+
         def ps(reply, expected=None):
             admin.reply = reply
             result = subprocess.run([exe, "ps"], env=env, capture_output=True, timeout=5)
@@ -112,10 +117,32 @@ with tempfile.TemporaryDirectory() as directory:
             for bad in (dict(id="bad\tid"), dict(id=None), dict(device_bytes=False), dict(reserved_bytes=-1),
                         dict(idle_unload_seconds=1.5), dict(idle_unload_seconds=-1), dict(idle_unload_seconds=301)):
                 ps({"0": slot, "1": dict(slot, **bad)})
+            admin.reply = {}
+            admin.withdraw = True
+            changed = subprocess.run([exe, "ps"], env=env, capture_output=True, timeout=5)
+            assert changed.returncode and not changed.stdout and b"control socket changed" in changed.stderr, changed
+            saved.rename(control)
         finally:
             admin.shutdown()
             thread.join()
+    serve = [exe, "serve", "--cache-ram-mib", "0"]
+    control.rename(saved)
+    control.symlink_to(saved)
+    for args in ([exe, "ps"], [exe, "ps", "--json"], serve):
+        rejected = subprocess.run(args, env=env, capture_output=True, timeout=5)
+        assert rejected.returncode and b"control socket" in rejected.stderr, rejected
+        assert control.is_symlink() and saved.is_socket()
     control.unlink()
+    saved.unlink()
+
+    # A listening endpoint must survive startup. Once closed, it is safe to reclaim.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(control))
+        listener.listen()
+        original = control.stat()
+        rejected = subprocess.run(serve, env=env, capture_output=True, timeout=5)
+        assert rejected.returncode and b"control socket in use" in rejected.stderr, rejected
+        assert os.path.samestat(original, control.stat())
 
     model = "org/fixture"
     digest = hashlib.sha256(model.encode()).hexdigest()
@@ -162,11 +189,15 @@ with tempfile.TemporaryDirectory() as directory:
             with client.makefile("rb") as stream:
                 return json.loads(stream.readline())
 
-    with subprocess.Popen([exe, "serve", "--cache-ram-mib", "0"], env=env) as server:
+    with subprocess.Popen(serve, env=env) as server:
         try:
             for _ in range(200):
-                if (home / f"control-{port}.sock").is_socket():
-                    break
+                if control.is_socket():
+                    try:
+                        if management(["ps", ""]) == {}:
+                            break
+                    except (ConnectionRefusedError, FileNotFoundError):
+                        pass
                 assert server.poll() is None, "startup failed"
                 time.sleep(0.05)
             else:
@@ -218,7 +249,10 @@ with tempfile.TemporaryDirectory() as directory:
             assert request("models", 200)["data"] == [item]
             record.write_text('{"id":"org/fixture","created":false}')
             assert request("models/" + model, 503)["error"]["code"] == "invalid_registration"
+            control.rename(saved)
+            control.write_text("keep")
         finally:
             server.terminate()
             server.wait(timeout=10)
+        assert control.read_text() == "keep"
 print("Model registration checks passed")
