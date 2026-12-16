@@ -68,14 +68,16 @@ static void tool_probe_test() {
               "https://huggingface.co/org/repo/resolve/" + revision + "/config.json", "snapshot path");
     check(snapshot_url("org/repo", revision, "dflash2/model.safetensors") ==
               "https://huggingface.co/org/repo/resolve/" + revision + "/dflash2/model.safetensors", "draft path");
-    auto probe = [](S text, S status = "completed", int tokens = 130) {
+    auto probe = [](S text, S status = "completed", V tokens = 130) {
         O part{{"type","output_text"},{"text",text}};
-        O message{{"type","message"},{"role","assistant"},{"status","completed"},{"content",A{part}}};
-        return accepts_red_probe(O{{"status",status},{"output",A{message}},{"usage",O{{"input_tokens",tokens}}}});
+        O message{{"id","msg"},{"type","message"},{"role","assistant"},{"status","completed"},{"content",A{part}}};
+        return accepts_red_probe(O{{"id","resp"},{"model","fixture"},{"object","response"},{"status",status},
+                                   {"output",A{message}},{"usage",O{{"input_tokens",tokens}}}}, "fixture");
     };
     check(probe(" Red. ") && probe("RED") && !probe("not red") && !probe("red or blue") &&
-          !probe("red","incomplete") && !probe("red","failed") && !probe("red","completed",64), "red probe");
-    auto trial = [](int mode, bool wrong, bool duplicate) {
+          !probe("red","incomplete") && !probe("red","failed") && !probe("red","completed",64) &&
+          !probe("red","completed",65.5), "red probe");
+    auto trial = [](int mode, bool wrong, bool duplicate, S fault = {}) {
         const bool parallel = mode == 1;
         return probe_tools("fixture", mode, [&](const O& body) -> V {
             A output;
@@ -85,26 +87,65 @@ static void tool_probe_test() {
                                      body.at("tools").as_array().size() == 2, "named probe");
                 for (S task : parallel ? std::vector<S>{"alpha", "beta"} : std::vector<S>{"test"}) {
                     output.emplace_back(O{{"type", "function_call"},
+                                          {"id", "fc_" + task}, {"status", "completed"},
                                           {"name", "readTaskStatus"},
                                           {"call_id", duplicate ? "same" : task},
                                           {"arguments", serialize(O{{"task", task}})}});
                 }
+                auto& call = output.front().as_object();
+                if (fault == "partial") call["status"] = "incomplete";
+                if (fault == "namespace") call["namespace"] = "other";
+                if (fault == "same_id") call["id"] = call.at("call_id");
+                if (fault == "cross_id") output.back().at("id") = call.at("call_id");
+                if (fault == "repeat_item") output.back().at("id") = call.at("id");
+                if (fault == "duplicate_key") call["arguments"] = R"({"task":"wrong","task":"test"})";
             } else {
                 S answer;
                 for (auto& item : body.at("input").as_array()) {
                     if (item.as_object().contains("output")) {
-                        answer += str(item.at("output")) + " ";
+                        answer += str(item.at("output")) + (fault == "suffix" ? "_wrong " : " ");
                     }
                 }
-                output.emplace_back(O{{"type", "message"}, {"content", A{O{{"text", wrong ? "guess" : answer}}}}});
+                O part{{"type", fault == "part" ? "input_text" : "output_text"}, {"text", wrong ? "guess" : answer}};
+                output.emplace_back(O{{"type", "message"}, {"id", "msg"}, {"role", fault == "role" ? "user" : "assistant"},
+                                      {"status", fault == "unfinished" ? "in_progress" : "completed"}, {"content", A{part}}});
             }
-            return O{{"status", "completed"}, {"output", output}};
+            bool resumed = body.at("tool_choice") == "none";
+            O reply{{"object", "response"}, {"id", resumed ? "second" : "first"}, {"status", "completed"},
+                    {"model", "fixture"}, {"output", output}};
+            if (fault == "error" && !resumed) reply["error"] = O{{"code", "failed"}};
+            if (fault == "details" && resumed) reply["incomplete_details"] = O{};
+            if (fault == "model" && resumed) reply["model"] = "other";
+            if (fault == "replay" && resumed) reply["id"] = "first";
+            return reply;
         });
     };
     check(trial(false, false, false) && trial(true, false, false), "tool probe roundtrip");
     check(trial(2, false, false) && trial(3, false, false) && !trial(2, true, false) && !trial(3, true, false),
           "forced tool probes");
     check(!trial(false, true, false) && !trial(true, false, true), "unverified tool capabilities");
+    for (auto fault : {"error", "details", "model", "replay", "partial", "namespace", "same_id", "duplicate_key",
+                       "role", "part", "unfinished", "suffix"}) {
+        check(!trial(0, false, false, fault), "accepted invalid probe: "s + fault);
+    }
+    check(!trial(1, false, false, "repeat_item") && !trial(1, false, false, "cross_id"), "duplicate probe item ID");
+
+    // Run the actual request parser and response adapter on both turns.
+    auto roundtrip = [](const O& body) -> V {
+        Request request(body, false, false);
+        Output output{request, [](O) {}, 100, 0};
+        output.start();
+        if (body.at("tool_choice") == "none") {
+            const auto& history = body.at("input").as_array();
+            check(history.size() == 4 && history[1].at("content").at(0).at("text") == "Checking.",
+                  "probe discarded assistant preamble");
+            output.push("Status: " + str(history.back().at("output")) + ".");
+        } else {
+            output.push("Checking.<tool_call><function=readTaskStatus><parameter=task>test</parameter></function></tool_call>");
+        }
+        return output.finish(12, true);
+    };
+    check(probe_tools("embedded", 0, roundtrip), "native probe response roundtrip");
 }
 
 static void admission_test() {

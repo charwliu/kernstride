@@ -1,24 +1,62 @@
 #pragma once
+#include "kernstride/json.hpp"
 #include "native.hpp"
 
 namespace ks {
-inline bool accepts_red_probe(const V& result) {
-    if (!result.is_object() || get(result.as_object(), "status") != "completed" ||
-        !get(result.as_object(), "error").is_null()) {
+inline const A* completed_probe(const V& result, const S& model) {
+    auto obj = result.if_object();
+    if (!obj || get(*obj, "object") != "response" || get(*obj, "model") != V(model) ||
+        get(*obj, "status") != "completed" || !get(*obj, "error").is_null() ||
+        !get(*obj, "incomplete_details").is_null() || !get(*obj, "id").is_string() || field(*obj, "id").empty()) {
+        return nullptr;
+    }
+    auto output = obj->if_contains("output");
+    if (!output || !output->is_array()) {
+        return nullptr;
+    }
+    std::set<S> ids;
+    for (const auto& item : output->as_array()) {
+        auto o = item.if_object();
+        if (!o || get(*o, "status") != "completed" || !get(*o, "id").is_string() || field(*o, "id").empty() ||
+            !ids.insert(field(*o, "id")).second) {
+            return nullptr;
+        }
+        if (get(*o, "type") == "function_call" &&
+            (!get(*o, "call_id").is_string() || field(*o, "call_id").empty() ||
+             !ids.insert(field(*o, "call_id")).second)) {
+            return nullptr;
+        }
+    }
+    return output->if_array();
+}
+
+inline const V* probe_text(const O& message) {
+    auto content = message.if_contains("content");
+    if (get(message, "type") != "message" || get(message, "role") != "assistant" || !content ||
+        !content->is_array() || content->as_array().size() != 1) {
+        return nullptr;
+    }
+    auto part = content->as_array().front().if_object();
+    if (!part || get(*part, "type") != "output_text" || !get(*part, "text").is_string()) {
+        return nullptr;
+    }
+    return part->if_contains("text");
+}
+
+inline bool accepts_red_probe(const V& result, const S& model) {
+    auto output = completed_probe(result, model);
+    if (!output || output->size() != 1) {
         return false;
     }
-    const auto& output = result.at("output").as_array();
-    if (output.size() != 1 || output.front().at("type") != "message" || output.front().at("role") != "assistant" ||
-        output.front().at("status") != "completed") {
+    auto text = probe_text(output->front().as_object());
+    auto usage = result.as_object().if_contains("usage");
+    if (!text || !usage || !usage->is_object()) {
         return false;
     }
-    const auto& parts = output.front().at("content").as_array();
-    if (parts.size() != 1 || parts.front().at("type") != "output_text") {
-        return false;
-    }
+    auto tokens = get(usage->as_object(), "input_tokens");
     static const std::regex red(R"(red[.!]?)", std::regex::icase);
-    return std::regex_match(trim(str(parts.front().at("text"))), red) &&
-           result.at("usage").at("input_tokens").to_number<int>() > 64;
+    return ((tokens.is_int64() && tokens.as_int64() > 64) || (tokens.is_uint64() && tokens.as_uint64() > 64)) &&
+           std::regex_match(trim(str(*text)), red);
 }
 
 // Never invoke a host tool. Only the synthetic tool result contains the challenge.
@@ -50,24 +88,36 @@ bool probe_tools(const S& model, int mode, Send send) {
         body["tool_choice"] = O{{"type", "function"}, {"name", "readTaskStatus"}};
     }
     auto response = send(body);
-    if (response.at("status") != "completed") {
+    auto items = completed_probe(response, model);
+    if (!items) {
         return false;
     }
     std::set<S> expected = parallel ? std::set<S>{"alpha", "beta"} : std::set<S>{"test"};
     A outputs;
-    std::set<S> ids;
     std::vector<S> challenges;
-    for (const auto& item : response.at("output").as_array()) {
-        if (item.at("type") == "message") {
+    for (const auto& item : *items) {
+        const auto& call = item.as_object();
+        if (get(call, "type") == "message") {
+            // Replay the same assistant preamble a real continuation would see.
+            if (&item != &items->front() || !probe_text(call)) {
+                return false;
+            }
+            history.push_back(item);
             continue;
         }
-        if (item.at("type") != "function_call" || item.at("name") != "readTaskStatus") {
+        if (get(call, "type") != "function_call" || get(call, "name") != "readTaskStatus" ||
+            !get(call, "namespace").is_null() || !get(call, "arguments").is_string()) {
             return false;
         }
-        auto args = j::parse(str(item.at("arguments")));
-        auto id = str(item.at("call_id"));
-        if (id.empty() || !ids.insert(id).second || args.as_object().size() != 1 ||
-            !expected.erase(str(args.at("task")))) {
+        auto encoded = field(call, "arguments");
+        if (!engine::json::parse(encoded)) {
+            return false;
+        }
+        boost::system::error_code ec;
+        auto args = j::parse(encoded, ec);
+        auto id = field(call, "call_id");
+        if (ec || !args.is_object() || args.as_object().size() != 1 || !get(args.as_object(), "task").is_string() ||
+            !expected.erase(field(args.as_object(), "task"))) {
             return false;
         }
         history.push_back(item);
@@ -83,20 +133,18 @@ bool probe_tools(const S& model, int mode, Send send) {
     body["input"] = std::move(history);
     body["tool_choice"] = "none";
     auto resumed = send(body);
-    if (resumed.at("status") != "completed") {
+    auto messages = completed_probe(resumed, model);
+    if (!messages || messages->size() != 1 || resumed.at("id") == response.at("id")) {
         return false;
     }
-    S text;
-    for (const auto& item : resumed.at("output").as_array()) {
-        if (item.at("type") != "message") {
-            return false;
-        }
-        for (const auto& part : item.at("content").as_array()) {
-            text += str(part.at("text"));
-        }
+    auto answer = probe_text(messages->front().as_object());
+    if (!answer) {
+        return false;
     }
+    // The challenge is generated locally from ASCII word characters only.
+    auto text = str(*answer);
     for (const auto& value : challenges) {
-        if (!text.contains(value)) {
+        if (!std::regex_search(text, std::regex("\\b" + value + "\\b"))) {
             return false;
         }
     }

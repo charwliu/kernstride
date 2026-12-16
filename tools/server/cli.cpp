@@ -284,7 +284,7 @@ namespace {
                                        {"input", A{O{{"role", "user"}, {"content", content}}}},
                                        {"max_output_tokens", 16},
                                        {"temperature", 0}});
-        return accepts_red_probe(result);
+        return accepts_red_probe(result, name);
     }
 
     V probe_response(const O& request) {
@@ -300,7 +300,11 @@ namespace {
         curl_easy_setopt(curl.p, CURLOPT_POSTFIELDS, body.c_str());
         auto sink = +[](char* p, size_t a, size_t b, void* ctx) -> size_t {
             try {
-                static_cast<S*>(ctx)->append(p, a * b);
+                auto& bytes = *static_cast<S*>(ctx);
+                if (a * b > engine::json::Limits{}.max_bytes - bytes.size()) {
+                    return 0;
+                }
+                bytes.append(p, a * b);
                 return a * b;
             }
             catch (...) {
@@ -310,6 +314,7 @@ namespace {
         curl_easy_setopt(curl.p, CURLOPT_WRITEFUNCTION, sink);
         curl_easy_setopt(curl.p, CURLOPT_WRITEDATA, &response);
         curl.go("http://" + opt.host + "/v1/responses");
+        check(bool(engine::json::parse(response)), "invalid probe JSON");
         return j::parse(response);
     }
 
