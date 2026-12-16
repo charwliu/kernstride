@@ -31,11 +31,12 @@ struct LocalInferenceAudit {
               items[2]["call_id"] as? String == "a",
               (wire["tool_choice"] as? [String:Any])?["name"] as? String == "read"
         else { throw InferenceError("Typed request encoding") }
+        let targets = ["readTaskStatus":"tasks/v1"]
         let args = CommandLine.arguments
         if args.count == 6 && args[1] == "--interrupt" {
-            let l = try KernstrideToolLedger(session:UUID(uuidString:args[3])!,directory:URL(fileURLWithPath:args[2]))
+            let l = try KernstrideToolLedger(session:UUID(uuidString:args[3])!,directory:URL(fileURLWithPath:args[2]),targets:targets)
             try await l.start(request:UUID(uuidString:args[4])!,scope:"read-only")
-            _ = try await l.dispatch(name:"readTaskStatus", arguments:args[5]) { _ in
+            _ = try await l.dispatch(name:"readTaskStatus",target:"tasks/v1", arguments:args[5]) { _ in
                 _exit(77)
             }
             throw InferenceError("Failed to simulate interrupted tool")
@@ -43,15 +44,50 @@ struct LocalInferenceAudit {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:root) }
         let id = UUID(), request = UUID()
-        let ledger = try KernstrideToolLedger(session:id,directory:root)
+        let ledger = try KernstrideToolLedger(session:id,directory:root,targets:targets)
         let count = Counter()
-        let tool = try KernstrideTool(name:"readTaskStatus",description:"Look up task status using its name.",
+        let tool = try KernstrideTool(name:"readTaskStatus",target:"tasks/v1",description:"Look up task status using its name.",
             schema:StatusQuery.generationSchema,ledger:ledger) { call in
             guard call.scope == "read-only" else { throw InferenceError("Unauthorized") }
             return await count.invoke()
         }
         try await ledger.start(request:request,scope:"read-only")
         if args.count == 1 {
+            for prefix in ["file://remote-host", "https://example.invalid"] {
+                let remote = URL(string:prefix + root.path)!
+                guard (try? KernstrideToolLedger(session:UUID(),directory:remote,targets:targets)) == nil else {
+                    throw InferenceError("Remote tool directory accepted")
+                }
+            }
+            let numbers = #"{"n":[9007199254740993,9223372036854775807,18446744073709551615]}"#
+            let large = try await ledger.authorize(callID:"large",name:tool.name,arguments:numbers)
+            let generated = try GeneratedContent(json:large)
+            let numericTool = try KernstrideTool(name:tool.name,target:"tasks/v1",description:"read",
+                schema:StatusQuery.generationSchema,ledger:ledger) { call in
+                guard call.target == "tasks/v1", try await ledger.unresolved().isEmpty else {
+                    throw InferenceError("Active call reported as interrupted")
+                }
+                return String(decoding:call.arguments,as:UTF8.self)
+            }
+            guard try await numericTool.call(arguments:generated) == numbers,
+                  try await ledger.originalPayload(name:tool.name,callID:"large",generated:generated.jsonString) == large
+            else { throw InferenceError("Lost 64-bit tool arguments") }
+            let changed = try GeneratedContent(json:large.replacingOccurrences(of:"9007199254740993",with:"7"))
+            guard (try? await numericTool.call(arguments:changed)) == nil,
+                  (try? await ledger.resume(callID:"large",target:"tasks/v2") { _ in "other" }) == nil else {
+                throw InferenceError("Changed target or arguments accepted")
+            }
+            let sibling = try KernstrideToolLedger(session:id,directory:root,targets:targets)
+            try await sibling.start(request:request,scope:"read-only")
+            let live = try await ledger.authorize(callID:"live",name:tool.name,arguments:"{}")
+            _ = try await ledger.dispatch(name:tool.name,target:"tasks/v1",arguments:live) { _ in
+                guard try await sibling.unresolved().isEmpty else { throw InferenceError("Live dispatch in recovery") }
+                return "ok"
+            }
+            let foreign = try KernstrideToolLedger(session:id,directory:root,targets:[tool.name:"tasks/v2"])
+            if (try? await foreign.start(request:request,scope:"read-only")) != nil {
+                throw InferenceError("Changed target restored")
+            }
             let payload = try await ledger.authorize(callID:"one",name:tool.name,arguments:#"{"task":"test"}"#)
             for bad in [#"{"n":2,"n":1}"#, #"{"nested":[{"n":1,"\u006e":2}]}"#] {
                 if (try? await ledger.authorize(callID:"duplicate", name:tool.name, arguments:bad)) != nil {
@@ -60,7 +96,7 @@ struct LocalInferenceAudit {
             }
             for duplicate in [#""task":"test","task":"other""#, #""task":"other","\u0074ask":"test""#] {
                 let bad = payload.replacingOccurrences(of:#""task":"test""#, with:duplicate)
-                guard bad != payload, (try? await ledger.dispatch(name:tool.name, arguments:bad) { _ in
+                guard bad != payload, (try? await ledger.dispatch(name:tool.name,target:"tasks/v1", arguments:bad) { _ in
                     await count.invoke()
                 }) == nil else { throw InferenceError("Duplicate argument dispatched") }
             }
@@ -73,9 +109,9 @@ struct LocalInferenceAudit {
             let next = try await ledger.authorize(callID:"two",name:tool.name,arguments:#"{"task":"test"}"#)
             _ = try await tool.call(arguments:GeneratedContent(json:next))
             guard await count.calls == 2 else { throw InferenceError("Distinct calls coalesced") }
-            let reopened = try KernstrideToolLedger(session:id,directory:root)
+            let reopened = try KernstrideToolLedger(session:id,directory:root,targets:targets)
             try await reopened.start(request:request,scope:"read-only")
-            let restored = try await reopened.dispatch(name:tool.name, arguments:payload) { _ in await count.invoke() }
+            let restored = try await reopened.dispatch(name:tool.name,target:"tasks/v1", arguments:payload) { _ in await count.invoke() }
             guard restored == values[0], await count.calls == 2 else { throw InferenceError("Lost result") }
             async let first = ledger.authorize(callID:"parallel", name:"readTaskStatus", arguments:"{}")
             async let second = reopened.authorize(callID:"parallel", name:"readTaskStatus", arguments:"{}")
@@ -93,7 +129,7 @@ struct LocalInferenceAudit {
             guard child.terminationStatus == 77, try await reopened.unresolved().first?.callID == "crash" else {
                 throw InferenceError("Missing interrupted call")
             }
-            if (try? await reopened.dispatch(name:tool.name,arguments:interrupted) { _ in await count.invoke() }) != nil {
+            if (try? await reopened.dispatch(name:tool.name,target:"tasks/v1",arguments:interrupted) { _ in await count.invoke() }) != nil {
                 throw InferenceError("Blind retry")
             }
             do {
@@ -104,28 +140,41 @@ struct LocalInferenceAudit {
                 throw InferenceError("Lost unknown outcome")
             }
             _ = try await reopened.reconcile(callID:"crash") { _ in .completed("receipt") }
-            let receipt = try await ledger.resume(callID:"crash") { _ in await count.invoke() }
+            let receipt = try await ledger.resume(callID:"crash",target:"tasks/v1") { _ in await count.invoke() }
             guard receipt == "receipt", await count.calls == 2 else { throw InferenceError("Reconciliation failed") }
             let retry = try await ledger.authorize(callID:"retry", name:tool.name, arguments:"{}")
-            _ = try? await ledger.dispatch(name:tool.name, arguments:retry) { _ in throw InferenceError("Not executed") }
+            _ = try? await ledger.dispatch(name:tool.name,target:"tasks/v1", arguments:retry) { _ in throw InferenceError("Not executed") }
             _ = try await reopened.reconcile(callID:"retry") { _ in .notExecuted }
-            async let c = ledger.dispatch(name:tool.name, arguments:retry) { _ in await count.invoke() }
-            async let d = reopened.dispatch(name:tool.name, arguments:retry) { _ in await count.invoke() }
+            async let c = ledger.dispatch(name:tool.name,target:"tasks/v1", arguments:retry) { _ in await count.invoke() }
+            async let d = reopened.dispatch(name:tool.name,target:"tasks/v1", arguments:retry) { _ in await count.invoke() }
             let pair = try await [c,d]
             guard pair[0] == pair[1], await count.calls == 3 else { throw InferenceError("Duplicate retry") }
             let key = try await ledger.authorize(callID:"stable",name:tool.name,arguments:"{}")
-            _ = try? await ledger.dispatch(name:tool.name,arguments:key) { _ in throw InferenceError("Timeout") }
+            _ = try? await ledger.dispatch(name:tool.name,target:"tasks/v1",arguments:key) { _ in throw InferenceError("Timeout") }
             _ = try await reopened.reconcile(callID:"stable") { _ in .retryWithSameIdempotencyKey }
-            _ = try await reopened.resume(callID:"stable") { call in
+            _ = try await reopened.resume(callID:"stable",target:"tasks/v1") { call in
                 guard call.request == request, call.callID == "stable" else { throw InferenceError("Changed key") }
                 return await count.invoke()
             }
             guard await count.calls == 4 else { throw InferenceError("Idempotent retry") }
-            let invalid = try KernstrideToolLedger(session:id,directory:root)
+            let invalid = try KernstrideToolLedger(session:id,directory:root,targets:targets)
             if (try? await invalid.start(request:request,scope:"other")) != nil { throw InferenceError("Scope replay") }
             try await ledger.finish(request:request)
             try await ledger.start(request:UUID(),scope:"read-only")
             if (try? await tool.call(arguments:input)) != nil { throw InferenceError("Replay") }
+            let record = try KernstrideToolLedger.arguments(Data(large.utf8))
+            let legacyKey = record[KernstrideToolLedger.field] as! String
+            let file = root.appendingPathComponent(id.uuidString).appendingPathComponent(legacyKey + ".json")
+            var legacy = try KernstrideToolLedger.arguments(Data(contentsOf:file))
+            var invocation = legacy["invocation"] as! [String:Any]
+            invocation.removeValue(forKey:"target")
+            legacy["invocation"] = invocation
+            try JSONSerialization.data(withJSONObject:legacy).write(to:file, options:.atomic)
+            let migrated = try KernstrideToolLedger(session:id,directory:root,targets:targets)
+            guard (try? await migrated.start(request:request,scope:"read-only")) == nil else {
+                throw InferenceError("Legacy target was inferred")
+            }
+            try await migrated.start(request:UUID(),scope:"read-only")
             print("Tool credential and concurrent duplicate checks passed")
             return
         }
@@ -170,16 +219,29 @@ struct LocalInferenceAudit {
             let chat = visual.chatResources
             guard visual.mediaResources.count == parts.count - 1, let first = visual.mediaResources.first,
                   first.width == 32, first.height == 32, first.grid_width == 1, first.grid_height == 1,
+                  visual.mediaFormats.first?.channels == 4, visual.mediaFormats.first?.colorFormat == "BGRA8-sRGB",
+                  visual.mediaFormats.first?.intervalUs == nil, visual.mediaFormats.first?.timestampsUs == [],
                   first.visual_tokens == 1, first.video == 0, chat.media_workspace_bytes > chat.decoded_bytes,
                   chat.input_tokens == visual.countInputTokens, chat.output_tokens == 4096 else {
                 throw InferenceError("Incorrect image resources")
             }
             if visual.mediaResources.count == 2 {
                 let video = visual.mediaResources[1]
-                guard video.video == 1, video.sampled_frames == 3, video.temporal_groups == 3,
+                guard visual.mediaFormats[1].timestampsUs == [0, 1000000, 2000000],
+                      visual.mediaFormats[1].intervalUs == 0..<3000000, video.video == 1, video.sampled_frames == 3, video.temporal_groups == 3,
                       video.visual_tokens == 12, chat.visual_tokens == 13, chat.video_frames == 3,
                       chat.input_pixels == 13312, chat.decoded_bytes == 106496 else {
                     throw InferenceError("Incorrect mixed resources")
+                }
+                if let path = ProcessInfo.processInfo.environment["KS_TEST_RESOURCE_VIDEO"] {
+                    let data = try Data(contentsOf:URL(fileURLWithPath:path))
+                    let clip = ContentPart.video(dataURL:"data:video/mp4;base64," + data.base64EncodedString(),
+                                                 intervalUs:1000000..<3000000, temporal:.paired)
+                    let sliced = try runtime.prepare(.chat(ChatRequest(input:[.message(.user,[clip])])))
+                    guard sliced.mediaFormats.first?.intervalUs == 1000000..<3000000,
+                          sliced.mediaFormats.first?.timestampsUs == [1000000,2000000] else {
+                        throw InferenceError("Incorrect clip time range")
+                    }
                 }
                 print("Mixed image and overlapping video resources passed")
             }

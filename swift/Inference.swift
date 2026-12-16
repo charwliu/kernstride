@@ -215,6 +215,13 @@ public final class KernstrideRuntime: @unchecked Sendable {
         public let resources: KSResources
         public let chatResources: KSChatResources
         public let mediaResources: [KSMediaResources]
+        public struct MediaFormat: Sendable {
+            public let channels: UInt32
+            public let colorFormat: String
+            public let intervalUs: Range<Int64>?
+            public let timestampsUs: [Int64]
+        }
+        public let mediaFormats: [MediaFormat]
         public let audioFormat: KSAudioFormat
         public var countInputTokens: Int { Int(resources.input_tokens) }
         private let lock = NSLock()
@@ -227,6 +234,15 @@ public final class KernstrideRuntime: @unchecked Sendable {
             let chat = ks_chat_resources(value)
             chatResources = chat
             mediaResources = (0..<chat.media_count).map { ks_media_resources(value, $0) }
+            mediaFormats = (0..<chat.media_count).map { i in
+                let format = ks_media_format(value, i)
+                let media = ks_media_resources(value, i)
+                let frames = media.video == 0 ? 0 : media.sampled_frames
+                return MediaFormat(channels: format.channels,
+                    colorFormat: format.color_format.map { String(cString: $0) } ?? "",
+                    intervalUs: media.video == 0 ? nil : format.start_us..<format.end_us,
+                    timestampsUs: (0..<frames).map { ks_media_timestamp_us(value, i, $0) })
+            }
             audioFormat = ks_audio_format(value)
         }
         deinit { ks_prepared_close(value) }

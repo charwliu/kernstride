@@ -13,6 +13,7 @@ public actor KernstrideToolLedger {
         public let callID: String
         public let name: String
         public let arguments: Data
+        public let target: String
         public let scope: String
         public let session: UUID
     }
@@ -23,6 +24,7 @@ public actor KernstrideToolLedger {
         var result: String?
     }
     private let root: URL
+    fileprivate nonisolated let targets: [String:String]
     public nonisolated let session: UUID
     private var active: (UUID,String)?
     private var calls = [UUID:Record]()
@@ -71,8 +73,9 @@ public actor KernstrideToolLedger {
         }
         return object
     }
-    private func load(_ id: UUID) throws -> Record {
-        let record = try JSONDecoder().decode(Record.self, from:Self.checkedJSON(Data(contentsOf:path(id))))
+    private func load(_ id: UUID, data: Data? = nil) throws -> Record {
+        let bytes = try data ?? Self.checkedJSON(Data(contentsOf:path(id)))
+        let record = try JSONDecoder().decode(Record.self, from:bytes)
         guard record.credential == id, record.invocation.session == session,
               ["authorized","dispatching","completed"].contains(record.state),
               (record.state == "completed") == (record.result != nil)
@@ -87,9 +90,22 @@ public actor KernstrideToolLedger {
             guard let id = UUID(uuidString:file.deletingPathExtension().lastPathComponent) else {
                 throw InferenceError("Invalid ledger entry")
             }
-            let entry = try load(id)
-            if entry.invocation.request != request { continue }
-            guard entry.invocation.scope == scope, seen.insert(entry.invocation.callID).inserted else {
+            // Older records lack a target. Never infer one for replay, but
+            // don't block a different request from starting in the session.
+            struct Binding: Decodable {
+                struct Identity: Decodable { let request, session: UUID }
+                let invocation: Identity
+                let credential: UUID
+            }
+            let bytes = try Self.checkedJSON(Data(contentsOf:file))
+            let binding = try JSONDecoder().decode(Binding.self,from:bytes)
+            guard binding.credential == id, binding.invocation.session == session else {
+                throw InferenceError("Invalid tool record")
+            }
+            if binding.invocation.request != request { continue }
+            let entry = try load(id,data:bytes)
+            guard entry.invocation.scope == scope, targets[entry.invocation.name] == entry.invocation.target,
+                  seen.insert(entry.invocation.callID).inserted else {
                 throw InferenceError("Tool request binding conflict")
             }
             records[id] = entry
@@ -97,7 +113,17 @@ public actor KernstrideToolLedger {
         return records
     }
 
-    public init(session: UUID, directory: URL) throws {
+    // Targets are host-owned stable resource identifiers, never model arguments.
+    public init(session: UUID, directory: URL, targets: [String:String]) throws {
+        let host = directory.host?.lowercased() ?? ""
+        guard directory.isFileURL, host.isEmpty || host == "localhost",
+              !directory.path.isEmpty, !directory.path.utf8.contains(0) else {
+            throw InferenceError("Expected a local tool ledger directory")
+        }
+        guard targets.allSatisfy({ !$0.key.isEmpty && !$0.value.isEmpty && !$0.value.utf8.contains(0) }) else {
+            throw InferenceError("Invalid tool target")
+        }
+        self.targets = targets
         self.session = session
         root = directory.appendingPathComponent(session.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
@@ -124,7 +150,8 @@ public actor KernstrideToolLedger {
         var values = try Self.arguments(Data(arguments.utf8))
         guard let (request, scope) = active, values[Self.field] == nil else { throw InferenceError("Tool request unavailable") }
         let canonical = try JSONSerialization.data(withJSONObject:values,options:.sortedKeys)
-        let call = Invocation(request:request,callID:callID,name:name,arguments:canonical,scope:scope,session:session)
+        guard let target = targets[name] else { throw InferenceError("Unbound tool target") }
+        let call = Invocation(request:request,callID:callID,name:name,arguments:canonical,target:target,scope:scope,session:session)
         guard !callID.isEmpty else { throw InferenceError("Missing tool call ID") }
         let waiter = UUID()
         running.insert(waiter)
@@ -145,13 +172,33 @@ public actor KernstrideToolLedger {
         values[Self.field] = id.uuidString
         return String(decoding:try JSONSerialization.data(withJSONObject:values,options:.sortedKeys),as:UTF8.self)
     }
-    public func dispatch(name: String, arguments: String,
+    // GeneratedContent may render an exact JSON integer through Double. Verify
+    // the framework's representation, then use only the authorized original.
+    func originalPayload(name: String, callID: String? = nil, generated: String) throws -> String {
+        let obj = try Self.arguments(Data(generated.utf8))
+        guard let key = obj[Self.field] as? String, let id = UUID(uuidString:key) else {
+            throw InferenceError("Missing tool credential")
+        }
+        let invocation = try load(id).invocation
+        guard invocation.name == name, invocation.target == targets[name],
+              callID == nil || invocation.callID == callID else { throw InferenceError("Tool binding mismatch") }
+        var exact = try Self.arguments(invocation.arguments)
+        exact[Self.field] = key
+        let payload = String(decoding:try JSONSerialization.data(withJSONObject:exact,options:.sortedKeys),as:UTF8.self)
+        let projected = try GeneratedContent(json:payload).jsonString
+        let roundTrip = try Self.arguments(Data(projected.utf8))
+        guard try JSONSerialization.data(withJSONObject:roundTrip,options:.sortedKeys) ==
+                  JSONSerialization.data(withJSONObject:obj,options:.sortedKeys)
+        else { throw InferenceError("Modified tool arguments") }
+        return payload
+    }
+    public func dispatch(name: String, target: String, arguments: String,
                          operation: @escaping @Sendable (Invocation) async throws -> String) async throws -> String {
         var obj = try Self.arguments(Data(arguments.utf8))
         guard let (request, scope) = active,
               let key = obj.removeValue(forKey:Self.field) as? String, let id = UUID(uuidString:key),
               let expected = calls[id]?.invocation, expected.request == request, expected.scope == scope,
-              expected.name == name,
+              expected.name == name, expected.target == target, targets[name] == target,
               try JSONSerialization.data(withJSONObject:obj,options:.sortedKeys) == expected.arguments
         else { throw InferenceError("Invalid tool credential") }
         let waiter = UUID()
@@ -177,7 +224,7 @@ public actor KernstrideToolLedger {
     }
 
     // Recover the original binding without asking the model to generate a new call ID.
-    public func resume(callID: String,
+    public func resume(callID: String, target: String,
                        operation: @escaping @Sendable (Invocation) async throws -> String) async throws -> String {
         guard let (request,scope) = active,
               let prior = try restore(request, scope).values.first(where: { $0.invocation.callID == callID }) else {
@@ -189,13 +236,22 @@ public actor KernstrideToolLedger {
         values[Self.field] = prior.credential.uuidString
         calls[prior.credential] = prior
         let payload = String(decoding:try JSONSerialization.data(withJSONObject:values,options:.sortedKeys),as:UTF8.self)
-        return try await dispatch(name:invocation.name, arguments:payload, operation:operation)
+        return try await dispatch(name:invocation.name, target:target, arguments:payload, operation:operation)
     }
 
     public func unresolved() throws -> [Invocation] {
         guard let (request,scope) = active else { throw InferenceError("No active request") }
         calls = try restore(request, scope)
-        return calls.values.filter { $0.state == "dispatching" }.map { $0.invocation }
+        var pending = [Invocation]()
+        for (id, entry) in calls where entry.state == "dispatching" {
+            // A live dispatch (including one in another process) owns the lock.
+            guard let fd = try acquire(root.appendingPathComponent(id.uuidString + ".lock")) else { continue }
+            defer { close(fd) }
+            let current = try load(id)
+            guard current.invocation == entry.invocation else { throw InferenceError("Changed tool binding") }
+            if current.state == "dispatching" { pending.append(current.invocation) }
+        }
+        return pending
     }
     // Only the host may supply evidence from the original target. No tool is invoked here.
     public func reconcile(callID: String,
@@ -228,10 +284,13 @@ public struct KernstrideTool: Tool {
     public let name, description: String
     public let parameters: GenerationSchema
     private let ledger: KernstrideToolLedger
+    private let target: String
     private let operation: @Sendable (KernstrideToolLedger.Invocation) async throws -> String
-    public init(name: String, description: String, schema: GenerationSchema, ledger: KernstrideToolLedger,
+    public init(name: String, target: String, description: String, schema: GenerationSchema, ledger: KernstrideToolLedger,
                 operation: @escaping @Sendable (KernstrideToolLedger.Invocation) async throws -> String) throws {
+        guard ledger.targets[name] == target else { throw InferenceError("Tool target mismatch") }
         self.name = name
+        self.target = target
         self.description = description
         self.ledger = ledger
         self.operation = operation
@@ -246,6 +305,7 @@ public struct KernstrideTool: Tool {
         parameters = try JSONDecoder().decode(GenerationSchema.self,from:JSONSerialization.data(withJSONObject:obj))
     }
     public func call(arguments: GeneratedContent) async throws -> String {
-        try await ledger.dispatch(name:name,arguments:arguments.jsonString,operation:operation)
+        let exact = try await ledger.originalPayload(name:name, generated:arguments.jsonString)
+        return try await ledger.dispatch(name:name,target:target,arguments:exact,operation:operation)
     }
 }

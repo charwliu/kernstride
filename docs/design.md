@@ -386,7 +386,7 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 
 **准备结果查询。** 保留按值返回的 `KSResources` 布局。C 接口另提供 `ks_chat_resources` 与按输入顺序、从零编号的 `ks_media_resources`。C++ 在 `PreparedRequest` 上调用 `chatResources()` 和 `mediaResources(index)`，Swift 读取 `chatResources` 和 `mediaResources` 数组。非聊天任务及越界索引返回零值。输出预算取显式值，省略时取 4096 与剩余窗口的较小值。状态估算和媒体工作区已计入总预留，不能再次累加。
 
-媒体明细报告定向后的源尺寸、合并后网格、源采样帧数、时间组数和视觉词元数。输入像素按每次媒体出现的源采样帧计，重叠窗口和末尾补帧不增加该项。解码字节预算按每个时间组两个光栅槽计。给 Swift 推理验收设置 `KS_TEST_RESOURCE_VIDEO` 指向 64×64、每秒一帧、共三帧的 MP4，可核对图片与重叠视频的合并预算。
+媒体明细报告定向后的源尺寸、合并后网格、源采样帧数、时间组数和视觉词元数。C ABI 新增 `ks_media_format` 和 `ks_media_timestamp_us`，保留原资源结构布局。C++ 通过 `mediaFormat` 和 `mediaTimestampUs` 查询，Swift 通过 `mediaFormats` 读取。格式描述实际解码后的四通道 BGRA8-sRGB 光栅。视频报告解析后的半开区间和源呈现时间戳，单位为微秒，排除窗口重叠和补帧。输入像素按每次媒体出现的源采样帧计，重叠窗口和末尾补帧不增加该项。解码字节预算按每个时间组两个光栅槽计。给 Swift 推理验收设置 `KS_TEST_RESOURCE_VIDEO` 指向 64×64、每秒一帧、共三帧的 MP4，可核对图片与重叠视频的合并预算。
 
 ### 本机语音识别与合成
 
@@ -689,7 +689,7 @@ kernstride stop qwen4:oq4e
 | --- | --- |
 | `serve` | 前台监听 `127.0.0.1:11435`，以便与 Ollama 共存。`KERNSTRIDE_HOST` 统一指定客户端和服务端地址。端口冲突直接报错。 |
 | `create <name:tag> -f Modelfile` | `FROM` 接受本地路径或 `Synomancer/模型名`，`PARAMETER num_ctx 65536` 指定上下文。相对路径以 Modelfile 所在目录为基准。该位置不存在同名文件或链接时，两段式仓库名仅从 Hub 缓存解析，不再搜索当前工作目录。校验本地快照或 GGUF 后原子登记引用。未知指令报错。 |
-| `pull <name:tag>`、`rm <name:tag>` | 从配置的模型目录清单解析仓库、修订和校验值，复用本地完整分片。来源清单必须非空，列出每个参与加载的文件及其 SHA-256。缓存中多出的模型文件、缺失分片、分词器无效或摘要不符均阻止登记。移除只解除本地标签绑定，保留外部文件和共享快照。 |
+| `pull <name:tag>`、`rm <name:tag>` | 从配置的模型目录清单解析仓库、修订和校验值，复用本地完整分片。缺失文件按 `https://huggingface.co/{repo}/resolve/{revision}/{file}` 下载。来源清单必须非空，列出每个参与加载的文件及其 SHA-256。缓存中多出的模型文件、缺失分片、分词器无效或摘要不符均阻止登记。移除只解除本地标签绑定，保留外部文件和共享快照。 |
 | `list` / `ls`、`show <model>`、`ps` | 保留名称、量化、上下文和路径四列。`show` 追加视觉能力和模型描述。`ps` 按语言槽列出预留与设备字节数及距离空闲卸载的秒数，装载、编译、预热和执行期间均显示 `busy`（JSON 为 `null`）。只读查询独立于装载和卸载命令。 |
 | `run <model> [prompt]` | 交互终端无提示时进入多轮对话。管道输入与提示合成一次请求，逐块写 stdout，诊断写 stderr。Ctrl-C 取消本轮。 |
 | `stop <model>` | 语言模型按标签暂停接纳，排空该标签的在途工作后卸载，保留标签和服务进程。排队请求保留原时限，其他标签和媒体任务仍可接纳。 |
@@ -765,7 +765,7 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。拒绝无法兑现的�
 
 - **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。没有工具调用且没有可见正文时，助手消息返回空字符串，也接受旧版返回的显式 `content: null`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。CLI 要求两个起始帧均为 `in_progress`，输出为空且无错误或截断详情。终态与响应 ID、输出项状态一致，仅截断时允许 `incomplete_details`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
-- **工具声明。** 声明阶段拒绝不含整数的纯整数区间、与其余约束冲突的 `const` 及没有可用值的 `enum`。按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。逐条检查 `anyOf` 分支与外层的类型、数值区间、数组长度、枚举及常量约束，仍有可用分支时保留该选择。整型边界保留 64 位精度。`integer` 接受没有小数部分的数值，`enum` 和 `const` 对嵌套数组和对象也按数值比较，`1`、`1.0` 和 `1e0` 等价。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项时，若 `anyOf` 各分支均为对象（包括 `type: ["object"]` 写法），每个分支要求公共字段和本分支字段同时存在，并拒绝其余字段。公共字段仍受外层类型和取值约束。直接写入 `<parameter=…>` 的参数名不能为空，也不能包含尖括号或控制字符。嵌套 JSON 对象的键不受该标记格式限制。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
+- **工具声明。** 声明阶段拒绝不含整数的纯整数区间、与其余约束冲突的 `const` 及没有可用值的 `enum`。按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。逐条检查 `anyOf` 分支与外层的类型、数值区间、数组长度、枚举及常量约束。公共属性与分支属性或数组元素各自带有 `anyOf` 时，至少要有一组兼容的选择。整型边界保留 64 位精度。`integer` 接受没有小数部分的数值，`enum` 和 `const` 对嵌套数组和对象也按数值比较，`1`、`1.0` 和 `1e0` 等价。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项时，若 `anyOf` 各分支均为对象（包括 `type: ["object"]` 写法），每个分支要求公共字段和本分支字段同时存在，并拒绝其余字段。公共字段仍受外层类型和取值约束。直接写入 `<parameter=…>` 的参数名不能为空，也不能包含尖括号或控制字符。嵌套 JSON 对象的键不受该标记格式限制。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
 - **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。参数转换先保留符合约束的字符串。完整对象的 `const` 或 `enum` 要求其他类型时，按候选对象逐字段解析并校验整组参数。历史和新生成的参数值若渲染出 `</parameter>`、`</function>` 或工具调用起止标签，拒绝该调用。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 历史中的 `function_call` 和 `function_call_output` 可省略 `status`，显式提供时只接受 `completed`。续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染。通过调用 ID 找到原调用在该组中的序号，在并行结果前标明该序号（从 1 开始）。单调用保持原正文，随机调用 ID 不写入模型输入。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
 - **执行边界。** 每次 HTTP 生成在交出整组调用后结束。执行、授权、幂等和结果回填由客户端负责。服务不执行命令，也不自动重试外部工具。首个工具项对外发布后禁止透明重放。若客户端已在条目完成时开始执行，随后断连须先核对调用记录，不能依赖重发请求获得相同调用 ID。缓存恢复不恢复工具执行记录。
 - **计量。** 非流式响应由同一事件序列聚合。输入计入模板和命中的前缀，缓存命中数作为输入子集单列。输出按已确认的生成词元计量，包含工具参数，排除拒绝的草稿和重放。两个端点分别映射到 `prompt_tokens/completion_tokens` 和 `input_tokens/output_tokens`。
@@ -806,7 +806,7 @@ supports_websockets = false
 
 **已实现。** 启动器检查本地登记目录、视觉配置、两份处理器和 333 个视觉张量的名称、形状、类型及文件区间，并从管理通道读取当前加载的模型身份、修订号、上下文容量、推测模式、媒体上限和配置摘要。
 
-**已实现。** 启动器向同一服务的 `/v1/responses` 发送本地生成的纯红色 PNG 和颜色问题。确认回复包含独立的英文单词 red，且探测前后配置一致，才在目录中声明图像能力。离线 `--config` 或图像探测未通过时只声明文本。离线配置省略 profile 中的上下文窗口、自动压缩阈值和模型目录中的上下文窗口。在线验证后重新生成配置才写入这些值。目录名绑定配置摘要。模型身份或版本变化会中止本次启动。Codex 不声明原生视频能力。
+**已实现。** 启动器向同一服务的 `/v1/responses` 发送本地生成的纯红色 PNG 和颜色问题。仅在响应及唯一助手消息均正常完成、输入超过 64 个词元、探测前后配置一致时，才检查答案。唯一正文段必须是英文单词 `red`，忽略大小写、首尾空白和可选的末尾句号或感叹号。否定、混合答案和截断响应均不授予图像能力。离线 `--config` 或图像探测未通过时只声明文本。离线配置省略 profile 中的上下文窗口、自动压缩阈值和模型目录中的上下文窗口。在线验证后重新生成配置才写入这些值。目录名绑定配置摘要。模型身份或版本变化会中止本次启动。Codex 不声明原生视频能力。
 
 验收使用本机 Codex 附加一张含随机标识的截图，提示中不泄露标识。确认请求确实包含 `input_image`，核对识别结果、工具调用、回填后的流式续答和实际复用位置。替换同尺寸图片再试，答案须随内容改变。另测纯文本目录拒绝图片、超预算与断连，保留脱敏事件及计量。
 
@@ -868,7 +868,7 @@ Qwen4 适配器负责聊天模板、停止词元和输出协议。`.toolCalling`
 
 **能力探测。** `ks_model_probe_tools`、C++ `Model::probeTools` 和 Swift `probeTools` 可分别探测自动单调用、并行双调用、强制调用和指定函数。指定函数测试会加入另一个候选。每项先核对工具名、调用次数、任务参数和独立调用 ID，再回填随机状态值并检查续写。探测不执行外部工具。在线 Codex 仅在自动单调用成功后启动，记录其他三项的独立结果，仅双调用通过才声明并行能力。Swift Foundation Models 按自动单调用声明工具能力，未通过并行探测时限制每轮一次调用，未通过强制探测时拒绝框架的 required 请求。原生接口可单独查询并选择指定函数。实际生成仍须在派发前逐次校验。
 
-[KernstrideExecutor](../swift/LanguageModel.swift) 将 transcript 转为 Responses 请求，保留图文顺序和函数调用 ID。工具定义移除显示顺序和宿主凭据，参数由 C++ schema 解析器校验后，仅从完整函数事件向框架交付。使用 [KernstrideToolLedger](../swift/ToolLedger.swift) 时，App 以同一会话 UUID 构造模型和工具包装器，在逻辑请求期间配对调用 start 和 finish。凭据绑定请求、工具、授权范围及规范化参数。并发重入共享执行任务，失败后不自动重发。Swift 在构造参数字典前调用严格 JSON 解析器，授权、派发及恢复均拒绝任意层级的重复键。记录包含未加密参数与结果，须由宿主管理私有目录与保存期限。跨进程故障后的回执核对由 Harness 负责。
+[KernstrideExecutor](../swift/LanguageModel.swift) 将 transcript 转为 Responses 请求，保留图文顺序和函数调用 ID。工具定义移除显示顺序和宿主凭据，参数由 C++ schema 解析器校验后，仅从完整函数事件向框架交付。使用 [KernstrideToolLedger](../swift/ToolLedger.swift) 时，App 以同一会话 UUID 构造模型和工具包装器，在逻辑请求期间配对调用 start 和 finish。账本目录须为本地文件 URL。构造账本时通过 `targets` 登记工具名到稳定执行目标 ID 的映射。构造 `KernstrideTool`、直接调用 `dispatch` 或 `resume` 时传入同一 `target`。凭据绑定请求、工具、执行目标、授权范围及规范化参数。缺少目标的旧记录不能直接重放，其他请求仍可使用同一目录。Foundation Models 的 `GeneratedContent` 可能舍入大整数。包装器和历史回填先核对框架表示，再从原记录取出精确参数，保留嵌套的 64 位整数。并发重入共享执行任务，失败后不自动重发。Swift 在构造参数字典前调用严格 JSON 解析器，授权、派发及恢复均拒绝任意层级的重复键。记录包含未加密参数与结果，须由宿主管理私有目录与保存期限。跨进程故障后的回执核对由 Harness 负责。
 
 Swift 执行器从 Foundation Models 读取 transcript 和本轮允许的工具定义。C++ 解析器跨 token 缓存工具标记，在收到完整调用后按参数 schema 生成结构化事件。Swift 复核工具名与参数，再通过生成事件通道交给 `LanguageModelSession` 调用已注册的 Swift `Tool` 包装器。工具结果进入 transcript，下一次执行器调用按相同调用 ID 渲染工具消息并继续生成。截断或无效调用返回明确错误。[Apple 生成事件通道](https://developer.apple.com/documentation/foundationmodels/languagemodelexecutorgenerationchannel) · [Apple 工具执行流程](https://developer.apple.com/documentation/foundationmodels/expanding-generation-with-tool-calling)
 
@@ -878,7 +878,7 @@ CLI、Foundation Models 和[本地 Server](#本地-server-模式)共用[语言�
 
 #### 工具重试边界
 
-**已实现。** Swift 宿主以原会话、请求 UUID 和授权范围重新调用 `start`。用 `unresolved()` 列出中断的派发，用 `reconcile(callID:query:)` 查询目标回执。已完成时保存结果，未知时拒绝重试。仅在确认未执行或目标支持沿用原幂等键时重新授权。调用 `resume(callID:operation:)` 复用原参数和调用 ID，已完成时直接返回结果。每个凭据的文件锁覆盖执行与结果落盘，独立调用可并发执行。
+**已实现。** Swift 宿主以原会话、请求 UUID 和授权范围重新调用 `start`。用 `unresolved()` 非阻塞检查凭据锁，跳过仍在执行的派发并在锁内复核中断状态，用 `reconcile(callID:query:)` 查询目标回执。已完成时保存结果，未知时拒绝重试。仅在确认未执行或目标支持沿用原幂等键时重新授权。调用 `resume(callID:target:operation:)` 复用原参数和调用 ID，已完成时直接返回结果。每个凭据的文件锁覆盖执行与结果落盘，独立调用可并发执行。
 
 生成轮次发出经校验的工具调用后转入等待工具结果，释放本轮 GPU 执行席位，保留会话的逻辑请求归属。工具结果回填后，同一请求才接纳下一轮生成。取消请求可以停止后续生成，工具是否已执行由调用记录确认。
 

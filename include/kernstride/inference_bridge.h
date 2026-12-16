@@ -69,6 +69,17 @@ typedef struct {
     uint32_t video, sampled_frames, temporal_groups, visual_tokens;
 } KSMediaResources;
 KSMediaResources ks_media_resources(const KSPrepared*, uint32_t index);
+// Prepared raster format (after orientation and color conversion). Video
+// intervals are half-open source microseconds, including resolved defaults.
+typedef struct {
+    uint32_t channels;
+    const char* color_format;
+    int64_t start_us, end_us;
+} KSMediaFormat;
+KSMediaFormat ks_media_format(const KSPrepared*, uint32_t index);
+// Presentation time in source microseconds, excluding overlap and padding.
+// Returns -1 for a non-video item or an out-of-range item or frame.
+int64_t ks_media_timestamp_us(const KSPrepared*, uint32_t index, uint32_t frame);
 // Keep KSResources' by-value ABI unchanged. Zero for tasks without audio input.
 typedef struct {
     uint64_t audio_frames;

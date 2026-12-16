@@ -53,7 +53,8 @@ int main(int argc, char** argv) try {
     const auto budget = p.chatResources();
     if (budget.input_tokens != p.countInputTokens() || budget.output_tokens != 32 ||
         budget.context != 8192 || !budget.state_bytes || budget.media_count || budget.media_workspace_bytes ||
-        q.chatResources().output_tokens != 4096 || p.mediaResources(0).width) return 35;
+        q.chatResources().output_tokens != 4096 || p.mediaResources(0).width || p.mediaFormat(0).channels ||
+        p.mediaTimestampUs(0, 0)) return 35;
     // A cold slot becomes visible before the worker finishes warming up.
     using namespace std::chrono_literals;
     auto opening = std::async(std::launch::async, [&] { return Runtime::admit(p, "starting"); });

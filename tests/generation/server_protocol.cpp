@@ -63,6 +63,16 @@ static void hub_cache_test() {
 }
 
 static void tool_probe_test() {
+    const S revision(40, 'a');
+    check(snapshot_url("org/repo", revision, "config.json") ==
+              "https://huggingface.co/org/repo/resolve/" + revision + "/config.json", "snapshot path");
+    auto probe = [](S text, S status = "completed", int tokens = 130) {
+        O part{{"type","output_text"},{"text",text}};
+        O message{{"type","message"},{"role","assistant"},{"status","completed"},{"content",A{part}}};
+        return accepts_red_probe(O{{"status",status},{"output",A{message}},{"usage",O{{"input_tokens",tokens}}}});
+    };
+    check(probe(" Red. ") && probe("RED") && !probe("not red") && !probe("red or blue") &&
+          !probe("red","incomplete") && !probe("red","failed") && !probe("red","completed",64), "red probe");
     auto trial = [](int mode, bool wrong, bool duplicate) {
         const bool parallel = mode == 1;
         return probe_tools("fixture", mode, [&](const O& body) -> V {
@@ -1112,6 +1122,10 @@ int main(int argc, char** argv) {
         rejects([&] { arguments(arrayVariant, "true"); });
         schemaArray = j::parse(R"({"type":"object","properties":{"n":{"type":"integer"}},"anyOf":[{"properties":{"n":{"type":"string"}}}]})");
         rejects([&] { Request impossible(arrayTypes, false, false); });
+        schemaArray = j::parse(R"({"type":"object","properties":{"n":{"anyOf":[{"type":"integer"},{"type":"boolean"}]}},"anyOf":[{"properties":{"n":{"anyOf":[{"type":"string"},{"type":"array"}]}}}]})");
+        rejects([&] { Request impossible(arrayTypes, false, false); });
+        schemaArray.at("anyOf").at(0).at("properties").at("n").at("anyOf").at(1).at("type") = "integer";
+        check(arguments(Request(arrayTypes, false, false), "3") == R"({"n":3})", "intersect independent anyOf");
         Request inferred(variants, false, false);
         check(arguments(inferred, "3") == R"({"n":3})", "strict object alternatives");
         rejects([&] { arguments(inferred, "true"); });

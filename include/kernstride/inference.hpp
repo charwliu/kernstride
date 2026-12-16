@@ -111,6 +111,14 @@ struct PreparedRequest : Owner<KSPrepared, ks_prepared_close> {
     KSMediaResources mediaResources(uint32_t index) const {
         return ks_media_resources(handle.get(), index);
     }
+    KSMediaFormat mediaFormat(uint32_t index) const {
+        return ks_media_format(handle.get(), index);
+    }
+    std::optional<int64_t> mediaTimestampUs(uint32_t index, uint32_t frame) const {
+        auto time = ks_media_timestamp_us(handle.get(), index, frame);
+        if (time < 0) return std::nullopt;
+        return time;
+    }
     KSAudioFormat audioFormat() const {
         return ks_audio_format(handle.get());
     }

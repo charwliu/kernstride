@@ -75,7 +75,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         if let any = object["anyOf"] as? [Any] { object["anyOf"] = any.map(schema) }
         return object
     }
-    static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) throws -> ChatRequest {
+    static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws -> ChatRequest {
         guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
         var input = [ChatItem]()
         for entry in request.transcript {
@@ -88,7 +88,11 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 input.append(.message(.assistant, [.text(try message.segments.map(text).joined())]))
             case .toolCalls(let calls):
                 for call in calls {
-                    var args = try KernstrideToolLedger.arguments(Data(call.arguments.jsonString.utf8))
+                    var json = call.arguments.jsonString
+                    if let ledger = model.ledger {
+                        json = try await ledger.originalPayload(name:call.toolName, callID:call.id, generated:json)
+                    }
+                    var args = try KernstrideToolLedger.arguments(Data(json.utf8))
                     args.removeValue(forKey:KernstrideToolLedger.field)
                     input.append(.call(id:call.id, name:call.toolName, arguments:try args.mapValues(ChatValue.fromJSON)))
                 }
@@ -140,7 +144,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         let allowed = Set(request.enabledToolDefinitions.map(\.name))
         let entry = request.id.uuidString
         var seen = Set<String>()
-        for try await bytes in model.runtime.events(.chat(try Self.render(request, model:model)), session: session.uuidString) {
+        for try await bytes in model.runtime.events(.chat(try await Self.render(request, model:model)), session: session.uuidString) {
             try Task.checkCancellation()
             guard let event = try JSONSerialization.jsonObject(with: bytes) as? Object else {
                 throw InferenceError("Invalid event")
