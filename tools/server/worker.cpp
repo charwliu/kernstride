@@ -372,6 +372,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             for (size_t j = 0; j < encoded.size(); ++j) {
                 auto i = destinations[j];
                 const auto& v = media[i];
+                require(PrefixCache::finite_features(encoded[j]), ErrorCode::numerical, "Non-finite visual features");
                 spans[i].features = std::move(encoded[j]);
                 cache.save_feature(v.key, spans[i].features, writes);
                 std::fprintf(stderr, "vision encoded rows=%u video=%d padded=%d\n", v.h * v.w, v.video, v.padded);
@@ -407,6 +408,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             fail_owned({ErrorCode::unsupported, "Vision requires Metal"});
         }
 #endif
+        cache.bind_features(spans, committed.size());
         unwrap(session.set_visual_inputs(std::move(spans)));
         const auto& metrics = cache.metrics;
         const auto restore_ms = metrics.pin_ms + retries_ms + elapsed_ms(begin);

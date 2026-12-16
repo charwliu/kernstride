@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -126,9 +127,19 @@ private:
         size_t height, width;
     };
     std::vector<Segment> segments;
+    // One independently computed feature digest per consumed segment. A live
+    // continuation retains its prefix, while a restored lease supplies its own.
+    std::string feature_hashes;
+    size_t hash_bytes(size_t cursor) const {
+        return 64 * std::ranges::count_if(segments, [&](const auto& s) { return s.end <= cursor; });
+    }
+    bool matches_media(size_t cursor, const std::string& saved) const {
+        const auto base = media_id(cursor);
+        return base != "partial" && saved.size() == base.size() + hash_bytes(cursor) && saved.starts_with(base);
+    }
     // Validate the actual position manifest before giving any block to the GPU.
     bool matches_plan(const Entry& e) const {
-        if (safe_boundary(e.ids.size()) != e.ids.size() || e.media != media_id(e.ids.size()) || e.blocks.empty() ||
+        if (safe_boundary(e.ids.size()) != e.ids.size() || !matches_media(e.ids.size(), e.media) || e.blocks.empty() ||
             e.blocks.back().name != "qwen4.position.v1") {
             return false;
         }
@@ -136,13 +147,14 @@ private:
             const auto& bytes = e.blocks.back().data;
             auto plan = json::parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
             if (!plan) {
-                return false;
+                fail_owned(std::move(plan).error());
             }
             const auto& a = plan->array();
             if (a.size() != 3 || a[0].u64() != e.ids.size()) {
                 return false;
             }
             const auto& spans = a[2].array();
+            auto hashes = std::string_view(e.media).substr(e.media.size() - hash_bytes(e.ids.size()));
             size_t index = 0;
             int64_t delta = 0;
             for (const auto& s : segments) {
@@ -151,7 +163,7 @@ private:
                 }
                 const auto& row = spans.at(index++).array();
                 if (row.size() != 4 || row[0].u64() != s.start || row[1].u64() != s.height || row[2].u64() != s.width ||
-                    row[3].string().size() != 64 ||
+                    row[3].string().size() != 64 || row[3].string() != hashes.substr((index - 1) * 64, 64) ||
                     row[3].string().find_first_not_of("0123456789abcdef") != std::string::npos) {
                     return false;
                 }
@@ -159,7 +171,13 @@ private:
             }
             return index == spans.size() && a[1].real() == delta;
         }
-        catch (...) {
+        catch (const Failure& error) {
+            if (error.error.code != ErrorCode::invalid_format) {
+                throw;
+            }
+            return false;
+        }
+        catch (const std::out_of_range&) {
             return false;
         }
     }
@@ -310,7 +328,7 @@ private:
                 expect(bool(parsed));
                 const auto& a = parsed->array();
                 expect(a.size() == 4 && a[3].string() == identity);
-                if (safe_boundary(r->tokens) != r->tokens || a.at(0).string() != media_id(r->tokens)) {
+                if (safe_boundary(r->tokens) != r->tokens || !matches_media(r->tokens, a.at(0).string())) {
                     continue;
                 }
                 expect(a[2].string() == image_key(std::as_bytes(prompt.first(r->tokens)), a[0].string()));
@@ -355,19 +373,24 @@ private:
         }
     }
 
+    std::optional<File> cache_file(const Path& path, bool all) const {
+        const auto name = path.filename().string();
+        if (!cache_filename(name) || (!all && (!name.ends_with(".ksp") || !name.starts_with(identity)))) {
+            return {};
+        }
+        struct stat st{};
+        if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+            (st.st_mode & 077) || st.st_nlink != 1) {
+            return {};
+        }
+        return File{path, uint64_t(st.st_size), std::filesystem::last_write_time(path)};
+    }
     std::vector<File> files(bool all) const {
         std::vector<File> result;
         for (const auto& f : std::filesystem::directory_iterator(root)) {
-            const auto name = f.path().filename().string();
-            if (!cache_filename(name) || (!all && (!name.ends_with(".ksp") || !name.starts_with(identity)))) {
-                continue;
+            if (auto file = cache_file(f.path(), all)) {
+                result.push_back(std::move(*file));
             }
-            struct stat s{};
-            if (lstat(f.path().c_str(), &s) || !S_ISREG(s.st_mode) || s.st_uid != getuid() || (s.st_mode & 077) ||
-                s.st_nlink != 1) {
-                continue;
-            }
-            result.push_back({f.path(), static_cast<uint64_t>(s.st_size), f.last_write_time()});
         }
         return result;
     }
@@ -422,7 +445,18 @@ private:
         if (lock.fd < 0) {
             return;
         }
-        auto victims = std::filesystem::exists(target) ? std::nullopt : reserve(bytes, vision, attempt.log);
+        // Replace only an owned, single-link regular file with overly broad
+        // permissions. Never follow a symlink or chmod the existing inode.
+        struct stat st{};
+        if (!lstat(target.c_str(), &st)) {
+            if (!S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1 || !(st.st_mode & 077)) {
+                attempt.outcome = &attempt.log.skipped;
+                return;
+            }
+        } else if (errno != ENOENT) {
+            return;
+        }
+        auto victims = reserve(bytes, vision, attempt.log);
         if (!victims) {
             attempt.outcome = &attempt.log.skipped;
             return;
@@ -432,7 +466,7 @@ private:
         if (fd < 0) {
             return;
         }
-        const bool ok = write(fd) && ::fsync(fd) == 0;
+        const bool ok = ::fchmod(fd, 0600) == 0 && write(fd) && ::fsync(fd) == 0;
         if (::close(fd) || !ok || ::rename(tmp.c_str(), target.c_str())) {
             ::unlink(tmp.c_str());
             return;
@@ -490,13 +524,14 @@ private:
         File file;
         size_t position;
         std::streamoff offset;
+        uint64_t staging;
         V manifest;
         std::string checksum;
     };
 
     static void expect(bool ok) {
         if (!ok) {
-            throw std::runtime_error("Invalid prefix image");
+            fail(ErrorCode::invalid_format, "Invalid prefix image");
         }
     }
 
@@ -525,26 +560,45 @@ private:
     }
 
     // Called under the cache lock. Validate the entire prefix before reading any payload.
-    void inspect(const File& file, std::span<const uint32_t> prompt, size_t floor, std::vector<Candidate>& candidates) {
+    void inspect(const File& file, std::span<const uint32_t> prompt, size_t floor, RestoreCharge& charge,
+                 uint64_t retained, std::optional<Candidate>& best) {
+        if (file.bytes > quota || file.bytes > global) {
+            return;
+        }
+        expect(file.bytes >= 72);
         std::ifstream in(file.path, std::ios::binary);
         in.exceptions(std::ios::badbit | std::ios::failbit);
         uint64_t n;
         read_ssd(in, reinterpret_cast<char*>(&n), 8);
-        expect(n && n <= MiB && file.bytes <= image_limit + 2 * MiB);
+        expect(n && n <= MiB && n <= file.bytes - 72 && file.bytes <= image_limit + 2 * MiB);
+        // Bound the parsed tree as well as the serialized header. Only the
+        // current best candidate and the manifest being inspected coexist.
+        constexpr size_t nodes = 4 * 1024 + 8;
+        const uint64_t staging = 4096 + 4 * n + std::min<uint64_t>(nodes, n) * 4 * sizeof(V);
+        retained += best ? best->staging : 0;
+        if (!charge.reserve(retained + staging)) {
+            return;
+        }
         std::string checksum(64, 0), header(n, 0);
         read_ssd(in, checksum.data(), 64);
         read_ssd(in, header.data(), n);
         expect(checksum == verify_digest(std::as_bytes(std::span(header))));
-        auto parsed = json::parse(header);
-        expect(bool(parsed));
+        auto parsed = json::parse(header, {MiB, nodes, 8});
+        if (!parsed) {
+            fail_owned(std::move(parsed).error());
+        }
         const auto& h = parsed->array();
         expect(h.size() == 6 && h[0].string() == "KS-PREFIX-2" && h[1].string() == identity);
         const auto cursor = h[2].u64();
         expect(cursor && cursor < 131072 && h[4].array().size() <= 1024);
-        if (cursor <= floor || cursor >= prompt.size()) {
+        if (cursor <= floor || cursor >= prompt.size() || (best && cursor <= best->position)) {
             return;
         }
-        if (safe_boundary(cursor) != cursor || h[5].string() != media_id(cursor)) {
+        if (safe_boundary(cursor) != cursor || !matches_media(cursor, h[5].string())) {
+            return;
+        }
+        expect(cursor * 4 <= file.bytes - 72 - n);
+        if (!charge.reserve(retained + staging + cursor * 4)) {
             return;
         }
         std::vector<uint32_t> ids(cursor);
@@ -554,14 +608,14 @@ private:
         if (!std::ranges::starts_with(prompt, ids)) {
             return;
         }
-        candidates.push_back({file, cursor, in.tellg(), std::move(*parsed), std::move(checksum)});
+        best = Candidate{file, cursor, in.tellg(), staging, std::move(*parsed), std::move(checksum)};
     }
 
     Image load(const Candidate& c, std::span<const uint32_t> prompt) {
         auto entry = std::make_shared<Entry>();
         entry->checksum = c.checksum;
         entry->ids.assign(prompt.begin(), prompt.begin() + c.position);
-        entry->media = media_id(c.position);
+        entry->media = c.manifest.array()[5].string();
         entry->bytes = c.position * 4;
         std::ifstream in(c.file.path, std::ios::binary);
         in.exceptions(std::ios::badbit | std::ios::failbit);
@@ -589,6 +643,9 @@ public:
         double feature_read_ms = 0, feature_verify_ms = 0;
         uint64_t read_bytes = 0, feature_read_bytes = 0;
     } metrics;
+    static bool finite_features(std::span<const float> values) {
+        return std::ranges::all_of(values, [](float x) { return std::isfinite(x); });
+    }
     uint64_t feature_budget() const {
         return feature_memory;
     }
@@ -618,7 +675,10 @@ public:
                 if (in) {
                     read_ssd(in, reinterpret_cast<char*>(data.data()), values * sizeof(float), true);
                 }
-                if (in && header == tag + verify_digest(std::as_bytes(std::span(data)), true)) {
+                if (!in) {
+                    return {}; // I/O failure is not evidence of corruption.
+                }
+                if (header == tag + verify_digest(std::as_bytes(std::span(data)), true) && finite_features(data)) {
                     remember_time(path);
                     return data;
                 }
@@ -633,7 +693,8 @@ public:
         if (!log || !feature_quota) {
             return;
         }
-        if (data.size_bytes() > write_budget || log->bytes > write_budget - data.size_bytes()) {
+        if (data.size_bytes() > write_budget || log->bytes > write_budget - data.size_bytes() ||
+            !finite_features(data)) {
             ++log->skipped;
             return;
         }
@@ -649,6 +710,15 @@ public:
         catch (...) {
         }
     }
+    void bind_features(std::span<const Qwen4VisualSpan> spans, size_t cursor) {
+        const auto retained = hash_bytes(cursor);
+        expect(spans.size() == segments.size() && retained <= feature_hashes.size());
+        feature_hashes.resize(retained);
+        for (const auto& span : spans.subspan(retained / 64)) {
+            expect(!span.features.empty());
+            feature_hashes += digest(std::as_bytes(std::span(span.features)));
+        }
+    }
     void begin_media() {
         metrics = {};
         segments.clear();
@@ -658,7 +728,7 @@ public:
                (segments.empty() || segments.back().end <= start));
         segments.push_back({start,
                             start + h * w,
-                            "media-v2/" + std::to_string(start) + "/" + std::to_string(start + h * w) + "/" +
+                            "media-v3/" + std::to_string(start) + "/" + std::to_string(start + h * w) + "/" +
                                 std::to_string(h) + "/" + std::to_string(w) + "/" +
                                 std::to_string(int64_t(std::max(h, w)) - int64_t(h * w)) + "/" + identity + ";",
                             h,
@@ -724,11 +794,14 @@ public:
             }
             auto image = std::make_shared<Entry>();
             image->ids = ids;
-            image->media = media;
+            image->media = media + feature_hashes.substr(0, hash_bytes(ids.size()));
             image->blocks = std::move(*blocks);
             image->bytes = ids.size() * 4;
             for (const auto& block : image->blocks) {
                 image->bytes += block.data.size();
+            }
+            if (!media.empty()) {
+                expect(matches_plan(*image));
             }
             remember(image);
             if (write && image->bytes <= quota && image->bytes <= image_limit) {
@@ -777,53 +850,57 @@ public:
         if (enabled() && found + 1 < prompt.size()) {
             try {
                 Lock lock(root);
-                std::vector<Candidate> choices;
-                if (lock.fd >= 0) {
-                    for (const auto& f : files(false)) {
+                const auto retained = shared ? shared->bytes : 0;
+                // On a failed load rescan below that position. This keeps memory
+                // independent of directory size without losing shorter fallbacks.
+                auto ceiling = prompt.size();
+                while (lock.fd >= 0 && ceiling > found + 1) {
+                    std::optional<Candidate> best;
+                    for (const auto& item : std::filesystem::directory_iterator(root)) {
+                        const auto file = cache_file(item.path(), false);
+                        if (!file) {
+                            continue;
+                        }
                         try {
-                            inspect(f, prompt, found, choices);
+                            inspect(*file, prompt.first(ceiling), found, *charge, retained, best);
                         }
-                        catch (const std::bad_alloc&) {
-                            throw;
+                        catch (const Failure& error) {
+                            if (error.error.code == ErrorCode::invalid_format) {
+                                ::unlink(file->path.c_str());
+                            }
                         }
-                        catch (...) {
-                            std::filesystem::remove(f.path);
+                        catch (const std::ios_base::failure&) {
+                            // Transient read failures do not establish corruption.
                         }
                     }
-                }
-                std::ranges::sort(choices, std::greater{}, &Candidate::position);
-                for (const auto& choice : choices) {
+                    if (!best) {
+                        break;
+                    }
+                    ceiling = best->position;
                     try {
-                        if (choice.file.bytes > quota || choice.file.bytes > global) {
+                        const auto offset = uint64_t(best->offset);
+                        expect(offset <= best->file.bytes);
+                        const auto bytes = best->file.bytes - offset + 4 * best->position;
+                        if (!charge->reserve(retained + best->staging + bytes)) {
                             continue;
                         }
-                        // The RAM candidate stays live until a longer SSD candidate passes validation.
-                        const auto offset = uint64_t(choice.offset);
-                        expect(offset <= choice.file.bytes);
-                        auto bytes = choice.file.bytes - offset + 4 * choice.position;
-                        if (!charge->reserve(bytes + (shared ? shared->bytes : 0))) {
-                            continue;
-                        }
-                        const auto image = load(choice, prompt);
+                        const auto image = load(*best, prompt);
                         expect(matches_plan(*image));
-                        remember_time(choice.file.path);
+                        remember_time(best->file.path);
+                        best.reset();
                         shared.reset();
                         charge->reserve(image->bytes);
                         return {std::move(charge), image, "ssd", image->ids.size()};
                     }
-                    catch (const Failure&) {
-                        throw;
+                    catch (const Failure& error) {
+                        if (error.error.code == ErrorCode::invalid_format) {
+                            ::unlink(best->file.path.c_str());
+                        }
                     }
-                    catch (const std::bad_alloc&) {
-                        break;
+                    catch (const std::ios_base::failure&) {
+                        // Try a shorter snapshot without discarding this one.
                     }
-                    catch (...) {
-                    }
-                    std::filesystem::remove(choice.file.path);
                 }
-            }
-            catch (const Failure&) {
-                throw;
             }
             catch (const std::filesystem::filesystem_error&) {
             }
@@ -884,6 +961,7 @@ public:
                 fail_owned(std::move(restored).error());
             }
             committed = image->ids;
+            feature_hashes = image->media.substr(image->media.size() - hash_bytes(committed.size()));
             if (lease.source == "ssd") {
                 remember(image);
             } else {

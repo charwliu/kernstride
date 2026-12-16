@@ -563,7 +563,12 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
             args.push_back(std::to_string(job.w * 2));
             args.push_back(std::to_string(job.h * 2));
             try {
-                check(media_plan(args, control) == job.plan, "media plan changed", 503);
+                if (media_plan(args, control) != job.plan) {
+                    std::lock_guard lock(mappingMutex);
+                    mappings.erase(id);
+                    job.patches.clear();
+                    throw Error("media plan changed", 503);
+                }
             }
             catch (const Error& e) {
                 if (e.status == 400 || e.status == 413) {
@@ -587,6 +592,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
             std::lock_guard lock(mappingMutex);
             if (!job.patches.empty() && job.patches != verified) {
                 mappings.erase(id);
+                job.patches.clear();
                 throw Error("media verification changed", 503);
             }
             job.patches = verified;

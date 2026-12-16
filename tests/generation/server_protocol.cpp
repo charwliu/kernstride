@@ -524,6 +524,104 @@ struct PrefixCacheTest {
                   "fresh budget per request and read-only SSD mode");
             unsetenv("KS_WORKER_WRITE_MIB");
         }
+        {
+            Temp dir;
+            setenv("KS_WORKER_CACHE", dir.path.c_str(), 1);
+            PrefixCache disk;
+            auto log = disk.track_writes("numeric");
+            std::vector<float> bad(2048, 1);
+            bad[7] = std::numeric_limits<float>::quiet_NaN();
+            disk.save_feature("invalid", bad, log);
+            check(log->skipped == 1 && disk.files(true).empty(), "nonfinite feature cannot be published");
+            bad[7] = std::numeric_limits<float>::infinity();
+            const S key = "invalid";
+            const auto tag = disk.identity + "-" + disk.digest(std::as_bytes(std::span(key)));
+            const auto path = dir.path / (tag + ".ksv");
+            auto raw = std::as_bytes(std::span(bad));
+            atomic(path, tag + disk.digest(raw) + S(reinterpret_cast<const char*>(raw.data()), raw.size()));
+            chmod(path.c_str(), 0600);
+            check(disk.feature(key, bad.size()).empty() && !fs::exists(path), "digest-valid infinity evicted");
+            bad[7] = 2;
+            disk.save_feature(key, bad, log);
+            disk.publish(e, *log);
+            const auto prefix = disk.files(false).front().path;
+            for (auto file : {path, prefix}) {
+                check(!chmod(file.c_str(), 0200), "temporarily unreadable");
+            }
+            check(disk.feature(key, bad.size()).empty() && !disk.pin(prompt, 0).image &&
+                      fs::exists(path) && fs::exists(prefix), "read failures preserve both files");
+            for (auto file : {path, prefix}) {
+                check(!chmod(file.c_str(), 0644), "insecure permissions");
+            }
+            check(disk.feature(key, bad.size()).empty() && !disk.pin(prompt, 0).image, "reject permissive cache");
+            disk.save_feature(key, bad, log);
+            disk.publish(e, *log);
+            check(disk.feature(key, bad.size()) == bad && disk.pin(prompt, 0).position == 2,
+                  "replace owned permissive files with private entries");
+            auto link = dir.path / "alias";
+            fs::create_hard_link(path, link);
+            chmod(path.c_str(), 0644);
+            disk.save_feature(key, bad, log);
+            check(fs::equivalent(path, link), "never replace multi-link cache paths");
+            fs::remove(path);
+            fs::create_symlink(link, path);
+            disk.save_feature(key, bad, log);
+            check(fs::is_symlink(path), "never replace symlink cache paths");
+            fs::resize_file(prefix, PrefixCache::MiB + 1);
+            disk.begin_media();
+            check(!disk.pin(prompt, 0).image && !disk.metrics.read_bytes && fs::exists(prefix),
+                  "over-quota prefix skipped before header read");
+        }
+        {
+            Temp dir;
+            setenv("KS_WORKER_CACHE", dir.path.c_str(), 1);
+            PrefixCache disk;
+            auto log = disk.track_writes("many");
+            std::vector<uint32_t> sequence(66, 11);
+            for (size_t n = 16; n <= 64; ++n) {
+                disk.publish(text_entry(std::vector<uint32_t>(n, 11)), *log);
+            }
+            const auto base = h.reserved();
+            h.workers[2].host = h.budget - base - 1024;
+            check(!disk.pin(sequence, 0).image && disk.files(false).size() == 49, "staging denial preserves candidates");
+            h.workers[2].host = h.budget - base - 256 * 1024;
+            {
+                auto best = disk.pin(sequence, 0);
+                check(best.position == 64 && h.reserved() == h.budget - 256 * 1024 + best.bytes(),
+                      "bounded staging chooses longest and releases metadata charge");
+                const auto file = dir.path /
+                    (disk.identity + "-" + disk.image_key(std::as_bytes(std::span(best.image->ids)), "") + ".ksp");
+                fs::resize_file(file, fs::file_size(file) - 1);
+            }
+            check(disk.pin(sequence, 0).position == 63 && disk.files(false).size() == 48,
+                  "corrupt longest entry falls back under bounded staging");
+            h.workers[2] = {};
+            check(h.reserved() == base, "restore charge released");
+        }
+        {
+            Temp dir;
+            setenv("KS_WORKER_CACHE", dir.path.c_str(), 1);
+            PrefixCache disk;
+            disk.add_media(0, 1, 1, "image");
+            Qwen4VisualSpan span{0, 1, 1, std::vector<float>(2048, 1)};
+            disk.bind_features(std::span(&span, 1), 0);
+            auto hash = disk.digest(std::as_bytes(std::span(span.features)));
+            auto publish = [&](const S& reported) {
+                auto row = serialize(A{2, 0, A{A{0, 1, 1, reported}}});
+                auto bytes = std::as_bytes(std::span(row));
+                auto image = e;
+                image.media = disk.media_identity(2) + disk.feature_hashes;
+                image.bytes -= image.blocks.back().data.size();
+                image.blocks.back().data.assign(bytes.begin(), bytes.end());
+                image.bytes += bytes.size();
+                disk.publish(image, *disk.track_writes("binding"));
+            };
+            publish(S(64, '0'));
+            check(!disk.pin(prompt, 0).image && disk.files(false).empty(),
+                  "valid block checksums do not mask a mismatched feature digest");
+            publish(hash);
+            check(disk.pin(prompt, 0).position == 2, "bound visual snapshot restores without feature file");
+        }
         unsetenv("KS_WORKER_CACHE");
         unsetenv("KS_WORKER_DISK");
         unsetenv("KS_WORKER_FEATURE_DISK");
@@ -564,7 +662,7 @@ struct PrefixCacheTest {
         check(previous == cache.media_identity(16388), "append preserves media prefix");
         PrefixCache::Entry visual;
         visual.ids.resize(16388);
-        visual.media = previous;
+        visual.media = previous + S(64, 'a');
         auto plan = [&](int cursor, int delta, int height, int width, char digest) {
             auto text = serialize(A{cursor, delta, A{A{16380, height, width, S(64, digest)}}});
             auto bytes = std::as_bytes(std::span(text));
@@ -573,7 +671,9 @@ struct PrefixCacheTest {
         };
         check(plan(16388, -4, 2, 4, 'a') && !plan(16387, -4, 2, 4, 'a') &&
                   !plan(16388, -3, 2, 4, 'a') && !plan(16388, -4, 4, 2, 'a') &&
-                  !plan(16388, -4, 2, 4, 'z'), "visual cursor, offset, grid and digest validation");
+                  !plan(16388, -4, 2, 4, '0') && !plan(16388, -4, 2, 4, 'z'), "visual cursor, offset, grid and digest validation");
+        visual.media = previous;
+        check(!plan(16388, -4, 2, 4, 'a'), "legacy visual snapshot without feature binding rejected");
         unsetenv("KS_WORKER_ID");
     }
 };
@@ -846,6 +946,20 @@ int main(int argc, char** argv) {
     patch.front() ^= 1;
     pinned.verify("a");
     check(expected.size() == 2, "paired digests");
+    {
+        Media changed;
+        A parts;
+        changed.append(parts, video_part, false, true);
+        check(changed.resolve("a") == expected && !changed.jobs.front().decoded, "prime verified mapping");
+        changed.jobs.front().args.at(5) = "2900000";
+        const A needed{0};
+        rejects([&] { changed.resolve("a", &needed); });
+        Media fresh;
+        fresh.append(parts, video_part, false, true);
+        check(changed.jobs.front().patches.empty() && fresh.pin("a").digests.front().empty(),
+              "decode plan mismatch invalidates local and shared mappings");
+        check(fresh.resolve("a") == expected && fresh.jobs.front().decoded, "rebuild after plan mismatch");
+    }
     {
         Media shorter;
         A parts;
