@@ -412,7 +412,7 @@ namespace {
         try {
             boost::beast::flat_buffer buffer;
             http::request_parser<http::string_body> parser;
-            parser.body_limit(32 * 1024 * 1024);
+            parser.body_limit(httpBodyLimit);
             parser.header_limit(65536);
             boost::system::error_code ec;
             http::read_header(s, buffer, parser, ec);

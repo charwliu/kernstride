@@ -294,6 +294,14 @@ static bool video_signature(std::string_view raw, const S& mime) {
     }
     return false;
 }
+bool Media::matches_signature(std::string_view raw, const S& mime, bool video) {
+    if (video) {
+        return video_signature(raw, mime);
+    }
+    return (mime == "image/png" && raw.starts_with("\x89PNG\r\n\x1a\n")) ||
+           (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
+           (mime == "image/webp" && raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP");
+}
 Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, size_t index) {
     check(index < MediaLimits::items, path, 413);
     bool video = native && get(o, "type") == "input_video";
@@ -343,11 +351,7 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
     catch (const Error& e) {
         throw Error(source, e.status, e.code);
     }
-    check(video ? video_signature(raw, mime)
-                : ((mime == "image/png" && raw.starts_with("\x89PNG\r\n\x1a\n")) ||
-                   (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
-                   (mime == "image/webp" && raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP")),
-          source);
+    check(matches_signature(raw, mime, video), source);
     return {path, source, std::move(raw), std::move(mime), std::move(detail), std::move(temporal), video, start, end};
 }
 

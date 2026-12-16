@@ -844,6 +844,7 @@ stream_idle_timeout_ms = 600000
     void run_remote(const S& name, const engine::cli::GenerationRequest& request) {
         A parts, messages;
         bool video = false;
+        size_t media_count = 0, encoded_bytes = 0;
         for (const auto& [arg, x] : request.parts) {
             if (arg == "--text") {
                 parts.emplace_back(O{{"type", "input_text"}, {"text", x}});
@@ -856,16 +857,29 @@ stream_idle_timeout_ms = 600000
             for (auto& c : ext) {
                 c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
             }
-            std::map<S, S> mime{{".jpg", "image/jpeg"},
-                                {".jpeg", "image/jpeg"},
-                                {".png", "image/png"},
-                                {".webp", "image/webp"},
-                                {".mov", "video/quicktime"},
-                                {".mp4", "video/mp4"}};
-            check(mime.contains(ext) && fs::is_regular_file(x) && fs::file_size(x) <= 24 * 1024 * 1024, "media");
-            parts.emplace_back(
-                O{{"type", vid ? "input_video" : "input_image"},
-                  {vid ? "video_data" : "image_url", "data:" + mime.at(ext) + ";base64," + base64(read(x), false)}});
+            static const std::map<S, S> types{{".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"},
+                                              {".png", "image/png"},  {".webp", "image/webp"},
+                                              {".mov", "video/quicktime"}, {".mp4", "video/mp4"}};
+            check(++media_count <= MediaLimits::items, "too many media items", 413);
+            auto type = types.find(ext);
+            check(type != types.end() && type->second.starts_with(vid ? "video/" : "image/"), arg + " format");
+            const auto& mime = type->second;
+            check(fs::is_regular_file(x), arg + " file");
+            std::ifstream input(x, std::ios::binary | std::ios::ate);
+            const std::streamoff length = input.tellg();
+            check(length > 0, arg + " file");
+            // Base64 alone must leave space for the JSON envelope and data URL prefixes.
+            check(length <= httpBodyLimit, "request body too large", 413);
+            encoded_bytes += 4 * ((size_t(length) + 2) / 3);
+            check(encoded_bytes < httpBodyLimit, "request body too large", 413);
+            S raw(size_t(length), '\0');
+            input.seekg(0);
+            check(input.read(raw.data(), length) && input.peek() == std::char_traits<char>::eof() && !input.bad(),
+                  arg + " file");
+            check(Media::matches_signature(raw, mime, vid), arg + " signature");
+            parts.emplace_back(O{{"type", vid ? "input_video" : "input_image"},
+                                 {vid ? "video_data" : "image_url",
+                                  "data:" + mime + ";base64," + base64(std::move(raw), false)}});
         }
         const bool media = !parts.empty(), interactive = !request.single_turn;
         using engine::cli::ChatInterrupt;
@@ -893,6 +907,7 @@ stream_idle_timeout_ms = 600000
             }
             messages.emplace_back(O{{"role", "user"}, {"content", media ? V(parts) : V(line)}});
             S body = serialize(O{{"model", name}, {media ? "input" : "messages", messages}, {"stream", true}});
+            check(body.size() <= httpBodyLimit, "request body too large", 413);
             Curl curl;
             Stream stream{curl.p, media, name};
             curl_easy_setopt(curl.p, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);

@@ -1,4 +1,5 @@
 """Exercise the CLI's stream reader and interrupt handling without a model."""
+import base64
 import hashlib
 import http.server
 import json
@@ -45,6 +46,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.last_path = self.path
         requests.append(body)
         text = body["messages"][-1]["content"] if "messages" in body else "media"
         if text in ("partial_http_error", "oversize_http_error"):
@@ -270,7 +272,44 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
     record.unlink()
     server.lookup = "ok"
     fixture = pathlib.Path(root) / "transport.png"
-    fixture.write_bytes(b"opaque")
+    fixture.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+    clip = pathlib.Path(root) / "clip.MP4"
+    clip.write_bytes(b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00")
+    wrong = pathlib.Path(root) / "wrong.png"
+    wrong.write_bytes(b"opaque")
+    large = pathlib.Path(root) / "large.png"
+    with large.open("wb") as out:
+        out.write(fixture.read_bytes())
+        out.truncate(24 * 1024 * 1024)
+    server.media = "ok"
+    for args, reason in [
+        (["--image", str(wrong)], b"--image signature"),
+        (["--video", str(fixture)], b"--video format"),
+        (["--image", str(clip)], b"--image format"),
+        (["--image", str(fixture)] * 17, b"too many media items"),
+        (["--image", str(large)], b"request body too large"),
+    ]:
+        result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        assert result.returncode and reason in result.stderr and not result.stdout and not requests, (args, result)
+    # Exercise cumulative Base64 size and the final JSON overhead separately.
+    for size, count in [(12 * 1024 * 1024, 2), (24 * 1024 * 1024 - 3, 1)]:
+        with large.open("r+b") as out:
+            out.truncate(size)
+        result = subprocess.run(cli + ["--image", str(large)] * count, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10)
+        assert result.returncode and b"request body too large" in result.stderr and not requests, result
+    result = subprocess.run(cli + ["--text", "a"] + ["--image", str(fixture)] * 16,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    assert not result.returncode and server.last_path == "/v1/responses", result
+    assert len(requests.pop()["input"][0]["content"]) == 17
+    result = subprocess.run(cli + ["--text", "a", "--image", str(fixture), "--text", "b", "--video", str(clip)],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    assert not result.returncode and result.stdout == b"visible\n", result
+    assert server.last_path == "/kernstride/v1/responses"
+    parts = requests.pop()["input"][0]["content"]
+    assert [p["type"] for p in parts] == ["input_text", "input_image", "input_text", "input_video"]
+    assert parts[1]["image_url"] == "data:image/png;base64," + base64.b64encode(fixture.read_bytes()).decode()
+    assert parts[3]["video_data"] == "data:video/mp4;base64," + base64.b64encode(clip.read_bytes()).decode()
     server.media = "failed"
     for args in (["hi"], ["--image", str(fixture)]):
         result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)

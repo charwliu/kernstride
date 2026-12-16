@@ -128,6 +128,7 @@ struct Temp {
         fs::remove_all(path, e);
     }
 };
+inline constexpr size_t httpBodyLimit = 32 * 1024 * 1024;
 struct MediaLimits {
     static constexpr unsigned items = 16, visualTokens = 4096, imageTokens = 1024, videoGroupTokens = 512;
     static constexpr unsigned decodedBytes = 536870912, originalPixels = 1048576;
@@ -176,6 +177,7 @@ struct Media {
         bool video;
         int64_t start, end;
     };
+    static bool matches_signature(std::string_view raw, const S& mime, bool video);
     static Source parse(const O&, bool chat, bool native, const S& path, size_t index);
     void append(A&, const Source&, image_grid::VisionProfile, const MediaControl&);
     void append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile = {},
