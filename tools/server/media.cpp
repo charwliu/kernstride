@@ -494,6 +494,14 @@ namespace {
                                job.w,
                                job.h}));
     }
+    // A permit binds one exact request, even when another interval shares its pixels.
+    S lease_key(const Media::Job& job, const S& mapping) {
+        A args;
+        for (const auto& arg : job.args) {
+            args.emplace_back(arg);
+        }
+        return sha(serialize(A{mapping, job.plan, std::move(args)}));
+    }
 } // namespace
 uint64_t Media::reservation() const {
     if (jobs.empty()) {
@@ -515,7 +523,7 @@ Media::Lease Media::pin(const S& scope) {
                 job.patches = it->second;
             }
         }
-        result.keys.push_back(id);
+        result.keys.push_back(lease_key(job, id));
         result.digests.push_back(job.patches);
     }
     return result;
@@ -527,7 +535,8 @@ void Media::Lease::verify(const S& scope) const {
     check(owner->jobs.size() == keys.size(), "expired media plan", 409);
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto& job = owner->jobs[i];
-        check(keys[i] == mapping_key(job, scope) && job.patches == digests[i] && hash_file(job.args[2]) == job.digest,
+        check(keys[i] == lease_key(job, mapping_key(job, scope)) && job.patches == digests[i] &&
+                  hash_file(job.args[2]) == job.digest,
               "expired media lease",
               409);
     }

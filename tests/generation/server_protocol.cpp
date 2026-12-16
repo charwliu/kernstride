@@ -857,9 +857,18 @@ int main(int argc, char** argv) {
         check(shorter.resolve("a") == expected && !job.decoded &&
                   parts.at(3).at(1).at(7) != standard.at(3).at(1).at(7),
               "same frames reuse patch mapping while language prefix retains bounds");
+        auto lease = shorter.pin("a");
+        lease.verify("a");
+        job.plan.at(8) = 3000000;
+        rejects([&] { lease.verify("a"); });
+        job.plan.at(8) = 2900000;
+        job.args.at(5) = "3000000";
+        rejects([&] { lease.verify("a"); });
+        job.args.at(5) = "2900000";
+        lease.verify("a");
         job.plan.at(4).as_array().at(2) = 3;
         job.patches.clear();
-        check(shorter.pin("a").keys != pinned.keys && job.patches.empty(), "different source frames cannot alias");
+        check(shorter.pin("a").keys != lease.keys && job.patches.empty(), "different source frames cannot alias");
     }
     const A start{true, "<|vision_start|>"}, end{true, "<|vision_end|>"};
     check(automatic.rows == 252 && paired.rows == 168 && automatic.bytes == 3 * 448 * 192 * 8, "temporal budget");
