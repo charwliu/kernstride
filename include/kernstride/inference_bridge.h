@@ -12,6 +12,8 @@ typedef struct KSPermit KSPermit;
 typedef struct KSGeneration KSGeneration;
 const char* ks_error_message(void);
 int ks_error_code(void);
+// Check UTF-8 JSON including duplicate object keys before Foundation creates dictionaries.
+int ks_validate_json(const void* bytes, size_t length);
 KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv);
 KSModel* ks_speech_open(const char* executable);
 const char* ks_model_descriptor(const KSModel*);

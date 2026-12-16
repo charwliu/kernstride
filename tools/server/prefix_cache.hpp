@@ -639,6 +639,12 @@ public:
         }
         return {nullptr, nullptr, floor ? "live" : "cold", floor};
     }
+    // Layout rejection leaves the session untouched. Reconsider only snapshots
+    // strictly between its validated live cursor and the rejected position.
+    Lease retry(std::span<const uint32_t> prompt, size_t rejected, size_t live) {
+        require(live < rejected && rejected <= prompt.size(), ErrorCode::invalid_format, "Invalid prefix retry");
+        return pin(prompt.first(rejected), live);
+    }
     // A lease outlives the lookup lock. The same key can already hold a replacement.
     void discard(const Lease& lease) const {
         if (!lease.image) return;

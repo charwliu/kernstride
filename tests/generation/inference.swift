@@ -53,6 +53,18 @@ struct LocalInferenceAudit {
         try await ledger.start(request:request,scope:"read-only")
         if args.count == 1 {
             let payload = try await ledger.authorize(callID:"one",name:tool.name,arguments:#"{"task":"test"}"#)
+            for bad in [#"{"n":2,"n":1}"#, #"{"nested":[{"n":1,"\u006e":2}]}"#] {
+                if (try? await ledger.authorize(callID:"duplicate", name:tool.name, arguments:bad)) != nil {
+                    throw InferenceError("Duplicate argument authorized")
+                }
+            }
+            for duplicate in [#""task":"test","task":"other""#, #""task":"other","\u0074ask":"test""#] {
+                let bad = payload.replacingOccurrences(of:#""task":"test""#, with:duplicate)
+                guard bad != payload, (try? await ledger.dispatch(name:tool.name, arguments:bad) { _ in
+                    await count.invoke()
+                }) == nil else { throw InferenceError("Duplicate argument dispatched") }
+            }
+            guard await count.calls == 0 else { throw InferenceError("Invalid dispatch executed") }
             let input = try GeneratedContent(json:payload)
             async let a = tool.call(arguments:input)
             async let b = tool.call(arguments:input)

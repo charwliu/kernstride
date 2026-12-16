@@ -180,6 +180,29 @@ void checkpoint_audit(const std::filesystem::path& model, std::string_view mode,
         const auto first = take(session.consume(history[saved], true));
         const auto last = take(session.consume(history[saved + 1], true));
         take(session.reset());
+        if (boundary == 1024) {
+            // A larger image with a valid position but an incompatible device layout
+            // must not disturb the shorter live prefix or its next distribution.
+            auto replay = [&](bool reject) {
+                take(session.reset());
+                take(session.consume_prefix(prefix.first(saved - 1)));
+                if (reject) {
+                    state.front().name += "!";
+                    auto result = session.restore(prefix, state);
+                    state.front().name.pop_back();
+                    require(!result && result.error().code == ErrorCode::invalid_format &&
+                            session.prefill_position() == saved - 1, ErrorCode::numerical, "lost live cursor");
+                }
+                return take(session.consume(prefix.back(), true)).logits;
+            };
+            const auto baseline = replay(false);
+            const auto recovered = replay(true);
+            require(baseline.size() == vocabulary && recovered.size() == vocabulary &&
+                    std::ranges::all_of(baseline, [](float x) { return std::isfinite(x); }) &&
+                    !std::memcmp(baseline.data(), recovered.data(), vocabulary * sizeof(float)),
+                    ErrorCode::numerical, "live state changed on rejected restore");
+            take(session.reset());
+        }
         auto label = state.back().name;
         state.back().name += "invalid";
         require(!session.restore(prefix, state) && !session.prefill_position(), ErrorCode::numerical, "bad layout");

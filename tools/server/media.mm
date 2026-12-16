@@ -123,7 +123,8 @@ namespace {
     int media(bool decode, NSString* path, bool video, int64_t start, int64_t end, bool paired, unsigned gw,
               unsigned gh, bool analyze, gpu::VisionInput* local = nullptr) {
         auto url = [NSURL fileURLWithPath:path];
-        auto file = [path stringByAppendingString:@".patches"];
+        auto file = local ? [NSString stringWithUTF8String:local->file.c_str()]
+                          : [path stringByAppendingString:@".patches"];
         if (!video) {
             std::unique_ptr<CGImageSource, decltype(&CFRelease)> src(
                 CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr), CFRelease);
@@ -158,7 +159,8 @@ namespace {
                 auto frame = converter.raster(img.get(), w, h);
                 if (local) {
                     auto [cols, rows] = ks::image_grid::fit(w, h, {4, 1024});
-                    *local = {file.fileSystemRepresentation, unsigned(rows * 2), unsigned(cols * 2)};
+                    local->h = unsigned(rows * 2);
+                    local->w = unsigned(cols * 2);
                     converter.write(file, local->w, local->h, *frame, *frame);
                     return 0;
                 }
@@ -242,9 +244,9 @@ namespace {
         return 0;
     }
 } // namespace
-gpu::VisionInput prepare_local_image(const std::string& path) {
+gpu::VisionInput prepare_local_image(const std::string& path, const std::string& output) {
     @autoreleasepool {
-        gpu::VisionInput input;
+        gpu::VisionInput input{output, 0, 0};
         try {
             media(true, [NSString stringWithUTF8String:path.c_str()], false, 0, 0, false, 0, 0, false, &input);
         } catch (const MediaLimit&) {

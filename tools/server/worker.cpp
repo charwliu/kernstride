@@ -197,7 +197,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             cache.add_media(v.start, v.h, v.w, v.key + "/" + v.sampling);
         }
         hit = hit && active_media == cache.media_identity(committed.size());
-        auto snapshot = cache.pin(ids, hit ? committed.size() : 0);
+        const auto live = hit ? committed.size() : 0;
+        auto snapshot = cache.pin(ids, live);
         std::cout << "[" << snapshot.position << "," << snapshot.bytes() << ",\"" << snapshot.source << "\"]"
                   << std::endl;
         if (!std::getline(std::cin, line)) {
@@ -265,7 +266,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             // Re-admit a strictly shorter candidate before restoring any of its blocks.
             retries_ms += elapsed_ms(begin);
             runtime::memory.executing(Command::pin);
-            snapshot = cache.pin(std::span(ids).first(snapshot.position), 0);
+            snapshot = cache.retry(ids, snapshot.position, live);
             std::cout << "[" << snapshot.position << "," << snapshot.bytes() << ",\"" << snapshot.source << "\"]"
                       << std::endl;
             require(bool(std::getline(std::cin, line)) && line == activation,

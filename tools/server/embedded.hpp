@@ -212,6 +212,12 @@ const char* ks_error_message() {
 int ks_error_code() {
     return embedded::code;
 }
+int ks_validate_json(const void* bytes, size_t length) {
+    return embedded::boundary<int>([&] {
+        ks::check(bytes && length && engine::json::parse({static_cast<const char*>(bytes), length}), "Invalid JSON");
+        return 1;
+    });
+}
 KSModel* ks_speech_open(const char* executable) {
     using namespace ks;
     return embedded::boundary<KSModel*>([&] {

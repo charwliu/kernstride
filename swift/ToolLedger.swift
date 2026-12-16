@@ -1,6 +1,7 @@
 import Foundation
 import FoundationModels
 import Darwin
+import KernStrideInference
 
 // The App owns one ledger per session. Hold the request binding across all
 // Foundation Models executor calls, including the tool-result continuation.
@@ -57,8 +58,21 @@ public actor KernstrideToolLedger {
         defer { close(dir) }
         guard fsync(dir) == 0 else { throw InferenceError("Ledger directory sync failed") }
     }
+    // Foundation may collapse duplicate fields before the credential comparison.
+    private static func checkedJSON(_ data: Data) throws -> Data {
+        guard data.withUnsafeBytes({ ks_validate_json($0.baseAddress, $0.count) }) == 1 else {
+            throw InferenceError("Invalid or duplicate tool JSON field")
+        }
+        return data
+    }
+    static func arguments(_ data: Data) throws -> [String: Any] {
+        guard let object = try JSONSerialization.jsonObject(with: checkedJSON(data)) as? [String: Any] else {
+            throw InferenceError("Invalid tool arguments")
+        }
+        return object
+    }
     private func load(_ id: UUID) throws -> Record {
-        let record = try JSONDecoder().decode(Record.self, from:Data(contentsOf:path(id)))
+        let record = try JSONDecoder().decode(Record.self, from:Self.checkedJSON(Data(contentsOf:path(id))))
         guard record.credential == id, record.invocation.session == session,
               ["authorized","dispatching","completed"].contains(record.state),
               (record.state == "completed") == (record.result != nil)
@@ -107,8 +121,8 @@ public actor KernstrideToolLedger {
     }
     private func path(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString + ".json") }
     func authorize(callID: String, name: String, arguments: String) async throws -> String {
-        guard let (request, scope) = active, var values = try JSONSerialization.jsonObject(with:Data(arguments.utf8)) as? [String:Any],
-              values[Self.field] == nil else { throw InferenceError("Tool request unavailable") }
+        var values = try Self.arguments(Data(arguments.utf8))
+        guard let (request, scope) = active, values[Self.field] == nil else { throw InferenceError("Tool request unavailable") }
         let canonical = try JSONSerialization.data(withJSONObject:values,options:.sortedKeys)
         let call = Invocation(request:request,callID:callID,name:name,arguments:canonical,scope:scope,session:session)
         guard !callID.isEmpty else { throw InferenceError("Missing tool call ID") }
@@ -133,8 +147,8 @@ public actor KernstrideToolLedger {
     }
     public func dispatch(name: String, arguments: String,
                          operation: @escaping @Sendable (Invocation) async throws -> String) async throws -> String {
+        var obj = try Self.arguments(Data(arguments.utf8))
         guard let (request, scope) = active,
-              var obj = try JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String:Any],
               let key = obj.removeValue(forKey:Self.field) as? String, let id = UUID(uuidString:key),
               let expected = calls[id]?.invocation, expected.request == request, expected.scope == scope,
               expected.name == name,
@@ -170,8 +184,8 @@ public actor KernstrideToolLedger {
             throw InferenceError("Unknown tool invocation")
         }
         let invocation = prior.invocation
-        guard var values = try JSONSerialization.jsonObject(with:invocation.arguments) as? [String:Any],
-              values[Self.field] == nil else { throw InferenceError("Invalid recorded arguments") }
+        var values = try Self.arguments(invocation.arguments)
+        guard values[Self.field] == nil else { throw InferenceError("Invalid recorded arguments") }
         values[Self.field] = prior.credential.uuidString
         calls[prior.credential] = prior
         let payload = String(decoding:try JSONSerialization.data(withJSONObject:values,options:.sortedKeys),as:UTF8.self)

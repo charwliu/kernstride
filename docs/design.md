@@ -594,7 +594,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 **已实现。** 接纳时保守预留媒体解码和特征工作区。服务按模型身份、原始内容 SHA-256、模态、采样计划和目标网格，在进程内保存最多 4096 份经过验证的 patch 摘要映射。命中后先匹配语言快照和视觉特征。缺失特征时只对涉及的媒体文件补解码，核对完整计划和各组有效 BF16 字节摘要，排除 NoCopy 文件的页尾填充。不一致时移除映射并终止本次恢复。语言前缀同时匹配实际词元和有序媒体段。视频段另绑定请求区间、完整采样时间戳序列（整数微秒）和帧组序号，避免只依赖模板中舍入到十分之一秒的时间标记。采样计划变化时，语言前缀最迟在该视频首组起点停止复用。已恢复的前缀覆盖的媒体无需再跑视觉塔。其余媒体依次查找 RAM 与 SSD 视觉特征，未命中时才编码。
 
-**已实现。** [媒体租约](../tools/server/media.cpp)在接纳后固定请求的采样计划和已验证摘要副本，在推进会话前再次核对作用域、源文件和摘要。映射被逐出时，已取得的副本仍有效。RAM 快照在共享锁内核对清单与块摘要并复制到请求私有内存，SSD 在目录锁内读取。两者均在恢复前检查媒体边界、网格、游标和位置偏移。损坏的候选不阻止查找更短的有效前缀。周期快照写盘尚未结束时，末尾快照等待前一次写入，避免丢失 P−1。
+**已实现。** [媒体租约](../tools/server/media.cpp)在接纳后固定请求的采样计划和已验证摘要副本，在推进会话前再次核对作用域、源文件和摘要。映射被逐出时，已取得的副本仍有效。RAM 快照在共享锁内核对清单与块摘要并复制到请求私有内存，SSD 在目录锁内读取。两者均在恢复前检查媒体边界、网格、游标和位置偏移。损坏的候选不阻止查找更短的有效前缀。若设备在写入前拒绝快照布局，重试时保留已核对的活跃位置，只查找比它更长、比被拒绝快照更短的候选。设备状态已被改写时禁止回用旧游标。周期快照写盘尚未结束时，末尾快照等待前一次写入，避免丢失 P−1。
 
 1. 准备阶段用原始内容摘要、流与采样帧索引、方向、补帧、解码及预处理配置查找已验证的像素摘要映射。接纳前只读元数据，按未命中的峰值或锁定的有效租约预留。映射缺失或解码环境变化时，接纳后重新解码并核对规范化像素摘要，再确定实际命中。映射键排除仅影响语言模板的时间标记。预留不足时释放并重新接纳，禁止按暂估命中推进状态。
 2. 视觉特征按图像或独立时间组缓存，语言快照保存有序段清单。清单逐段记录模态、特征身份、占位半开区间、网格、时间标记词元和位置计划摘要。键同时绑定授权范围、执行身份、实际前缀词元和已消费段清单。只纳入提交点之前的内容，避免追加媒体使早期快照失效。
@@ -653,7 +653,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 **已实现。** `kernstride serve` 在本机常驻，CLI、OpenAI SDK 和 Codex 通过同一服务使用 Qwen4。HTTP 层只负责鉴权、协议转换、流控和取消。服务前端、工具协议、模型登记、媒体计划和 Codex 启动器统一使用原生 C++23，运行时不依赖 Python 解释器。原生 worker 持有一个独占 Qwen4 会话和一份提交前缀。模型、分词、Metal 推理与 CLI 共用 C++ 实现。
 
-**已实现。** 服务进程默认逐词解码。启动时可选 `--dflash2`（模型目录下的 `dflash2/`）或 `--mtp`（模型内置权重）。两者互斥，缺少指定草稿时加载失败。仅 `--dflash2` 可指定 `--verify-rows 4|8|16`，默认 8 行。贪心生成按剩余输出预算验证并提交，非零温度用逐词采样。切换模型释放活跃会话与 RAM 快照，之后可从身份匹配的 SSD 快照恢复。
+**已实现。** 服务进程默认逐词解码。启动时可选 `--dflash2`（模型目录下的 `dflash2/`）或 `--mtp`（模型内置权重）。两者互斥，缺少指定草稿时加载失败。仅 `--dflash2` 可指定 `--verify-rows 4|8|16`，默认 8 行。贪心生成按剩余输出预算验证并提交，非零温度用逐词采样。接纳时优先复用同一登记模型的空闲槽位，其中会话匹配的槽位优先。其次使用空槽，最后才替换其他模型的空闲槽位。预算允许时多个模型可同时驻留。回收槽位会释放对应的活跃状态，身份匹配的共享 RAM 或 SSD 快照仍可用于恢复。
 
 `--cache-ram-mib` 默认 512，`--cache-ssd-mib` 默认 0，`--cache-global-mib` 默认 32768。单张快照上限 4 GiB，卷上至少保留 1 GiB。RAM 与 SSD 可分别设为 0，活跃会话仍能追加。SSD 目录为 `$KERNSTRIDE_HOME/prefix-v1`，按用户、密钥摘要、`--cache-scope`（默认启动目录）、可执行文件、模型与草稿文件摘要、上下文容量和执行模式隔离。首次建立摘要需要读取全部权重。单个后台写任务忙时跳过新的持久化。快照包含原始 token，使用私有目录权限保护，未加密。`kernstride clear-cache` 关闭当前 worker 并清除该服务目录所有作用域的快照。
 
@@ -819,6 +819,12 @@ Swift App / Agent Harness
   → 任务执行器与 CPU / Metal 后端
 ```
 
+### 进程内聊天
+
+[ks_chat_run_v1](../tools/local_chat.cpp) 由 `libks_chat` 提供。宿主串行使用同一会话句柄，传入空请求释放句柄。请求包含 `path`、`messages`、`temperature`、`topP`、`limit`、`mtp`、`reuse` 和 `reasoning`。消息使用 `system`、`user` 或 `assistant` 角色和字符串 `content`。每条用户消息可带一张本地图片 `image`，每轮最多 8 张、4096 个视觉词元。此接口不接受工具声明和工具历史。需要工具调用时使用 `ks_inference`。
+
+完整输入加显式输出上限不得超过 65536 个词元。准备失败保留已提交的会话。图片补丁保存在请求私有临时目录，完成、取消或异常时清理。回调只交付确认的正文，隐藏推理段时仍推进词元计数并检查取消。视觉 MTP 使用双位置验证。运行 `python3 tests/generation/local_chat.py BUILD_DIR MODEL_DIR` 比较图片请求的逐词和 MTP 输出、停止状态及每个位置完整 FP32 logits 的摘要。
+
 ### C++ 模型与会话接口
 
 从现有统一生成入口复用 checkpoint 识别和后端选择。C++ 使用 RAII 句柄，Swift 经 Clang module map 导入窄 C ABI，避免在不同的 C++ 标准库间传递容器。推理后端、Metal 类型和错误转换留在 C++ 实现中。Swift 调用拿到有明确所有权的对象和事件，C++ 异常在接口边界转换为错误码和说明。Foundation Models 自定义后端使用 macOS 27.2 的 `LanguageModel` 和 `LanguageModelExecutor`。[Swift C++ 互操作](https://www.swift.org/documentation/cxx-interop/) · [Apple 模型执行器](https://developer.apple.com/documentation/foundationmodels/languagemodelexecutor)
@@ -858,7 +864,7 @@ Qwen4 适配器负责聊天模板、停止词元和输出协议。`.toolCalling`
 
 **能力探测。** `ks_model_probe_tools`、C++ `Model::probeTools` 和 Swift `probeTools` 可分别探测自动单调用、并行双调用、强制调用和指定函数。指定函数测试会加入另一个候选。每项先核对工具名、调用次数、任务参数和独立调用 ID，再回填随机状态值并检查续写。探测不执行外部工具。在线 Codex 仅在自动单调用成功后启动，记录其他三项的独立结果，仅双调用通过才声明并行能力。Swift Foundation Models 按自动单调用声明工具能力，未通过并行探测时限制每轮一次调用，未通过强制探测时拒绝框架的 required 请求。原生接口可单独查询并选择指定函数。实际生成仍须在派发前逐次校验。
 
-[KernstrideExecutor](../swift/LanguageModel.swift) 将 transcript 转为 Responses 请求，保留图文顺序和函数调用 ID。工具定义移除显示顺序和宿主凭据，参数由 C++ schema 解析器校验后，仅从完整函数事件向框架交付。使用 [KernstrideToolLedger](../swift/ToolLedger.swift) 时，App 以同一会话 UUID 构造模型和工具包装器，在逻辑请求期间配对调用 start 和 finish。凭据绑定请求、工具、授权范围及规范化参数。并发重入共享执行任务，失败后不自动重发。记录包含未加密参数与结果，须由宿主管理私有目录与保存期限。跨进程故障后的回执核对由 Harness 负责。
+[KernstrideExecutor](../swift/LanguageModel.swift) 将 transcript 转为 Responses 请求，保留图文顺序和函数调用 ID。工具定义移除显示顺序和宿主凭据，参数由 C++ schema 解析器校验后，仅从完整函数事件向框架交付。使用 [KernstrideToolLedger](../swift/ToolLedger.swift) 时，App 以同一会话 UUID 构造模型和工具包装器，在逻辑请求期间配对调用 start 和 finish。凭据绑定请求、工具、授权范围及规范化参数。并发重入共享执行任务，失败后不自动重发。Swift 在构造参数字典前调用严格 JSON 解析器，授权、派发及恢复均拒绝任意层级的重复键。记录包含未加密参数与结果，须由宿主管理私有目录与保存期限。跨进程故障后的回执核对由 Harness 负责。
 
 Swift 执行器从 Foundation Models 读取 transcript 和本轮允许的工具定义。C++ 解析器跨 token 缓存工具标记，在收到完整调用后按参数 schema 生成结构化事件。Swift 复核工具名与参数，再通过生成事件通道交给 `LanguageModelSession` 调用已注册的 Swift `Tool` 包装器。工具结果进入 transcript，下一次执行器调用按相同调用 ID 渲染工具消息并继续生成。截断或无效调用返回明确错误。[Apple 生成事件通道](https://developer.apple.com/documentation/foundationmodels/languagemodelexecutorgenerationchannel) · [Apple 工具执行流程](https://developer.apple.com/documentation/foundationmodels/expanding-generation-with-tool-calling)
 

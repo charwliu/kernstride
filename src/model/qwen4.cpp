@@ -1373,7 +1373,8 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
     if (parallel && capture) {
         return unexpected_error(ErrorCode::unsupported, "Qwen4 DFlash2 capture requires native token selection");
     }
-    const bool adaptive = !capture && impl_->graph->supports_adaptive_verification();
+    // Mixed prompts use the same two-position MTP graph as the resident worker.
+    const bool adaptive = impl_->visuals.empty() && !capture && impl_->graph->supports_adaptive_verification();
     const bool tree = (parallel || adaptive) && impl_->graph->supports_device_draft_window();
     const bool mtp_tree = tree && !parallel;
     if (tree && (tree_rows < 2 || tree_rows > Qwen4GraphBackend::max_tree_rows))
@@ -1626,7 +1627,7 @@ Result<void> Qwen4Session::restore(std::span<const uint32_t> history, const Qwen
     if (!impl_ || !impl_->graph || impl_->failed || history.empty() || history.size() > impl_->capacity ||
         std::ranges::any_of(history, [](uint32_t id) { return id >= vocab; }))
         return unexpected_error(ErrorCode::invalid_argument, "Invalid Qwen4 restore position");
-    return attempt([&] {
+    auto result = attempt([&] {
         require(!blocks.empty() && blocks.back().name=="qwen4.position.v1",ErrorCode::invalid_format,"Missing position plan");
         const auto& data=blocks.back().data;
         const auto plan=take(json::parse({reinterpret_cast<const char*>(data.data()),data.size()}));
@@ -1659,6 +1660,10 @@ Result<void> Qwen4Session::restore(std::span<const uint32_t> history, const Qwen
         impl_->failed = false;
         return true;
     }).transform([](bool) {});
+    // Only a layout rejection before the first state write permits live fallback.
+    if (!result && impl_->failed && result.error().code == ErrorCode::invalid_format)
+        return unexpected_error(ErrorCode::numerical, "Qwen4 restore failed after state write");
+    return result;
 }
 
 Result<void> Qwen4Session::reset() {

@@ -392,7 +392,9 @@ struct PrefixCacheTest {
             check(invalid.source == "ssd" && invalid.position == 2 && disk.metrics.read_bytes > e.bytes,
                   "SSD manifest and payload charged");
             disk.discard(invalid);
-            check(disk.pin(prompt, 0).position == 1, "fallback after incompatible schema");
+            check(disk.retry(prompt, invalid.position, 0).position == 1, "fallback after incompatible schema");
+            auto live = disk.retry(prompt, invalid.position, 1);
+            check(live.position == 1 && live.source == "live" && !live.image, "retain live cursor on retry");
             auto replacement = e;
             replacement.blocks[0].data[0] = std::byte{17};
             disk.publish(replacement);

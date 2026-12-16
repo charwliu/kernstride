@@ -88,9 +88,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 input.append(.message(.assistant, [.text(try message.segments.map(text).joined())]))
             case .toolCalls(let calls):
                 for call in calls {
-                    guard var args = try JSONSerialization.jsonObject(with:Data(call.arguments.jsonString.utf8)) as? Object else {
-                        throw InferenceError("Tool arguments")
-                    }
+                    var args = try KernstrideToolLedger.arguments(Data(call.arguments.jsonString.utf8))
                     args.removeValue(forKey:KernstrideToolLedger.field)
                     input.append(.call(id:call.id, name:call.toolName, arguments:try args.mapValues(ChatValue.fromJSON)))
                 }
@@ -155,11 +153,16 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 guard let item = event["item"] as? Object, item["type"] as? String == "function_call" else { continue }
                 guard let name = item["name"] as? String, allowed.contains(name),
                       let id = item["call_id"] as? String, seen.insert(id).inserted,
-                      let args = item["arguments"] as? String,
-                      try JSONSerialization.jsonObject(with: Data(args.utf8)) is Object else {
+                      let args = item["arguments"] as? String else {
                     throw InferenceError("Invalid tool call")
                 }
-                let payload = try await model.ledger?.authorize(callID:id,name:name,arguments:args) ?? args
+                let payload: String
+                if let ledger = model.ledger {
+                    payload = try await ledger.authorize(callID:id,name:name,arguments:args)
+                } else {
+                    _ = try KernstrideToolLedger.arguments(Data(args.utf8))
+                    payload = args
+                }
                 await channel.send(.toolCalls(entryID:entry+"-tools",action:.toolCall(id:id,name:name,
                     action:.appendArguments(payload,tokenCount:0))))
             case "response.completed", "response.incomplete":
