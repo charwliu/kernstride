@@ -152,20 +152,55 @@ namespace {
         tag(name);
         auto sources = read(opt.home / "sources.json");
         check(bool(engine::json::parse(sources)), "invalid source manifest");
-        auto entry = j::parse(sources).at(name).as_object();
-        S repo = field(entry, "repo"), rev = field(entry, "revision");
-        check(std::regex_match(repo, std::regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) &&
-                  std::regex_match(rev, std::regex("[a-f0-9]{40}")),
-              "source");
+        auto catalog = j::parse(sources);
+        check(catalog.is_object(), "invalid source manifest");
+        auto selected = catalog.as_object().if_contains(name);
+        check(selected, "unknown source");
+        check(selected->is_object(), "invalid source entry");
+        const auto& entry = selected->as_object();
+        auto repo = get(entry, "repo"), revision = get(entry, "revision");
+        check(repo.is_string() && engine::is_hub_model_id(repo.as_string()), "source repository");
+        check(revision.is_string() && std::regex_match(str(revision), std::regex("[a-f0-9]{40}")), "source revision");
+        const S repoID = str(repo), rev = str(revision);
+        int context = 65536;
+        if (auto value = entry.if_contains("context")) {
+            check((value->is_int64() && value->as_int64() > 0 && value->as_int64() <= 131072) ||
+                      (value->is_uint64() && value->as_uint64() > 0 && value->as_uint64() <= 131072),
+                  "source context");
+            context = value->to_number<int>();
+        }
         check(entry.contains("files") && entry.at("files").is_object() && !entry.at("files").as_object().empty(),
               "empty source manifest");
         const auto& checksums = entry.at("files").as_object();
+        const auto dest = opt.home / "snapshots" / sha(repoID + rev);
+        // Only the two language-model subdirectories scanned by artifact_inventory are valid here.
+        std::set<P> directories{dest};
+        static const std::regex filename("[A-Za-z0-9_.-]{1,255}"), digest("[a-f0-9]{64}");
         for (const auto& [k, v] : checksums) {
-            check(k != "." && k != ".." && std::regex_match(S(k), std::regex("[A-Za-z0-9_.-]+")), "file");
-            check(v.is_string() && std::regex_match(str(v), std::regex("[a-f0-9]{64}")), "checksum");
+            S file(k);
+            if (auto slash = file.find('/'); slash != S::npos) {
+                auto dir = file.substr(0, slash);
+                check(dir == "dflash2" || dir == "tokenizer-compat", "source file");
+                directories.insert(dest / dir);
+                file.erase(0, slash + 1);
+            } else {
+                check(file != "dflash2" && file != "tokenizer-compat", "source file");
+            }
+            check(file != "." && file != ".." && std::regex_match(file, filename), "source file");
+            check(v.is_string() && std::regex_match(str(v), digest), "checksum");
         }
-        auto dest = opt.home / "snapshots" / sha(repo + rev);
-        fs::create_directories(dest);
+        // Validate all destinations before starting the first transfer.
+        // Inventory visits both subdirectories even when the manifest omits them.
+        for (const auto& dir : {dest, dest / "dflash2", dest / "tokenizer-compat"}) {
+            check(!fs::is_symlink(dir) && (!fs::exists(dir) || fs::is_directory(dir)), "snapshot directory");
+        }
+        for (const auto& [k, v] : checksums) {
+            auto path = dest / S(k);
+            check(!fs::is_symlink(path) && (!fs::exists(path) || fs::is_regular_file(path)), "snapshot file");
+        }
+        for (const auto& dir : directories) {
+            fs::create_directories(dir);
+        }
         for (const auto& [k, v] : checksums) {
             S file(k);
             auto path = dest / file;
@@ -180,8 +215,8 @@ namespace {
                 curl_easy_setopt(curl.p, CURLOPT_WRITEDATA, f.get());
                 curl_easy_setopt(curl.p, CURLOPT_FOLLOWLOCATION, 1L);
                 curl_easy_setopt(curl.p, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-                curl.go(snapshot_url(repo, rev, file));
-                f.reset();
+                curl.go(snapshot_url(repoID, rev, file));
+                check(fclose(f.release()) == 0, "download write");
                 check(hash_file(tmp) == str(v), "checksum");
                 fs::rename(tmp, path);
             }
@@ -190,7 +225,7 @@ namespace {
                 throw;
             }
         }
-        reg(name, dest, get(entry, "context", 65536).to_number<int>(), &checksums);
+        reg(name, dest, context, &checksums);
     }
 
     V probe_response(const O& request);

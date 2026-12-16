@@ -66,6 +66,8 @@ static void tool_probe_test() {
     const S revision(40, 'a');
     check(snapshot_url("org/repo", revision, "config.json") ==
               "https://huggingface.co/org/repo/resolve/" + revision + "/config.json", "snapshot path");
+    check(snapshot_url("org/repo", revision, "dflash2/model.safetensors") ==
+              "https://huggingface.co/org/repo/resolve/" + revision + "/dflash2/model.safetensors", "draft path");
     auto probe = [](S text, S status = "completed", int tokens = 130) {
         O part{{"type","output_text"},{"text",text}};
         O message{{"type","message"},{"role","assistant"},{"status","completed"},{"content",A{part}}};
