@@ -12,8 +12,8 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "image_grid.hpp"
 #include "../output_parser.hpp"
+#include "image_grid.hpp"
 namespace engine::cli {
 int media_command(int, char**);
 int serve_worker(const char*, const char*);
@@ -45,7 +45,9 @@ inline void check(bool yes, S field, int status = 400) {
     }
 }
 inline void check_device_budget(bool fits) {
-    if (!fits) throw Error("device memory budget", 503, "device_memory_limit");
+    if (!fits) {
+        throw Error("device memory budget", 503, "device_memory_limit");
+    }
 }
 inline S str(const V& v) {
     return S(v.as_string());
@@ -95,11 +97,13 @@ inline S join(const std::vector<S>& a, S sep) {
 inline void keys(const O& o, S list, const S& prefix = {}) {
     const S allowed = " " + list + " ";
     for (auto& [k, v] : o) {
-        check(v.is_null() || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")), prefix + S(k));
+        check(v.is_null() || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")),
+              prefix + S(k));
     }
 }
 struct Options {
-    int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = 8, ram = 512, disk = 0, global = 32768, features = 128, visual_disk = 1024;
+    int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = 8, ram = 512, disk = 0, global = 32768,
+        features = 128, visual_disk = 1024;
     bool video = false;
     S mode = "native", kv = "bf16", scope = fs::current_path().string(), key = env("KERNSTRIDE_API_KEY"), exe, host;
     P capture, plans, expert_pack;
@@ -107,7 +111,7 @@ struct Options {
     std::map<S, std::pair<S, P>> media_models;
     bool speech = false;
     bool warmup = false, overlap = false;
-    int compile_mib = 0, expert_mib = 0, prefill_rows=0;
+    int compile_mib = 0, expert_mib = 0, prefill_rows = 0;
     int capture_round = 1;
     P home = env("KERNSTRIDE_HOME", env("HOME") + "/.kernstride"), admin;
 };

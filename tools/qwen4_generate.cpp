@@ -48,8 +48,13 @@ Qwen4Session open_qwen4_session(const GenerationRequest& request) {
         if (std::filesystem::is_directory(request.model)) {
             const auto config = take(read_json_file(request.model / "config.json"));
             if (config.find("quantization") || config.find("quantization_config")) {
-                return take(Qwen4Session::create(request.model, request.capacity, {}, request.mtp,
-                    gpu::detail::create_qwen4_graph(request.draft_model, request.kv_format.value_or(Qwen4KvFormat::bf16), request.trace)));
+                return take(Qwen4Session::create(
+                    request.model,
+                    request.capacity,
+                    {},
+                    request.mtp,
+                    gpu::detail::create_qwen4_graph(
+                        request.draft_model, request.kv_format.value_or(Qwen4KvFormat::bf16), request.trace)));
             }
         }
         require(request.draft_model.empty(), ErrorCode::unsupported, "DFlash2 requires Qwen4 MLX affine Safetensors");
@@ -106,7 +111,8 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
         return attempt([&] {
             Qwen4GraphStep step;
             if (!pending.empty()) {
-                require(select && id == pending.front().first, ErrorCode::invalid_argument,
+                require(select && id == pending.front().first,
+                        ErrorCode::invalid_argument,
                         "Qwen4 committed verification consumer mismatch");
                 step = std::move(pending.front().second);
                 pending.pop_front();
@@ -114,14 +120,16 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
                        request.max_tokens - selections >= 2 && request.capacity - consumed >= 2) {
                 const auto remaining = std::min(request.max_tokens - selections, request.capacity - consumed);
                 const auto before = session.mtp_stats();
-                auto batch = take(session.verify_adaptive(id, eog, remaining, request.trace, request.verify_rows.value_or(8), request.learn_lookup));
+                auto batch = take(session.verify_adaptive(
+                    id, eog, remaining, request.trace, request.verify_rows.value_or(8), request.learn_lookup));
                 const auto after = session.mtp_stats();
                 proposed += after.proposed - before.proposed;
                 accepted += after.accepted - before.accepted;
                 physical_rows = std::max(physical_rows, batch.physical_rows);
                 valid_rows = std::max(valid_rows, batch.valid_rows);
                 require(!batch.steps.empty() && batch.next_position == consumed + batch.steps.size(),
-                        ErrorCode::numerical, "Qwen4 verification position mismatch");
+                        ErrorCode::numerical,
+                        "Qwen4 verification position mismatch");
                 for (size_t i = 1; i < batch.steps.size(); ++i) {
                     pending.emplace_back(batch.steps[i - 1].selected, std::move(batch.steps[i]));
                 }
@@ -161,19 +169,29 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
         auto result = session.trace_state(consumed, [&](std::string_view name, std::span<const std::byte> bytes) {
             std::string type = "f32";
             if (graph) {
-                if (name.ends_with("bank")) type = "u32";
-                if (name.ends_with("QSA index keys") || name.ends_with("QSA index cache")) type = "bf16";
-                if (name.ends_with("QSA key cache") || name.ends_with("QSA value cache"))
+                if (name.ends_with("bank")) {
+                    type = "u32";
+                }
+                if (name.ends_with("QSA index keys") || name.ends_with("QSA index cache")) {
+                    type = "bf16";
+                }
+                if (name.ends_with("QSA key cache") || name.ends_with("QSA value cache")) {
                     type = request.kv_format == Qwen4KvFormat::int8 ? "i8" : "bf16";
+                }
             }
-            arrays.emplace_back(V::Object{{"name", V(std::string(name))}, {"dtype", V(type)},
-                                          {"offset", json::number(offset)}, {"bytes", json::number(uint64_t(bytes.size()))}});
+            arrays.emplace_back(V::Object{{"name", V(std::string(name))},
+                                          {"dtype", V(type)},
+                                          {"offset", json::number(offset)},
+                                          {"bytes", json::number(uint64_t(bytes.size()))}});
             state.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             offset += bytes.size();
         });
-        if (!result) fail_owned(std::move(result).error());
+        if (!result) {
+            fail_owned(std::move(result).error());
+        }
         state.close();
-        const auto metadata = json::dump(V(V::Object{{"position", json::number(consumed)}, {"arrays", V(std::move(arrays))}}));
+        const auto metadata =
+            json::dump(V(V::Object{{"position", json::number(consumed)}, {"arrays", V(std::move(arrays))}}));
         cli_output::write_trace_bytes(dir / "state.json", std::as_bytes(std::span(metadata)));
     };
     const auto select_id = [&](uint32_t id, bool select) {
@@ -199,7 +217,9 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
                     return attempt([&] {
                         const auto step = take(session.consume_prefill_tail(tokens, request.trace));
                         consumed += tokens.size();
-                        if (request.trace) write_trace(selections, step.logits);
+                        if (request.trace) {
+                            write_trace(selections, step.logits);
+                        }
                         ++selections;
                         return SelectedGenerationStep{step.selected, consumed};
                     });
@@ -234,9 +254,9 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
 
     using V = json::Value;
     const bool graph = session.uses_metal_graph();
-    const std::string profile = session.uses_affine_weights()                 ? "qwen4-safetensors-affine"
+    const std::string profile = session.uses_affine_weights()                  ? "qwen4-safetensors-affine"
                                 : std::filesystem::is_directory(request.model) ? "qwen4-safetensors-bf16"
-                                                                              : "qwen4-gguf";
+                                                                               : "qwen4-gguf";
     const auto execution = graph ? "-metal-tensor-cpu-dispatch-v1" : metal ? "-metal-projection-v1" : "-cpu-v1";
     const auto mode = request.draft_model.empty() ? "" : "-dflash2";
     V::Object manifest{{"architecture", V(std::string("qwen4exp"))},
@@ -261,10 +281,13 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
                        {"tensor_graph_execution", V(graph)},
                        {"reference_numerical_acceptance", V(false)},
                        {"unified_entrypoint", V(std::string("engine-generate-v1"))}};
-    std::string math = metal ? "metal-projection-arm_matrix_fma64"
-                             : session.uses_affine_weights() ? "cpu-affine-sequential-fma-f32" : "cpu-arm_matrix_fma64";
+    std::string math = metal                           ? "metal-projection-arm_matrix_fma64"
+                       : session.uses_affine_weights() ? "cpu-affine-sequential-fma-f32"
+                                                       : "cpu-arm_matrix_fma64";
 #ifdef ENGINE_HAS_METAL_PROJECTION
-    if (graph) math = gpu::detail::qwen4_graph_math;
+    if (graph) {
+        math = gpu::detail::qwen4_graph_math;
+    }
 #endif
     manifest.emplace("math_profile", V(std::move(math)));
     manifest.emplace("gdn_state_dtype", V(std::string("f32")));
@@ -273,7 +296,8 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
         manifest.emplace("attention_dot_reduction", V(std::string("arm_fma16")));
     }
     if (graph) {
-        manifest.emplace("kv_format", V(std::string(qwen4_kv_format_name(request.kv_format.value_or(Qwen4KvFormat::bf16)))));
+        manifest.emplace("kv_format",
+                         V(std::string(qwen4_kv_format_name(request.kv_format.value_or(Qwen4KvFormat::bf16)))));
         manifest.emplace("prefill_span_limit", json::number(uint64_t(session.prefix_span_limit())));
     }
     if (request.mtp || !request.draft_model.empty()) {
@@ -283,16 +307,15 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
             proposed = stats.proposed;
             accepted = stats.accepted;
         }
-        manifest.emplace(
-            request.mtp ? "mtp" : "dflash2",
-            V(V::Object{{"proposed", json::number(proposed)},
-                        {"accepted", json::number(accepted)},
-                        {"rejected", json::number(proposed - accepted)},
-                        {"max_physical_rows", json::number(uint64_t(physical_rows))},
-                        {"max_valid_rows", json::number(uint64_t(valid_rows))},
-                        {"max_draft_depth", json::number(uint64_t(stats.max_draft_depth))},
-                        {"verification_batches", json::number(stats.verification_batches)},
-                        {"verified_tokens", json::number(stats.verified_tokens)}}));
+        manifest.emplace(request.mtp ? "mtp" : "dflash2",
+                         V(V::Object{{"proposed", json::number(proposed)},
+                                     {"accepted", json::number(accepted)},
+                                     {"rejected", json::number(proposed - accepted)},
+                                     {"max_physical_rows", json::number(uint64_t(physical_rows))},
+                                     {"max_valid_rows", json::number(uint64_t(valid_rows))},
+                                     {"max_draft_depth", json::number(uint64_t(stats.max_draft_depth))},
+                                     {"verification_batches", json::number(stats.verification_batches)},
+                                     {"verified_tokens", json::number(stats.verified_tokens)}}));
     }
     if (!request.draft_model.empty()) {
         const auto stats = session.mtp_stats();

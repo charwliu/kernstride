@@ -1,10 +1,12 @@
-#include <boost/json.hpp>
 #include <charconv>
 #include <csignal>
 #include <iostream>
 #include <set>
 #include <stdexcept>
 #include <string_view>
+
+#include <boost/json.hpp>
+
 #include "kernstride/inference.hpp"
 
 namespace {
@@ -76,7 +78,7 @@ int image_command(int argc, char** argv) {
                 for (;;) {
                     auto j = v.find(',');
                     q.sigmas.push_back(number<float>(v.substr(0, j)));
-                    if (j == v.npos) {
+                    if (j == std::string_view::npos) {
                         break;
                     }
                     v.remove_prefix(j + 1);
@@ -93,7 +95,7 @@ int image_command(int argc, char** argv) {
             return std::move(*result);
         };
         using namespace kernstride;
-        auto model = take(Model::open(argv[0], argv[3]));
+        const auto model = take(Model::open(argv[0], argv[3]));
         auto prepared = take(model.prepare(edit ? InferenceRequest(q) : InferenceRequest(ImageGenerationRequest(q))));
         auto permit = take(Runtime::admit(prepared));
         auto stream = take(Runtime::begin(prepared, std::move(permit)));

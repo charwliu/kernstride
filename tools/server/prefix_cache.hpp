@@ -39,13 +39,17 @@ class PrefixCache {
     };
     struct Lock {
         int fd;
-        explicit Lock(const Path& root) : fd(::open((root / ".lock").c_str(), O_CREAT|O_RDWR|O_NOFOLLOW, 0600)) {
+        explicit Lock(const Path& root) : fd(::open((root / ".lock").c_str(), O_CREAT | O_RDWR | O_NOFOLLOW, 0600)) {
             if (fd >= 0 && flock(fd, LOCK_EX) != 0) {
                 ::close(fd);
                 fd = -1;
             }
         }
-        ~Lock() { if (fd >= 0) ::close(fd); }
+        ~Lock() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
     };
     static constexpr uint64_t MiB = 1ull << 20;
     static constexpr uint64_t image_limit = 4096 * MiB;
@@ -67,13 +71,20 @@ public:
     // The worker and its final asynchronous publication share this request's counters.
     // The last owner reports them without waiting on the writer at the generation boundary.
     struct Writes {
-        explicit Writes(std::string id) : request(std::move(id)) {}
+        explicit Writes(std::string id) : request(std::move(id)) {
+        }
         std::string request;
         std::atomic<uint64_t> bytes{}, ns{}, published{}, failed{}, skipped{};
         ~Writes() {
-            std::fprintf(stderr, "cache ssd_write_bytes=%llu ssd_write_ms=%.3f ssd_write_success=%llu "
-                                 "ssd_write_failed=%llu ssd_write_skipped=%llu request_id=%s\n",
-                         bytes.load(), ns.load() / 1e6, published.load(), failed.load(), skipped.load(), request.c_str());
+            std::fprintf(stderr,
+                         "cache ssd_write_bytes=%llu ssd_write_ms=%.3f ssd_write_success=%llu "
+                         "ssd_write_failed=%llu ssd_write_skipped=%llu request_id=%s\n",
+                         bytes.load(),
+                         ns.load() / 1e6,
+                         published.load(),
+                         failed.load(),
+                         skipped.load(),
+                         request.c_str());
         }
     };
     using WriteLog = std::shared_ptr<Writes>;
@@ -94,7 +105,9 @@ private:
             auto ptr = static_cast<const char*>(data);
             while (n) {
                 const auto count = ::write(fd, ptr, std::min<size_t>(n, 8 * MiB));
-                if (count <= 0) return false;
+                if (count <= 0) {
+                    return false;
+                }
                 log.bytes += count;
                 n -= count;
                 ptr += count;
@@ -111,27 +124,40 @@ private:
     std::vector<Segment> segments;
     // Validate the actual position manifest before giving any block to the GPU.
     bool matches_plan(const Entry& e) const {
-        if (safe_boundary(e.ids.size()) != e.ids.size() || e.media != media_id(e.ids.size()) ||
-            e.blocks.empty() || e.blocks.back().name != "qwen4.position.v1") return false;
+        if (safe_boundary(e.ids.size()) != e.ids.size() || e.media != media_id(e.ids.size()) || e.blocks.empty() ||
+            e.blocks.back().name != "qwen4.position.v1") {
+            return false;
+        }
         try {
             const auto& bytes = e.blocks.back().data;
             auto plan = json::parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
-            if (!plan) return false;
+            if (!plan) {
+                return false;
+            }
             const auto& a = plan->array();
-            if (a.size() != 3 || a[0].u64() != e.ids.size()) return false;
+            if (a.size() != 3 || a[0].u64() != e.ids.size()) {
+                return false;
+            }
             const auto& spans = a[2].array();
             size_t index = 0;
             int64_t delta = 0;
             for (const auto& s : segments) {
-                if (s.start >= e.ids.size()) break;
+                if (s.start >= e.ids.size()) {
+                    break;
+                }
                 const auto& row = spans.at(index++).array();
-                if (row.size() != 4 || row[0].u64() != s.start || row[1].u64() != s.height ||
-                    row[2].u64() != s.width || row[3].string().size() != 64 ||
-                    row[3].string().find_first_not_of("0123456789abcdef") != std::string::npos) return false;
-                delta += int64_t(std::max(s.height,s.width)) - int64_t(s.end-s.start);
+                if (row.size() != 4 || row[0].u64() != s.start || row[1].u64() != s.height || row[2].u64() != s.width ||
+                    row[3].string().size() != 64 ||
+                    row[3].string().find_first_not_of("0123456789abcdef") != std::string::npos) {
+                    return false;
+                }
+                delta += int64_t(std::max(s.height, s.width)) - int64_t(s.end - s.start);
             }
             return index == spans.size() && a[1].real() == delta;
-        } catch (...) { return false; }
+        }
+        catch (...) {
+            return false;
+        }
     }
     std::string media_id(size_t cursor) const {
         std::string key;
@@ -150,11 +176,15 @@ private:
         const auto key = digest(ids) + media;
         return digest(std::as_bytes(std::span(key)));
     }
-    bool enabled() const { return quota && !root.empty() && identity.size() == 64; }
+    bool enabled() const {
+        return quota && !root.empty() && identity.size() == 64;
+    }
 
     static std::string digest(std::span<const std::byte> bytes) {
         auto hash = validation::content_sha256(bytes);
-        if (!hash) fail_owned(std::move(hash).error());
+        if (!hash) {
+            fail_owned(std::move(hash).error());
+        }
         return std::move(*hash);
     }
 
@@ -171,8 +201,8 @@ private:
         for (auto& b : e.blocks) {
             blocks.emplace_back(V::Array{V(b.name), json::number(uint64_t(b.data.size())), V(digest(b.data))});
         }
-        auto metadata = json::dump(V(V::Array{V(e.media), V(std::move(blocks)),
-            V(image_key(std::as_bytes(std::span(e.ids)), e.media)), V(identity)}));
+        auto metadata = json::dump(V(V::Array{
+            V(e.media), V(std::move(blocks)), V(image_key(std::as_bytes(std::span(e.ids)), e.media)), V(identity)}));
         const auto manifest = digest(std::as_bytes(std::span(metadata)));
         const uint64_t length = metadata.size(), bytes = sizeof(length) + length + e.bytes;
         if (bytes > m.data->capacity || identity.size() != 64) {
@@ -253,57 +283,61 @@ private:
             }
         }
         std::ranges::sort(choices, [](auto* a, auto* b) { return a->tokens > b->tokens; });
-        for (auto* r : choices) try {
-            expect(r->offset <= h.capacity && r->bytes <= h.capacity - r->offset);
-            auto* ptr = m.payload() + r->offset;
-            size_t left = r->bytes;
-            auto take = [&](size_t n) {
-                expect(n <= left);
-                auto* p = ptr;
-                left -= n;
-                ptr += n;
-                return p;
-            };
-            uint64_t length;
-            std::memcpy(&length, take(8), 8);
-            auto* header = take(length);
-            expect(length <= MiB && digest({header, length}) == std::string_view(r->manifest, 64));
-            if (std::memcmp(take(r->tokens * 4), prompt.data(), r->tokens * 4)) {
-                continue;
+        for (auto* r : choices) {
+            try {
+                expect(r->offset <= h.capacity && r->bytes <= h.capacity - r->offset);
+                auto* ptr = m.payload() + r->offset;
+                size_t left = r->bytes;
+                auto take = [&](size_t n) {
+                    expect(n <= left);
+                    auto* p = ptr;
+                    left -= n;
+                    ptr += n;
+                    return p;
+                };
+                uint64_t length;
+                std::memcpy(&length, take(8), 8);
+                auto* header = take(length);
+                expect(length <= MiB && digest({header, length}) == std::string_view(r->manifest, 64));
+                if (std::memcmp(take(r->tokens * 4), prompt.data(), r->tokens * 4)) {
+                    continue;
+                }
+                auto parsed = json::parse(std::string_view(reinterpret_cast<const char*>(header), length));
+                expect(bool(parsed));
+                const auto& a = parsed->array();
+                expect(a.size() == 4 && a[3].string() == identity);
+                if (safe_boundary(r->tokens) != r->tokens || a.at(0).string() != media_id(r->tokens)) {
+                    continue;
+                }
+                expect(a[2].string() == image_key(std::as_bytes(prompt.first(r->tokens)), a[0].string()));
+                if (charge && !charge->reserve(left + 4 * r->tokens)) {
+                    continue;
+                }
+                auto entry = std::make_shared<Entry>();
+                entry->ids.assign(prompt.begin(), prompt.begin() + r->tokens);
+                entry->checksum.assign(r->manifest, 64);
+                entry->media = a[0].string();
+                entry->bytes = r->tokens * 4;
+                for (auto& part : a.at(1).array()) {
+                    auto n = part.array().at(1).u64();
+                    auto* p = take(n);
+                    expect(part.array().at(2).string() == digest({p, n}));
+                    entry->blocks.push_back({part.array().at(0).string(), {p, p + n}});
+                    entry->bytes += n;
+                }
+                expect(!left);
+                // A text-only prefix must also carry an empty span list and zero delta.
+                expect(matches_plan(*entry));
+                r->age = ++h.serial;
+                return entry;
             }
-            auto parsed = json::parse(std::string_view(reinterpret_cast<const char*>(header), length));
-            expect(bool(parsed));
-            const auto& a = parsed->array();
-            expect(a.size() == 4 && a[3].string() == identity);
-            if (safe_boundary(r->tokens) != r->tokens || a.at(0).string() != media_id(r->tokens)) {
-                continue;
+            catch (const std::bad_alloc&) {
+                throw;
             }
-            expect(a[2].string() == image_key(std::as_bytes(prompt.first(r->tokens)), a[0].string()));
-            if (charge && !charge->reserve(left + 4 * r->tokens)) {
-                continue;
+            catch (...) {
+                // The lock still protects the slot. Keep looking at shorter prefixes.
+                std::atomic_ref(r->bytes).store(0, std::memory_order_release);
             }
-            auto entry = std::make_shared<Entry>();
-            entry->ids.assign(prompt.begin(), prompt.begin() + r->tokens);
-            entry->checksum.assign(r->manifest, 64);
-            entry->media = a[0].string();
-            entry->bytes = r->tokens * 4;
-            for (auto& part : a.at(1).array()) {
-                auto n = part.array().at(1).u64();
-                auto* p = take(n);
-                expect(part.array().at(2).string() == digest({p, n}));
-                entry->blocks.push_back({part.array().at(0).string(), {p, p + n}});
-                entry->bytes += n;
-            }
-            expect(!left);
-            // A text-only prefix must also carry an empty span list and zero delta.
-            expect(matches_plan(*entry));
-            r->age = ++h.serial;
-            return entry;
-        } catch (const std::bad_alloc&) {
-            throw;
-        } catch (...) {
-            // The lock still protects the slot. Keep looking at shorter prefixes.
-            std::atomic_ref(r->bytes).store(0, std::memory_order_release);
         }
         return {};
     }
@@ -326,8 +360,10 @@ private:
                 continue;
             }
             struct stat s{};
-            if (lstat(f.path().c_str(), &s) || !S_ISREG(s.st_mode) || s.st_uid != getuid() ||
-                (s.st_mode & 077) || s.st_nlink != 1) continue;
+            if (lstat(f.path().c_str(), &s) || !S_ISREG(s.st_mode) || s.st_uid != getuid() || (s.st_mode & 077) ||
+                s.st_nlink != 1) {
+                continue;
+            }
             result.push_back({f.path(), static_cast<uint64_t>(s.st_size), f.last_write_time()});
         }
         return result;
@@ -353,9 +389,13 @@ private:
         for (const auto& file : entries) {
             const bool own = own_file(file);
             if ((own && local + bytes > limit) || total + bytes > global) {
-                if (!std::filesystem::remove(file.path)) return false;
+                if (!std::filesystem::remove(file.path)) {
+                    return false;
+                }
                 total -= file.bytes;
-                if (own) local -= file.bytes;
+                if (own) {
+                    local -= file.bytes;
+                }
             }
         }
         return std::filesystem::space(root).available >= bytes + free_floor;
@@ -368,8 +408,10 @@ private:
         const auto ids = std::as_bytes(std::span(entry.ids));
         const auto key = image_key(ids, entry.media);
         V::Array parts;
-        for (const auto& block : entry.blocks)
-            parts.emplace_back(V::Array{V(block.name), json::number(uint64_t(block.data.size())), V(digest(block.data))});
+        for (const auto& block : entry.blocks) {
+            parts.emplace_back(
+                V::Array{V(block.name), json::number(uint64_t(block.data.size())), V(digest(block.data))});
+        }
         const auto header = json::dump(V(V::Array{V(std::string("KS-PREFIX-2")),
                                                   V(identity),
                                                   json::number(uint64_t(entry.ids.size())),
@@ -381,25 +423,35 @@ private:
         const auto bytes = entry.bytes + 8 + 64 + length;
         const auto target = root / (identity + "-" + key + ".ksp");
         Lock lock(root);
-        if (lock.fd < 0) return;
+        if (lock.fd < 0) {
+            return;
+        }
         if (std::filesystem::exists(target) || !reserve(bytes)) {
             attempt.outcome = &log.skipped;
             return;
         }
         const auto tmp = root / (".writing-" + std::to_string(getpid()));
-        const int fd = ::open(tmp.c_str(), O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0600);
-        if (fd < 0) return;
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            return;
+        }
         bool ok = attempt.put(fd, &length, sizeof(length)) && attempt.put(fd, checksum.data(), 64) &&
                   attempt.put(fd, header.data(), length) && attempt.put(fd, ids.data(), ids.size());
-        for (const auto& block : entry.blocks) ok = ok && attempt.put(fd, block.data.data(), block.data.size());
+        for (const auto& block : entry.blocks) {
+            ok = ok && attempt.put(fd, block.data.data(), block.data.size());
+        }
         ok = ok && ::fsync(fd) == 0;
         if (::close(fd) || !ok || ::rename(tmp.c_str(), target.c_str())) {
             ::unlink(tmp.c_str());
             return;
         }
         attempt.outcome = &log.published;
-        std::fprintf(stderr, "prefix published tokens=%zu bytes=%llu ms=%.2f request_id=%s\n", entry.ids.size(),
-                     static_cast<unsigned long long>(bytes), std::chrono::duration<double,std::milli>(Clock::now()-attempt.start).count(), log.request.c_str());
+        std::fprintf(stderr,
+                     "prefix published tokens=%zu bytes=%llu ms=%.2f request_id=%s\n",
+                     entry.ids.size(),
+                     static_cast<unsigned long long>(bytes),
+                     std::chrono::duration<double, std::milli>(Clock::now() - attempt.start).count(),
+                     log.request.c_str());
     }
 
     struct Candidate {
@@ -411,19 +463,24 @@ private:
     };
 
     static void expect(bool ok) {
-        if (!ok) throw std::runtime_error("Invalid prefix image");
+        if (!ok) {
+            throw std::runtime_error("Invalid prefix image");
+        }
     }
 
     struct Timer {
         double& total;
         Clock::time_point start = Clock::now();
-        ~Timer() { total += std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+        ~Timer() {
+            total += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        }
     };
     void read_ssd(std::ifstream& in, char* data, size_t bytes) {
         Timer timer{metrics.read_ms};
         try {
             in.read(data, bytes);
-        } catch (...) {
+        }
+        catch (...) {
             metrics.read_bytes += in.gcount();
             throw;
         }
@@ -435,8 +492,7 @@ private:
     }
 
     // Called under the cache lock. Validate the entire prefix before reading any payload.
-    void inspect(const File& file, std::span<const uint32_t> prompt, size_t floor,
-                 std::vector<Candidate>& candidates) {
+    void inspect(const File& file, std::span<const uint32_t> prompt, size_t floor, std::vector<Candidate>& candidates) {
         std::ifstream in(file.path, std::ios::binary);
         in.exceptions(std::ios::badbit | std::ios::failbit);
         uint64_t n;
@@ -452,7 +508,9 @@ private:
         expect(h.size() == 6 && h[0].string() == "KS-PREFIX-2" && h[1].string() == identity);
         const auto cursor = h[2].u64();
         expect(cursor && cursor < 131072 && h[4].array().size() <= 1024);
-        if (cursor <= floor || cursor >= prompt.size()) return;
+        if (cursor <= floor || cursor >= prompt.size()) {
+            return;
+        }
         if (safe_boundary(cursor) != cursor || h[5].string() != media_id(cursor)) {
             return;
         }
@@ -460,7 +518,9 @@ private:
         read_ssd(in, reinterpret_cast<char*>(ids.data()), cursor * 4);
         expect(h[3].string() == image_key(std::as_bytes(std::span(ids)), h[5].string()));
         expect(file.path.filename() == identity + "-" + h[3].string() + ".ksp");
-        if (!std::ranges::starts_with(prompt, ids)) return;
+        if (!std::ranges::starts_with(prompt, ids)) {
+            return;
+        }
         candidates.push_back({file, cursor, in.tellg(), std::move(*parsed), std::move(checksum)});
     }
 
@@ -537,7 +597,9 @@ public:
             const auto header = tag + digest(std::as_bytes(data));
             const auto path = root / (tag + ".ksv");
             Lock lock(root);
-            if (lock.fd < 0) return;
+            if (lock.fd < 0) {
+                return;
+            }
             if (std::filesystem::exists(path) || !reserve(header.size() + data.size_bytes(), true)) {
                 attempt.outcome = &log->skipped;
                 return;
@@ -563,13 +625,15 @@ public:
         segments.clear();
     }
     void add_media(size_t start, size_t h, size_t w, const std::string& identity) {
-        expect(h && w && h <= 1024 && w <= 1024 && h*w <= 1024 && start <= 131072-h*w &&
+        expect(h && w && h <= 1024 && w <= 1024 && h * w <= 1024 && start <= 131072 - h * w &&
                (segments.empty() || segments.back().end <= start));
         segments.push_back({start,
                             start + h * w,
-                            "media-v2/" + std::to_string(start) + "/" + std::to_string(start+h*w) + "/" +
+                            "media-v2/" + std::to_string(start) + "/" + std::to_string(start + h * w) + "/" +
                                 std::to_string(h) + "/" + std::to_string(w) + "/" +
-                                std::to_string(int64_t(std::max(h, w)) - int64_t(h * w)) + "/" + identity + ";", h, w});
+                                std::to_string(int64_t(std::max(h, w)) - int64_t(h * w)) + "/" + identity + ";",
+                            h,
+                            w});
     }
     std::string media_identity(size_t cursor = SIZE_MAX) const {
         return media_id(cursor);
@@ -582,10 +646,17 @@ public:
         }
         return row;
     }
-    ~PrefixCache() { if (writer.valid()) writer.wait(); }
-    void save(Qwen4Session& session, const std::vector<uint32_t>& ids, const WriteLog& log, bool final = false) noexcept {
+    ~PrefixCache() {
+        if (writer.valid()) {
+            writer.wait();
+        }
+    }
+    void save(Qwen4Session& session, const std::vector<uint32_t>& ids, const WriteLog& log,
+              bool final = false) noexcept {
         if (!session.uses_metal_graph() || ids.empty() || (!memory && !log) ||
-            session.prefill_position() != ids.size()) return;
+            session.prefill_position() != ids.size()) {
+            return;
+        }
         bool write = bool(log);
         try {
             const auto media = media_id(ids.size());
@@ -593,18 +664,31 @@ public:
                 return;
             }
             // Bound staging to one image without dropping P-1 behind a periodic export.
-            if (final && log && writer.valid()) writer.wait();
-            write = log && (!writer.valid() ||
-                writer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
-            if (log && !write) ++log->skipped;
-            if (!write && !memory) return;
+            if (final && log && writer.valid()) {
+                writer.wait();
+            }
+            write = log && (!writer.valid() || writer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+            if (log && !write) {
+                ++log->skipped;
+            }
+            if (!write && !memory) {
+                return;
+            }
             const auto budget = std::min(image_limit, write ? std::max(memory, quota) : memory);
-            if (budget <= ids.size() * sizeof(uint32_t)) { if (write) ++log->skipped; return; }
+            if (budget <= ids.size() * sizeof(uint32_t)) {
+                if (write) {
+                    ++log->skipped;
+                }
+                return;
+            }
             auto blocks = session.checkpoint(budget - ids.size() * sizeof(uint32_t));
             if (!blocks) {
                 if (write) {
-                    if (blocks.error().code == ErrorCode::resource_limit) ++log->skipped;
-                    else ++log->failed;
+                    if (blocks.error().code == ErrorCode::resource_limit) {
+                        ++log->skipped;
+                    } else {
+                        ++log->failed;
+                    }
                 }
                 return;
             }
@@ -613,18 +697,27 @@ public:
             image->media = media;
             image->blocks = std::move(*blocks);
             image->bytes = ids.size() * 4;
-            for (const auto& block : image->blocks) image->bytes += block.data.size();
+            for (const auto& block : image->blocks) {
+                image->bytes += block.data.size();
+            }
             remember(image);
             if (write && image->bytes <= quota && image->bytes <= image_limit) {
                 writer = std::async(std::launch::async, [this, image, owner = log]() mutable {
                     auto active = std::move(owner);
-                    try { publish(*image, *active); } catch (...) { /* optional cache */ }
+                    try {
+                        publish(*image, *active);
+                    }
+                    catch (...) { /* optional cache */
+                    }
                 });
             } else if (write) {
                 ++log->skipped;
             }
-        } catch (...) {
-            if (write) ++log->failed;
+        }
+        catch (...) {
+            if (write) {
+                ++log->failed;
+            }
         }
     }
 
@@ -655,15 +748,25 @@ public:
             try {
                 Lock lock(root);
                 std::vector<Candidate> choices;
-                if (lock.fd >= 0) for (const auto& f : files(false)) {
-                    try { inspect(f, prompt, found, choices); }
-                    catch (const std::bad_alloc&) { throw; }
-                    catch (...) { std::filesystem::remove(f.path); }
+                if (lock.fd >= 0) {
+                    for (const auto& f : files(false)) {
+                        try {
+                            inspect(f, prompt, found, choices);
+                        }
+                        catch (const std::bad_alloc&) {
+                            throw;
+                        }
+                        catch (...) {
+                            std::filesystem::remove(f.path);
+                        }
+                    }
                 }
                 std::ranges::sort(choices, std::greater{}, &Candidate::position);
                 for (const auto& choice : choices) {
                     try {
-                        if (choice.file.bytes > quota || choice.file.bytes > global) continue;
+                        if (choice.file.bytes > quota || choice.file.bytes > global) {
+                            continue;
+                        }
                         // The RAM candidate stays live until a longer SSD candidate passes validation.
                         const auto offset = uint64_t(choice.offset);
                         expect(offset <= choice.file.bytes);
@@ -677,14 +780,25 @@ public:
                         shared.reset();
                         charge->reserve(image->bytes);
                         return {std::move(charge), image, "ssd", image->ids.size()};
-                    } catch (const Failure&) { throw; }
-                    catch (const std::bad_alloc&) { break; }
-                    catch (...) { }
+                    }
+                    catch (const Failure&) {
+                        throw;
+                    }
+                    catch (const std::bad_alloc&) {
+                        break;
+                    }
+                    catch (...) {
+                    }
                     std::filesystem::remove(choice.file.path);
                 }
-            } catch (const Failure&) { throw; }
-            catch (const std::filesystem::filesystem_error&) { }
-            catch (const std::bad_alloc&) { }
+            }
+            catch (const Failure&) {
+                throw;
+            }
+            catch (const std::filesystem::filesystem_error&) {
+            }
+            catch (const std::bad_alloc&) {
+            }
         }
         if (shared) {
             charge->reserve(shared->bytes);
@@ -700,24 +814,30 @@ public:
     }
     // A lease outlives the lookup lock. The same key can already hold a replacement.
     void discard(const Lease& lease) const {
-        if (!lease.image) return;
+        if (!lease.image) {
+            return;
+        }
         const auto& image = *lease.image;
         if (lease.source == "ram") {
             auto& m = runtime::memory;
             runtime::WorkerMemory::Lease lock(m, 1);
             for (auto& r : m.data->entries) {
-                if (r.bytes && std::string_view(r.manifest, 64) == image.checksum)
+                if (r.bytes && std::string_view(r.manifest, 64) == image.checksum) {
                     std::atomic_ref(r.bytes).store(0, std::memory_order_release);
+                }
             }
         } else if (lease.source == "ssd") {
             const auto key = image_key(std::as_bytes(std::span(image.ids)), image.media);
             const auto file = root / (identity + "-" + key + ".ksp");
             Lock lock(root);
-            if (lock.fd < 0) return;
+            if (lock.fd < 0) {
+                return;
+            }
             std::ifstream in(file, std::ios::binary);
             std::string checksum(64, 0);
-            if (in.seekg(8).read(checksum.data(), 64) && checksum == image.checksum)
+            if (in.seekg(8).read(checksum.data(), 64) && checksum == image.checksum) {
                 ::unlink(file.c_str());
+            }
         }
     }
     std::string resume(Qwen4Session& session, const Lease& lease, std::vector<uint32_t>& committed) {
@@ -745,7 +865,9 @@ public:
         if (lease.source == "live") {
             return "live";
         }
-        if (auto reset = session.reset(); !reset) fail_owned(std::move(reset).error());
+        if (auto reset = session.reset(); !reset) {
+            fail_owned(std::move(reset).error());
+        }
         committed.clear();
         return "cold";
     }

@@ -291,7 +291,9 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             auto matches = [&](const V& value, const V* known = nullptr) {
                 return std::ranges::all_of(rules, [&](const O* other) { return valid(value, *other, known); });
             };
-            if (auto v = rule->if_contains("const")) return matches(*v);
+            if (auto v = rule->if_contains("const")) {
+                return matches(*v);
+            }
             if (auto values = rule->if_contains("enum")) {
                 return std::ranges::any_of(values->as_array(), [&](const V& v) { return matches(v, values); });
             }
@@ -302,7 +304,9 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             if (auto branches = rules[next++]->if_contains("anyOf")) {
                 for (const auto& branch : branches->as_array()) {
                     rules.push_back(&branch.as_object());
-                    if (possible(rules, next)) return true;
+                    if (possible(rules, next)) {
+                        return true;
+                    }
                     rules.pop_back();
                 }
                 return false;

@@ -5,6 +5,7 @@
 
 
 namespace kernstride {
+
 struct ImageGenerationRequest {
     std::filesystem::path output;
     std::string prompt, negative_prompt;
@@ -16,6 +17,7 @@ struct ImageGenerationRequest {
     std::vector<float> sigmas;
     std::filesystem::path noise_f32; // optional little-endian [H/16,W/16,64]
 };
+
 struct ImageEditingRequest : ImageGenerationRequest {
     std::vector<std::filesystem::path> images;
     unsigned reference_resolution = 1024;

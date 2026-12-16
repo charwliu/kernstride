@@ -8,14 +8,14 @@
 #include <print>
 #include <type_traits>
 #include <unistd.h>
+#include "chat_interrupt.hpp"
+#include "generation_entrypoints.hpp"
+#include "generation_request.hpp"
 #include "kernstride/generation_selected.hpp"
 #include "kernstride/qwen4_model.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
 #include "kernstride/text_decoder.hpp"
-#include "generation_entrypoints.hpp"
-#include "chat_interrupt.hpp"
 #include "output_parser.hpp"
-#include "generation_request.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #endif
 
@@ -72,7 +72,9 @@ namespace {
 
     constexpr const char* cancellation = "Chat turn interrupted";
     void check_interrupt() {
-        if (ChatInterrupt::requested()) fail(ErrorCode::io, cancellation);
+        if (ChatInterrupt::requested()) {
+            fail(ErrorCode::io, cancellation);
+        }
     }
 
     /** @brief 让原有逐轮生成控制器相对于本轮起点计数。 */
@@ -90,17 +92,18 @@ namespace {
                 check_interrupt();
                 SelectedGenerationStep step;
                 if (!pending.empty()) {
-                    require(select && id == pending.front().first, ErrorCode::numerical,
+                    require(select && id == pending.front().first,
+                            ErrorCode::numerical,
                             "Chat committed verification consumer mismatch");
                     step = pending.front().second;
                     pending.pop_front();
                 } else if (backend.verify && select && selections && consumed >= prompt.size() &&
-                           config.capacity - consumed >= 2 &&
-                           config.max_tokens - selections >= 2) {
+                           config.capacity - consumed >= 2 && config.max_tokens - selections >= 2) {
                     const auto remaining = std::min(config.capacity - consumed, config.max_tokens - selections);
                     const auto batch = take(backend.verify(id, config.end_tokens, remaining));
                     require(!batch.steps.empty() && batch.next_position == start + consumed + batch.steps.size(),
-                            ErrorCode::numerical, "Chat verification position mismatch");
+                            ErrorCode::numerical,
+                            "Chat verification position mismatch");
                     const auto first_position = batch.next_position - batch.steps.size() + 1;
                     step = {batch.steps.front().selected, first_position};
                     for (size_t i = 1; i < batch.steps.size(); ++i) {
@@ -151,8 +154,8 @@ namespace {
 
     /** @brief 单序列对话循环。失败的输入尚未消费，生成失败则终止会话。 */
     template <class Encode, class Observe, class Finish>
-    int chat_loop(const GenerationRequest& request, const ChatBackend& backend, const GenerationConfig& config, Encode encode, Observe observe,
-                  Finish finish) {
+    int chat_loop(const GenerationRequest& request, const ChatBackend& backend, const GenerationConfig& config,
+                  Encode encode, Observe observe, Finish finish) {
         uint64_t position = 0;
         std::optional<uint32_t> last_unconsumed;
         const bool terminal = !request.single_turn;
@@ -198,7 +201,9 @@ namespace {
             }
             // A cancelled turn reset the backend. Replay only the committed
             // prefix on the next turn, including the previous tail exactly once.
-            if (!position && !history.empty()) prompt.insert(prompt.begin(), history.begin(), history.end());
+            if (!position && !history.empty()) {
+                prompt.insert(prompt.begin(), history.begin(), history.end());
+            }
             if (prompt.size() > config.capacity - position) {
                 require(terminal, ErrorCode::invalid_argument, "Prompt exceeds chat capacity");
                 std::println(stderr, "Chat context is full or the message is too long. Use /reset to start over.");
@@ -207,8 +212,11 @@ namespace {
             GenerationResult result;
             try {
                 result = generate_turn(backend, prompt, config, position, observe);
-            } catch (const Failure& e) {
-                if (!terminal || !ChatInterrupt::requested() || e.error.message != cancellation) throw;
+            }
+            catch (const Failure& e) {
+                if (!terminal || !ChatInterrupt::requested() || e.error.message != cancellation) {
+                    throw;
+                }
             }
             if (terminal && ChatInterrupt::requested()) {
                 take(backend.reset());
@@ -218,7 +226,9 @@ namespace {
                 continue;
             }
             if (terminal) {
-                if (!position) history.clear();
+                if (!position) {
+                    history.clear();
+                }
                 history.insert(history.end(), prompt.begin(), prompt.end());
                 history.insert(history.end(), result.selected_ids.begin(), result.selected_ids.end() - 1);
             }
@@ -226,7 +236,9 @@ namespace {
             last_unconsumed = result.stop == StopReason::eos ? std::nullopt : std::optional(result.selected_ids.back());
             finish(true, result.stop == StopReason::eos);
             emit("\n");
-            if (!terminal) return 0;
+            if (!terminal) {
+                return 0;
+            }
         }
     }
 
@@ -243,12 +255,14 @@ namespace {
                     parser.finish(stopped, emit);
                     require(parser.raw.empty(), ErrorCode::invalid_format, "Unexpected tool call in local chat");
                 }
-            } catch (const OutputParser::Invalid& error) {
+            }
+            catch (const OutputParser::Invalid& error) {
                 fail(ErrorCode::invalid_format, error.message);
             }
         };
         return chat_loop(
-            request, backend,
+            request,
+            backend,
             {vocab, request.capacity, request.max_tokens, eog},
             encode,
             [&](const SelectedGenerationSelection& step) {
@@ -258,7 +272,9 @@ namespace {
                 }
             },
             [&](bool complete, bool stopped) {
-                if (complete) publish(take(display.finish()), true, stopped);
+                if (complete) {
+                    publish(take(display.finish()), true, stopped);
+                }
                 parser = {};
                 display = IncrementalUtf8{};
             });
@@ -274,9 +290,7 @@ namespace {
         backend.reset = [&] { return session.reset(); };
         if (session.prefix_span_limit()) {
             backend.batch = [&](std::span<const uint32_t> ids) { return session.consume_prefix(ids); };
-            backend.batch_width = [&](size_t) {
-                return session.prefix_span_limit();
-            };
+            backend.batch_width = [&](size_t) { return session.prefix_span_limit(); };
             backend.tail = [&](std::span<const uint32_t> ids) {
                 return attempt([&] {
                     if (session.supports_prefill_tail(ids.size())) {
@@ -284,14 +298,17 @@ namespace {
                         const auto step = take(session.consume_prefill_tail(ids, false));
                         return SelectedGenerationStep{step.selected, next};
                     }
-                    if (ids.size() > 1) take(session.consume_prefix(ids.first(ids.size() - 1)));
+                    if (ids.size() > 1) {
+                        take(session.consume_prefix(ids.first(ids.size() - 1)));
+                    }
                     return take(session.consume_selected(ids.back(), true));
                 });
             };
         }
         if (session.supports_verification()) {
             backend.verify = [&](uint32_t id, std::span<const uint32_t> eog, uint64_t max_steps) {
-                return session.verify_adaptive(id, eog, max_steps, false, request.verify_rows.value_or(8), request.learn_lookup);
+                return session.verify_adaptive(
+                    id, eog, max_steps, false, request.verify_rows.value_or(8), request.learn_lookup);
             };
         }
         return byte_chat(

@@ -4,12 +4,18 @@
 namespace ks {
 inline bool accepts_red_probe(const V& result) {
     if (!result.is_object() || get(result.as_object(), "status") != "completed" ||
-        !get(result.as_object(), "error").is_null()) return false;
+        !get(result.as_object(), "error").is_null()) {
+        return false;
+    }
     const auto& output = result.at("output").as_array();
-    if (output.size() != 1 || output.front().at("type") != "message" ||
-        output.front().at("role") != "assistant" || output.front().at("status") != "completed") return false;
+    if (output.size() != 1 || output.front().at("type") != "message" || output.front().at("role") != "assistant" ||
+        output.front().at("status") != "completed") {
+        return false;
+    }
     const auto& parts = output.front().at("content").as_array();
-    if (parts.size() != 1 || parts.front().at("type") != "output_text") return false;
+    if (parts.size() != 1 || parts.front().at("type") != "output_text") {
+        return false;
+    }
     static const std::regex red(R"(red[.!]?)", std::regex::icase);
     return std::regex_match(trim(str(parts.front().at("text"))), red) &&
            result.at("usage").at("input_tokens").to_number<int>() > 64;
@@ -34,7 +40,9 @@ bool probe_tools(const S& model, int mode, Send send) {
            {"max_output_tokens", 256},
            {"parallel_tool_calls", parallel},
            {"tool_choice", "auto"}};
-    if (mode == 2) body["tool_choice"] = "required";
+    if (mode == 2) {
+        body["tool_choice"] = "required";
+    }
     if (mode == 3) {
         auto other = tool;
         other.as_object()["name"] = "readOtherStatus";

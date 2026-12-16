@@ -6,9 +6,9 @@
 #include <bit>
 #include <cmath>
 #include <format>
+#include "generation_output.hpp"
 #include "kernstride/generation.hpp"
 #include "kernstride/quant.hpp"
-#include "generation_output.hpp"
 
 namespace engine::cli_compare {
 namespace {

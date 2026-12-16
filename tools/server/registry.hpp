@@ -1,7 +1,7 @@
 #pragma once
-#include "native.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
+#include "native.hpp"
 
 namespace ks {
 inline S snapshot_url(const S& repo, const S& revision, const S& file) {
@@ -13,6 +13,7 @@ inline S snapshot_url(const S& repo, const S& revision, const S& file) {
 // Keep the inode stable across restarts. The kernel releases locks on exit.
 class RegistrationLock {
     int fd;
+
 public:
     RegistrationLock(const S& id, bool media) {
         fs::create_directories(opt.home);
@@ -25,14 +26,22 @@ public:
         }
     }
     RegistrationLock(const RegistrationLock&) = delete;
-    ~RegistrationLock() { close(fd); }
+    ~RegistrationLock() {
+        close(fd);
+    }
 };
 
 inline S decode_model_id(std::string_view encoded) {
     auto digit = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
         throw Error("model id encoding");
     };
     S id;

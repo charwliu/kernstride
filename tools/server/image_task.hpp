@@ -5,9 +5,8 @@ namespace embedded {
 using namespace ks;
 inline engine::image::Plan prepare_image(const engine::image::Model& model, KSTask task, const KSImageRequest& r) {
     bool edit = task == KS_IMAGE_EDIT;
-    check((edit || task == KS_IMAGE_GENERATE) && r.output && r.prompt &&
-              r.image_count <= 8 && r.sigma_count <= 1001 && (edit ? r.image_count && r.images : r.image_count == 0) &&
-              (!r.sigma_count || r.sigmas),
+    check((edit || task == KS_IMAGE_GENERATE) && r.output && r.prompt && r.image_count <= 8 && r.sigma_count <= 1001 &&
+              (edit ? r.image_count && r.images : r.image_count == 0) && (!r.sigma_count || r.sigmas),
           "invalid image request");
     kernstride::ImageEditingRequest q;
     q.output = r.output;
@@ -87,7 +86,9 @@ struct ImageTask {
             runtime.changed.notify_all();
         }
     }
-    ~ImageTask() { cancel(); }
+    ~ImageTask() {
+        cancel();
+    }
     void cancel() {
         // A pending next() may be waiting for a device step. Signal before
         // taking its lock, then drain any outstanding progress rendezvous.

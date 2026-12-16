@@ -9,7 +9,7 @@
 
 namespace engine::cli_compare {
 /** Compare two independently captured bundles. Only the reference sets tolerances. */
-json::Value compare_bundles(const validation::Fixture& reference,const validation::Fixture& actual);
+json::Value compare_bundles(const validation::Fixture& reference, const validation::Fixture& actual);
 /** @brief 一份原生逻辑张量，不依照参考反推实际形状。 */
 struct ActualTensor {
     DType dtype = DType::f32;         ///< 实际原始存储类型。

@@ -1,7 +1,7 @@
 #pragma once
-#include "native.hpp"
 #include <charconv>
 #include <list>
+#include "native.hpp"
 
 namespace ks {
 using AdmissionClock = std::chrono::steady_clock;
@@ -9,10 +9,16 @@ using AdmissionClock = std::chrono::steady_clock;
 // A replay can exhaust either its own queue budget or the original service budget.
 struct AdmissionDeadline {
     AdmissionClock::time_point queue, service;
-    auto expiry() const { return std::min(queue, service); }
+    auto expiry() const {
+        return std::min(queue, service);
+    }
     void check_at(AdmissionClock::time_point now) const {
-        if (now < expiry()) return;
-        if (service <= queue) throw Error("service timeout", 504, "service_timeout");
+        if (now < expiry()) {
+            return;
+        }
+        if (service <= queue) {
+            throw Error("service timeout", 504, "service_timeout");
+        }
         throw Error("admission timeout", 429, "queue_timeout");
     }
 };
@@ -41,7 +47,9 @@ public:
     using Ticket = std::list<Entry>::iterator;
     // Named stops are serialized on the management thread. Preserve queued
     // requests and their deadlines while allowing unrelated groups to run.
-    void drain(S label) { drainingLabel = std::move(label); }
+    void drain(S label) {
+        drainingLabel = std::move(label);
+    }
     Ticket push(const S& model, const S& session, AdmissionClock::time_point expiry, S label = {}) {
         return pending.emplace(pending.end(), Entry{model, session, std::move(label), expiry});
     }
@@ -60,12 +68,13 @@ public:
             }
         }
     }
-    template<class Busy>
+    template <class Busy>
     bool eligible(Ticket ticket, AdmissionClock::time_point now, Busy busy) const {
         auto repeat = pending.end();
         auto first = pending.end();
         for (auto it = pending.begin(); it != pending.end(); ++it) {
-            if ((!drainingLabel.empty() && it->label == drainingLabel) || it->expiry <= now || busy(it->model, it->session)) {
+            if ((!drainingLabel.empty() && it->label == drainingLabel) || it->expiry <= now ||
+                busy(it->model, it->session)) {
                 continue;
             }
             if (!it->session.empty() && std::any_of(pending.begin(), it, [&](const Entry& prior) {

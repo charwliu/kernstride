@@ -38,10 +38,11 @@ T boundary(F fn) noexcept {
     }
     return {};
 }
+
 struct Input {
-    std::shared_ptr<const Model> model;
+    std::shared_ptr<const Model> model{};
     Request request;
-    PreparedRequest prepared;
+    PreparedRequest prepared{};
     std::atomic<bool> leased{false};
     Input(std::shared_ptr<const Model> m, const O& o) :
         model(std::move(m)), request(o, false, true, vision_profile(model->entry)), prepared(model->prepare(request)) {
@@ -50,6 +51,7 @@ struct Input {
         }
     }
 };
+
 struct Lease {
     std::shared_ptr<Input> input;
     std::unique_ptr<Runtime::Permit> permit;
@@ -77,7 +79,9 @@ struct Slot {
     std::atomic<uint64_t> epoch{0};
     std::weak_ptr<Lease> active;
 };
+
 std::mutex registry, setup;
+
 void initialize_memory() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -92,6 +96,7 @@ void initialize_memory() {
         }
     });
 }
+
 std::map<S, std::weak_ptr<Slot>> sessions;
 auto slot(const S& id) {
     std::lock_guard lock(registry);
@@ -211,9 +216,11 @@ media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const s
     ticket->arm(ms, *p);
     return ticket.release();
 }
+
 KSPermit* ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
     return media_permit(p, 60000, transfer.wait, transfer.connected);
 }
+
 extern "C" {
 const char* ks_error_message() {
     return embedded::message;
@@ -479,11 +486,15 @@ KSMediaResources ks_media_resources(const KSPrepared* p, uint32_t index) {
             groups * job.w * job.h};
 }
 KSMediaFormat ks_media_format(const KSPrepared* p, uint32_t index) {
-    if (!p || !p->input || index >= p->input->request.media.jobs.size()) return {};
+    if (!p || !p->input || index >= p->input->request.media.jobs.size()) {
+        return {};
+    }
     const auto& job = p->input->request.media.jobs[index];
     KSMediaFormat format{4, "BGRA8-sRGB", 0, 0};
     if (job.args[3] == "video") {
-        if (job.plan.size() < 9 || !job.plan[7].is_int64() || !job.plan[8].is_int64()) return {};
+        if (job.plan.size() < 9 || !job.plan[7].is_int64() || !job.plan[8].is_int64()) {
+            return {};
+        }
         format.start_us = job.plan[7].as_int64();
         format.end_us = job.plan[8].as_int64();
     }
@@ -491,7 +502,9 @@ KSMediaFormat ks_media_format(const KSPrepared* p, uint32_t index) {
 }
 int64_t ks_media_timestamp_us(const KSPrepared* p, uint32_t index, uint32_t frame) {
     const auto item = ks_media_resources(p, index);
-    if (!item.video || frame >= item.sampled_frames) return -1;
+    if (!item.video || frame >= item.sampled_frames) {
+        return -1;
+    }
     const auto& plan = p->input->request.media.jobs[index].plan;
     // Overlapping slots are [A,B,B,C,C,...]. Select each source sample once.
     const auto slot = plan[3].as_bool() && frame ? 2 * frame - 1 : frame;

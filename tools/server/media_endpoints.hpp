@@ -1,12 +1,12 @@
 #pragma once
-#include "kernstride/inference_bridge.h"
-#include "registry.hpp"
-#include "kernstride/json.hpp"
+#include <atomic>
 #include <boost/beast/core/string.hpp>
 #include <boost/beast/http/rfc7230.hpp>
-#include <atomic>
-#include <thread>
 #include <mutex>
+#include <thread>
+#include "kernstride/inference_bridge.h"
+#include "kernstride/json.hpp"
+#include "registry.hpp"
 
 namespace ks {
 struct MediaEndpoints {
@@ -153,8 +153,9 @@ struct MediaEndpoints {
                 check(colon != S::npos, "multipart header");
                 if (boost::beast::iequals(header.substr(0, colon), "Content-Disposition")) {
                     auto disposition = header.substr(colon + 1);
-                    check(key.empty() && boost::beast::iequals(trim(disposition.substr(0, disposition.find(';'))),
-                                                               "form-data"), "multipart disposition");
+                    check(key.empty() &&
+                              boost::beast::iequals(trim(disposition.substr(0, disposition.find(';'))), "form-data"),
+                          "multipart disposition");
                     key = parameter(disposition, "name");
                 }
                 line = next + 2;
@@ -165,10 +166,14 @@ struct MediaEndpoints {
             pos = end + 4;
             while ((pos = body.find(delimiter, pos)) != S::npos) {
                 const auto suffix = pos + delimiter.size();
-                if (body.compare(suffix, 2, "\r\n") == 0) break;
-                if (body.compare(suffix, 2, "--") == 0 &&
-                    (suffix + 2 == body.size() || (suffix + 4 == body.size() && body.compare(suffix + 2, 2, "\r\n") == 0)))
+                if (body.compare(suffix, 2, "\r\n") == 0) {
                     break;
+                }
+                if (body.compare(suffix, 2, "--") == 0 &&
+                    (suffix + 2 == body.size() ||
+                     (suffix + 4 == body.size() && body.compare(suffix + 2, 2, "\r\n") == 0))) {
+                    break;
+                }
                 pos = suffix;
             }
             check(pos != S::npos && !result.contains(key), "multipart field");
@@ -238,21 +243,29 @@ struct MediaEndpoints {
         Temp temp;
         auto save = [&](S encoded, S name, const S& key) {
             S data;
-            try { data = base64(std::move(encoded), true); }
-            catch (const Error& e) { throw Error(key, e.status, e.code); }
+            try {
+                data = base64(std::move(encoded), true);
+            }
+            catch (const Error& e) {
+                throw Error(key, e.status, e.code);
+            }
             check(!data.empty(), key);
             P file = temp.path / name;
             atomic(file, data);
             return file;
         };
-        for (auto key : {"model", "language", "response_format", "input", "voice", "file", "reference_audio", "reference_text"}) {
-            if (auto value = body.if_contains(key))
+        for (auto key :
+             {"model", "language", "response_format", "input", "voice", "file", "reference_audio", "reference_text"}) {
+            if (auto value = body.if_contains(key)) {
                 check(value->is_string() && value->as_string().find('\0') == S::npos, key);
+            }
         }
         auto id = field(body, "model");
         check(!id.empty(), "model");
         auto resolve = [&] {
-            if (!enabled(path, id)) throw Error("model", 404, "model_not_found");
+            if (!enabled(path, id)) {
+                throw Error("model", 404, "model_not_found");
+            }
         };
         auto locale = field(body, "language", "zh-CN");
         check(!locale.empty() && locale.size() <= 64 && locale.find('\0') == S::npos, "language");
@@ -281,7 +294,9 @@ struct MediaEndpoints {
             check(speed >= 0.5 && speed <= 2, "speed");
             check(!trim(text).empty() && text.size() <= 8192, "input");
             check(voice.size() <= 256, "voice");
-            if (body.contains("reference_text")) check(body.contains("reference_audio"), "reference_audio");
+            if (body.contains("reference_text")) {
+                check(body.contains("reference_audio"), "reference_audio");
+            }
             auto transcript = field(body, "reference_text");
             check(transcript.size() <= 8192 && (transcript.empty() || !trim(transcript).empty()), "reference_text");
             resolve();
@@ -294,15 +309,23 @@ struct MediaEndpoints {
                 check(voice.empty(), "voice");
                 auto reference = save(field(body, "reference_audio"), "reference", "reference_audio");
                 auto selected = load(id);
-                terminal = run(ks_prepare_voice_clone(
-                                   selected.get(), text.c_str(), locale.c_str(), reference.c_str(), transcript.c_str(), destination),
+                terminal = run(ks_prepare_voice_clone(selected.get(),
+                                                      text.c_str(),
+                                                      locale.c_str(),
+                                                      reference.c_str(),
+                                                      transcript.c_str(),
+                                                      destination),
                                connected);
             } else {
                 auto selected = load(id);
-                terminal =
-                    run(ks_prepare_speech(
-                            selected.get(), KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(), voice.c_str(), speed, destination),
-                        connected);
+                terminal = run(ks_prepare_speech(selected.get(),
+                                                 KS_SPEECH_SYNTHESIZE,
+                                                 text.c_str(),
+                                                 locale.c_str(),
+                                                 voice.c_str(),
+                                                 speed,
+                                                 destination),
+                               connected);
             }
             if (connected.stream) {
                 return {"application/json", serialize(terminal)};
@@ -315,7 +338,9 @@ struct MediaEndpoints {
         check(edit == body.contains("image"), "image");
         auto integer = [&](const S& key, uint64_t fallback) {
             auto v = body.if_contains(key);
-            if (!v) return fallback;
+            if (!v) {
+                return fallback;
+            }
             check(v->is_uint64() || (v->is_int64() && v->as_int64() >= 0), key);
             return v->to_number<uint64_t>();
         };
@@ -324,7 +349,9 @@ struct MediaEndpoints {
         check(get(body, "prompt").is_string(), "prompt");
         auto prompt = field(body, "prompt");
         check(!prompt.empty() && prompt.size() <= 32768 && prompt.find('\0') == S::npos, "prompt");
-        if (auto v = body.if_contains("size")) check(v->is_string(), "size");
+        if (auto v = body.if_contains("size")) {
+            check(v->is_string(), "size");
+        }
         auto size = field(body, "size", "1024x1024");
         check(std::regex_match(size, std::regex("[1-9][0-9]{1,4}x[1-9][0-9]{1,4}")), "size");
         KSImageRequest r{};
@@ -336,13 +363,16 @@ struct MediaEndpoints {
         auto steps = integer("steps", 40);
         check(steps && steps <= 1000, "steps");
         r.steps = static_cast<unsigned>(steps);
-        if (auto v = body.if_contains("guidance")) check(v->is_number(), "guidance");
+        if (auto v = body.if_contains("guidance")) {
+            check(v->is_number(), "guidance");
+        }
         auto guidance = get(body, "guidance", 1).to_number<double>();
         check(guidance >= 1 && guidance <= 100, "guidance");
         r.guidance = static_cast<float>(guidance);
         r.seed = integer("seed", 0);
         check(r.width <= 4096 && r.height <= 4096 && !(r.width % 32 || r.height % 32) &&
-              r.width * r.height <= 16384 * 256, "size");
+                  r.width * r.height <= 16384 * 256,
+              "size");
         r.reference_resolution = 1024;
         std::vector<P> inputs;
         std::vector<const char*> filenames;

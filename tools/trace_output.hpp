@@ -13,8 +13,8 @@
 #include <string>
 #include <string_view>
 #include <unistd.h>
-#include "kernstride/json.hpp"
 #include "generation_output.hpp"
+#include "kernstride/json.hpp"
 
 namespace engine::cli_output {
 namespace detail {

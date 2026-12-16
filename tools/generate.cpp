@@ -5,11 +5,11 @@
 #include <csignal>
 #include <cstdio>
 #include <print>
-#include "kernstride/generation_metrics.hpp"
-#include "kernstride/model_config.hpp"
 #include "generation_entrypoints.hpp"
 #include "generation_output.hpp"
 #include "generation_request.hpp"
+#include "kernstride/generation_metrics.hpp"
+#include "kernstride/model_config.hpp"
 #include "server/native.hpp"
 
 namespace {
@@ -40,28 +40,29 @@ json::Value capabilities() {
         return V(std::move(values));
     };
     V::Array architectures;
-    architectures.emplace_back(V::Object{
-        {"architecture", V(std::string("qwen4exp"))},
-        {"model", V(std::string("Qwen4-35B-A3B"))},
-        {"backends", backends()},
-        {"weight_formats", V(V::Array{V(std::string("sharded-safetensors")), V(std::string("gguf-v3"))})},
-        {"mtp", V(std::string("sharded-safetensors"))},
-        {"affine_metal_kv_formats", V(V::Array{V(std::string("bf16")), V(std::string("int8"))})},
-        {"input_modes", V(V::Array{V(std::string("raw")), V(std::string("chat"))})},
-        {"unified_model_validation", V(std::string("unverified"))}});
+    architectures.emplace_back(
+        V::Object{{"architecture", V(std::string("qwen4exp"))},
+                  {"model", V(std::string("Qwen4-35B-A3B"))},
+                  {"backends", backends()},
+                  {"weight_formats", V(V::Array{V(std::string("sharded-safetensors")), V(std::string("gguf-v3"))})},
+                  {"mtp", V(std::string("sharded-safetensors"))},
+                  {"affine_metal_kv_formats", V(V::Array{V(std::string("bf16")), V(std::string("int8"))})},
+                  {"input_modes", V(V::Array{V(std::string("raw")), V(std::string("chat"))})},
+                  {"unified_model_validation", V(std::string("unverified"))}});
     return V(V::Object{
         {"interface", V(std::string("engine-generate-v1"))},
         {"default_backend", V(std::string("metal"))},
         {"default_input_mode", V(std::string("raw"))},
         {"automatic_cpu_fallback", V(false)},
 #ifdef ENGINE_HAS_METAL_PROJECTION
-        {"qwen3_tts", V(V::Object{{"backend", V(std::string("metal-tensor"))},
-                                  {"variants", V(V::Array{V(std::string("custom_voice")), V(std::string("base"))})},
-                                  {"sample_rate", V(json::Number{"24000"})}})},
+        {"qwen3_tts",
+         V(V::Object{{"backend", V(std::string("metal-tensor"))},
+                     {"variants", V(V::Array{V(std::string("custom_voice")), V(std::string("base"))})},
+                     {"sample_rate", V(json::Number{"24000"})}})},
 #endif
-        {"speech", V(V::Object{{"backend", V(std::string("AppleSpeech"))},
-                                {"tasks", V(V::Array{V(std::string("speech.recognize")),
-                                                    V(std::string("speech.synthesize"))})}})},
+        {"speech",
+         V(V::Object{{"backend", V(std::string("AppleSpeech"))},
+                     {"tasks", V(V::Array{V(std::string("speech.recognize")), V(std::string("speech.synthesize"))})}})},
         {"architectures", V(std::move(architectures))}});
 }
 /** @brief 按完整结构识别架构后调用原生成实现，不启动子进程。
@@ -100,7 +101,9 @@ int main(int argc, char** argv) {
         return qwen_tts_worker();
     }
 #endif
-    if (argc > 1 && std::string_view(argv[1]) == "speech") return speech_command(argc, argv);
+    if (argc > 1 && std::string_view(argv[1]) == "speech") {
+        return speech_command(argc, argv);
+    }
 #ifdef ENGINE_HAS_METAL_PROJECTION
     if (argc > 1 && std::string_view(argv[1]) == "image") {
         return image_command(argc, argv);
@@ -146,19 +149,28 @@ int main(int argc, char** argv) {
         "--draft-model DIR enables Qwen4 DFlash2 with a local BF16 draft checkpoint.\n";
     try {
 #ifdef ENGINE_HAS_METAL_PROJECTION
-        if (const int code = cli::media_command(argc, argv); code >= 0) return code;
+        if (const int code = cli::media_command(argc, argv); code >= 0) {
+            return code;
+        }
 #endif
         const std::string_view cmd = argc > 1 ? argv[1] : "";
         const bool help = argc == 2 && cmd == "--help";
-        const bool subhelp = argc == 3 && (cmd == "run" || cmd == "serve" || cmd == "bench") && std::string_view(argv[2]) == "--help";
+        const bool subhelp =
+            argc == 3 && (cmd == "run" || cmd == "serve" || cmd == "bench") && std::string_view(argv[2]) == "--help";
         if (help || subhelp) {
-            if (help) std::print("{}\n{}\n{}\n{}", run_usage, bench_usage, serve_usage, usage);
-            else if (cmd == "bench") std::print("{}", bench_usage);
-            else std::print("{}", cmd == "serve" ? serve_usage : run_usage);
+            if (help) {
+                std::print("{}\n{}\n{}\n{}", run_usage, bench_usage, serve_usage, usage);
+            } else if (cmd == "bench") {
+                std::print("{}", bench_usage);
+            } else {
+                std::print("{}", cmd == "serve" ? serve_usage : run_usage);
+            }
             require(std::fflush(stdout) == 0, ErrorCode::io, "Help output failed");
             return 0;
         }
-        if (const int code = server_command(argc, argv); code >= 0) return code;
+        if (const int code = server_command(argc, argv); code >= 0) {
+            return code;
+        }
         require(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR, ErrorCode::io, "Cannot configure output handling");
         if (argc == 2 && std::string_view(argv[1]) == "--capabilities") {
             std::println("{}", json::dump(capabilities()));
@@ -176,7 +188,9 @@ int main(int argc, char** argv) {
                 std::array<char, 16384> chunk;
                 bool separate = !request.prompt.empty();
                 while (std::cin.read(chunk.data(), chunk.size()) || std::cin.gcount()) {
-                    if (separate) request.prompt += '\n';
+                    if (separate) {
+                        request.prompt += '\n';
+                    }
                     separate = false;
                     request.prompt.append(chunk.data(), static_cast<size_t>(std::cin.gcount()));
                     require(request.prompt.size() <= max_bytes, ErrorCode::invalid_argument, "Prompt exceeds 16 MiB");
@@ -185,8 +199,11 @@ int main(int argc, char** argv) {
                 request.single_turn = true;
             }
             require(request.prompt.size() <= max_bytes && json::valid_utf8(request.prompt),
-                    ErrorCode::invalid_argument, "Prompt must be UTF-8 within 16 MiB");
-            if (ks::run_on_server(request)) return 0;
+                    ErrorCode::invalid_argument,
+                    "Prompt must be UTF-8 within 16 MiB");
+            if (ks::run_on_server(request)) {
+                return 0;
+            }
         }
         return generate(std::move(request));
     }

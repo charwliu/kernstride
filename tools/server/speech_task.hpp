@@ -7,8 +7,9 @@ inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr
     O event = j::parse(child.line(120000, cancelled)).as_object();
     if (field(event, "type") == "speech.error") {
         const auto param = field(event, "param");
-        if (param == "voice" || param == "language" || param == "file" || param == "reference_audio")
+        if (param == "voice" || param == "language" || param == "file" || param == "reference_audio") {
             throw Error(param);
+        }
         throw Error("speech processing failed", 422);
     }
     return event;
@@ -17,13 +18,13 @@ inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr
 // Probe only the copied, private input. The probe never starts analysis and
 // exits before admission. Recheck its format or selected voice at execution.
 struct SpeechPlan {
-    Temp files;
-    S worker;
-    P output;
-    O request, format;
+    Temp files{};
+    S worker{};
+    P output{};
+    O request{}, format{};
     KSResources resources{};
     KSAudioFormat audio{};
-    bool recognize;
+    bool recognize{};
     std::shared_ptr<const QwenSpeech> qwen;
     SpeechPlan(S binary, KSTask task, const char* input, const char* locale, S voice, double speed, S destination,
                std::shared_ptr<const QwenSpeech> model, S reference = {}, S transcript = {}) :
@@ -32,8 +33,7 @@ struct SpeechPlan {
         request["locale"] = locale;
         if (qwen) {
             check(!recognize && speed == 1, "Qwen3-TTS only accepts synthesis at native speed");
-            check(qwen->base == !reference.empty(),
-                  "reference_audio");
+            check(qwen->base == !reference.empty(), "reference_audio");
             if (qwen->base) {
                 check(voice.empty(), "cannot mix a preset voice and reference audio");
                 voice = "clone";
@@ -46,14 +46,19 @@ struct SpeechPlan {
                     voice = "vivian";
                 }
                 std::ranges::transform(voice, voice.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-                check(std::ranges::any_of(qwen->voices, [&](const V& v) { return str(v) == voice; }),
-                      "voice");
+                check(std::ranges::any_of(qwen->voices, [&](const V& v) { return str(v) == voice; }), "voice");
             }
             qwen->verify();
             request["model"] = qwen->root.string();
-            static const std::map<S, S> languages{{"zh", "chinese"}, {"en", "english"}, {"ja", "japanese"},
-                                                  {"ko", "korean"}, {"fr", "french"}, {"de", "german"},
-                                                  {"es", "spanish"}, {"pt", "portuguese"}, {"it", "italian"},
+            static const std::map<S, S> languages{{"zh", "chinese"},
+                                                  {"en", "english"},
+                                                  {"ja", "japanese"},
+                                                  {"ko", "korean"},
+                                                  {"fr", "french"},
+                                                  {"de", "german"},
+                                                  {"es", "spanish"},
+                                                  {"pt", "portuguese"},
+                                                  {"it", "italian"},
                                                   {"ru", "russian"}};
             S code(locale, std::strcspn(locale, "-"));
             std::ranges::transform(code, code.begin(), [](unsigned char c) { return char(std::tolower(c)); });

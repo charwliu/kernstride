@@ -1,5 +1,7 @@
-#include "sampling.hpp"
-/** @file Resident Qwen4 worker. One private pipe and one writable session per lease slot. */
+/**
+ * @file
+ * Resident Qwen4 worker. One private pipe and one writable session per lease slot.
+ */
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -7,10 +9,12 @@
 #include <map>
 #include <numeric>
 #include <random>
+
 #include "generation_entrypoints.hpp"
 #include "image_grid.hpp"
 #include "kernstride/mapped_file.hpp"
 #include "prefix_cache.hpp"
+#include "sampling.hpp"
 #include "verification_capture.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #include "qwen/vision.hpp"
@@ -21,15 +25,20 @@
 
 namespace engine::cli {
 namespace {
-template<class T> T unwrap(Result<T> result) {
-    if (!result) fail_owned(std::move(result).error());
-    if constexpr (!std::is_void_v<T>) return std::move(*result);
-}
+    template <class T>
+    T unwrap(Result<T> result) {
+        if (!result) {
+            fail_owned(std::move(result).error());
+        }
+        if constexpr (!std::is_void_v<T>) {
+            return std::move(*result);
+        }
+    }
 
-void send(const json::Value& value) {
-    std::cout << json::dump(value) << std::endl;
-}
-}
+    void send(const json::Value& value) {
+        std::cout << json::dump(value) << std::endl;
+    }
+} // namespace
 
 // Request = [segments, max_output, temperature, top_p, reasoning]. Only template segments allow controls.
 // The next line commits the prepared request, allowing the frontend to reject it untouched.
@@ -46,11 +55,17 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
     require(mode == "native" || mode == "mtp" || mode == "dflash2", ErrorCode::invalid_argument, "Draft mode");
     const std::string kv = std::getenv("KS_WORKER_KV") ? std::getenv("KS_WORKER_KV") : "bf16";
     require(kv == "bf16" || kv == "int8", ErrorCode::invalid_argument, "KV format");
-    if (kv == "int8") request.kv_format = Qwen4KvFormat::int8;
+    if (kv == "int8") {
+        request.kv_format = Qwen4KvFormat::int8;
+    }
     request.mtp = mode == "mtp";
-    if (mode == "dflash2") request.draft_model = request.model / "dflash2";
+    if (mode == "dflash2") {
+        request.draft_model = request.model / "dflash2";
+    }
     const auto decoder = unwrap(QwenPieceDecoder::load(path));
-    if (std::getenv("KS_WORKER_COMPILE_MIB")) send(V(std::string("compiling")));
+    if (std::getenv("KS_WORKER_COMPILE_MIB")) {
+        send(V(std::string("compiling")));
+    }
     auto session = open_qwen4_session(request);
     require(mode == "native" || session.supports_verification(), ErrorCode::unsupported, "Draft unavailable");
     const auto* cap = std::getenv("KS_WORKER_PREFILL_ROWS");
@@ -83,7 +98,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 "Invalid vision logits");
         if (audit_root) {
             require(std::fwrite(logits.data(), sizeof(float), logits.size(), audit_rows.get()) == logits.size(),
-                    ErrorCode::io, "Write visual audit");
+                    ErrorCode::io,
+                    "Write visual audit");
         }
         std::fprintf(stderr,
                      "fp32 %s top1=%td\n",
@@ -162,25 +178,29 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                                  uint32_t(a.at(4).u64()),
                                  token == 248057,
                                  a.at(6).boolean(),
-                                 a.at(7).string(), a.at(8).string()});
+                                 a.at(7).string(),
+                                 a.at(8).string()});
                 ids.insert(ids.end(), h * w, token);
                 continue;
             }
         }
         const auto temperature = args.at(2).real(), top_p = args.at(3).real();
         const auto limit = args.at(1).u64();
-        bool hit =
-            std::ranges::starts_with(ids, committed) && (ids.size() > committed.size() || (!audit && greedy && temperature == 0));
+        bool hit = std::ranges::starts_with(ids, committed) &&
+                   (ids.size() > committed.size() || (!audit && greedy && temperature == 0));
         std::cout << "[" << ids.size() << "," << (media.empty() && active_media.empty() && hit ? committed.size() : 0)
                   << "]" << std::endl;
-        if (!std::getline(std::cin, line)) break;
+        if (!std::getline(std::cin, line)) {
+            break;
+        }
         if (media.empty() && line != "go") {
             continue;
         }
         auto digests = media.empty() ? V(V::Array{}) : unwrap(json::parse(line));
         require(digests.array().size() == media.size(), ErrorCode::invalid_argument, "Visual digest count");
         require(!ids.empty() && ids.size() < request.capacity && limit <= request.capacity - ids.size(),
-                ErrorCode::invalid_argument, "Context exceeded");
+                ErrorCode::invalid_argument,
+                "Context exceeded");
 
         cache.begin_media();
         size_t media_index = 0;
@@ -211,8 +231,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             continue;
         }
         require(line == "begin" || (line.starts_with("begin req_") && line.size() == 42 &&
-                                     line.find_first_not_of("0123456789abcdef", 10) == std::string::npos),
-                ErrorCode::invalid_argument, "Invalid prefix lease");
+                                    line.find_first_not_of("0123456789abcdef", 10) == std::string::npos),
+                ErrorCode::invalid_argument,
+                "Invalid prefix lease");
         const auto activation = line;
         const auto request_id = line == "begin" ? std::string("legacy") : line.substr(6);
         const auto writes = cache.track_writes(request_id);
@@ -229,10 +250,10 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             require(!lstat(dir.c_str(), &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077),
                     ErrorCode::io,
                     "Private audit directory required");
-            const auto path = dir / (std::getenv("KS_VISION_AUDIT_BY_SLOT")
-                                         ? "output." + std::to_string(runtime::memory.slot) + ".f32"
-                                         : "output.f32");
-            const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+            const auto paths = dir / (std::getenv("KS_VISION_AUDIT_BY_SLOT")
+                                          ? "output." + std::to_string(runtime::memory.slot) + ".f32"
+                                          : "output.f32");
+            const int fd = open(paths.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
             require(fd >= 0, ErrorCode::io, "Exclusive audit output");
             audit_rows.reset(fdopen(fd, "wb"));
             if (!audit_rows) {
@@ -244,11 +265,15 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         if (audit_root) {
             int64_t offset = 0;
             for (const auto& v : media) {
-                std::fprintf(stderr,"audit visual start=%u height=%u width=%u base=%lld\n",
-                             v.start,v.h,v.w,(long long)v.start+offset);
-                offset += int64_t(std::max(v.h,v.w)) - int64_t(v.h)*v.w;
+                std::fprintf(stderr,
+                             "audit visual start=%u height=%u width=%u base=%lld\n",
+                             v.start,
+                             v.h,
+                             v.w,
+                             (long long)v.start + offset);
+                offset += int64_t(std::max(v.h, v.w)) - int64_t(v.h) * v.w;
             }
-            std::fprintf(stderr,"audit input=%zu delta=%lld\n",ids.size(),(long long)offset);
+            std::fprintf(stderr, "audit input=%zu delta=%lld\n", ids.size(), (long long)offset);
         }
         std::string source;
         for (;;) {
@@ -257,7 +282,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 runtime::memory.executing(Command::resume);
                 source = cache.resume(session, snapshot, committed);
             }
-            if (source == "invalid") cache.discard(snapshot);
+            if (source == "invalid") {
+                cache.discard(snapshot);
+            }
             snapshot.image.reset();
             snapshot.charge.reset();
             if (source != "invalid") {
@@ -280,8 +307,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             if (audit_root) {
                 int64_t delta = 0;
                 for (auto& v : media) {
-                    if (v.start + v.h*v.w <= committed.size())
-                        delta += int64_t(std::max(v.h,v.w)) - int64_t(v.h)*v.w;
+                    if (v.start + v.h * v.w <= committed.size()) {
+                        delta += int64_t(std::max(v.h, v.w)) - int64_t(v.h) * v.w;
+                    }
                 }
                 std::fprintf(stderr, "audit cursor=%zu delta=%lld\n", committed.size(), (long long)delta);
             }
@@ -337,7 +365,10 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             if (!encoder) {
                 encoder = std::make_unique<gpu::VisionEncoder>(path);
             }
-            auto encoded = [&]{ runtime::DeviceTurn turn; return encoder->encode(missing); }();
+            auto encoded = [&] {
+                runtime::DeviceTurn turn;
+                return encoder->encode(missing);
+            }();
             for (size_t j = 0; j < encoded.size(); ++j) {
                 auto i = destinations[j];
                 const auto& v = media[i];
@@ -379,10 +410,17 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         unwrap(session.set_visual_inputs(std::move(spans)));
         const auto& metrics = cache.metrics;
         const auto restore_ms = metrics.pin_ms + retries_ms + elapsed_ms(begin);
-        std::fprintf(stderr, "cache pin_ms=%.3f ssd_read_bytes=%llu ssd_read_ms=%.3f ssd_verify_ms=%.3f upload_ms=%.3f request_id=%s\n",
-                     metrics.pin_ms, static_cast<unsigned long long>(metrics.read_bytes), metrics.read_ms,
-                     metrics.verify_ms, metrics.upload_ms, request_id.c_str());
-        send(V(V::Object{{"cached", json::number(uint64_t(committed.size()))}, {"source", V(source)},
+        std::fprintf(
+            stderr,
+            "cache pin_ms=%.3f ssd_read_bytes=%llu ssd_read_ms=%.3f ssd_verify_ms=%.3f upload_ms=%.3f request_id=%s\n",
+            metrics.pin_ms,
+            static_cast<unsigned long long>(metrics.read_bytes),
+            metrics.read_ms,
+            metrics.verify_ms,
+            metrics.upload_ms,
+            request_id.c_str());
+        send(V(V::Object{{"cached", json::number(uint64_t(committed.size()))},
+                         {"source", V(source)},
                          {"restore_ms", json::number(restore_ms)}}));
         auto select = [&](uint32_t token) {
             uint32_t next;
@@ -397,7 +435,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 greedy = next;
             } else {
                 auto logits = unwrap(session.consume(token, true)).logits;
-                if (audit) record(logits);
+                if (audit) {
+                    record(logits);
+                }
                 next = sample(logits, temperature, top_p);
                 greedy.reset();
             }
@@ -425,8 +465,13 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     {
                         runtime::DeviceTurn turn;
                         runtime::memory.executing(Command::prefix, width ? uint32_t(part.size()) : 1u);
-                        if (width) unwrap(session.consume_prefix(part));
-                        else for (auto id : part) unwrap(session.consume_selected(id, false));
+                        if (width) {
+                            unwrap(session.consume_prefix(part));
+                        } else {
+                            for (auto id : part) {
+                                unwrap(session.consume_selected(id, false));
+                            }
+                        }
                     }
                     if (capture_round && part.size() > width && width) {
                         chunks.push_back(uint32_t(committed.size() + width));
@@ -434,15 +479,17 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     committed.insert(committed.end(), part.begin(), part.end());
                     prefix = prefix.subspan(part.size());
                     record_boundary();
-                    if (committed.size() == safe && (safe < target || target >= ids.size() || prefix.size() >= 2048) && safe >= 16 &&
-                        !prefix.empty()) {
+                    if (committed.size() == safe && (safe < target || target >= ids.size() || prefix.size() >= 2048) &&
+                        safe >= 16 && !prefix.empty()) {
                         runtime::memory.executing(Command::save);
                         cache.save(session, committed, writes);
                     }
                     // At long-prefill boundaries give the transport a cancellation point.
                     if (!prefix.empty()) {
                         std::cout << "null" << std::endl;
-                        if (!std::getline(std::cin, line) || line != "go") return 0;
+                        if (!std::getline(std::cin, line) || line != "go") {
+                            return 0;
+                        }
                     }
                 }
             }
@@ -468,9 +515,11 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         uint32_t physical = 0, valid = 0, depth = 0;
         const auto emit_token = [&](uint32_t token) {
             if (audit_root) {
-                int64_t rope = int64_t(committed.size());
-                for (const auto& v : media) rope += int64_t(std::max(v.h,v.w)) - int64_t(v.h)*v.w;
-                std::fprintf(stderr,"audit token=%u cursor=%zu rope=%lld\n",token,committed.size(),(long long)rope);
+                auto rope = static_cast<int64_t>(committed.size());
+                for (const auto& v : media) {
+                    rope += static_cast<int64_t>(std::max(v.h, v.w)) - int64_t(v.h) * v.w;
+                }
+                std::fprintf(stderr, "audit token=%u cursor=%zu rope=%lld\n", token, committed.size(), (long long)rope);
             }
             ++count;
             stopped = std::ranges::contains(decoder.model_end_tokens(), token);
@@ -478,24 +527,36 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 const auto bytes = unwrap(decoder.piece(token));
                 // Qwen4 encodes the delimiters as individual control tokens.
                 if (!tool_body) {
-                    if (bytes == "<think>") thinking = true;
-                    else if (bytes == "</think>") thinking = false;
-                    else if (thinking) ++reasoning_tokens;
-                    else if (bytes == "<tool_call>") tool_body = true;
+                    if (bytes == "<think>") {
+                        thinking = true;
+                    } else if (bytes == "</think>") {
+                        thinking = false;
+                    } else if (thinking) {
+                        ++reasoning_tokens;
+                    } else if (bytes == "<tool_call>") {
+                        tool_body = true;
+                    }
                 }
                 const auto piece = unwrap(utf8.push(bytes));
-                if (!piece.empty()) send(V(piece));
+                if (!piece.empty()) {
+                    send(V(piece));
+                }
             }
         };
         std::fprintf(stderr,
                      "worker_first_token_ms %.3f suffix_prefill_ms=%.3f selection_ms=%.3f request_id=%s\n",
-                     metrics.pin_ms + retries_ms + elapsed_ms(begin), suffix_ms, selection_ms, request_id.c_str());
+                     metrics.pin_ms + retries_ms + elapsed_ms(begin),
+                     suffix_ms,
+                     selection_ms,
+                     request_id.c_str());
         const auto decoding = std::chrono::steady_clock::now();
         emit_token(next);
         record_boundary();
         size_t round = 0;
         while (!stopped && count < budget) {
-            if (!std::cout) return 1;
+            if (!std::cout) {
+                return 1;
+            }
             const auto left = budget - count;
             if (temperature == 0 && session.supports_verification() && left >= 2) {
                 // Visual MTP uses the two-position graph for both live generation and replay.
@@ -523,38 +584,51 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 } else {
                     runtime::DeviceTurn turn;
                     runtime::memory.executing(Command::adaptive, uint32_t(std::min<uint64_t>(tree_rows, left)));
-                    batch = unwrap(session.verify_adaptive(
-                        next, decoder.model_end_tokens(), left, false, tree_rows));
+                    batch = unwrap(session.verify_adaptive(next, decoder.model_end_tokens(), left, false, tree_rows));
                 }
                 require(!batch.steps.empty() && batch.steps.size() <= left &&
                             batch.next_position == committed.size() + batch.steps.size(),
-                        ErrorCode::numerical, "Invalid verification commit");
+                        ErrorCode::numerical,
+                        "Invalid verification commit");
                 const auto after = session.mtp_stats();
                 proposed += after.proposed - before.proposed;
                 accepted += after.accepted - before.accepted;
                 verified += after.verified_tokens - before.verified_tokens;
                 rounds += after.verification_batches - before.verification_batches;
                 require(batch.physical_rows >= batch.valid_rows && batch.valid_rows >= batch.steps.size() &&
-                            batch.draft_depth < batch.valid_rows, ErrorCode::numerical, "Invalid verification shape");
+                            batch.draft_depth < batch.valid_rows,
+                        ErrorCode::numerical,
+                        "Invalid verification shape");
                 physical = std::max(physical, batch.physical_rows);
                 valid = std::max(valid, batch.valid_rows);
                 depth = std::max(depth, batch.draft_depth);
                 if (audit_root && !trace.accepted.empty()) {
-                    require(trace.tokens.size() == batch.valid_rows && trace.tokens.size() == trace.parents.size() && trace.accepted.size() == batch.steps.size(),
-                            ErrorCode::numerical, "Audit trace dimensions");
-                    std::string path;
-                    for (size_t i=0; i<trace.accepted.size(); ++i) {
+                    require(trace.tokens.size() == batch.valid_rows && trace.tokens.size() == trace.parents.size() &&
+                                trace.accepted.size() == batch.steps.size(),
+                            ErrorCode::numerical,
+                            "Audit trace dimensions");
+                    std::string paths;
+                    for (size_t i = 0; i < trace.accepted.size(); ++i) {
                         const auto j = trace.accepted[i];
-                        const auto expected = i ? batch.steps[i-1].selected : next;
+                        const auto expected = i ? batch.steps[i - 1].selected : next;
                         require(j < trace.parents.size() && trace.tokens[j] == expected &&
-                                    (i ? j > trace.accepted[i-1] && trace.parents[j] == trace.accepted[i-1] : !j),
-                                ErrorCode::numerical, "Invalid accepted path");
-                        path += std::to_string(j) + ",";
+                                    (i ? j > trace.accepted[i - 1] && trace.parents[j] == trace.accepted[i - 1] : !j),
+                                ErrorCode::numerical,
+                                "Invalid accepted path");
+                        paths += std::to_string(j) + ",";
                     }
                     std::string parents;
-                    for (auto p : trace.parents) parents += std::to_string(p) + ",";
-                    std::fprintf(stderr,"audit round=%zu valid=%zu parents=%s accepted=%s physical=%u depth=%u\n",
-                                 round,trace.tokens.size(),parents.c_str(),path.c_str(),batch.physical_rows,batch.draft_depth);
+                    for (auto p : trace.parents) {
+                        parents += std::to_string(p) + ",";
+                    }
+                    std::fprintf(stderr,
+                                 "audit round=%zu valid=%zu parents=%s accepted=%s physical=%u depth=%u\n",
+                                 round,
+                                 trace.tokens.size(),
+                                 parents.c_str(),
+                                 paths.c_str(),
+                                 batch.physical_rows,
+                                 batch.draft_depth);
                 }
                 for (const auto& step : batch.steps) {
                     require(!stopped, ErrorCode::numerical, "Committed past end token");
@@ -576,15 +650,21 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 }
             } else {
                 runtime::memory.executing(Command::decode, 1);
-                next = [&]{runtime::DeviceTurn turn;return select(next);}();
+                next = [&] {
+                    runtime::DeviceTurn turn;
+                    return select(next);
+                }();
                 emit_token(next);
-                if (audit_root) record_boundary();
+                if (audit_root) {
+                    record_boundary();
+                }
             }
         }
         std::fprintf(stderr,
                      "worker_decode_ms %.3f tokens=%llu request_id=%s\n",
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decoding).count(),
-                     static_cast<unsigned long long>(count - 1), request_id.c_str());
+                     static_cast<unsigned long long>(count - 1),
+                     request_id.c_str());
         if (audit_root) {
             require(std::fclose(audit_rows.release()) == 0, ErrorCode::io, "Close visual audit");
         }
@@ -592,25 +672,36 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                      "proposed=%llu accepted=%llu tree_rows=%u request_id=%s\n",
                      static_cast<unsigned long long>(proposed),
                      static_cast<unsigned long long>(accepted),
-                     physical, request_id.c_str());
-        std::fprintf(stderr, "verification max_physical_rows=%u max_valid_rows=%u max_depth=%u request_id=%s\n",
-                     physical, valid, depth, request_id.c_str());
-        std::fprintf(stderr, "decode=%s verified=%llu rounds=%llu request_id=%s\n", temperature ? "sample" : mode.c_str(),
+                     physical,
+                     request_id.c_str());
+        std::fprintf(stderr,
+                     "verification max_physical_rows=%u max_valid_rows=%u max_depth=%u request_id=%s\n",
+                     physical,
+                     valid,
+                     depth,
+                     request_id.c_str());
+        std::fprintf(stderr,
+                     "decode=%s verified=%llu rounds=%llu request_id=%s\n",
+                     temperature ? "sample" : mode.c_str(),
                      static_cast<unsigned long long>(verified),
-                     static_cast<unsigned long long>(rounds), request_id.c_str());
-        const auto last = unwrap(utf8.finish());
-        if (!last.empty()) send(V(last));
+                     static_cast<unsigned long long>(rounds),
+                     request_id.c_str());
+        if (const auto last = unwrap(utf8.finish()); !last.empty()) {
+            send(V(last));
+        }
         runtime::memory.sample();
         require(accepted <= proposed, ErrorCode::numerical, "Invalid draft accounting");
-        send(V(V::Array{json::number(count), V(stopped), json::number(uint64_t(committed.size())),
-                        json::number(reasoning_tokens), V(V::Object{
-                            {"draft_tokens", json::number(proposed)},
-                            {"accepted_draft_tokens", json::number(accepted)},
-                            {"rejected_draft_tokens", json::number(proposed - accepted)},
-                            {"verification_batches", json::number(rounds)},
-                            {"max_physical_rows", json::number(uint64_t(physical))},
-                            {"max_valid_rows", json::number(uint64_t(valid))},
-                            {"max_draft_depth", json::number(uint64_t(depth))}})}));
+        send(V(V::Array{json::number(count),
+                        V(stopped),
+                        json::number(uint64_t(committed.size())),
+                        json::number(reasoning_tokens),
+                        V(V::Object{{"draft_tokens", json::number(proposed)},
+                                    {"accepted_draft_tokens", json::number(accepted)},
+                                    {"rejected_draft_tokens", json::number(proposed - accepted)},
+                                    {"verification_batches", json::number(rounds)},
+                                    {"max_physical_rows", json::number(uint64_t(physical))},
+                                    {"max_valid_rows", json::number(uint64_t(valid))},
+                                    {"max_draft_depth", json::number(uint64_t(depth))}})}));
     }
     return 0;
 }
@@ -618,10 +709,12 @@ int serve_worker(const char* path, const char* capacity) {
     bool ready = false;
     try {
         return run_worker(path, capacity, ready);
-    } catch (...) {
+    }
+    catch (...) {
         // Distinguish explicit initialization failures from transport loss.
-        if (!ready) std::cout << "false" << std::endl;
-        else {
+        if (!ready) {
+            std::cout << "false" << std::endl;
+        } else {
             std::cout << R"({"worker_failure":true})" << std::endl;
         }
         throw;

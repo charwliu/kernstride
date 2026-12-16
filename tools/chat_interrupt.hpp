@@ -12,28 +12,43 @@ class ChatInterrupt {
     inline static volatile std::sig_atomic_t pending = 0;
     struct sigaction previous{};
     bool enabled;
+
 public:
     explicit ChatInterrupt(bool interactive) : enabled(interactive) {
-        if (!enabled) return;
+        if (!enabled) {
+            return;
+        }
         struct sigaction action{};
         sigemptyset(&action.sa_mask);
         action.sa_handler = [](int) { pending = 1; };
         pending = 0;
-        if (sigaction(SIGINT, &action, &previous)) throw std::runtime_error("Cannot install chat interrupt handler");
+        if (sigaction(SIGINT, &action, &previous)) {
+            throw std::runtime_error("Cannot install chat interrupt handler");
+        }
     }
     ChatInterrupt(const ChatInterrupt&) = delete;
     ~ChatInterrupt() {
-        if (enabled) sigaction(SIGINT, &previous, nullptr);
+        if (enabled) {
+            sigaction(SIGINT, &previous, nullptr);
+        }
     }
-    static bool requested() { return pending != 0; }
-    static void clear() { pending = 0; }
+    static bool requested() {
+        return pending != 0;
+    }
+    static void clear() {
+        pending = 0;
+    }
     static bool read(std::string& line) {
         for (;;) {
             clear();
             std::cerr << "you> " << std::flush;
-            if (!std::cerr) throw std::runtime_error("Chat prompt output failed");
+            if (!std::cerr) {
+                throw std::runtime_error("Chat prompt output failed");
+            }
             bool ok = bool(std::getline(std::cin, line));
-            if (!requested()) return ok;
+            if (!requested()) {
+                return ok;
+            }
             std::clearerr(stdin);
             std::cin.clear();
             std::cerr << '\n';

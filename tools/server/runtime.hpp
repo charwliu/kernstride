@@ -8,8 +8,8 @@ bool evict_idle_speech();
 struct Resident {
     size_t index = 0;
     uint64_t denied = 0;
-    Child child;
-    std::shared_ptr<const Model> model;
+    Child child{};
+    std::shared_ptr<const Model> model{};
     bool busy = false;
     // A reset can race with startup before the lease is published. Keep the
     // slot exclusive until its owner unwinds, but never restore its target.
@@ -18,14 +18,14 @@ struct Resident {
     std::atomic<unsigned> retries{0};
     std::atomic<const char*> retryStage{""};
     std::atomic<const char*> retryReason{""};
-    S failure, target;
+    S failure{}, target{};
     SharedMemory::Progress failed_command{};
     const char* failure_code = "";
     // Keep only scalar diagnostics after closing a failed worker.
-    S identity, label;
+    S identity{}, label{};
     uint64_t capacity = 0;
     uint64_t committed = 0, pinned_position = 0, pinned_bytes = 0;
-    S pinned_source;
+    S pinned_source{};
     double queue_ms = 0, memory_ms = 0, execution_ms = 0;
     uint64_t generation = 0;
     std::chrono::steady_clock::time_point last{};

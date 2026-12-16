@@ -79,11 +79,15 @@ void dot32(std::ofstream& out, const Tensor& w) {
     std::vector<uint16_t> tile(8 * k);
     for (size_t c = 0; c < n; c += 8) {
         auto* dst = tile.data();
-        for (size_t d = 0; d < k; d += 256)
-            for (size_t lane = 0; lane < 32; ++lane)
-                for (size_t step = 0; step < 8; ++step)
-                    for (size_t r = 0; r < 8; ++r)
+        for (size_t d = 0; d < k; d += 256) {
+            for (size_t lane = 0; lane < 32; ++lane) {
+                for (size_t step = 0; step < 8; ++step) {
+                    for (size_t r = 0; r < 8; ++r) {
                         std::memcpy(dst++, data + 2 * ((c + r) * k + d + step * 32 + lane), 2);
+                    }
+                }
+            }
+        }
         out.write(reinterpret_cast<const char*>(tile.data()), tile.size() * 2);
     }
 }
@@ -121,8 +125,11 @@ void convert(const fs::path& root, const fs::path& dest, bool mma) {
         t.shape = mma ? image21::mma_shape(n, k) : image21::panel_shape(q4, n, k);
         check(entries.emplace(base + (mma ? ".dot32" : ".panel32"), t).second, base);
     };
-    if (mma) image21::for_mma(replace);
-    else image21::for_panels(q4, replace);
+    if (mma) {
+        image21::for_mma(replace);
+    } else {
+        image21::for_panels(q4, replace);
+    }
     V::Object header, weights;
     uint64_t pos = 0;
     for (auto& [key, t] : entries) {
@@ -152,8 +159,11 @@ void convert(const fs::path& root, const fs::path& dest, bool mma) {
         out.write(bytes.data(), len);
         for (auto& [key, t] : entries) {
             if (key != t.name) {
-                if (mma) dot32(out, src.tensors.at(t.name));
-                else panel(out, src, t.name.substr(0, t.name.size() - 7), q4);
+                if (mma) {
+                    dot32(out, src.tensors.at(t.name));
+                } else {
+                    panel(out, src, t.name.substr(0, t.name.size() - 7), q4);
+                }
             } else {
                 out.write(reinterpret_cast<const char*>(t.data().data()), t.bytes);
             }

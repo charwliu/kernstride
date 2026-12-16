@@ -1,12 +1,13 @@
 #pragma once
 #include <mutex>
 #include <sys/sysctl.h>
+
 #include "../../src/runtime/worker_memory.hpp"
-#include "kernstride/model_config.hpp"
+#include "../artifact_inventory.hpp"
 #include "kernstride/container.hpp"
+#include "kernstride/model_config.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
 #include "native.hpp"
-#include "../artifact_inventory.hpp"
 
 namespace ks {
 using Files = engine::cli::ArtifactFiles;
@@ -22,7 +23,8 @@ inline P checkpoint_path(const P& source) {
 inline Files inventory(const P& root) {
     try {
         return engine::cli::artifact_inventory(root);
-    } catch (const std::runtime_error& e) {
+    }
+    catch (const std::runtime_error& e) {
         throw Error(e.what(), 503);
     }
 }
@@ -177,8 +179,9 @@ struct Model {
         P root = field(m, "path");
         std::erase_if(descriptors, [](const auto& ref) { return ref.expired(); });
         for (const auto& ref : descriptors) {
-            if (auto current = ref.lock(); current && current->entry == m && current->unchanged())
+            if (auto current = ref.lock(); current && current->entry == m && current->unchanged()) {
                 return current;
+            }
         }
         auto files = inventory(root);
         check(m.contains("manifest"), "missing artifact identity, re-register model", 503);
@@ -199,8 +202,12 @@ struct Model {
             state += capacity * 8192;
         }
         auto savings = streamed_savings(root, m);
-        const uint64_t host =
-            ((uint64_t(opt.features) + opt.compile_mib + (opt.expert_pipeline ? 26 : opt.expert_mib ? 4 : 0)) << 20) + state * (opt.disk ? 2 : 1);
+        const uint64_t host = ((uint64_t(opt.features) + opt.compile_mib +
+                                (opt.expert_pipeline ? 26
+                                 : opt.expert_mib    ? 4
+                                                     : 0))
+                               << 20) +
+                              state * (opt.disk ? 2 : 1);
         uint64_t bytes = host;
         // Include logical index keys and summaries as well as the K/V payload.
         bytes += state;

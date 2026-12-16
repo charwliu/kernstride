@@ -1,4 +1,5 @@
-/** @file
+/**
+ * @file
  * @brief 统一生成请求的参数、UTF-8、计数和后端组合验证。
  */
 #include "generation_request.hpp"
@@ -16,8 +17,7 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
             request.input_mode = InputMode::chat;
             request.max_tokens = 256;
         } else {
-            require(!arguments.empty() && arguments.front() == "bench", ErrorCode::invalid_argument,
-                    "Unknown command");
+            require(!arguments.empty() && arguments.front() == "bench", ErrorCode::invalid_argument, "Unknown command");
         }
         arguments = arguments.subspan(1);
         require(!arguments.empty() && !arguments.front().empty() && !arguments.front().starts_with("--"),
@@ -37,7 +37,9 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                     continue;
                 }
                 if (positional || !flag.starts_with("--")) {
-                    if (request.single_turn) request.prompt += ' ';
+                    if (request.single_turn) {
+                        request.prompt += ' ';
+                    }
                     request.prompt += flag;
                     request.single_turn = true;
                     continue;
@@ -50,9 +52,8 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                 request.local_options = true;
             }
             require(seen.insert(flag).second, ErrorCode::invalid_argument, "Repeated generation option");
-            require(!request.conversation ||
-                        (flag != "--output" && flag != "--prompt" && flag != "--input-mode" && flag != "--trace" &&
-                         flag != "--metrics"),
+            require(!request.conversation || (flag != "--output" && flag != "--prompt" && flag != "--input-mode" &&
+                                              flag != "--trace" && flag != "--metrics"),
                     ErrorCode::invalid_argument,
                     "Option applies only to one-shot generation");
             if (flag == "--learn-lookup") {
@@ -72,8 +73,8 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                 continue;
             }
             require(flag == "--output" || flag == "--prompt" || flag == "--backend" || flag == "--input-mode" ||
-                        flag == "--capacity" || flag == "--max-tokens" ||
-                        flag == "--draft-model" || flag == "--verify-rows" || flag == "--kv-format",
+                        flag == "--capacity" || flag == "--max-tokens" || flag == "--draft-model" ||
+                        flag == "--verify-rows" || flag == "--kv-format",
                     ErrorCode::invalid_argument,
                     "Unknown generation option");
             require(i + 1 < arguments.size(), ErrorCode::invalid_argument, "Missing generation option value");
@@ -85,14 +86,16 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                 request.prompt = value;
                 has_prompt = true;
             } else if (flag == "--verify-rows") {
-                require(value == "4" || value == "8" || value == "16", ErrorCode::invalid_argument,
+                require(value == "4" || value == "8" || value == "16",
+                        ErrorCode::invalid_argument,
                         "Expected DFlash2 verification rows 4|8|16");
                 request.verify_rows = value == "4" ? 4u : value == "8" ? 8u : 16u;
             } else if (flag == "--draft-model") {
                 require(!value.empty(), ErrorCode::invalid_argument, "Empty DFlash2 draft directory");
                 request.draft_model = value;
             } else if (flag == "--kv-format") {
-                require(value == "bf16" || value == "int8", ErrorCode::invalid_argument, "Expected KV format bf16|int8");
+                require(
+                    value == "bf16" || value == "int8", ErrorCode::invalid_argument, "Expected KV format bf16|int8");
                 request.kv_format = value == "int8" ? Qwen4KvFormat::int8 : Qwen4KvFormat::bf16;
             } else if (flag == "--backend") {
                 require(value == "cpu" || value == "metal", ErrorCode::invalid_argument, "Expected backend cpu|metal");
@@ -121,20 +124,26 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
             const bool media = std::ranges::any_of(request.parts, [](const auto& p) { return p.first != "--text"; });
             require(!media || !request.local_options, ErrorCode::invalid_argument, "Media requires server execution");
             if (!media) {
-                for (const auto& part : request.parts) request.prompt += part.second;
+                for (const auto& part : request.parts) {
+                    request.prompt += part.second;
+                }
                 request.parts.clear();
             }
             request.single_turn = true;
         }
         require(request.conversation || (has_prompt && !request.output.empty()),
-                ErrorCode::invalid_argument, "Expected --prompt and --output");
+                ErrorCode::invalid_argument,
+                "Expected --prompt and --output");
         require(!request.kv_format || request.backend == GenerationBackend::metal,
-                ErrorCode::invalid_argument, "KV format requires the Qwen4 Metal graph");
-        require((!request.verify_rows && !request.learn_lookup) || !request.draft_model.empty(), ErrorCode::invalid_argument,
+                ErrorCode::invalid_argument,
+                "KV format requires the Qwen4 Metal graph");
+        require((!request.verify_rows && !request.learn_lookup) || !request.draft_model.empty(),
+                ErrorCode::invalid_argument,
                 "--verify-rows and --learn-lookup require --draft-model");
-        require(request.draft_model.empty() || (!request.mtp && !request.trace &&
-                                                request.backend == GenerationBackend::metal),
-                ErrorCode::invalid_argument, "DFlash2 requires Metal and exclusive token selection");
+        require(request.draft_model.empty() ||
+                    (!request.mtp && !request.trace && request.backend == GenerationBackend::metal),
+                ErrorCode::invalid_argument,
+                "DFlash2 requires Metal and exclusive token selection");
         return request;
     });
 }

@@ -8,7 +8,7 @@
 namespace engine {
 class GenerationMetrics;
 class Qwen4Session;
-}
+} // namespace engine
 namespace engine::cli {
 struct GenerationRequest; ///< 拥有型统一请求的前置声明。
 /** @brief 执行 Qwen4 原生 CPU 文本生成。 */

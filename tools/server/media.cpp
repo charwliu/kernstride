@@ -3,9 +3,11 @@
 #include <format>
 #include <mutex>
 #include <sys/utsname.h>
+
 #include "../../src/runtime/worker_memory.hpp"
 #include "image_grid.hpp"
 #include "native.hpp"
+
 namespace ks {
 S base64(S s, bool decode) {
     namespace b = boost::beast::detail::base64;
@@ -60,7 +62,8 @@ bool vision_config_supported(const O& cfg, const O& image, const O& video) {
 // Include the entire sampling plan. Two distinct frame pairs can render the
 // same timestamp at the template's 0.1 s precision.
 S frame_identity(const A& times, size_t group, int64_t start, int64_t end) {
-    check(!times.empty() && times.size() <= MediaLimits::sampledFrames && group < (times.size() + 1) / 2, "frame group");
+    check(!times.empty() && times.size() <= MediaLimits::sampledFrames && group < (times.size() + 1) / 2,
+          "frame group");
     return sha(serialize(A{"video-us-v1", start, end, times, group}));
 }
 bool visual(const O& model) {
@@ -178,8 +181,9 @@ namespace {
             auto& h = *memory.data;
             const uint64_t host = pixels * 8 + (8ull << 20), device = 16ull << 20;
             uint64_t used = 0;
-            for (auto& worker : h.workers)
+            for (auto& worker : h.workers) {
                 used += std::max(worker.current, worker.planned);
+            }
             if (h.preview_device || device > h.device_limit || used > h.device_limit - device ||
                 host + device > h.budget || h.reserved() > h.budget - host - device) {
                 ++h.preview_denials;
@@ -209,43 +213,62 @@ namespace {
         check(gate.try_lock_for(std::chrono::seconds(10)), "preview busy", 429);
         {
             std::lock_guard lock(mappingMutex);
-            if (auto it = previews.find(key); it != previews.end())
+            if (auto it = previews.find(key); it != previews.end()) {
                 return it->second;
+            }
         }
         auto metadata = media_plan(args, control);
         PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>());
         args.emplace_back("statistics");
         auto plan = media_plan(args, control);
         check(plan.size() == 5 && metadata.size() == 4 && std::equal(metadata.begin(), metadata.end(), plan.begin()),
-              "preview plan changed", 503);
+              "preview plan changed",
+              503);
         const auto& counts = plan.back().as_array();
         const auto pixels = counts.at(0).to_number<unsigned>();
         check(counts.size() == 5 && pixels && pixels <= 1024 * 1024, "image preview size");
-        for (const auto& count : counts)
+        for (const auto& count : counts) {
             check(count.to_number<unsigned>() <= pixels, "image statistics");
+        }
         std::lock_guard lock(mappingMutex);
-        if (previews.size() >= 4096)
+        if (previews.size() >= 4096) {
             previews.erase(previews.begin());
+        }
         previews.emplace(key, plan);
         return plan;
     }
-}
+} // namespace
 static bool video_signature(std::string_view raw, const S& mime) {
-    if (raw.size() < 16 || raw.substr(4, 4) != "ftyp") return false;
+    if (raw.size() < 16 || raw.substr(4, 4) != "ftyp") {
+        return false;
+    }
     uint32_t size = 0;
-    for (unsigned char byte : raw.substr(0, 4)) size = (size << 8) | byte;
-    if (size < 16 || size > raw.size() || size % 4) return false;
+    for (unsigned char byte : raw.substr(0, 4)) {
+        size = (size << 8) | byte;
+    }
+    if (size < 16 || size > raw.size() || size % 4) {
+        return false;
+    }
     // A recognized major brand takes precedence over compatibility declarations.
     auto major = raw.substr(8, 4);
-    if (major == "qt  ") return mime == "video/quicktime";
-    if (mime != "video/mp4") return false;
+    if (major == "qt  ") {
+        return mime == "video/quicktime";
+    }
+    if (mime != "video/mp4") {
+        return false;
+    }
     auto mp4 = [](std::string_view brand) {
-        return brand == "isom" || brand == "mp41" || brand == "mp42" || brand == "avc1" ||
-               brand == "M4V " || (brand.starts_with("iso") && brand[3] >= '2' && brand[3] <= '9');
+        return brand == "isom" || brand == "mp41" || brand == "mp42" || brand == "avc1" || brand == "M4V " ||
+               (brand.starts_with("iso") && brand[3] >= '2' && brand[3] <= '9');
     };
-    if (mp4(major)) return true;
-    for (size_t i = 16; i < size; i += 4)
-        if (mp4(raw.substr(i, 4))) return true;
+    if (mp4(major)) {
+        return true;
+    }
+    for (size_t i = 16; i < size; i += 4) {
+        if (mp4(raw.substr(i, 4))) {
+            return true;
+        }
+    }
     return false;
 }
 Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, size_t index) {
@@ -293,7 +316,8 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
     S raw;
     try {
         raw = base64(url.substr(pos + 8), true);
-    } catch (const Error& e) {
+    }
+    catch (const Error& e) {
         throw Error(source, e.status, e.code);
     }
     check(video ? video_signature(raw, mime)
@@ -306,7 +330,8 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
 
 void Media::append(A& segments, const Source& input, image_grid::VisionProfile profile, const MediaControl& control) {
     const auto& [path, source, raw, mime, detail, temporal, video, start, end] = input;
-    S file = root.path / (std::to_string(jobs.size()) + (video ? (mime == "video/quicktime" ? ".mov" : ".mp4") : ".img"));
+    S file =
+        root.path / (std::to_string(jobs.size()) + (video ? (mime == "video/quicktime" ? ".mov" : ".mp4") : ".img"));
     atomic(file, raw);
     std::vector<S> args{
         "--media-worker", "probe", file, video ? "video" : "image", std::to_string(start), std::to_string(end)};
@@ -318,8 +343,11 @@ void Media::append(A& segments, const Source& input, image_grid::VisionProfile p
     A plan;
     try {
         plan = adaptive ? preview(args, digest, control) : media_plan(args, control);
-    } catch (const Error& e) {
-        if (e.status == 400 || e.status == 413) throw Error(source, e.status, e.code);
+    }
+    catch (const Error& e) {
+        if (e.status == 400 || e.status == 413) {
+            throw Error(source, e.status, e.code);
+        }
         throw;
     }
     args[1] = "decode";
@@ -333,8 +361,10 @@ void Media::append(A& segments, const Source& input, image_grid::VisionProfile p
         budget = {4, MediaLimits::videoGroupTokens};
     } else if (adaptive) {
         const auto& n = plan.back().as_array();
-        const image_grid::Statistics stats{n[0].to_number<unsigned>(), n[1].to_number<unsigned>(),
-                                           n[2].to_number<unsigned>(), n[3].to_number<unsigned>(),
+        const image_grid::Statistics stats{n[0].to_number<unsigned>(),
+                                           n[1].to_number<unsigned>(),
+                                           n[2].to_number<unsigned>(),
+                                           n[3].to_number<unsigned>(),
                                            n[4].to_number<unsigned>()};
         budget = image_grid::automatic(stats, profile);
         plan.pop_back(); // Decode must still match the original raster plan.
@@ -352,7 +382,10 @@ void Media::append(A& segments, const Source& input, image_grid::VisionProfile p
     if (rows > MediaLimits::visualTokens || bytes > MediaLimits::decodedBytes) {
         compact(segments);
     }
-    check(w * h <= int(MediaLimits::imageTokens) && rows <= MediaLimits::visualTokens && bytes <= MediaLimits::decodedBytes, path, 413);
+    check(w * h <= int(MediaLimits::imageTokens) && rows <= MediaLimits::visualTokens &&
+              bytes <= MediaLimits::decodedBytes,
+          path,
+          413);
 }
 
 void Media::Job::render(A& segments) const {
@@ -373,16 +406,17 @@ void Media::Job::render(A& segments) const {
             segments.emplace_back(A{false, std::format("<{:.1f} seconds>", t)});
         }
         segments.emplace_back(A{true, "<|vision_start|>"});
-        segments.emplace_back(A{false,
-                                A{file + ".patches" + (video ? "." + std::to_string(i) : ""),
-                                  h,
-                                  w,
-                                  sh,
-                                  sw,
-                                  video ? 248057 : 248056,
-                                  video && i * 2 + 1 == times.size(),
-                                  sha(serialize(A{digest, plan, i, video ? frame_identity(times,i,start,end) : S{}})),
-                                  decoder_identity()}});
+        segments.emplace_back(
+            A{false,
+              A{file + ".patches" + (video ? "." + std::to_string(i) : ""),
+                h,
+                w,
+                sh,
+                sw,
+                video ? 248057 : 248056,
+                video && i * 2 + 1 == times.size(),
+                sha(serialize(A{digest, plan, i, video ? frame_identity(times, i, start, end) : S{}})),
+                decoder_identity()}});
         segments.emplace_back(A{true, "<|vision_end|>"});
     }
     if (video) {
@@ -416,7 +450,9 @@ bool Media::compact(A& segments) {
         plan.at(2) = std::move(times);
         const auto& indexes = plan.at(4).as_array();
         A paired{indexes.front()};
-        for (size_t i=1; i<indexes.size(); i+=2) paired.emplace_back(indexes[i]);
+        for (size_t i = 1; i < indexes.size(); i += 2) {
+            paired.emplace_back(indexes[i]);
+        }
         plan.at(4) = std::move(paired);
         plan.at(3) = false;
         job.args.back() = "paired";
@@ -440,12 +476,22 @@ void Media::clear() {
 namespace {
     S mapping_key(const Media::Job& job, const S& scope) {
         const S version = job.args[3] == "video" ? "patch-v2" : image_grid::version;
-        return sha(serialize(A{version, decoder_identity(), scope, opt.scope, sha(opt.key), job.digest,
-                               job.args[3], job.plan, job.w, job.h}));
+        return sha(serialize(A{version,
+                               decoder_identity(),
+                               scope,
+                               opt.scope,
+                               sha(opt.key),
+                               job.digest,
+                               job.args[3],
+                               job.plan,
+                               job.w,
+                               job.h}));
     }
-}
+} // namespace
 uint64_t Media::reservation() const {
-    if (jobs.empty()) return 0;
+    if (jobs.empty()) {
+        return 0;
+    }
     uint64_t peak = 0;
     for (const auto& job : jobs) {
         peak = std::max(peak, uint64_t(job.w) * job.h * 4 * 1536 * 2);
@@ -455,10 +501,12 @@ uint64_t Media::reservation() const {
 Media::Lease Media::pin(const S& scope) {
     Lease result{this, {}, {}};
     for (auto& job : jobs) {
-        auto id = mapping_key(job,scope);
+        auto id = mapping_key(job, scope);
         if (job.patches.empty()) {
             std::lock_guard lock(mappingMutex);
-            if (auto it=mappings.find(id); it!=mappings.end()) job.patches=it->second;
+            if (auto it = mappings.find(id); it != mappings.end()) {
+                job.patches = it->second;
+            }
         }
         result.keys.push_back(id);
         result.digests.push_back(job.patches);
@@ -466,12 +514,15 @@ Media::Lease Media::pin(const S& scope) {
     return result;
 }
 void Media::Lease::verify(const S& scope) const {
-    if (!owner) return;
-    check(owner->jobs.size()==keys.size(), "expired media plan", 409);
-    for (size_t i=0; i<keys.size(); ++i) {
-        const auto& job=owner->jobs[i];
-        check(keys[i]==mapping_key(job,scope) && job.patches==digests[i] &&
-                  hash_file(job.args[2])==job.digest, "expired media lease", 409);
+    if (!owner) {
+        return;
+    }
+    check(owner->jobs.size() == keys.size(), "expired media plan", 409);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& job = owner->jobs[i];
+        check(keys[i] == mapping_key(job, scope) && job.patches == digests[i] && hash_file(job.args[2]) == job.digest,
+              "expired media lease",
+              409);
     }
 }
 A Media::resolve(const S& scope, const A* missing, const MediaControl& control) {
@@ -479,7 +530,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
     size_t cursor = 0;
     for (auto& job : jobs) {
         const auto groups = (job.plan.at(2).as_array().size() + 1) / 2;
-        auto id = mapping_key(job,scope);
+        auto id = mapping_key(job, scope);
         check(hash_file(job.args[2]) == job.digest, "media changed", 503);
         if (job.patches.empty()) {
             std::lock_guard lock(mappingMutex);
@@ -497,8 +548,11 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
             args.push_back(std::to_string(job.h * 2));
             try {
                 check(media_plan(args, control) == job.plan, "media plan changed", 503);
-            } catch (const Error& e) {
-                if (e.status == 400 || e.status == 413) throw Error(job.path, e.status, e.code);
+            }
+            catch (const Error& e) {
+                if (e.status == 400 || e.status == 413) {
+                    throw Error(job.path, e.status, e.code);
+                }
                 throw;
             }
             std::vector<S> verified;

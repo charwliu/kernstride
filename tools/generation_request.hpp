@@ -1,4 +1,5 @@
-/** @file
+/**
+ * @file
  * @brief 统一生成工具的拥有型请求与严格参数检查，不访问模型或设备。
  */
 #pragma once
@@ -16,8 +17,8 @@ namespace engine::cli {
 
 /** @brief 统一入口允许的显式执行后端。 */
 enum class GenerationBackend {
-    cpu,   ///< 显式主机执行。
-    metal  ///< 模型的正式 Metal 后端。
+    cpu,  ///< 显式主机执行。
+    metal ///< 模型的正式 Metal 后端。
 };
 
 /** @brief 文本是否先应用模型固定单轮模板。 */
@@ -27,20 +28,20 @@ enum class InputMode {
 };
 /** @brief 参数完整验证后交给架构适配器的请求，不借用argv内存。 */
 struct GenerationRequest {
-    std::filesystem::path model;                          ///< 待按内容检查的模型源。
-    std::filesystem::path output;                         ///< 尚不存在的输出目录。
-    std::string prompt;                                   ///< 原始UTF-8输入，不隐式套用模板。
-    uint64_t capacity = 4096;                             ///< 最大消费位置，包含提示词。
-    uint64_t max_tokens = 32;                             ///< 最大选择数，包含最终EOG。
-    GenerationBackend backend = GenerationBackend::metal; ///< 默认设备执行，不自动回退。
-    InputMode input_mode = InputMode::raw;                ///< 默认原始文本。
-    bool metrics = false;                                 ///< 显式记录主机时间和进程内存；默认不计量。
-    bool trace = false;                                   ///< 显式诊断导出。
-    bool conversation = false;        ///< run 使用聊天模板，bench 写入输出目录。
-    bool single_turn = false;         ///< 位置提示或管道输入只提交一次。
-    bool local_options = false;       ///< 指定了进程内执行参数，包括显式默认值。
+    std::filesystem::path model;                            ///< 待按内容检查的模型源。
+    std::filesystem::path output;                           ///< 尚不存在的输出目录。
+    std::string prompt;                                     ///< 原始UTF-8输入，不隐式套用模板。
+    uint64_t capacity = 4096;                               ///< 最大消费位置，包含提示词。
+    uint64_t max_tokens = 32;                               ///< 最大选择数，包含最终EOG。
+    GenerationBackend backend = GenerationBackend::metal;   ///< 默认设备执行，不自动回退。
+    InputMode input_mode = InputMode::raw;                  ///< 默认原始文本。
+    bool metrics = false;                                   ///< 显式记录主机时间和进程内存；默认不计量。
+    bool trace = false;                                     ///< 显式诊断导出。
+    bool conversation = false;                              ///< run 使用聊天模板，bench 写入输出目录。
+    bool single_turn = false;                               ///< 位置提示或管道输入只提交一次。
+    bool local_options = false;                             ///< 指定了进程内执行参数，包括显式默认值。
     std::vector<std::pair<std::string, std::string>> parts; ///< 有序的文本和媒体参数。
-    bool mtp = false;                 ///< Qwen4 官方快照的单词元 MTP 草稿验证。
+    bool mtp = false;                                       ///< Qwen4 官方快照的单词元 MTP 草稿验证。
     std::optional<Qwen4KvFormat> kv_format;
     std::optional<uint32_t> verify_rows;
     bool learn_lookup = false;
