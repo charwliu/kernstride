@@ -85,6 +85,8 @@ int main(int argc, char** argv) try {
         return 7;
     }
     cancelled.cancel();
+    cancelled.cancel();
+    if (!Runtime::admit(q)) return 33;
     auto event = cancelled.next();
     if (event || event.error().code != 499 || fs::exists(output)) {
         return 8;
@@ -94,6 +96,7 @@ int main(int argc, char** argv) try {
         return 9;
     }
     stream.cancel();
+    if (!Runtime::admit(p)) return 34;
     event = stream.next();
     if (event || event.error().code != 499) {
         return 10;

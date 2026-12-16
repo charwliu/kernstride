@@ -130,6 +130,7 @@ struct Media {
         S digest;
         std::vector<S> patches;
         bool decoded = false;
+        S path;
         void render(A& segments) const;
     };
     std::vector<Job> jobs;
@@ -144,7 +145,7 @@ struct Media {
     };
     uint64_t reservation() const;
     Lease pin(const S& scope);
-    void append(A&, const O&, bool, bool, image_grid::VisionProfile = {});
+    void append(A&, const O&, bool, bool, image_grid::VisionProfile = {}, const S& path = "content");
     bool compact(A&);
     A resolve(const S& scope, const A* missing = nullptr);
     static void clear();
@@ -160,6 +161,7 @@ struct Request {
     std::set<S> namespaces;
     A segments;
     Media media;
+    S limit_field;
     int limit;
     double temperature, top;
     Request(const O&, bool, bool, image_grid::VisionProfile = {});

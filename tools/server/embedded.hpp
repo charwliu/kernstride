@@ -42,7 +42,7 @@ struct Input {
     std::atomic<bool> leased{false};
     Input(std::shared_ptr<const Model> m, const O& o) :
         model(std::move(m)), request(o, false, true, vision_profile(model->entry)), prepared(model->prepare(request)) {
-        check(request.media.jobs.empty() || visual(model->entry), "visual backend");
+        if (!request.media.jobs.empty()) check(visual(model->entry), request.media.jobs.front().path + ".type");
     }
 };
 struct Lease {
@@ -389,7 +389,11 @@ KSPrepared* ks_prepare(const KSModel* m, KSTask task, const char* body, const KS
         }
 #endif
         check(m && m->model && body && !image && task == KS_CHAT, "expected chat request");
-        auto obj = j::parse(body).as_object();
+        check(bool(engine::json::parse(body)), "JSON");
+        boost::system::error_code ec;
+        auto decoded = j::parse(body, ec);
+        check(!ec && decoded.is_object(), "JSON");
+        auto& obj = decoded.as_object();
         obj["model"] = "embedded";
         obj["stream"] = true;
         return new KSPrepared{std::make_shared<embedded::Input>(m->model, obj)};
@@ -585,12 +589,12 @@ int ks_model_probe_tools(const KSModel* model, int probe) {
 void ks_cancel(KSGeneration* g) {
     if (g) {
         if (g->speech) {
-            g->speech->cancelled = true;
+            g->speech->cancel();
             return;
         }
 #ifdef ENGINE_HAS_METAL_PROJECTION
         if (g->image) {
-            g->image->cancelled = true;
+            g->image->cancel();
             return;
         }
 #endif

@@ -703,7 +703,7 @@ kernstride stop qwen4:oq4e
 
 **推理段。** Responses 使用 `reasoning.effort`，Chat Completions 使用 `reasoning_effort`。仅支持默认的 `none` 和开启独立推理段的 `medium`。流解析器跨分片识别起止标记，推理段不进入正文和工具派发。生成达到上限时丢弃尚未闭合的推理段并报告截断，正常停止时未闭合则报告模型输出错误。按 Qwen4 的控制词元统计段内生成词元，排除分隔标记，在对应的 usage 明细和 Swift 通道报告。
 
-两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。嵌套选项同样校验，例如 `text.verbosity` 或 `tools[0].function.extra` 会返回 HTTP 400，`error.param` 标出对应字段。
+两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。嵌套选项、消息、正文段和工具历史逐层校验。未知行为字段返回 HTTP 400，`error.param` 标出对应字段，包含原始请求中的数组下标，例如 `input[0].content[1].detail`、`messages[0].content[0].image_url.detail` 和 `tools[0].parameters.properties.when.format`。
 
 #### Qwen4 媒体输入协议
 
@@ -749,13 +749,13 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。拒绝无法兑现的�
 1. **还原请求。** 字符串输入等价于一条用户消息。启用图像能力后，用户内容还可包含[媒体输入协议](#qwen4-媒体输入协议)定义的图像段。数组按原顺序接收 `message`、`function_call` 和 `function_call_output`。支持字符串正文、`input_text` 段和服务上一轮返回的助手 `output_text` 段。允许将完整的 `response.output` 原样追加到下一轮输入。每次请求重新提供本轮 `instructions`、工具和完整历史。仅引用服务端条目 ID 的 `item_reference` 无法独立恢复，返回 400。
 2. **确定可复用位置。** 先用当前指令、工具定义、历史和生成提示编码完整输入，再按[提交位置与恢复](#提交位置与恢复)查找同一授权范围的不可变快照。`prompt_cache_key` 只作为查找提示。重新渲染工具调用、修改工具 schema、压缩历史或切换模型后，逐词元核对实际前缀，在首个不匹配位置之前恢复。禁止直接拼接上一轮原始生成与新工具结果。没有快照时从零执行，完全命中遵循[首词规则](#完全命中的首词)。
 3. **交接快照。** 在释放写租约前保留可恢复的已提交前缀，供后续请求独立恢复。并发分支分别写入私有状态。缓存逐出、服务重启或 `store=false` 下不保存响应对象都不影响客户端凭完整历史续算。公开的 `response.id` 不授予缓存访问权。无鉴权时只在单用户本机信任域内复用，多用户接入必须由服务验证并区分主体。
-4. **核算预算。** 以完整编码长度和本轮输出上限检查有效窗口，命中部分仍占上下文。省略上限时取服务默认值与剩余容量的较小值，至少保留一个输出位置。显式超限返回 400 和 `context_length_exceeded`，由客户端压缩并重传。Responses 在 `usage.input_tokens_details.cached_tokens` 报告实际免重算的输入长度，回退重放部分不算命中。
+4. **核算预算。** 以完整编码长度和本轮输出上限检查有效窗口，命中部分仍占上下文。省略上限时取服务默认值与剩余容量的较小值，至少保留一个输出位置。显式预算为正整数且超过剩余窗口或全局上限时，统一返回 400 和 `context_length_exceeded`，`error.param` 保留调用方使用的 `max_output_tokens`、`max_completion_tokens` 或 `max_tokens`。非正整数或类型不符返回 `invalid_request`。Responses 在 `usage.input_tokens_details.cached_tokens` 报告实际免重算的输入长度，回退重放部分不算命中。
 
 #### 流式输出与工具调用
 
 - **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
-- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。
+- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
 - **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染。通过调用 ID 找到原调用在该组中的序号，在并行结果前标明该序号（从 1 开始）。单调用保持原正文，随机调用 ID 不写入模型输入。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
 - **执行边界。** 每次 HTTP 生成在交出整组调用后结束。执行、授权、幂等和结果回填由客户端负责。服务不执行命令，也不自动重试外部工具。首个工具项对外发布后禁止透明重放。若客户端已在条目完成时开始执行，随后断连须先核对调用记录，不能依赖重发请求获得相同调用 ID。缓存恢复不恢复工具执行记录。
 - **计量。** 非流式响应由同一事件序列聚合。输入计入模板和命中的前缀，缓存命中数作为输入子集单列。输出按已确认的生成词元计量，包含工具参数，排除拒绝的草稿和重放。两个端点分别映射到 `prompt_tokens/completion_tokens` 和 `input_tokens/output_tokens`。
@@ -825,7 +825,7 @@ API 变更一次完成。C++ 公开头、Clang module map、Swift 适配器、�
 | `Runtime::admit(prepared, target)` | 接受现有会话 ID、新会话配置或单次任务目标。文本请求省略会话 ID 时自动分配独立的匿名会话。需要按名称查询或重置时传入显式 ID。返回可移交、一次性消费的执行许可，持有目标、预算和所需租约。丢弃许可时归还未使用的资源。 |
 | `Runtime::begin(prepared, permit)` | 消费许可，创建或租用绑定的会话或单次执行资源，返回与该目标绑定的 `Generation`。各执行任务可复用只读权重。 |
 | `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | C++ 用 `contextLimit(model)` 查询配置容量，用 `contextLimit(model, session)` 查询驻留会话。Swift 对应 `contextLimit` 和 `contextLimit(session:)`。查询不创建会话，尚未接纳、已重置或已逐出的会话返回 404。重置推进会话代际、作废旧许可并在安全边界释放租约。即使调用方仍持有失效许可，未取消的 C++ 准备请求也可重新接纳。旧许可析构不会释放新租约。 |
-| `Generation::next()` / `Generation::cancel()` | 拉取任务支持的文本、工具、进度、媒体或终态事件。取消可与推进并发请求且可重复，在下个安全提交边界生效。文本生成取消时主动归还执行席位，持有取消后的句柄无需再调用 `next()`，继续拉取返回 499。失败通过错误结果返回。 |
+| `Generation::next()` / `Generation::cancel()` | 拉取任务支持的文本、工具、进度、媒体或终态事件。取消可与推进并发请求且可重复，在下个安全提交边界生效。文本、语音和图像生成取消时主动归还执行席位。持有取消后的句柄无需再调用 `next()`，继续拉取返回 499。图像任务暂停在进度回调时，取消会唤醒并等待工作线程退出。语音任务取消时终止未完成的工作进程并清理未发布的 WAV。失败通过错误结果返回。 |
 
 每个文本会话独立持有 KV、递推状态和增量解码状态。文字、图像和视频理解共用 `ChatRequest`，Swift 保留消息中媒体引用和文本的顺序。Foundation Models 适配器将框架已公开且模型已验收的媒体输入映射到请求，Swift 推理接口可直接提交图像与视频理解、文生图和图像编辑。Swift 使用 `KernstrideRuntime(speechExecutable:)` 提交 `.recognize(audio:locale:)` 和 `.synthesize(text:locale:voice:speed:output:)`。C++ 运行时按[前缀复用合同](#前缀复用与状态发布)续算或恢复匹配的状态。Harness 在授权后可将任务注册为工具，返回文本结果或受控的媒体产物引用。
 

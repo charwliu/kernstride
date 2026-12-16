@@ -183,7 +183,7 @@ struct Model {
                 return {serialize(A{parts, r.limit, r.temperature, r.top, r.reasoning}), count};
             }
             if (!r.media.compact(r.segments)) {
-                throw Error("context", 400, "context_length_exceeded");
+                throw Error(r.limit ? r.limit_field : r.chat ? "messages" : "input", 400, "context_length_exceeded");
             }
         }
     }

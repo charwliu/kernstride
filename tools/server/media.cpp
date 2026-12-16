@@ -230,41 +230,60 @@ namespace {
         return plan;
     }
 }
-void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile) {
-    check(jobs.size() < 16, "media count", 413);
-    bool video = native && field(o, "type") == "input_video";
+void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile,
+                   const S& path) {
+    check(jobs.size() < 16, path, 413);
+    bool video = native && get(o, "type") == "input_video";
     S url, detail = "auto", temporal = "auto";
+    const auto source = path + (video ? ".video_data" : chat ? ".image_url.url" : ".image_url");
     int64_t start = 0, end = -1;
     if (video) {
-        keys(o, "type video_data start_us end_us temporal_mode");
+        keys(o, "type video_data start_us end_us temporal_mode", path + ".");
+        check(get(o, "temporal_mode", "auto").is_string(), path + ".temporal_mode");
         temporal = field(o, "temporal_mode", "auto");
-        check(temporal == "auto" || temporal == "paired", "temporal_mode");
-        url = field(o, "video_data");
+        check(temporal == "auto" || temporal == "paired", path + ".temporal_mode");
         if (o.contains("start_us") || o.contains("end_us")) {
-            start = o.at("start_us").as_int64();
-            end = o.at("end_us").as_int64();
-            check(start >= 0 && start < end && end <= 600000000, "video interval");
+            auto timestamp = [&](const S& key) {
+                auto value = get(o, key);
+                check((value.is_int64() && value.as_int64() >= 0) || value.is_uint64(), path + "." + key);
+                check(value.to_number<uint64_t>() <= 600000000, path + "." + key);
+                return value.to_number<int64_t>();
+            };
+            start = timestamp("start_us");
+            end = timestamp("end_us");
+            check(start < end, path + ".end_us");
         }
+        check(get(o, "video_data").is_string(), source);
+        url = field(o, "video_data");
     } else {
-        check(field(o, "type") == (chat ? "image_url" : "input_image"), "content.type");
+        check(get(o, "type") == (chat ? "image_url" : "input_image"), path + ".type");
         if (chat) {
-            keys(o, "type image_url");
+            keys(o, "type image_url", path + ".");
+            check(o.contains("image_url") && o.at("image_url").is_object(), path + ".image_url");
         }
+        const auto prefix = path + (chat ? ".image_url." : ".");
         auto& data = chat ? o.at("image_url").as_object() : o;
-        keys(data, chat ? "url detail" : "type image_url detail");
+        keys(data, chat ? "url detail" : "type image_url detail", prefix);
+        check(get(data, "detail", "auto").is_string(), prefix + "detail");
         detail = field(data, "detail", "auto");
-        check(detail == "auto" || detail == "low" || detail == "high" || detail == "original", "detail");
+        check(detail == "auto" || detail == "low" || detail == "high" || detail == "original", prefix + "detail");
+        check(get(data, chat ? "url" : "image_url").is_string(), source);
         url = field(data, chat ? "url" : "image_url");
     }
     auto pos = url.find(";base64,");
-    check(pos != S::npos && url.starts_with("data:"), "media URL");
+    check(pos != S::npos && url.starts_with("data:"), source);
     auto mime = url.substr(5, pos - 5);
-    auto raw = base64(url.substr(pos + 8), true);
+    S raw;
+    try {
+        raw = base64(url.substr(pos + 8), true);
+    } catch (const Error& e) {
+        throw Error(source, e.status, e.code);
+    }
     check(video ? ((mime == "video/mp4" || mime == "video/quicktime") && raw.size() >= 12 && raw.substr(4, 4) == "ftyp")
                 : ((mime == "image/png" && raw.starts_with("\x89PNG\r\n\x1a\n")) ||
                    (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
                    (mime == "image/webp" && raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP")),
-          "media format");
+          source);
     S file = root.path / (std::to_string(jobs.size()) + (video ? ".mp4" : ".img"));
     atomic(file, raw);
     std::vector<S> args{
@@ -274,11 +293,17 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
     }
     const auto digest = sha(raw);
     const bool adaptive = !video && detail == "auto";
-    auto plan = adaptive ? preview(args, digest) : j::parse(process(args)).as_array();
+    A plan;
+    try {
+        plan = adaptive ? preview(args, digest) : j::parse(process(args)).as_array();
+    } catch (const Error& e) {
+        if (e.status == 400 || e.status == 413) throw Error(source, e.status, e.code);
+        throw;
+    }
     args[1] = "decode";
     auto sw = plan.at(0).to_number<int>(), sh = plan.at(1).to_number<int>();
     auto& times = plan.at(2).as_array();
-    check(!times.empty() && times.size() <= 16, "media frame count");
+    check(!times.empty() && times.size() <= 16, source);
     auto groups = (times.size() + 1) / 2;
     bytes += size_t(sw) * sh * 8 * groups;
     auto budget = profile.high();
@@ -294,18 +319,18 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
     } else if (detail == "low") {
         budget = {64, 256};
     } else if (detail == "original") {
-        check(sw * sh <= 1048576, "image size", 413);
+        check(sw * sh <= 1048576, source, 413);
         budget = {1, 1024};
     }
     const auto [w, h] = image_grid::fit(sw, sh, budget);
     rows += w * h * groups;
-    jobs.push_back({std::move(args), std::move(plan), segments.size(), 0, w, h, digest, {}, false});
+    jobs.push_back({std::move(args), std::move(plan), segments.size(), 0, w, h, digest, {}, false, path});
     jobs.back().render(segments);
     jobs.back().length = segments.size() - jobs.back().offset;
     if (rows > 4096 || bytes > 536870912) {
         compact(segments);
     }
-    check(w * h <= 1024 && rows <= 4096 && bytes <= 536870912, "media budget", 413);
+    check(w * h <= 1024 && rows <= 4096 && bytes <= 536870912, path, 413);
 }
 
 void Media::Job::render(A& segments) const {

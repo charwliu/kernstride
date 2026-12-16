@@ -24,15 +24,48 @@ for mode in ${KS_TEST_PREFIX_MODES:-live cold ram ssd}; do
     esac
     unset KS_VISION_AUDIT KS_VISION_AUDIT_DIR
     if [ "$mode" != live ]; then export KS_VISION_AUDIT=1 KS_VISION_AUDIT_DIR="$work"; fi
-    "$exe" serve --sessions 1 --cache-ram-mib "$ram" --cache-ssd-mib "$disk" >"$work/log" 2>&1 &
+    "$exe" serve --video --sessions 1 --cache-ram-mib "$ram" --cache-ssd-mib "$disk" >"$work/log" 2>&1 &
     pid=$!
     until grep -q 'KernStride http' "$work/log"; do kill -0 "$pid"; sleep .2; done
     runs="first second"
     if [ "$mode" = ssd ]; then
         runs="first second incompatible repaired"
-        status=$(curl -sS -o "$work/error" -w '%{http_code}' -H 'Content-Type: application/json' --data '{"model":"test","input":"Hello","text":{"verbosity":"unsupported"}}' "http://$KERNSTRIDE_HOST/v1/responses")
-        test "$status" = 400
-        test "$(plutil -extract error.param raw "$work/error")" = text.verbosity
+        python3 - "$KERNSTRIDE_HOST" <<'PYTHON'
+import http.client, json, sys
+
+def reject(fields, param, code="invalid_request", endpoint="/v1/responses"):
+    request = {"model":"test", "stream":True}
+    if endpoint.endswith("completions"):
+        request["messages"] = [{"role":"user", "content":"hi"}]
+    else:
+        request["input"] = "hi"
+    request.update(fields)
+    conn = http.client.HTTPConnection(sys.argv[1], timeout=120)
+    conn.request("POST", endpoint, json.dumps(request), {"Content-Type":"application/json"})
+    response = conn.getresponse()
+    assert response.status == 400 and response.getheader("Content-Type") == "application/json", param
+    error = json.load(response)["error"]
+    assert (error["code"], error["param"]) == (code, param), error
+    conn.close()
+
+def media(part):
+    return {"input":[{"role":"user","content":[{"type":"input_text","text":"hi"},part]}]}
+
+reject({"text":{"verbosity":"unsupported"}}, "text.verbosity")
+reject({"temperature":"bad"}, "temperature")
+reject({"input":[{"role":"user","content":"hi","reasoning":{"effort":"bad"}}]}, "input[0].reasoning")
+reject(media({"type":"input_image","detail":"bad"}), "input[0].content[1].detail")
+reject(media({"type":"input_video","start_us":0}), "input[0].content[1].end_us",
+       endpoint="/kernstride/v1/responses")
+reject({"tools":[{"type":"function","name":"read","parameters":{
+    "type":"object","properties":{"when":{"format":"date"}}}}]}, "tools[0].parameters.properties.when.format")
+reject({"input":[{"type":"function_call","call_id":"a","name":"read","arguments":'{"x":1,"x":2}'},
+                 {"type":"function_call_output","call_id":"a","output":"done"}]}, "input[0].arguments")
+for count in (4097, 131073):
+    reject({"max_output_tokens":count}, "max_output_tokens", "context_length_exceeded")
+    for key in ("max_tokens", "max_completion_tokens"):
+        reject({key:count}, key, "context_length_exceeded", "/v1/chat/completions")
+PYTHON
     fi
     for run in $runs; do
         if [ "$run" = incompatible ]; then

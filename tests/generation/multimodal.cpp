@@ -50,12 +50,19 @@ int main(int argc, char** argv) try {
     q.output = root / "first";
     auto first = take(model.prepare(q));
     {
+        auto idle = take(Runtime::begin(p, take(Runtime::admit(p))));
+        idle.cancel();
+        check(bool(Runtime::admit(first)), "cancel before first pull releases image slot");
+    }
+    {
         auto ticket = take(Runtime::admit(p));
         check(!Runtime::admit(first) && !Runtime::begin(first, std::move(ticket)), "exclusive permit");
         auto stream = take(Runtime::begin(p, std::move(ticket)));
         check(!Runtime::begin(p, std::move(ticket)), "permit replay");
         check(take(stream.next()).contains("image.progress"), "progress");
         stream.cancel();
+        stream.cancel();
+        check(bool(Runtime::admit(first)), "paused cancellation releases image slot");
         auto stop = stream.next();
         check(!stop && stop.error().code == 499 && !fs::exists(root / "cancelled"), "cancel");
     }

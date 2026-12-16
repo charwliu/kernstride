@@ -170,6 +170,7 @@ struct SpeechTask {
     std::shared_ptr<const SpeechPlan> plan;
     std::chrono::steady_clock::time_point expiry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     std::atomic<bool> cancelled{false};
+    std::mutex advance;
     Child child;
     Child* output = nullptr;
     std::unique_ptr<WaveFile> wave;
@@ -255,10 +256,17 @@ struct SpeechTask {
         }
         runtime.changed.notify_all();
     }
+    void cancel() {
+        // Interrupt a blocking speech_event before waiting for the reader.
+        cancelled = true;
+        std::lock_guard guard(advance);
+        finish();
+    }
     const char* next() {
+        std::lock_guard guard(advance);
+        check(!cancelled, "cancelled", 499);
         check(!done, "finished", 410);
         try {
-            check(!cancelled, "cancelled", 499);
             if (!output) {
                 if (plan->qwen) {
                     plan->qwen->verify();

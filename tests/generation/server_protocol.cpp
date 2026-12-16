@@ -725,17 +725,19 @@ int main(int argc, char** argv) {
         rejects([&] { Request request(invalid, false, false); });
     }
     {
-        auto invalid_option = [&](S json, S expected, bool chat = false) {
+        auto invalid_option = [&](S json, S expected, bool chat = false, bool native = false,
+                                  S code = "invalid_request") {
             auto invalid = body;
             auto overrides = j::parse(json);
             for (auto& [k, v] : overrides.as_object()) invalid[k] = v;
             if (chat) {
                 invalid.erase("input");
-                invalid["messages"] = A{O{{"role","user"},{"content","test"}}};
+                if (!overrides.as_object().contains("tools")) invalid.erase("tools");
+                if (!invalid.contains("messages")) invalid["messages"] = A{O{{"role","user"},{"content","test"}}};
             }
-            try { Request request(invalid, chat, false); }
+            try { Request request(invalid, chat, native); }
             catch (const Error& error) {
-                check(error.status == 400 && error.what() == expected, expected);
+                check(error.status == 400 && error.what() == expected && error.code == code, expected);
                 return;
             }
             throw std::runtime_error("Accepted " + expected);
@@ -753,6 +755,33 @@ int main(int argc, char** argv) {
         invalid_option(R"({"tool_choice":{"type":"function","name":"read","extra":1}})", "tool_choice.extra");
         invalid_option(R"({"tools":[],"tool_choice":{"type":"function","function":{"extra":1}}})",
                        "tool_choice.function.extra", true);
+        invalid_option(R"({"temperature":"bad"})", "temperature");
+        invalid_option(R"({"top_p":-1})", "top_p");
+        invalid_option(R"({"input":[{"role":"user","content":"hi","reasoning":{"effort":"bad"}}]})",
+                       "input[0].reasoning");
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_text","text":"hi","verbosity":1}]}]})",
+                       "input[0].content[0].verbosity");
+        invalid_option(R"({"messages":[{"role":"user","content":[{"type":"text","text":"hi","extra":true}]}]})",
+                       "messages[0].content[0].extra", true);
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_image","detail":"bad"}]}]})",
+                       "input[0].content[1].detail");
+        invalid_option(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"detail":"bad"}}]}]})",
+                       "messages[0].content[0].image_url.detail", true);
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_video","start_us":0}]}]})",
+                       "input[0].content[0].end_us", false, true);
+        invalid_option(R"({"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"when":{"format":"date"}}}}]})",
+                       "tools[0].parameters.properties.when.format");
+        invalid_option(R"({"tools":[{"type":"function","name":"read","parameters":{"type":"object","anyOf":[{"properties":{"n":{"items":{"format":"bad"}}}}]}}]})",
+                       "tools[0].parameters.anyOf[0].properties.n.items.format");
+        invalid_option(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{\"a\":1,\"a\":2}"}]})",
+                       "input[0].arguments");
+        invalid_option(R"({"messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{\"x\":{\"a\":1,\"a\":2}}"}}]}]})",
+                       "messages[0].tool_calls[0].function.arguments", true);
+        invalid_option(R"({"max_output_tokens":-1})", "max_output_tokens");
+        invalid_option(R"({"max_completion_tokens":1.5})", "max_completion_tokens", true);
+        invalid_option(R"({"max_output_tokens":131073})", "max_output_tokens", false, false, "context_length_exceeded");
+        invalid_option(R"({"max_completion_tokens":18446744073709551615})", "max_completion_tokens", true, false, "context_length_exceeded");
+        invalid_option(R"({"max_tokens":131073})", "max_tokens", true, false, "context_length_exceeded");
         Request plain(body, false, false);
         A events;
         Output stream{plain, [&](O event) {
@@ -815,6 +844,38 @@ int main(int argc, char** argv) {
     huge.at("tools").at(0).at("parameters").at("properties").at("n").as_object()["maximum"] = 9007199254740992LL;
     Request numericLimit(huge, false, false);
     rejects([&] { collect(numericLimit, S(call).replace(call.find("\n3\n") + 1, 1, "9007199254740993")); });
+    {
+        auto parameters = [&](S schema) {
+            auto request = body;
+            auto& fn = request.at("tools").at(0).as_object();
+            fn["strict"] = false;
+            fn["parameters"] = j::parse(schema);
+            return Request(request, false, false);
+        };
+        auto arguments = [&](const Request& request, S value) {
+            auto raw = S(call).replace(call.find("\n3\n") + 1, 1, value);
+            return str(collect(request, raw).at("output").at(0).at("arguments"));
+        };
+        auto extra = parameters(R"({"type":"object","additionalProperties":{"type":"integer"}})");
+        check(arguments(extra, "3") == R"({"n":3})", "typed additional property");
+        rejects([&] { arguments(extra, "true"); });
+        auto alternatives = parameters(R"({"type":"object","anyOf":[{"properties":{"n":{"type":"integer"}}},{"properties":{"n":{"type":"boolean"}}}]})");
+        check(arguments(alternatives, "3") == R"({"n":3})" &&
+              arguments(alternatives, "true") == R"({"n":true})", "object-level anyOf conversion");
+        auto text = parameters(R"({"type":"object","properties":{"n":{"type":"string"}}})");
+        check(arguments(text, "3") == R"({"n":"3"})", "raw string argument");
+        auto nested = parameters(R"({"type":"object","properties":{"n":{"type":"object"}}})");
+        check(arguments(nested, R"({"a":1})") == R"({"n":{"a":1}})", "object argument");
+        bool published = false;
+        Output output{nested, [&](O event) {
+            if (event.at("type") == "response.output_item.added") published = true;
+        }, 1, 0};
+        output.start();
+        const auto objectCall = S(call).replace(call.find("\n3\n") + 1, 1, "{}");
+        output.push(objectCall + S(call).replace(call.find("\n3\n") + 1, 1, R"({"x":[{"a":1,"\u0061":2}]})"));
+        rejects([&] { output.finish(2, true); });
+        check(!published, "duplicate key must reject the entire group before publication");
+    }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
     auto repaired = collect(r, missing).at("output").at(0).as_object();

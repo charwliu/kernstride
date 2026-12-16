@@ -297,11 +297,14 @@ void handle(Socket s, MediaEndpoints& media){
  check(!req.count(http::field::transfer_encoding)&&parser.content_length().value_or(0)>0,"body");
  if(req[http::field::expect]=="100-continue")write("HTTP/1.1 100 Continue\r\n\r\n");
  http::read(s,buffer,parser);check(bool(engine::json::parse(req.body())),"JSON");
- auto body=j::parse(req.body());auto model=field(body.as_object(),"model");auto registry=models();
+ auto body=j::parse(req.body(),ec);
+ check(!ec&&body.is_object(),"body");
+ check(get(body.as_object(),"model").is_string(),"model");
+ auto model=field(body.as_object(),"model");auto registry=models();
  if(!registry.contains(model))throw Error("model",404,"model_not_found");
  auto&m=registry.at(model).as_object();
  auto& r=request.emplace(body.as_object(),chat,video,vision_profile(m));
- check(r.media.jobs.empty()||visual(m),"visual backend");
+ if(!r.media.jobs.empty())check(visual(m),r.media.jobs.front().path+".type");
  auto descriptor=Model::resolve(m);const auto prepared=descriptor->prepare(r);
  auto connected=[&]{check(!stopping||std::chrono::steady_clock::now()<shutdown_deadline(),"shutdown",503);pollfd p{s.native_handle(),POLLIN,0};if(poll(&p,1,0)>0){char c;check(recv(p.fd,&c,1,MSG_PEEK|MSG_DONTWAIT)>0,"disconnected",499);}};
  S target(req["X-KernStride-Session"]);check(target.size()<=128,"session");

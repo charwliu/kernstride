@@ -42,6 +42,7 @@ struct ImageTask {
     std::shared_ptr<const engine::image::Plan> plan;
     std::chrono::steady_clock::time_point expiry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     std::atomic<bool> cancelled = false;
+    std::mutex advance;
     std::binary_semaphore ready{0}, resume{0};
     bool finished = false, paused = false, owns = false;
     S event;
@@ -86,9 +87,14 @@ struct ImageTask {
             runtime.changed.notify_all();
         }
     }
-    ~ImageTask() {
+    ~ImageTask() { cancel(); }
+    void cancel() {
+        // A pending next() may be waiting for a device step. Signal before
+        // taking its lock, then drain any outstanding progress rendezvous.
         cancelled = true;
+        std::lock_guard guard(advance);
         if (paused) {
+            paused = false;
             resume.release();
         }
         if (worker.joinable()) {
@@ -122,13 +128,10 @@ struct ImageTask {
         ready.release();
     }
     const char* next() {
+        std::lock_guard guard(advance);
+        check(!cancelled, "cancelled", 499);
         check(!finished, "finished", 410);
         if (!worker.joinable()) {
-            if (cancelled) {
-                finished = true;
-                release();
-                throw Error("cancelled", 499);
-            }
             worker = std::jthread([this] { run(); });
         } else {
             paused = false;
