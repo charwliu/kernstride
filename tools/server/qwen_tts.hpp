@@ -8,22 +8,24 @@ using namespace ks;
 // A Qwen3-TTS snapshot has two independently versioned safetensors bundles.
 // Bind both (including symlink targets) before reporting synthesis capabilities.
 struct QwenSpeech {
-    static inline std::mutex slotMutex;
+    // The admission mutex protects residency, media_busy and the retry queue together.
     static inline const QwenSpeech* resident = nullptr;
-    static inline bool busy = false;
     mutable Child worker;
-    // Caller holds slotMutex. Only idle workers can be replaced.
+    // Caller holds runtime.mutex. Only idle workers can be replaced.
     static void evict() {
         if (resident) {
             resident->worker.close();
             resident = nullptr;
-            SharedMemory::Lease ledger(shared_memory, 0);
-            shared_memory.data->workers[9] = {};
+            {
+                SharedMemory::Lease ledger(shared_memory, 0);
+                shared_memory.data->workers[9] = {};
+            }
+            runtime.queue.released();
             runtime.changed.notify_all();
         }
     }
     ~QwenSpeech() {
-        std::lock_guard guard(slotMutex);
+        std::lock_guard admission(runtime.mutex);
         if (resident == this) {
             evict();
         }

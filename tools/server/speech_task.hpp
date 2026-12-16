@@ -188,8 +188,7 @@ struct SpeechTask {
     SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate) :
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
-        std::lock_guard guard(QwenSpeech::slotMutex);
-        check(!QwenSpeech::busy, "speech busy", 429);
+        check(!runtime.media_busy[1], "speech busy", 429);
         if (QwenSpeech::resident != plan->qwen.get()) {
             QwenSpeech::evict();
         }
@@ -220,7 +219,6 @@ struct SpeechTask {
                     validate();
                     slot.planned = device;
                     slot.host = host;
-                    QwenSpeech::busy = true;
                     return;
                 }
             }
@@ -247,7 +245,6 @@ struct SpeechTask {
             unlink((plan->files.path / "audio.pcm").c_str());
         }
         std::lock_guard admission(runtime.mutex);
-        std::lock_guard guard(QwenSpeech::slotMutex);
         runtime.media_busy[1] = false;
         runtime.queue.released();
         if (!completed && plan->qwen && plan->qwen->worker.pid > 0) {
@@ -256,7 +253,6 @@ struct SpeechTask {
         }
         SharedMemory::Lease lock(shared_memory, 0);
         auto& slot = shared_memory.data->workers[9];
-        QwenSpeech::busy = false;
         QwenSpeech::resident = completed ? plan->qwen.get() : nullptr;
         if (QwenSpeech::resident) {
             slot.planned = 0;

@@ -905,8 +905,8 @@ namespace ks {
 namespace {
     bool evict_idle_speech() {
         using Speech = embedded::QwenSpeech;
-        std::lock_guard guard(Speech::slotMutex);
-        if (Speech::busy || !Speech::resident) {
+        // All admission paths hold runtime.mutex.
+        if (runtime.media_busy[1] || !Speech::resident) {
             return false;
         }
         Speech::evict();
