@@ -11,6 +11,22 @@ struct SpeechAudit {
         defer { try? FileManager.default.removeItem(at: folder) }
         let output = folder.appendingPathComponent("roundtrip.wav")
         let text = "你好，欢迎使用语音识别。今天的天气很好。"
+        var components = URLComponents(url: output, resolvingAgainstBaseURL: false)!
+        components.host = "unrelated.invalid"
+        let remote = components.url!
+        for (request, expected) in [
+            (InferenceRequest.recognize(audio: remote), "Invalid speech input"),
+            (.synthesize(text: text, output: remote), "Invalid speech synthesis request"),
+            (.cloneVoice(text: text, referenceAudio: remote), "Invalid voice cloning request"),
+            (.cloneVoice(text: text, referenceAudio: output, output: remote), "Invalid voice cloning request")
+        ] {
+            do {
+                _ = try runtime.prepare(request)
+                preconditionFailure("Accepted remote file URL")
+            } catch let error as InferenceError {
+                precondition(error.description == expected)
+            }
+        }
         let clock = ContinuousClock()
         let start = clock.now
         var samples = Data()

@@ -108,7 +108,7 @@ KernStride 的张量层用 C++23 描述形状、存储和算子，Metal 后端�
 kernstride run /path/to/model.gguf
 ```
 
-终端未提供提示词时每行是一条用户消息。助手回复实时写入 stdout，交互提示写入 stderr。进程内模式复用模型、分词器和会话，服务模式逐轮提交对话历史。交互期间 Ctrl-C 取消本轮并返回提示符。服务模式断开本次请求并移除未完成的消息。进程内模式在执行边界取消，重置会话后在下一轮重放已完成轮次的词元。`/reset` 清空上下文，`/exit`、`/quit` 或 EOF 退出。
+终端未提供提示词时每行是一条用户消息。助手回复实时写入 stdout，交互提示写入 stderr。进程内模式复用模型、分词器和会话，服务模式逐轮提交对话历史。CLI 分别校验 Chat 的助手角色、结束原因与 `[DONE]`，以及 Responses 的事件顺序、响应 ID 和终态。终态缺失、协议混用或终态后仍有数据时，本轮不写入历史。接纳前的 JSON 错误在 stderr 显示 HTTP 状态、错误码、参数路径和原因。交互期间 Ctrl-C 取消本轮并返回提示符。服务模式断开本次请求并移除未完成的消息。进程内模式在执行边界取消，重置会话后在下一轮重放已完成轮次的词元。`/reset` 清空上下文，`/exit`、`/quit` 或 EOF 退出。
 
 进程内模式默认使用 Metal、4096 词元总容量、每轮最多 256 次选择。可用 `--backend`、`--capacity` 和 `--max-tokens` 调整。在上下文不足时，当前输入保持未消费，可用 `/reset` 开始新的对话。聊天无需输出目录。
 
@@ -390,7 +390,7 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 
 ### 本机语音识别与合成
 
-**已实现。** C++ 以 `Model::openSpeech(executable)` 打开本地语音后端，传入 KernStride 可执行文件的路径。同目录的 `ks_speech_worker` 是独立的 Swift 进程，使用 Speech 和 AVFoundation，不请求麦克风权限，不下载语音资源。语言用 BCP 47 标记，默认 `zh-CN`。Apple 合成与离线识别匹配语言标签时忽略大小写，指定音色的名称和 ID 仍精确匹配。缺少对应资源或指定音色时返回错误。HTTP 服务须显式开启语音端点，文件由服务接收后写入私有临时目录。
+**已实现。** C++ 以 `Model::openSpeech(executable)` 打开本地语音后端，传入 KernStride 可执行文件的路径。同目录的 `ks_speech_worker` 是独立的 Swift 进程，使用 Speech 和 AVFoundation，不请求麦克风权限，不下载语音资源。语言用 BCP 47 标记，默认 `zh-CN`。Apple 合成、离线识别与 Qwen3-TTS 克隆的参考音频自动转录匹配语言标签时忽略大小写，指定音色的名称和 ID 仍精确匹配。缺少对应资源或指定音色时返回错误。HTTP 服务须显式开启语音端点，文件由服务接收后写入私有临时目录。
 
 - **准备与接纳。** 识别将输入复制到请求私有目录，限制为 128 MiB、10 分钟、8–96 kHz、单声道或双声道。准备时探测格式和帧数。C++ 和 Swift 通过 `audioFormat` 查询识别输入的采样率、声道和帧数，`resources` 报告内存估算。合成时固定音色标识。执行时复核准备结果。一次性许可不使用会话 ID，进程内只接纳一个执行中的语音任务。共享账本预留 256 MiB 宿主工作区，识别另按源帧数计入各声道 FP32 和每帧 8 字节暂存。系统服务管理模型内存，预留值是估算，完成事件的 `worker_peak_rss_bytes` 仅计工作进程。
 - **识别。** `SpeechTranscriber` 使用本机已安装的语言资源，`SpeechAnalyzer` 消费音频文件。每个最终分段发布 `speech.segment`，含 `text`、`start_us`、`end_us`，以音频起点为零。按顺序拼接各段得到 `speech.completed.text`。无语音时允许返回空转录。
@@ -502,7 +502,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 **已实现。** `--memory-mib` 指定服务总接纳预算，默认取物理内存的 75%。共享快照池只计一次，冷启动按模型、KV、索引、恢复副本、视觉缓存和推测解码配置预留。首个请求完成后用 Metal 设备分配实测值替代设备预估，主机侧仍按估值预留。单会话超预算返回 503，多个请求合计超预算时回收空闲槽或等待。预留值不能用作实际峰值测量。
 
-**已实现。** `--device-memory-mib` 设置所有 worker 的 Metal 分配合计上限，默认等于总预算，不能超过总预算。在跨进程锁内按申请字节预检缓冲区，分配后用 `currentAllocatedSize` 复核，超限立即释放并返回 503 `device_memory_limit`。`ps --json` 的 `device_bytes` 为最近采样的分配量，`device_peak_bytes` 为各槽位采样峰值，`denied_bytes` 为被拒分配大小。采样点包括缓冲区分配、就绪和请求完成，不覆盖驱动内部瞬时峰值，也不等同于系统物理驻留量。
+**已实现。** `--device-memory-mib` 设置所有 worker 的 Metal 分配合计上限，默认等于总预算，不能超过总预算。在跨进程锁内按申请字节预检缓冲区，分配后用 `currentAllocatedSize` 复核，设备预算预检失败和分配后复核超限均返回 503 `device_memory_limit`，复核失败立即释放分配。`ps --json` 的 `device_bytes` 为最近采样的分配量，`device_peak_bytes` 为各槽位采样峰值，`denied_bytes` 为被拒分配大小。采样点包括缓冲区分配、就绪和请求完成，不覆盖驱动内部瞬时峰值，也不等同于系统物理驻留量。
 
 **已实现。** 本地运行时的 8 个语言槽、1 个图像槽和 1 个语音槽共用内存账本，图像和语音任务各自一次只接纳一个。图像接纳同时核对总预算、设备预算和已有任务预留。GPU 资源按实际分配复核。各进程通过区间锁在视觉编码、prefill 块、decode 或推测验证轮、图像编码批次、去噪步和 Qwen3-TTS Metal 命令批次边界交接设备，等待事件消费时不持锁。范围限于同一个宿主及其 worker，独立启动的 CLI 进程各有自己的预算。
 
@@ -763,8 +763,8 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。拒绝无法兑现的�
 
 - **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。没有工具调用且没有可见正文时，助手消息返回空字符串，也接受旧版返回的显式 `content: null`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
-- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项时，若 `anyOf` 各分支均为对象，每个分支要求公共字段和本分支字段同时存在，并拒绝其余字段。公共字段仍受外层类型和取值约束。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
-- **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染。通过调用 ID 找到原调用在该组中的序号，在并行结果前标明该序号（从 1 开始）。单调用保持原正文，随机调用 ID 不写入模型输入。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
+- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。`integer` 接受没有小数部分的数值，`enum` 和 `const` 对嵌套数组和对象也按数值比较，`1`、`1.0` 和 `1e0` 等价。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项时，若 `anyOf` 各分支均为对象，每个分支要求公共字段和本分支字段同时存在，并拒绝其余字段。公共字段仍受外层类型和取值约束。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
+- **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 历史中的 `function_call` 和 `function_call_output` 可省略 `status`，显式提供时只接受 `completed`。续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染。通过调用 ID 找到原调用在该组中的序号，在并行结果前标明该序号（从 1 开始）。单调用保持原正文，随机调用 ID 不写入模型输入。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
 - **执行边界。** 每次 HTTP 生成在交出整组调用后结束。执行、授权、幂等和结果回填由客户端负责。服务不执行命令，也不自动重试外部工具。首个工具项对外发布后禁止透明重放。若客户端已在条目完成时开始执行，随后断连须先核对调用记录，不能依赖重发请求获得相同调用 ID。缓存恢复不恢复工具执行记录。
 - **计量。** 非流式响应由同一事件序列聚合。输入计入模板和命中的前缀，缓存命中数作为输入子集单列。输出按已确认的生成词元计量，包含工具参数，排除拒绝的草稿和重放。两个端点分别映射到 `prompt_tokens/completion_tokens` 和 `input_tokens/output_tokens`。
 
@@ -835,7 +835,7 @@ API 变更一次完成。C++ 公开头、Clang module map、Swift 适配器、�
 | `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | C++ 用 `contextLimit(model)` 查询配置容量，用 `contextLimit(model, session)` 查询驻留会话。Swift 对应 `contextLimit` 和 `contextLimit(session:)`。查询不创建会话，尚未接纳、已重置或已逐出的会话返回 404。重置推进会话代际、作废旧许可并在安全边界释放租约。排队、启动或前缀固定期间重置时，旧申请返回 409，容量查询立即隐藏旧代际，归还槽位时丢弃其状态。即使调用方仍持有失效许可，未取消的 C++ 准备请求也可重新接纳。旧许可析构不会释放新租约。 |
 | `Generation::next()` / `Generation::cancel()` | 拉取任务支持的文本、工具、进度、媒体或终态事件。取消可与推进并发请求且可重复，在下个安全提交边界生效。文本、语音和图像生成取消时主动归还执行席位。持有取消后的句柄无需再调用 `next()`，继续拉取返回 499。图像任务暂停在进度回调时，取消会唤醒并等待工作线程退出。语音任务取消时终止未完成的工作进程并清理未发布的 WAV。失败通过错误结果返回。 |
 
-C++ 文本生成在终态、失败或取消时解除准备请求的租约。保留旧生成句柄不会阻止再次接纳，也不会释放后续租约。Swift 的准备请求仍只能消费一次。Swift 的可执行文件及快照 URL 必须指向本地文件系统，字符串形式的本地 Hub ID 仍由原生解析器处理。`KernstrideLanguageModel` 在工具探测前核对聊天任务、文本输入输出和有效上下文，拒绝语音或图像生成后端。
+C++ 文本生成在终态、失败或取消时解除准备请求的租约。保留旧生成句柄不会阻止再次接纳，也不会释放后续租约。Swift 的准备请求仍只能消费一次。Swift 的可执行文件、快照、识别音频、克隆参考音频和 WAV 输出 URL 必须指向本地文件系统，主机名只允许为空或 `localhost`，字符串形式的本地 Hub ID 仍由原生解析器处理。`KernstrideLanguageModel` 在工具探测前核对聊天任务、文本输入输出和有效上下文，拒绝语音或图像生成后端。
 
 嵌入式聊天描述的 `input_combinations` 列出可混合的输入类型。具备视觉能力时还提供每个请求的 `max_media_items`、`max_visual_tokens`、`max_media_bytes`，单图、视频时间组的视觉预算，以及源尺寸、帧数、采样帧数和时长上限。每次请求还须通过实际上下文与内存检查。
 

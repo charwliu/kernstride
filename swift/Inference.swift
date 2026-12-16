@@ -179,23 +179,23 @@ public final class KernstrideRuntime: @unchecked Sendable {
         case .generate(let image): return try image.prepare(handle, edit: false)
         case .edit(let image): return try image.prepare(handle, edit: true)
         case .recognize(let audio, let locale):
-            guard audio.isFileURL, !audio.path.utf8.contains(0), !locale.utf8.contains(0) else {
+            guard Self.localFile(audio), !locale.utf8.contains(0) else {
                 throw InferenceError("Invalid speech input")
             }
             guard let p = ks_prepare_speech(handle, KS_SPEECH_RECOGNIZE, audio.path, locale, nil, 1, nil)
             else { throw InferenceError.current() }
             return p
         case .synthesize(let text, let locale, let voice, let speed, let output):
-            guard output?.isFileURL != false,
-                  ![text, locale, voice, output?.path ?? ""].contains(where: { $0.utf8.contains(0) }) else {
+            guard output.map(Self.localFile) != false,
+                  ![text, locale, voice].contains(where: { $0.utf8.contains(0) }) else {
                 throw InferenceError("Invalid speech synthesis request")
             }
             guard let p = ks_prepare_speech(handle, KS_SPEECH_SYNTHESIZE, text, locale, voice, speed, output?.path)
             else { throw InferenceError.current() }
             return p
         case .cloneVoice(let text, let reference, let transcript, let locale, let output):
-            guard reference.isFileURL, output?.isFileURL != false,
-                  ![text, locale, reference.path, transcript, output?.path ?? ""].contains(where: { $0.utf8.contains(0) })
+            guard Self.localFile(reference), output.map(Self.localFile) != false,
+                  ![text, locale, transcript].contains(where: { $0.utf8.contains(0) })
             else { throw InferenceError("Invalid voice cloning request") }
             guard let p = ks_prepare_voice_clone(handle, text, locale, reference.path, transcript, output?.path)
             else { throw InferenceError.current() }

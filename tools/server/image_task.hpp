@@ -56,8 +56,8 @@ struct ImageTask {
                 auto& h = *shared_memory.data;
                 auto& image = h.workers[8];
                 check(!image.planned, "image task busy", 429);
-                check(plan->bytes <= h.budget - sizeof(h) - h.capacity - h.workers[10].charge() &&
-                          plan->bytes <= h.device_limit - h.expert_size,
+                check_device_budget(plan->bytes <= h.device_limit - h.expert_size);
+                check(plan->bytes <= h.budget - sizeof(h) - h.capacity - h.workers[10].charge(),
                       "image memory budget",
                       503);
                 uint64_t used = h.preview_device;

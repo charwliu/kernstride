@@ -44,6 +44,9 @@ inline void check(bool yes, S field, int status = 400) {
         throw Error(field, status);
     }
 }
+inline void check_device_budget(bool fits) {
+    if (!fits) throw Error("device memory budget", 503, "device_memory_limit");
+}
 inline S str(const V& v) {
     return S(v.as_string());
 }

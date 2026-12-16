@@ -103,6 +103,11 @@ static void admission_test() {
         try { decode_model_id(bad); } catch (const Error& e) { rejected = e.status == 400; }
         check(rejected, "invalid encoded model ID");
     }
+    check_device_budget(true);
+    bool denied = false;
+    try { check_device_budget(false); }
+    catch (const Error& e) { denied = e.status == 503 && e.code == "device_memory_limit"; }
+    check(denied, "device admission error code");
     AdmissionQueue q;
     auto now = AdmissionClock::now(), end = now + std::chrono::seconds(1);
     for (auto deadline : {AdmissionDeadline{end, now}, AdmissionDeadline{now, now}, AdmissionDeadline{now, end}}) {
@@ -787,6 +792,16 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error("Accepted " + expected);
         };
+        auto history = j::parse(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}","status":"completed"},{"type":"function_call_output","call_id":"a","output":"ok","status":"completed"}]})").as_object();
+        history["model"] = "q";
+        Request completed(history, false, false);
+        for (size_t i : {0, 1}) {
+            for (auto status : A{"in_progress", "incomplete", "failed", "bogus", 1, nullptr}) {
+                auto invalid = history;
+                invalid.at("input").at(i).at("status") = status;
+                invalid_option(serialize(V(invalid)), "input[" + std::to_string(i) + "].status");
+            }
+        }
         invalid_option(R"({"include":["reasoning.encrypted_content"]})", "include");
         invalid_option(R"({"text":{"verbosity":"unsupported"}})", "text.verbosity");
         invalid_option(R"({"text":{"format":{"type":"text","schema":{}}}})", "text.format.schema");
@@ -915,6 +930,20 @@ int main(int argc, char** argv) {
             auto raw = S(call).replace(call.find("\n3\n") + 1, 1, value);
             return str(collect(request, raw).at("output").at(0).at("arguments"));
         };
+        auto numeric = parameters(R"({"type":"object","properties":{"n":{"type":"integer","enum":[1],"const":1.0}}})");
+        for (auto value : {"1", "1.0", "1e0"})
+            check(j::parse(arguments(numeric, value)).at("n").to_number<double>() == 1, "numeric equality");
+        rejects([&] { arguments(numeric, "1.5"); });
+        auto integral = parameters(R"({"type":"object","properties":{"n":{"type":"integer"}}})");
+        rejects([&] { arguments(integral, "1.5"); });
+        auto exact = parameters(R"({"type":"object","properties":{"n":{"enum":[9007199254740993,18446744073709551615]}}})");
+        arguments(exact, "9007199254740993");
+        arguments(exact, "18446744073709551615");
+        rejects([&] { arguments(exact, "9007199254740992.0"); });
+        rejects([&] { arguments(exact, "18446744073709551616.0"); });
+        auto nestedConst = parameters(R"({"type":"object","properties":{"n":{"const":{"a":[1,2.0]}}}})");
+        arguments(nestedConst, R"({"a":[1.0,2]})");
+        rejects([&] { arguments(nestedConst, R"({"a":[true,2]})"); });
         auto variants = body;
         auto& fn = variants.at("tools").at(0).as_object();
         fn.erase("strict");

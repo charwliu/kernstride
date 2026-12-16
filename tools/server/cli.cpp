@@ -169,35 +169,129 @@ stream_idle_timeout_ms = 600000
  if(config){std::cout<<profile.string()<<'\n';return;}
  args.insert(args.begin(),{"codex","--profile","kernstride"});std::vector<char*> a;for(auto&x:args)a.push_back(x.data());a.push_back(nullptr);execvp("codex",a.data());throw Error("codex launch");
 }
-struct Stream{
- S pending,text,error;bool done=false;
- void failed(const V& value){
-    error="stream failed";
-    if(!value.is_object())return;
-    for(auto key:{"code","message"}){
-        auto v=value.as_object().if_contains(key);
-        if(v&&v->is_string())error+=" "+str(*v);
+struct Stream {
+    CURL* curl;
+    bool responses;
+    S pending, text, error, response_id, event;
+    bool done = false, role = false, finished = false;
+    uint64_t sequence = 0;
+    long status = 0;
+
+    void failed(const V& value, S prefix) {
+        error = std::move(prefix);
+        if (!value.is_object()) return;
+        for (auto key : {"code", "param", "message"}) {
+            auto v = value.as_object().if_contains(key);
+            if (!v || !v->is_string()) continue;
+            auto detail = str(*v);
+            for (char& c : detail) if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
+            error += " " + S(key) + "=" + detail;
+        }
     }
- }
- static size_t write(char*ptr,size_t a,size_t b,void*ctx){
- auto&self=*static_cast<Stream*>(ctx);
- try{
- self.pending.append(ptr,a*b);size_t i;
- while((i=self.pending.find('\n'))!=S::npos){
- auto line=trim(self.pending.substr(0,i));self.pending.erase(0,i+1);if(!line.starts_with("data: "))continue;
- if(line=="data: [DONE]"){self.done=true;continue;}
- auto v=j::parse(line.substr(6));
- if(auto error=v.as_object().if_contains("error");error&&!error->is_null()){self.failed(*error);return 0;}
- if(get(v.as_object(),"type")=="response.failed"){self.failed(v.at("response").at("error"));return 0;}
- S delta;
- if(auto choices=v.as_object().if_contains("choices")){if(!choices->as_array().empty())delta=field(choices->at(0).at("delta").as_object(),"content");}
- else if(v.at("type")=="response.output_text.delta")delta=str(v.at("delta"));
- else if(v.at("type")=="response.completed"||v.at("type")=="response.incomplete")self.done=true;
- self.text+=delta;std::cout<<delta<<std::flush;
- }
- return a*b;
- }catch(...){return 0;}
- }
+    void http_error() {
+        boost::system::error_code ec;
+        auto body = j::parse(pending, ec);
+        if (!ec && body.is_object() && body.as_object().contains("error"))
+            failed(body.at("error"), "HTTP " + std::to_string(status));
+    }
+    S chat(const O& frame) {
+        check(!frame.contains("type"), "unexpected Responses event");
+        const auto& choices = frame.at("choices").as_array();
+        if (choices.empty()) {
+            check(finished && get(frame, "usage").is_object(), "unexpected usage");
+            return {};
+        }
+        check(!finished && choices.size() == 1, "unexpected chat choice");
+        const auto& choice = choices[0].as_object();
+        const auto& delta = choice.at("delta").as_object();
+        if (!role) {
+            check(get(delta, "role") == "assistant", "missing assistant role");
+            role = true;
+        } else check(!delta.contains("role"), "duplicate assistant role");
+        auto reason = get(choice, "finish_reason");
+        if (!reason.is_null()) {
+            check(reason == "stop" || reason == "length", "unexpected finish reason");
+            finished = true;
+        }
+        return field(delta, "content");
+    }
+    S response(const O& frame) {
+        const auto type = field(frame, "type");
+        check(type.starts_with("response.") && (event.empty() || event == type), "unexpected response event");
+        event.clear();
+        if (type == "response.failed") {
+            failed(frame.at("response").at("error"), "stream failed");
+            return {};
+        }
+        check(get(frame, "sequence_number") == sequence, "invalid response sequence");
+        if (sequence == 0) {
+            check(type == "response.created", "missing response.created");
+            response_id = field(frame.at("response").as_object(), "id");
+            check(!response_id.empty(), "missing response ID");
+        } else if (sequence == 1) {
+            check(type == "response.in_progress", "missing response.in_progress");
+        } else check(type != "response.created" && type != "response.in_progress", "duplicate response start");
+        ++sequence;
+        if (auto value = frame.if_contains("response"))
+            check(field(value->as_object(), "id") == response_id, "changed response ID");
+        if (type == "response.completed" || type == "response.incomplete") {
+            const auto& result = frame.at("response").as_object();
+            check("response." + field(result, "status") == type && get(result, "error").is_null(),
+                  "invalid response terminal");
+            done = true;
+        }
+        return type == "response.output_text.delta" ? str(frame.at("delta")) : S{};
+    }
+    void line(const S& data) {
+        if (data.empty() || data.starts_with(':')) return;
+        check(!done, "data after stream terminal");
+        if (data.starts_with("event:")) {
+            check(responses && event.empty(), "unexpected stream event");
+            event = trim(data.substr(6));
+            return;
+        }
+        check(data.starts_with("data:"), "invalid stream field");
+        auto payload = trim(data.substr(5));
+        if (payload == "[DONE]") {
+            check(!responses && finished, "premature stream terminal");
+            done = true;
+            return;
+        }
+        auto value = j::parse(payload);
+        const auto& frame = value.as_object();
+        if (auto e = frame.if_contains("error"); e && !e->is_null()) {
+            failed(*e, "stream failed");
+            return;
+        }
+        auto delta = responses ? response(frame) : chat(frame);
+        text += delta;
+        if (!delta.empty()) std::cout << delta << std::flush;
+    }
+    static size_t write(char* ptr, size_t a, size_t b, void* ctx) {
+        auto& self = *static_cast<Stream*>(ctx);
+        try {
+            if (!self.status) curl_easy_getinfo(self.curl, CURLINFO_RESPONSE_CODE, &self.status);
+            if (self.status != 200) {
+                // Never interpret an HTTP error body as generated text.
+                if (self.pending.size() + a*b > 65536) return 0;
+                self.pending.append(ptr, a*b);
+                return a*b;
+            }
+            self.pending.append(ptr, a*b);
+            size_t i;
+            while ((i = self.pending.find('\n')) != S::npos) {
+                self.line(trim(self.pending.substr(0, i)));
+                self.pending.erase(0, i+1);
+                if (!self.error.empty()) return 0;
+            }
+            return a*b;
+        } catch (const Error& e) {
+            self.error = e.what();
+        } catch (...) {
+            self.error = "invalid event stream";
+        }
+        return 0;
+    }
 };
 void configure_endpoint(){
  opt.host=env("KERNSTRIDE_HOST","127.0.0.1:11435");
@@ -252,7 +346,7 @@ void run_remote(const S& name,const engine::cli::GenerationRequest& request){
  }
  messages.emplace_back(O{{"role","user"},{"content",media?V(parts):V(line)}});
  S body=serialize(O{{"model",name},{media?"input":"messages",messages},{"stream",true}});
- Curl curl;Stream stream;
+ Curl curl;Stream stream{curl.p,media};
  curl_easy_setopt(curl.p,CURLOPT_IPRESOLVE,CURL_IPRESOLVE_V4);
  curl.header("Content-Type: application/json");curl.header("Expect:");
  if(!opt.key.empty())curl.header("Authorization: Bearer "+opt.key);
@@ -267,13 +361,14 @@ void run_remote(const S& name,const engine::cli::GenerationRequest& request){
  try{
     curl.go("http://"+opt.host+(media?video?"/kernstride/v1/responses":"/v1/responses":"/v1/chat/completions"));
  }catch(const Error&){
+    if(stream.status>=400)stream.http_error();
     if(!stream.error.empty())throw Error(stream.error);
     if(!interactive||!ChatInterrupt::requested())throw;
     messages.pop_back();
     std::cerr<<"\nCancelled\n";
     continue;
  }
- check(stream.done,"incomplete stream");std::cout<<'\n';messages.emplace_back(O{{"role","assistant"},{"content",stream.text}});
+ check(stream.done&&trim(stream.pending).empty(),"incomplete stream");std::cout<<'\n';messages.emplace_back(O{{"role","assistant"},{"content",stream.text}});
  }while(interactive);
 }
 }

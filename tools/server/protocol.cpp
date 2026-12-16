@@ -38,6 +38,22 @@ int numeric_order(const V& a,const V& b){
  if(x!=y)return x>y?1:-1;
  return (std::trunc(d)>d)-(std::trunc(d)<d);
 }
+// Schema equality is recursive. Compare integer storage directly, including
+// when only one side was written with a decimal point or exponent.
+bool equivalent(const V& a, const V& b) {
+    if (a.is_number() && b.is_number()) return numeric_order(a, b) == 0;
+    if (a.is_array() && b.is_array())
+        return std::ranges::equal(a.as_array(), b.as_array(), equivalent);
+    if (a.is_object() && b.is_object()) {
+        if (a.as_object().size() != b.as_object().size()) return false;
+        for (const auto& [name, value] : a.as_object()) {
+            auto other = b.as_object().if_contains(name);
+            if (!other || !equivalent(value, *other)) return false;
+        }
+        return true;
+    }
+    return a == b;
+}
 void spec(O& o,int strict,const S& path){
  const auto prefix=path+".";
  for(const auto& [name,value]:o)if(value.is_null())check(name=="const"||name=="default",prefix+S(name));
@@ -105,10 +121,11 @@ void spec(O& o,int strict,const S& path){
 }
 bool valid(const V&v,const O&o){
  if(auto k=o.if_contains("type");k&&!contains(*k,v.is_object()?"object":v.is_string()?"string":v.is_array()?"array":v.is_bool()?"boolean":v.is_null()?"null":"number")&&
- !((v.is_int64()||v.is_uint64())&&contains(*k,"integer")))return false;
+ !(v.is_number()&&contains(*k,"integer")&&
+   (!v.is_double()||std::trunc(v.as_double())==v.as_double())))return false;
  if(auto a=o.if_contains("anyOf");a&&!std::ranges::any_of(a->as_array(),[&](auto&x){return valid(v,x.as_object());}))return false;
- if(auto a=o.if_contains("enum");a&&!contains(*a,v))return false;
- if(auto a=o.if_contains("const");a&&v!=*a)return false;
+ if(auto a=o.if_contains("enum");a&&!std::ranges::any_of(a->as_array(),[&](const V& x){return equivalent(v,x);}))return false;
+ if(auto a=o.if_contains("const");a&&!equivalent(v,*a))return false;
  if(v.is_object()){
  auto props=get(o,"properties",O{}),extra=get(o,"additionalProperties",true),req=get(o,"required",A{});
  for(auto&k:req.as_array())if(!v.as_object().contains(str(k)))return false;
@@ -315,6 +332,8 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
     check(get(o,"type","message").is_string(),path+".type");
     check(get(o,"role","").is_string(),path+".role");
     auto kind=field(o,"type","message"),role=field(o,"role");
+    if(!chat && (kind=="function_call" || kind=="function_call_output") && o.contains("status"))
+       check(o.at("status")=="completed",path+".status");
     A calls;
     if((chat&&role=="tool")||(!chat&&kind=="function_call_output")){
        keys(o,chat?"role tool_call_id content":"type id status call_id output",path+".");

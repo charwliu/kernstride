@@ -196,7 +196,7 @@ struct SpeechTask {
                 check(host + device <= h.budget - sizeof(h) - h.capacity - h.workers[10].charge(),
                       "speech memory budget",
                       503);
-                check(device <= h.device_limit - h.expert_size, "Qwen3-TTS device budget", 503);
+                check_device_budget(device <= h.device_limit - h.expert_size);
                 bool fits = h.reserved() - slot.charge() <= h.budget - host - device;
                 if (fits && device) {
                     auto used = h.preview_device;

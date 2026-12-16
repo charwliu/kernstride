@@ -73,7 +73,7 @@ struct QwenSpeechAudit {
             let out = dir.appendingPathComponent(mode + ".wav")
             var completed = 0
             let request = InferenceRequest.cloneVoice(text: target, referenceAudio: reference,
-                                                       referenceText: transcript, output: out)
+                                                       referenceText: transcript, locale: "zh-cn", output: out)
             for try await event in base.events(request) {
                 let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
                 precondition(item["type"] as? String == "speech.completed" && item["mode"] as? String == mode)

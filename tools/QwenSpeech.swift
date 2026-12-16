@@ -20,7 +20,7 @@ func qwenSpeech(_ q: Request) async throws {
           signal.contains(where: { abs($0) > 0.0001 }) else { throw Failure("Empty or invalid voice reference") }
     try signal.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: path + ".pcm"), options: .withoutOverwriting) }
     if referenceText == nil, let locale = await SpeechTranscriber.installedLocales.first(where: {
-        $0.identifier.replacingOccurrences(of: "_", with: "-") == q.locale
+        q.matchesLocale($0.identifier)
     }) {
         let decoded = try await recognize(audio(path), locale, segments: false)
         let text = decoded.trimmingCharacters(in: .whitespacesAndNewlines)

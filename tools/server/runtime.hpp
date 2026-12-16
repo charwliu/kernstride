@@ -510,7 +510,7 @@ struct Runtime {
                                     used += std::max(w.current, w.planned);
                                 }
                                 const auto device = requested - model->host - temporary;
-                                check(device <= h.device_limit - h.expert_size, "device memory budget", 503);
+                                check_device_budget(device <= h.device_limit - h.expert_size);
                                 shortage = used > h.device_limit - device;
                             }
                             if (shortage) {
@@ -536,8 +536,7 @@ struct Runtime {
                                 for (auto& allocation : h.workers) {
                                     used += std::max(allocation.current, allocation.planned);
                                 }
-                                check(device <= h.device_limit && used <= h.device_limit - device,
-                                      "device memory budget", 503);
+                                check_device_budget(device <= h.device_limit && used <= h.device_limit - device);
                                 h.experts[selected->index] = {};
                                 w.host = model->host;
                                 w.planned = requested - w.host - temporary;
