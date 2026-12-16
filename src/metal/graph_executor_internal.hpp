@@ -5,12 +5,12 @@
  * @brief 整图PSO／静态参数／arena预编译与单命令执行，由matvec.cpp末尾包含。
  */
 #include "tensor_dispatch_plan.hpp"
+#include <chrono>
 #include <map>
 #include <set>
 #include <unistd.h>
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
 #include "../../tests/metal/graph_stage_observer.hpp"
-#include <chrono>
 #endif
 
 namespace engine::gpu {
@@ -243,7 +243,6 @@ struct MetalGraphTicket::Impl {
     std::atomic<Settlement> settlement{Settlement::pending};
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
     test::graph_stages::Observer* observer = nullptr;
-    test::graph_stages::EncodingStats stats{};
 #endif
 
     void drain() noexcept {
@@ -288,15 +287,11 @@ struct MetalGraphTicket::Impl {
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
         // Attribute the tail to its consuming round without retaining an old observer.
         if (continuation) observer = test::graph_stages::active;
-        const auto wait_started = std::chrono::steady_clock::now();
 #endif
         drain();
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
         // Capture failed commands too, before validation can throw. Never dereference a stale observer.
-        stats.cpu_wait_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - wait_started).count();
         if (observer && test::graph_stages::active == observer) {
-            observer->encoding_stats(stats);
             for (const auto& command : commands) observer->terminal(command.get());
         }
 #endif
@@ -761,10 +756,6 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
             require(*prefix_before && *prefix_before < description.nodes.size(), ErrorCode::invalid_argument,
                     "Graph early submission boundary");
         }
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-        if (prefix_before && test::graph_stages::active &&
-            !test::graph_stages::active->allow_early_submission()) prefix_before.reset();
-#endif
         if (prefix_before) {
             if (!impl_->submission_prefix || impl_->submission_prefix->first != *prefix_before) {
                 const auto steps = impl_->plan.steps();
@@ -799,7 +790,6 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
             bool pending_fence = false;                    ///< 下一encoder消费一次显式可见性等待。
             bool submitted = false, accepted = false;      ///< 原提交及严格成功终态。
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-            test::graph_stages::EncodingStats stats{};
             test::graph_stages::Observer* observer = nullptr; ///< 仅本次直接诊断范围，不拥有。
 #endif
             /** @brief 结束当前encoder；跨encoder时保留原图数据/别名依赖，不提交或等待主机。
@@ -809,18 +799,12 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                     // 分配失败时保留当前encoder，交由原异常回收路径结束编码。
                     if (compute && continuing && !fence) {
                         fence = NS::TransferPtr(state.device->newFence());
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                        ++stats.fences_created;
-#endif
                         require(
                             static_cast<bool>(fence), ErrorCode::resource_limit, "Graph transition fence allocation");
                     }
                     if (auto* current = std::exchange(compute, nullptr)) {
                         if (continuing) {
                             current->updateFence(fence.get());
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                            ++stats.fence_updates;
-#endif
                             pending_fence = true;
                         }
                         current->endEncoding();
@@ -833,9 +817,6 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                     if (auto* current = std::exchange(blit, nullptr)) {
                         if (continuing && fence) {
                             current->updateFence(fence.get());
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                            ++stats.fence_updates;
-#endif
                             pending_fence = true;
                         }
                         current->endEncoding();
@@ -875,20 +856,17 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
             write_input(*impl_, input);
         }
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-        const auto encode_started = std::chrono::steady_clock::now();
         auto* stage_observer = tail ? nullptr : test::graph_stages::active;
         completion.observer = stage_observer;
         if (stage_observer) {
             stage_observer->begin(impl_->plan, impl_->context->device.get());
             frame.observer = stage_observer;
-            stage_observer->temporary_arena(impl_->arena.get());
             for (size_t id = 0; id < impl_->resources.size(); ++id) {
                 if (impl_->resources[id].impl_) {
                     stage_observer->resource(static_cast<graph::ResourceId>(id),
                                              impl_->resources[id].impl_->buffer.get());
                 }
             }
-            stage_observer->before_command(frame.command.get());
         }
 #endif
         size_t instruction_index = 0;
@@ -968,9 +946,6 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                                 frame.compute, ErrorCode::resource_limit, "Graph compute encoder allocation");
                             if (frame.pending_fence) {
                                 frame.compute->waitForFence(frame.fence.get());
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                                ++frame.stats.fence_waits;
-#endif
                                 frame.pending_fence = false;
                             }
                             require(frame.compute->dispatchType() ==
@@ -985,25 +960,11 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                         } else if (!serial && instruction.barrier_before) {
                             frame.compute->memoryBarrier(MTL::BarrierScopeBuffers);
                         }
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                        if (new_encoder) ++frame.stats.compute_encoders;
-#endif
                         if (new_encoder || operation.pipeline_changed) {
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                            ++frame.stats.pipelines;
-#endif
                             frame.compute->setComputePipelineState(operation.pipeline);
                         }
                         const auto binding_range = new_encoder ? operation.direct_full : operation.direct_delta;
                         impl_->direct_bindings.encode(*frame.compute, binding_range);
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                        for (size_t i = binding_range.begin; i < binding_range.end; ++i) {
-                            const auto count = impl_->direct_bindings.runs[i].count;
-                            frame.stats.bound_slots += count;
-                            if (count == 1) ++frame.stats.set_buffer;
-                            else ++frame.stats.set_buffers;
-                        }
-#endif
                         if (operation.indirect) {
                             frame.compute->dispatchThreadgroups(
                                 operation.indirect, operation.indirect_offset, operation.threads);
@@ -1015,14 +976,8 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                             frame.close(true);
                             frame.blit = frame.command->blitCommandEncoder();
                             require(frame.blit, ErrorCode::resource_limit, "Graph blit encoder allocation");
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                            ++frame.stats.blit_encoders;
-#endif
                             if (frame.pending_fence) {
                                 frame.blit->waitForFence(frame.fence.get());
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                                ++frame.stats.fence_waits;
-#endif
                                 frame.pending_fence = false;
                             }
                         }
@@ -1045,7 +1000,6 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                 stage_observer->encoded(instruction_index);
                 if (stage_observer->end_after(instruction_index)) {
                     frame.close(true);
-                    stage_observer->between_encoders(instruction_index, frame.command.get());
                 }
             }
 #endif
@@ -1072,11 +1026,6 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
         }
         frame.close();
         commit();
-#if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-        frame.stats.cpu_encode_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - encode_started).count();
-        completion.stats = frame.stats;
-#endif
         if (after) after->impl_->has_successor = true;
         return ticket;
     });

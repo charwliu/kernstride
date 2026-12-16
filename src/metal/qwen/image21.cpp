@@ -486,7 +486,6 @@ namespace {
             }
             f.close();
         }
-        uint64_t mapped_bytes = 0;
         View stats;
         vector<double> step_times;
         bool plan_hit = false;
@@ -581,7 +580,6 @@ namespace {
                     w.scales = get(key + ".scales", {n, k / 64});
                     w.biases = get(key + ".biases", {n, k / 64});
                 }
-                if (w.mapped) mapped_bytes += t.bytes;
             }
             return w;
         }
@@ -867,7 +865,6 @@ namespace {
                 cancel(request);
                 const auto& t = model.dit.tensors.at(key + ".dot32");
                 auto w = mapped_weight(t);
-                if (w.mapped) mapped_bytes += t.bytes;
                 mma_weights.emplace(key, Dot32Matrix{w.view, k, n, w.offset});
             });
         }
@@ -989,7 +986,6 @@ namespace {
                         if (!w.view) {
                             const auto& t = component->tensors.at(key);
                             w = projection_weight(t);
-                            if (w.mapped) mapped_bytes += t.bytes;
                         }
                         return w;
                     };
@@ -1691,9 +1687,6 @@ namespace {
         const auto denoise_peak = engine.metal_sampled_peak_bytes;
         engine.metal_sampled_peak_bytes = max(condition_peak, denoise_peak);
         double denoise = elapsed(t);
-        if (std::getenv("KS_VISION_AUDIT")) {
-            std::fprintf(stderr, "projection mapped_bytes=%llu\n", static_cast<unsigned long long>(engine.mapped_bytes));
-        }
         branches.clear();
         engine.select(model.vae);
         t = Clock::now();

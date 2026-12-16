@@ -6,13 +6,6 @@
 #include "kernstride/graph.hpp"
 
 namespace engine::test::graph_stages {
-/** @brief Diagnostic counters collected at the actual direct Metal API calls. */
-struct EncodingStats {
-    size_t compute_encoders = 0, blit_encoders = 0, pipelines = 0;
-    size_t set_buffer = 0, set_buffers = 0, bound_slots = 0;
-    size_t fences_created = 0, fence_updates = 0, fence_waits = 0;
-    double cpu_encode_ms = 0, cpu_wait_ms = 0;
-};
 /** @brief 本线程同步execute的测试观察器；不改原PSO、资源绑定、dispatch或首错判断。 */
 class Observer {
 public:
@@ -26,16 +19,6 @@ public:
     virtual void resource(graph::ResourceId id, MTL::Buffer* buffer) {
         (void)id;
         (void)buffer;
-    }
-    /** @brief 借用本次完整临时arena，偏移由原plan placement解析；不替换资源。
-     * @param buffer 原arena，可能为空，寿命覆盖同步execute。 */
-    virtual void temporary_arena(MTL::Buffer* buffer) {
-        (void)buffer;
-    }
-    /** @brief 原输入更新后、首个encoder之前设置测试事件，不提交或等待。
-     * @param command 图的首个命令；提前提交的后续命令不重复此准备回调。 */
-    virtual void before_command(MTL::CommandBuffer* command) {
-        (void)command;
     }
     /** @brief 原SDK新建并验证compute encoder后通知，不替换返回对象。
      * @param instruction 首条使用该encoder的原步骤。 @param encoder 原SDK返回对象。 */
@@ -60,21 +43,11 @@ public:
         (void)instruction;
         return false;
     }
-    /** @brief 原执行器已关闭所有encoder后编码事件；下一步骤仍由原执行器完整重绑。
-     * @param instruction 原边界步骤。 @param command 唯一原命令，不另建命令或同步。 */
-    virtual void between_encoders(size_t instruction, MTL::CommandBuffer* command) {
-        (void)instruction;
-        (void)command;
-    }
-    /** @brief Record actual encoding calls and host wait time for the whole ticket. */
-    virtual void encoding_stats(const EncodingStats& stats) { (void)stats; }
     /** @brief 全部命令终态后逐一保存SDK时间；禁止抛出覆盖SDK或数学错误。
      * @param command 当前命令，仅借用到本次回调返回。 */
     virtual void terminal(MTL::CommandBuffer* command) noexcept = 0;
     /** @brief 原SDK和全部数学status成功后resolve；失败会阻止输出及外层状态提交。 */
     virtual void accepted() = 0;
-    /** @brief Diagnostic A/B of submission boundaries, with identical kernels and buffers. */
-    virtual bool allow_early_submission() const noexcept { return true; }
 };
 inline thread_local Observer* active = nullptr; ///< 非本线程和正常构建均没有观察路径。
 /** @brief 同步调用范围的TLS注册，异常展开也清理；不拥有模型或SDK资源。 */

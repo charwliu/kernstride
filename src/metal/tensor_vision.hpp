@@ -1,7 +1,6 @@
 #pragma once
 #include <Metal/Metal.hpp>
 #include <array>
-#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <map>
@@ -94,9 +93,6 @@ struct VisionTensor {
     static void wait_for_completion(MTL::CommandBuffer* commands) {
         commands->waitUntilCompleted();
         ensure(commands->status() == MTL::CommandBufferStatusCompleted, "Vision command failed");
-        if (std::getenv("KS_VISION_AUDIT")) {
-            std::fprintf(stderr, "vision gpu_ms=%.3f\n", 1000 * (commands->GPUEndTime() - commands->GPUStartTime()));
-        }
     }
     detail::TensorDispatchPlan::Invocation* capture = nullptr;
     void run(const char* name, std::initializer_list<Buffer> buffers, std::array<unsigned, 4> params, size_t threads,

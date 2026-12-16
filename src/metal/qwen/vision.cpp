@@ -174,9 +174,6 @@ std::vector<std::vector<float>> VisionEncoder::encode(std::span<const VisionInpu
             rows += inputs[count].h * inputs[count].w;
             ++count;
         }
-        if (std::getenv("KS_VISION_AUDIT")) {
-            std::fprintf(stderr, "vision batch=%zu patches=%u\n", count, rows);
-        }
         impl->execute(inputs.first(count), result);
         inputs = inputs.subspan(count);
     }

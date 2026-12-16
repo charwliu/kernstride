@@ -1384,15 +1384,17 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
     const auto max_depth = parallel ? impl_->graph->parallel_draft_depth_limit() : Qwen4GraphBackend::max_draft_depth;
     const auto depth = std::min({uint64_t{tree ? std::min(max_depth, tree_rows - 1) : std::min(impl_->draft_depth, max_depth)}, max_steps - 1,
                                  impl_->capacity - impl_->position - 1});
-    const auto started = std::chrono::steady_clock::now();
+    const bool tune_depth = adaptive && !tree;
+    using Clock = std::chrono::steady_clock;
+    const auto started = tune_depth ? Clock::now() : Clock::time_point{};
     const auto observe = [&](uint32_t used, uint32_t accepted) {
-        if (tree || !adaptive || !used || used < impl_->draft_depth) {
+        if (!tune_depth || !used || used < impl_->draft_depth) {
             return;
         }
         ++impl_->draft_rounds;
         auto& sample = impl_->draft_samples[used];
         const double per_token =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() / (accepted + 1);
+            std::chrono::duration<double>(Clock::now() - started).count() / (accepted + 1);
         // The first use can include graph construction. Estimate the marginal rate from warm rounds.
         if (++sample.observations > 1) {
             sample.time_per_token = sample.observations == 2 ? per_token : 0.75 * sample.time_per_token + 0.25 * per_token;
