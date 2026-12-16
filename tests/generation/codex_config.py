@@ -1,5 +1,6 @@
 """Verify offline Codex profile publication without starting Codex or loading weights."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,39 @@ with tempfile.TemporaryDirectory() as directory:
         else:
             assert not result.returncode and result.stdout.decode().strip() == str(profile), result
 
+    register(4096)
+    # Simulate another process holding the registration lock across publication.
+    lock = home / (".registration-" + hashlib.sha256(b"test").hexdigest())
+    with lock.open("a+b") as guard:
+        before = record.read_bytes()
+        for mode in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+            fcntl.flock(guard, mode | fcntl.LOCK_NB)
+            result = subprocess.run([exe, "rm", "test"], env=env, capture_output=True, timeout=5)
+            assert result.returncode and b"model id in use" in result.stderr, result
+            assert record.read_bytes() == before
+        other = home / "model-other.json"
+        other.write_text(json.dumps({"id": "other", "context": 4096}))
+        subprocess.run([exe, "rm", "other"], env=env, check=True, timeout=5)
+        assert not other.exists()
+        launch("--model", "test", error="model id in use")
+        assert not profile.exists() and not list(root.glob("kernstride-models-*.json"))
+        fcntl.flock(guard, fcntl.LOCK_SH)
+        launch("--model", "test")
+    saved_lock = home / "saved-lock"
+    lock.rename(saved_lock)
+    for kind in ("fifo", "symlink"):
+        if kind == "fifo":
+            os.mkfifo(lock)
+        else:
+            lock.symlink_to(saved_lock)
+        result = subprocess.run([exe, "rm", "test"], env=env, capture_output=True, timeout=5)
+        assert result.returncode and b"model registration lock" in result.stderr, result
+        assert record.read_bytes() == before
+        lock.unlink()
+    saved_lock.rename(lock)
+    inode = lock.stat().st_ino
+    subprocess.run([exe, "rm", "test"], env=env, check=True, timeout=5)
+    assert not record.exists() and lock.stat().st_ino == inode
     register(4096)
     launch("--model", "test")
     original = profile.read_bytes()

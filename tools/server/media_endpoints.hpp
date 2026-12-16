@@ -38,7 +38,7 @@ struct MediaEndpoints {
             item.path = spec.second;
         }
         for (const auto& [name, item] : registry) {
-            registrations.emplace(name, std::make_unique<RegistrationLock>(name, true));
+            registrations.emplace(name, std::make_unique<RegistrationLock>(name, RegistrationLock::Mode::shared));
         }
         for (auto& [name, item] : registry) {
             check(!has_registration(name), "duplicate model id", 409);

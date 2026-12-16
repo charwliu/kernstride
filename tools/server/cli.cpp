@@ -85,10 +85,16 @@ namespace {
         return std::move(entry);
     }
 
-    void reg(S name, const P& source, int cap, const O* checksums = nullptr) {
+    enum class RegistrationPolicy { replace, if_missing };
+    void reg(S name, const P& source, int cap, const O* checksums = nullptr,
+             RegistrationPolicy policy = RegistrationPolicy::replace) {
         check(cap > 0 && cap <= 131072 && !source.empty(), "model context");
         auto record = tag(name);
-        RegistrationLock lock(name, false);
+        RegistrationLock lock(name, RegistrationLock::Mode::exclusive);
+        // Another CLI may have registered this Hub name after the initial lookup.
+        if (policy == RegistrationPolicy::if_missing && has_registration(name)) {
+            return;
+        }
         auto path = checkpoint_path(source);
         auto files = inventory(path);
         if (checksums) {
@@ -123,7 +129,7 @@ namespace {
     // Only local CLI actions can register cached repos. HTTP clients see the registry alone.
     void ensure_cached(const S& name) {
         if (engine::is_hub_model_id(name) && !has_registration(name)) {
-            reg(name, name, 65536);
+            reg(name, name, 65536, nullptr, RegistrationPolicy::if_missing);
         }
     }
 #ifdef ENGINE_HAS_METAL_PROJECTION
@@ -489,6 +495,7 @@ stream_idle_timeout_ms = 600000
         } else {
             check(!fs::exists(fs::symlink_status(profilePath)), "profile changed");
         }
+        RegistrationLock registration(name, RegistrationLock::Mode::shared);
         check(registered_model(name) == m, "model changed");
         if (socket) {
             socket->verify();
@@ -1319,7 +1326,11 @@ int main_cli(int argc, char** argv) {
     } else if (cmd == "pull") {
         pull(next());
     } else if (cmd == "rm") {
-        check(fs::remove(tag(next())), "model");
+        const auto name = next();
+        const auto record = tag(name);
+        check(has_registration(name), "model");
+        RegistrationLock lock(name, RegistrationLock::Mode::exclusive);
+        check(fs::remove(record), "model");
     } else if (cmd == "stop") {
         control("stop", next());
     } else if (cmd == "load") {

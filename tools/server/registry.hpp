@@ -9,19 +9,26 @@ inline S snapshot_url(const S& repo, const S& revision, const S& file) {
     return "https://huggingface.co/" + repo + "/resolve/" + revision + "/" + file;
 }
 
-// Multiple servers may serve the same media ID. A language registration must
-// have exclusive ownership through the atomic rename, even across ports.
+// Media servers and profile publishers share a lock. Registration changes
+// require exclusive ownership through the atomic rename or unlink.
 // Keep the inode stable across restarts. The kernel releases locks on exit.
 class RegistrationLock {
     int fd;
 
 public:
-    RegistrationLock(const S& id, bool media) {
+    enum class Mode { shared, exclusive };
+    RegistrationLock(const S& id, Mode mode) {
         fs::create_directories(opt.home);
         const auto file = opt.home / (".registration-" + sha(id));
-        fd = open(file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        const bool shared = mode == Mode::shared;
+        fd = open(file.c_str(), O_CREAT | (shared ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
         check(fd >= 0, "model registration lock", 503);
-        if (flock(fd, (media ? LOCK_SH : LOCK_EX) | LOCK_NB)) {
+        struct stat info{};
+        if (fstat(fd, &info) || !S_ISREG(info.st_mode)) {
+            close(fd);
+            throw Error("model registration lock", 503);
+        }
+        if (flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB)) {
             close(fd);
             throw Error("model id in use", 409);
         }

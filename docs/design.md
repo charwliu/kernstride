@@ -649,7 +649,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 | `--tts-model [ID=]PATH` · `qwen3-tts` | `/v1/audio/speech` | 可重复注册 CustomVoice 和 Base 快照。前者用 `voice`，后者用 `reference_audio` 和可选 `reference_text`，语速固定为 1，返回 WAV |
 | `--image-model [ID=]PATH` · `qwen-image-2.1` | `/v1/images/generations`、`/v1/images/edits` | `prompt` 及可选 `size`、`steps`、`guidance`、`seed`。编辑支持 1–8 张参考图。JSON 使用 `image` 字符串或数组，multipart 按上传顺序接收重复的 `image` 或 `image[]` 文件字段。两种写法不能混用。单个 `image` 按单图处理，`image[]` 即使只有一张也按数组处理。其他表单字段不允许重复。只接受 `n=1` 和 `response_format=b64_json`。类型、范围或图片解码错误返回具体字段名，单图定位到 `image`，数组元素定位到 `image[i]`。响应为 `data[0].b64_json` 中的 PNG |
 
-图像和 TTS 参数可重复使用，模型 ID 必须唯一。同一登记目录中的服务在运行期间持有媒体 ID 的共享文件锁。语言模型登记以独占锁保护同名标签，冲突时拒绝写入。`kernstride stop ID` 释放空闲模型，`kernstride load ID` 或后续请求重新加载，`ps --json` 的 `media_models` 显示加载与占用状态。媒体端点沿用排队和服务时限。回收空闲资源后，语言、图像和语音任务在写入预留账本前复核连接、停机状态和截止时间。媒体排队计时包含接纳期间的资源回收耗时。识别发送 `speech.segment`，合成发送 `speech.audio`（Base64 PCM，流式 `response_format=pcm`），终止事件为 `speech.completed`。图像发送 `image.progress`，最终由 `image.completed` 返回 PNG。开始流式响应后的错误发送 `error`，不重放任务。
+图像和 TTS 参数可重复使用，模型 ID 必须唯一。同一登记目录中的服务在运行期间持有媒体 ID 的共享文件锁。语言模型的创建、重新登记和移除均持有同名独占锁，冲突时拒绝操作，其他标签不受影响。移除后保留锁文件，锁文件须为普通文件，不能是符号链接。首次自动登记 Hub 模型时，在获得独占锁后再次检查，保留其他进程已写入的记录。`kernstride stop ID` 释放空闲模型，`kernstride load ID` 或后续请求重新加载，`ps --json` 的 `media_models` 显示加载与占用状态。媒体端点沿用排队和服务时限。回收空闲资源后，语言、图像和语音任务在写入预留账本前复核连接、停机状态和截止时间。媒体排队计时包含接纳期间的资源回收耗时。识别发送 `speech.segment`，合成发送 `speech.audio`（Base64 PCM，流式 `response_format=pcm`），终止事件为 `speech.completed`。图像发送 `image.progress`，最终由 `image.completed` 返回 PNG。开始流式响应后的错误发送 `error`，不重放任务。
 
 **已实现。** `kernstride serve` 在本机常驻，CLI、OpenAI SDK 和 Codex 通过同一服务使用 Qwen4。HTTP 层只负责鉴权、协议转换、流控和取消。服务前端、工具协议、模型登记、媒体计划和 Codex 启动器统一使用原生 C++23，运行时不依赖 Python 解释器。原生 worker 持有一个独占 Qwen4 会话和一份提交前缀。模型、分词、Metal 推理与 CLI 共用 C++ 实现。
 
@@ -805,7 +805,7 @@ requires_openai_auth = false
 supports_websockets = false
 ```
 
-启动器在首次查询时记录控制套接字的设备号和 inode，拒绝符号链接。仅当控制套接字路径不存在且指定 `--config` 时才使用离线模式。启动器在每次图像和工具探测前后、最终能力复查、写入配置前和启动 Codex 前核对套接字。服务退出或套接字被替换时停止探测和启动。写入目录和 profile 前还会重新读取模型登记，拒绝使用已变化的登记。
+启动器在首次查询时记录控制套接字的设备号和 inode，拒绝符号链接。仅当控制套接字路径不存在且指定 `--config` 时才使用离线模式。启动器在每次图像和工具探测前后、最终能力复查、写入配置前和启动 Codex 前核对套接字。服务退出或套接字被替换时停止探测和启动。发布模型目录和 profile 时持有该模型的共享登记锁，获得锁后重新读取登记，拒绝使用已变化的记录。能力探测期间不持有登记锁。
 
 启动器检查服务、模型、工具能力及有效上下文，按本机 Codex 支持的目录格式生成 `model_catalog_json` 并将绝对路径写入该 profile。只公开已验证的文本、函数工具和上下文能力，使用 Codex 实际声明的函数和命名空间工具，关闭未实现的服务端搜索和远端压缩。若启用鉴权，提供方设置 `env_key = "KERNSTRIDE_API_KEY"`，密钥通过环境传入。原子更新受管配置，保留用户默认提供方、凭据和其他 profile，遇到同名非受管配置报冲突。启动等价于 `codex --profile kernstride`。服务不可用时明确报错，禁止自动转发到云端。
 
