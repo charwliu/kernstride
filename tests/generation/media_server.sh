@@ -15,6 +15,30 @@ for i in $(seq 1 1200); do
     kill -0 "$server"
     sleep .1
 done
+python3 - "$KERNSTRIDE_HOST" <<'PYTHON'
+import base64, http.client, json, struct, sys, zlib
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) +
+       chunk(b"IDAT", zlib.compress(bytes(2))) + chunk(b"IEND", b""))
+def request(path, data=None):
+    conn = http.client.HTTPConnection(sys.argv[1], timeout=60)
+    conn.request("GET" if data is None else "POST", "/v1/" + path, None if data is None else json.dumps(data),
+                 {"Content-Type":"application/json"})
+    response = conn.getresponse()
+    result = response.status, json.load(response)
+    conn.close()
+    return result
+status, models = request("models")
+assert status == 200
+endpoints = {m["id"]:set(m["endpoints"]) for m in models["data"] if "endpoints" in m}
+assert endpoints["qwen-image-2.1"] == {"/v1/images/generations", "/v1/images/edits"}
+assert endpoints["clone"] == endpoints["qwen3-tts"] == {"/v1/audio/speech"}
+for image, key in [("YQ==", "image"), ([base64.b64encode(png).decode(), "YQ=="], "image[1]")]:
+    status, result = request("images/edits", dict(model="qwen-image-2.1", prompt="test", size="128x128",
+                                                   image=image, steps=1, stream=True))
+    assert status == 400 and result["error"]["param"] == key, (status, result)
+PYTHON
 phrase=你好，欢迎使用语音识别。
 curl -fsS -F model=apple-speech -F language=zh-cn -F input="$phrase" "$url/audio/speech" >"$work/ref.wav"
 curl -fsS -F model=apple-speech -F language=ZH-cn -F stream=true -F file=@"$work/ref.wav" "$url/audio/transcriptions" >"$work/asr"

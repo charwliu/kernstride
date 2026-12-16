@@ -94,10 +94,10 @@ inline S join(const std::vector<S>& a, S sep) {
     }
     return r;
 }
-inline void keys(const O& o, S list, const S& prefix = {}) {
+inline void keys(const O& o, S list, const S& prefix = {}, bool ignore_null = true) {
     const S allowed = " " + list + " ";
     for (auto& [k, v] : o) {
-        check(v.is_null() || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")),
+        check((ignore_null && v.is_null()) || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")),
               prefix + S(k));
     }
 }
@@ -187,6 +187,12 @@ struct Media {
     static void clear();
 };
 bool visual(const O&);
+inline image_grid::VisionProfile request_profile(const O& entry, const S& first_media) {
+    if (!first_media.empty()) {
+        check(visual(entry), first_media + ".type");
+    }
+    return vision_profile(entry);
+}
 bool vision_config_supported(const O&, const O&, const O&);
 S frame_identity(const A&, size_t, int64_t, int64_t);
 S base64(S, bool);
@@ -200,7 +206,8 @@ struct Request {
     S limit_field;
     int limit;
     double temperature, top;
-    using ResolveProfile = std::function<image_grid::VisionProfile(const S&)>;
+    // The second argument identifies the first media part, or is empty for text.
+    using ResolveProfile = std::function<image_grid::VisionProfile(const S&, const S&)>;
     Request(const O&, bool, bool, image_grid::VisionProfile = {}, const MediaControl& = {}, const ResolveProfile& = {});
     A calls(S) const;
 };

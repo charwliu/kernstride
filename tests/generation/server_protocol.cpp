@@ -762,6 +762,8 @@ int main(int argc, char** argv) {
         invalid_image({{"steps", 2.5}}, "steps");
         invalid_image({{"seed", -1}}, "seed");
         invalid_image({{"guidance", 100.000001}}, "guidance");
+        invalid_image({{"image", A{"YQ==", "YR=="}}}, "image[1]", true);
+        invalid_image({{"image", "YWJ="}}, "image", true);
         invalid_image({{"image", A{}}}, "image", true);
         invalid_image({{"image", A{"YQ==", 2}}}, "image[1]", true);
         invalid_image({{"image", A{"YQ==", "!"}}}, "image[1]", true);
@@ -772,9 +774,24 @@ int main(int argc, char** argv) {
     tool_probe_test();
     admission_test();
     {
+        for (const auto* body : {"[]", "null", "42", "{\"a\":1,\"a\":2}"}) {
+            try {
+                MediaEndpoints::parse("application/json", body);
+            } catch (const Error& e) {
+                check(e.status == 400 && S(e.what()) == "JSON", "invalid media JSON");
+                continue;
+            }
+            throw Error("media JSON object required");
+        }
         const S mime = "multipart/form-data; boundary=\"ks\"";
         const S part = "--ks\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../bad\"\r\n\r\n" +
                        S("a\0b", 3) + "\r\n";
+        auto form = [&](S name, S value) {
+            return MediaEndpoints::parse(mime, "--ks\r\nContent-Disposition: form-data; name=" + name +
+                                               "\r\n\r\n" + value + "\r\n--ks--");
+        };
+        rejects([&] { form("input", S(1, char(255))); });
+        check(field(form("file", S(1, char(255))), "file") == "/w==", "raw bytes allowed for files");
         auto data = MediaEndpoints::parse(mime, part + "--ks--\r\n");
         check(data.size() == 1 && field(data, "file") == "YQBi", "binary media field");
         auto inside = MediaEndpoints::parse(mime, part + "--ks--tail\r\nb\r\n--ks--\r\n");
@@ -859,6 +876,21 @@ int main(int argc, char** argv) {
     worker_error("wait", cancel, 499, "cancelled");
     auto& header = *engine::runtime::memory.data;
     const S previewURL = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\ngrid", false);
+    {
+        // The resolver must reject a text-only model before a preview can claim memory.
+        auto parts = A{O{{"type", "input_text"}, {"text", "input"}},
+                       O{{"type", "input_image"}, {"image_url", previewURL}}};
+        O body{{"model", "text"}, {"input", A{O{{"role", "user"}, {"content", parts}}}}};
+        bool rejected = false;
+        try {
+            Request request(body, false, false, {}, {}, [](const S&, const S& path) {
+                return request_profile(O{{"path", "/nonexistent"}}, path);
+            });
+        } catch (const Error& e) {
+            rejected = e.status == 400 && S(e.what()) == "input[0].content[1].type";
+        }
+        check(rejected && !header.preview_denials, "unsupported vision before preview");
+    }
     auto preview = [&] {
         Media m;
         A parts;
@@ -1248,6 +1280,12 @@ int main(int argc, char** argv) {
                        "input[0].content[1].detail");
         invalid_option(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"detail":"bad"}}]}]})",
                        "messages[0].content[0].image_url.detail", true);
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_image","file_id":null}]}]})",
+                       "input[0].content[0].file_id");
+        invalid_option(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"detail":null}}]}]})",
+                       "messages[0].content[0].image_url.detail", true);
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_video","temporal_mode":null}]}]})",
+                       "input[0].content[0].temporal_mode", false, true);
         invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_video","start_us":0}]}]})",
                        "input[0].content[0].end_us", false, true);
         invalid_option(R"({"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"when":{"format":"date"}}}}]})",

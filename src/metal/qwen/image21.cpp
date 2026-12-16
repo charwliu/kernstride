@@ -293,28 +293,33 @@ namespace {
         ensure(obj, "Failed to decode image");
         return unique_ptr<remove_pointer_t<T>, decltype(&CFRelease)>(obj, CFRelease);
     }
-    Media load_image(const fs::path& file, U resolution) {
+    Media load_image(const fs::path& file, U resolution, size_t index) {
+        const auto field = "image[" + std::to_string(index) + "]";
+        auto decoded = [&](auto value) {
+            check(value != nullptr, field);
+            return owned(value);
+        };
         auto url = owned(CFURLCreateFromFileSystemRepresentation(
             nullptr, reinterpret_cast<const UInt8*>(file.c_str()), file.string().size(), false));
-        auto src = owned(CGImageSourceCreateWithURL(url.get(), nullptr));
-        auto props = owned(CGImageSourceCopyPropertiesAtIndex(src.get(), 0, nullptr));
+        auto src = decoded(CGImageSourceCreateWithURL(url.get(), nullptr));
+        auto props = decoded(CGImageSourceCopyPropertiesAtIndex(src.get(), 0, nullptr));
         auto extent = [&](CFStringRef key) {
             auto number = static_cast<CFNumberRef>(CFDictionaryGetValue(props.get(), key));
             int n = 0;
             check(number && CFGetTypeID(number) == CFNumberGetTypeID() &&
                       CFNumberGetValue(number, kCFNumberIntType, &n) && n > 0,
-                  "Invalid reference dimensions");
+                  field);
             return uint64_t(n);
         };
         check(extent(kCGImagePropertyPixelWidth) * extent(kCGImagePropertyPixelHeight) <= 64000000,
-              "Reference exceeds 64 MP");
-        auto img = owned(CGImageSourceCreateImageAtIndex(src.get(), 0, nullptr));
+              field);
+        auto img = decoded(CGImageSourceCreateImageAtIndex(src.get(), 0, nullptr));
         double w = CGImageGetWidth(img.get()), h = CGImageGetHeight(img.get());
-        check(w * h <= 64000000 && w * h > 0, "Unsupported source size");
+        check(w * h <= 64000000 && w * h > 0, field);
         double ratio = sqrt(w / h);
         Media m{U(nearbyint(resolution * ratio / 32)) * 32, U(nearbyint(resolution / ratio / 32)) * 32, {}};
         check(m.w && m.h && m.w <= 4096 && m.h <= 4096 && m.slots() >= 64 && m.slots() <= 1800,
-              "Unsupported resized image");
+              field);
         m.pixels.resize(m.w * m.h * 4);
         auto space = owned(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
         auto ctx = owned(CGBitmapContextCreate(m.pixels.data(),
@@ -1527,7 +1532,7 @@ namespace {
             check(edit->reference_resolution >= 256 && edit->reference_resolution <= 1344,
                   "Expected 1-8 references and resolution 256-1344");
             for (auto& f : edit->images) {
-                images.push_back(load_image(f, edit->reference_resolution));
+                images.push_back(load_image(f, edit->reference_resolution, images.size()));
             }
         }
         vector<Prompt> prompts;

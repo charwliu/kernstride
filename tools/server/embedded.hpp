@@ -45,10 +45,11 @@ struct Input {
     PreparedRequest prepared{};
     std::atomic<bool> leased{false};
     Input(std::shared_ptr<const Model> m, const O& o) :
-        model(std::move(m)), request(o, false, true, vision_profile(model->entry)), prepared(model->prepare(request)) {
-        if (!request.media.jobs.empty()) {
-            check(visual(model->entry), request.media.jobs.front().path + ".type");
-        }
+        model(std::move(m)),
+        request(o, false, true, {}, {}, [this](const S&, const S& first_media) {
+            return request_profile(model->entry, first_media);
+        }),
+        prepared(model->prepare(request)) {
     }
 };
 

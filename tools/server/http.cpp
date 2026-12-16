@@ -441,7 +441,8 @@ namespace {
                 auto registry = models();
                 for (const auto& name : media.names()) {
                     check(!registry.contains(name), "duplicate model id", 409);
-                    O x{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", 0}};
+                    O x{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", 0},
+                        {"endpoints", media.endpoints(name)}};
                     if (id == name) {
                         reply(x);
                         return;
@@ -455,6 +456,9 @@ namespace {
                         return;
                     }
                     list.emplace_back(x);
+                }
+                if (!id.empty()) {
+                    throw Error("model", 404, "model_not_found");
                 }
                 check(path == "/v1/models", "endpoint", 404);
                 reply({{"object", "list"}, {"data", list}});
@@ -524,13 +528,13 @@ namespace {
             S target(req["X-KernStride-Session"]);
             check(target.size() <= 128, "session");
             O m;
-            auto resolve = [&](const S& name) {
+            auto resolve = [&](const S& name, const S& first_media) {
                 auto registry = models();
                 if (!registry.contains(name)) {
                     throw Error("model", 404, "model_not_found");
                 }
                 m = std::move(registry.at(name).as_object());
-                return vision_profile(m);
+                return request_profile(m, first_media);
             };
             auto connected = [&] {
                 check(!stopping || std::chrono::steady_clock::now() < shutdown_deadline(), "shutdown", 503);
@@ -547,9 +551,6 @@ namespace {
             };
             auto& r = request.emplace(body.as_object(), chat, video, image_grid::VisionProfile{}, probe, resolve);
             const auto& model = r.model;
-            if (!r.media.jobs.empty()) {
-                check(visual(m), r.media.jobs.front().path + ".type");
-            }
             auto descriptor = Model::resolve(m);
             const auto prepared = descriptor->prepare(r);
             auto deadline = AdmissionClock::time_point::max();

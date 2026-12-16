@@ -20,6 +20,13 @@ S base64(S s, bool decode) {
     S out(b::decoded_size(s.size()), 0);
     auto [n, used] = b::decode(out.data(), s.data(), s.size());
     check(used + (s.ends_with("==") ? 2 : s.ends_with("=") ? 1 : 0) == s.size(), "base64");
+    // The decoder ignores unused bits in the last sextet. Reject alternate
+    // spellings of a padded byte sequence before accepting it as media.
+    if (used < s.size()) {
+        constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const auto mask = s.size() - used == 2 ? 15u : 3u;
+        check((alphabet.find(s[used - 1]) & mask) == 0, "base64");
+    }
     out.resize(n);
     return out;
 }
@@ -294,8 +301,8 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
     const auto source = path + (video ? ".video_data" : chat ? ".image_url.url" : ".image_url");
     int64_t start = 0, end = -1;
     if (video) {
-        keys(o, "type video_data start_us end_us temporal_mode", path + ".");
-        check(get(o, "temporal_mode", "auto").is_string(), path + ".temporal_mode");
+        keys(o, "type video_data start_us end_us temporal_mode", path + ".", false);
+        check(!o.contains("temporal_mode") || o.at("temporal_mode").is_string(), path + ".temporal_mode");
         temporal = field(o, "temporal_mode", "auto");
         check(temporal == "auto" || temporal == "paired", path + ".temporal_mode");
         if (o.contains("start_us") || o.contains("end_us")) {
@@ -314,13 +321,13 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
     } else {
         check(get(o, "type") == (chat ? "image_url" : "input_image"), path + ".type");
         if (chat) {
-            keys(o, "type image_url", path + ".");
+            keys(o, "type image_url", path + ".", false);
             check(o.contains("image_url") && o.at("image_url").is_object(), path + ".image_url");
         }
         const auto prefix = path + (chat ? ".image_url." : ".");
         auto& data = chat ? o.at("image_url").as_object() : o;
-        keys(data, chat ? "url detail" : "type image_url detail", prefix);
-        check(get(data, "detail", "auto").is_string(), prefix + "detail");
+        keys(data, chat ? "url detail" : "type image_url detail", prefix, false);
+        check(!data.contains("detail") || data.at("detail").is_string(), prefix + "detail");
         detail = field(data, "detail", "auto");
         check(detail == "auto" || detail == "low" || detail == "high" || detail == "original", prefix + "detail");
         check(get(data, chat ? "url" : "image_url").is_string(), source);

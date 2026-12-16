@@ -82,9 +82,19 @@ struct MediaEndpoints {
         }
         return result;
     }
+    static constexpr std::array paths{"/v1/audio/speech", "/v1/audio/transcriptions",
+                                      "/v1/images/generations", "/v1/images/edits"};
     static bool matches(const S& path) {
-        return path == "/v1/audio/speech" || path == "/v1/audio/transcriptions" || path == "/v1/images/generations" ||
-               path == "/v1/images/edits";
+        return std::ranges::find(paths, path) != paths.end();
+    }
+    A endpoints(const S& name) const {
+        A result;
+        for (const auto path : paths) {
+            if (enabled(path, name)) {
+                result.emplace_back(path);
+            }
+        }
+        return result;
     }
     bool enabled(const S& path, const S& id = {}) const {
         for (const auto& [name, e] : registry) {
@@ -127,7 +137,10 @@ struct MediaEndpoints {
     static O parse(const S& content, const S& body) {
         if (!boost::beast::iequals(trim(content.substr(0, content.find(';'))), "multipart/form-data")) {
             check(bool(engine::json::parse(body)), "JSON");
-            return j::parse(body).as_object();
+            boost::system::error_code ec;
+            auto value = j::parse(body, ec);
+            check(!ec && value.is_object(), "JSON");
+            return std::move(value.as_object());
         }
         S boundary = parameter(content, "boundary");
         check(!boundary.empty() && boundary.size() <= 70 && boundary.find_first_of("\r\n") == S::npos,
@@ -160,7 +173,7 @@ struct MediaEndpoints {
                 }
                 line = next + 2;
             }
-            check(!key.empty(), "multipart name");
+            check(!key.empty() && key.find('\0') == S::npos && engine::json::valid_utf8(key), "multipart name");
             // A boundary prefix inside binary media is ordinary payload.
             const auto delimiter = "\r\n" + marker;
             pos = end + 4;
@@ -186,6 +199,7 @@ struct MediaEndpoints {
                 result[key] = j::parse(value, ec);
                 check(!ec, key);
             } else {
+                check(engine::json::valid_utf8(value), key);
                 result[key] = value;
             }
             pos += 2;
@@ -398,7 +412,12 @@ struct MediaEndpoints {
         }
         resolve();
         auto selected = load(id);
-        auto result = run(ks_prepare(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, nullptr, &r), connected);
+        auto* prepared = ks_prepare(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, nullptr, &r);
+        if (!prepared && edit && !body.at("image").is_array() && ks_error_code() == 400 &&
+            std::string_view(ks_error_message()) == "image[0]") {
+            throw Error("image");
+        }
+        auto result = run(prepared, connected);
         return {"application/json",
                 serialize(O{{"created", time(nullptr)},
                             {"data", A{O{{"b64_json", base64(read(field(result, "png")), false)}}}}})};

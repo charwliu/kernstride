@@ -46,7 +46,10 @@ for args in (['rm', 'test:v1', '--dry-run'], ['clear-cache', '--dry-run'], ['ps'
 subprocess.run([exe, 'show', 'test:v1'], check=True, capture_output=True)
 bad = subprocess.run([exe, 'create', 'apple-speech', '-f', home / 'Modelfile'], capture_output=True)
 assert bad.returncode and b'model id in use' in bad.stderr, bad
-assert len(request('models', 200)['data']) == 2
+listed = {m['id']:m for m in request('models', 200)['data']}
+assert len(listed) == 2 and listed['apple-speech'] == request('models/apple-speech', 200)
+assert set(listed['apple-speech']['endpoints']) == {'/v1/audio/speech', '/v1/audio/transcriptions'}
+assert request('models/missing', 404)['error']['code'] == 'model_not_found'
 assert request('models/test%3Av1', 200) == request('models/test:v1', 200)
 request('models/test%XZ', 400)
 for invalid, param in [(dict(model='', input='hi'), 'model'),

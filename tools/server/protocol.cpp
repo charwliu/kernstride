@@ -950,7 +950,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     part(true, reasoning ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
     // Validate every part before registry access. Probing and grid selection require the resolved model.
     if (resolve) {
-        profile = resolve(model);
+        profile = resolve(model, sources.empty() ? S{} : sources.front().second.path);
     }
     if (!sources.empty()) {
         A values = std::move(segments);
