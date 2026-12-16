@@ -1174,6 +1174,9 @@ int main(int argc, char** argv) {
     O body{{"model", "q"}, {"tools", A{tool()}}, {"input", "hello"}};
     for (const auto& bad : {R"({"type":"string","format":"date"})",
                             R"({"enum":[]})",
+                            R"({"title":false})",
+                            R"({"description":[]})",
+                            R"({"examples":{}})",
                             R"({"minItems":-1})",
                             R"({"minItems":2,"maxItems":1})",
                             R"({"minimum":"3"})",
@@ -1207,6 +1210,21 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error("Accepted " + expected);
         };
+        invalid_option(R"({"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"n":{"const":"</parameter>"}}}}]})",
+                       "tools[0].parameters.properties.n.const");
+        invalid_option(R"({"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"n":{"type":"string","enum":[1,"</function>","<tool_call>"]}}}}}]})",
+                       "tools[0].function.parameters.properties.n.enum", true);
+        invalid_option(R"({"tools":[{"type":"function","name":"read","strict":false,"parameters":{"type":"object","const":{"bad>key":1}}}]})",
+                       "tools[0].parameters.const");
+        invalid_option(R"({"tools":[{"type":"function","name":"read","strict":false,"parameters":{"type":"object","enum":[{"n":["</tool_call>"]},{"":2}]}}]})",
+                       "tools[0].parameters.enum");
+        invalid_option(R"({"messages":[{"role":"assistant","tool_calls":[]}]})", "messages[0].content", true);
+        invalid_option(R"({"messages":[{"role":"assistant","tool_calls":null}]})", "messages[0].content", true);
+        invalid_option(R"({"instructions":[{"type":"output_text","text":"x"}]})", "instructions[0].type");
+        invalid_option(R"({"input":[{"role":"developer","content":[{"type":"output_text","text":"x"}]}]})",
+                       "input[0].content[0].type");
+        invalid_option(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":[{"type":"output_text","text":"x"}]}]})",
+                       "input[1].output[0].type");
         invalid_option(R"({"metadata":7})", "metadata");
         invalid_option(R"({"metadata":{"x":1}})", "metadata.x", true);
         invalid_option(R"({"client_metadata":{"x":false}})", "client_metadata.x");
@@ -1224,6 +1242,9 @@ int main(int argc, char** argv) {
         auto history = j::parse(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}","status":"completed"},{"type":"function_call_output","call_id":"a","output":"ok","status":"completed"}]})").as_object();
         history["model"] = "q";
         Request completed(history, false, false);
+        auto parts = history;
+        parts.at("input").at(1).at("output") = A{O{{"type","input_text"},{"text","o"}}, O{{"type","text"},{"text","k"}}};
+        check(Request(parts, false, false).segments == completed.segments, "tool result text parts");
         for (size_t i : {0, 1}) {
             for (auto status : A{"in_progress", "incomplete", "failed", "bogus", 1, nullptr}) {
                 auto invalid = history;
@@ -1388,6 +1409,13 @@ int main(int argc, char** argv) {
             auto raw = S(call).replace(call.find("\n3\n") + 1, 1, value);
             return str(collect(request, raw).at("output").at(0).at("arguments"));
         };
+        rejects([&] {
+            parameters(R"({"type":"object","required":["n"],"properties":{"n":{"enum":["ok","</parameter>"]}},"anyOf":[{"properties":{"n":{"enum":["other","</parameter>"]}}}]})");
+        });
+        auto safeChoice = parameters(R"({"type":"object","properties":{"n":{"title":"N","description":"text","examples":["ok"],"enum":["</function>","ok"]}}})");
+        check(arguments(safeChoice, "ok") == R"({"n":"ok"})", "retain usable enum choice");
+        auto nestedKey = parameters(R"({"type":"object","const":{"n":{"nested>key":3}}})");
+        check(arguments(nestedKey, R"({"nested>key":3})") == R"({"n":{"nested>key":3}})", "nested JSON keys");
         auto literalConstraint = parameters(R"({"type":"object","properties":{"n":{"type":["string","integer"]}},"required":["n"],"const":{"n":3}})");
         check(j::parse(arguments(literalConstraint, "3")).at("n") == 3, "object const conversion");
         rejects([&] { arguments(literalConstraint, "4"); });

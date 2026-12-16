@@ -86,8 +86,25 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
         return std::regex_match(name, pattern);
     }
+    bool safe_argument_text(std::string_view text) {
+        for (auto tag : {"</parameter>", "</function>", "<tool_call>", "</tool_call>"}) {
+            if (text.contains(tag)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Only direct argument names become tag attributes. Nested keys stay in JSON.
+    bool renderable_literal(const V& value, bool parameters) {
+        if (parameters && value.is_object()) {
+            return std::ranges::all_of(value.as_object(), [](const auto& field) {
+                return parameter_name(field.key()) && renderable_literal(field.value(), false);
+            });
+        }
+        return value.is_string() ? safe_argument_text(value.as_string()) : safe_argument_text(serialize(value));
+    }
     bool valid(const V&, const O&, const V* knownEnum = nullptr);
-    bool possible(std::vector<const O*>, size_t = 0);
+    bool possible(std::vector<const O*>, bool parameters = false, size_t = 0);
     void spec(O& o, int strict, const S& path, bool parameters = true) {
         const auto prefix = path + ".";
         for (const auto& [name, value] : o) {
@@ -99,6 +116,14 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
              "type properties description required enum items additionalProperties title default minimum maximum "
              "minItems maxItems anyOf const examples",
              prefix);
+        for (auto key : {"title", "description"}) {
+            if (auto v = o.if_contains(key)) {
+                check(v->is_string(), prefix + key);
+            }
+        }
+        if (auto examples = o.if_contains("examples")) {
+            check(examples->is_array(), prefix + "examples");
+        }
         for (auto key : {"minimum", "maximum"}) {
             if (auto v = o.if_contains(key)) {
                 check(v->is_number() && std::isfinite(v->to_number<double>()), prefix + key);
@@ -215,12 +240,14 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             nested(*a, "items");
         }
         if (auto literal = o.if_contains("const")) {
-            check(valid(*literal, o), prefix + "const");
+            check(renderable_literal(*literal, parameters) && valid(*literal, o), prefix + "const");
         } else if (auto values = o.if_contains("enum")) {
-            check(std::ranges::any_of(values->as_array(), [&](const V& v) { return valid(v, o, values); }),
+            check(std::ranges::any_of(values->as_array(), [&](const V& v) {
+                      return renderable_literal(v, parameters) && valid(v, o, values);
+                  }),
                   prefix + "enum");
         } else if (o.contains("anyOf")) {
-            check(possible({&o}), prefix + "anyOf");
+            check(possible({&o}, parameters), prefix + "anyOf");
         }
     }
     bool valid(const V& v, const O& o, const V* knownEnum) {
@@ -285,10 +312,13 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // Intersect each anyOf path with its enclosing constraints. A branch that
     // cannot match is harmless when another branch still admits a value.
-    bool possible(std::vector<const O*> rules, size_t next) {
+    bool possible(std::vector<const O*> rules, bool parameters, size_t next) {
         // A finite domain can be checked against all the other rules directly.
         for (auto rule : rules) {
             auto matches = [&](const V& value, const V* known = nullptr) {
+                if (!renderable_literal(value, parameters)) {
+                    return false;
+                }
                 return std::ranges::all_of(rules, [&](const O* other) { return valid(value, *other, known); });
             };
             if (auto v = rule->if_contains("const")) {
@@ -304,7 +334,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             if (auto branches = rules[next++]->if_contains("anyOf")) {
                 for (const auto& branch : branches->as_array()) {
                     rules.push_back(&branch.as_object());
-                    if (possible(rules, next)) {
+                    if (possible(rules, parameters, next)) {
                         return true;
                     }
                     rules.pop_back();
@@ -418,9 +448,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     S render_argument(const V& value, const S& path) {
         auto text = value.is_string() ? str(value) : serialize(value);
-        for (auto tag : {"</parameter>", "</function>", "<tool_call>", "</tool_call>"}) {
-            check(text.find(tag) == S::npos, path);
-        }
+        check(safe_argument_text(text), path);
         return text;
     }
     // Keep raw strings when the schema permits them. Try each object-level
@@ -569,9 +597,9 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
         }
     }
-    S text_part(const O& part, const S& path) {
+    S text_part(const O& part, const S& path, bool assistant = false) {
         auto type = get(part, "type");
-        check(contains(A{"input_text", "text", "output_text"}, type), path + ".type");
+        check(type == "input_text" || type == "text" || (assistant && type == "output_text"), path + ".type");
         keys(part, type == "output_text" ? "type text annotations logprobs" : "type text", path + ".");
         if (type == "output_text") {
             history_array(part, "annotations", path, annotation);
@@ -580,7 +608,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         check(get(part, "text").is_string(), path + ".text");
         return str(part.at("text"));
     }
-    S content(const V& v, const S& path) {
+    S content(const V& v, const S& path, bool assistant = false) {
         if (v.is_string()) {
             return str(v);
         }
@@ -590,7 +618,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         for (auto& x : v.as_array()) {
             auto part = path + "[" + std::to_string(index++) + "]";
             check(x.is_object(), part);
-            s += text_part(x.as_object(), part);
+            s += text_part(x.as_object(), part, assistant);
         }
         return s;
     }
@@ -845,7 +873,10 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 }
             }
             auto value = get(o, "content");
-            if (chat && role == "assistant" && value.is_null() && (o.contains("tool_calls") || o.contains("content"))) {
+            auto history = get(o, "tool_calls", A{});
+            check(history.is_array(), path + ".tool_calls");
+            if (chat && role == "assistant" && value.is_null() &&
+                (o.contains("content") || !history.as_array().empty())) {
                 value = "";
             }
             if (role == "developer") {
@@ -856,11 +887,9 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 continue;
             }
             if (role != "user" || !value.is_array()) {
-                value = content(value, path + ".content");
+                value = content(value, path + ".content", role == "assistant");
             }
             turns.push_back({role, value, {}, path + ".content"});
-            auto history = get(o, "tool_calls", A{});
-            check(history.is_array(), path + ".tool_calls");
             calls = std::move(history.as_array());
         }
         if (pending.empty()) {
