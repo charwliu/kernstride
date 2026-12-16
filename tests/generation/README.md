@@ -4,16 +4,21 @@
 
 ## MTP 与逐词解码
 
-用随附 MTP 权重的模型分别运行两条提示。工具先保存 Native 的 128 行完整 FP32 logits，释放模型后加载 MTP，使用 BF16 KV 重新生成。检查每个已提交词元及整行 logits，遇到差异时报告首个位置并失败。工具还会重置会话，将全部候选设为结束词元，验证只提交锚点，再恢复正常验证并逐位检查后续 logits。
+将 `MODEL` 设为带 MTP 权重的 oQ4e 或 8bit 快照路径，分别测试两种权重。工具先保存 Native 的 128 行完整 FP32 logits，释放模型后加载 MTP，使用 BF16 KV 重新生成。检查每个已提交词元及整行 logits，遇到差异时报告首个位置并失败。工具还会重置会话，将全部候选设为结束词元，验证只提交锚点，再恢复正常验证并逐位检查后续 logits。
 
 支持设备端 MTP 树的 Metal 路径用一次草稿投影生成两个同层候选。若历史续写与首选吻合，可将第三行用于验证下一层。审计检查接受路径的父节点与词元，输出同层分支轮数和第二候选命中次数。同层两个候选各计一次提议，逻辑深度为 1。比较不同树形时，同时报告接受数占提议数的比例，以及至少命中一次的验证轮数占比。逐词收尾不计入验证轮数。
 
 ```sh
 cmake --build build-release --target ks_qwen4_prefix_audit
 for n in 1024 2052; do
-  build-release/ks_qwen4_prefix_audit "$MODEL" --mtp-parity "tests/assets/emerson/$n.ids"
+  build-release/ks_qwen4_prefix_audit "$MODEL" --mtp-parity "tests/assets/emerson/$n.ids" --require-sibling || exit 1
 done
+build-release/ks_qwen4_prefix_audit "$MODEL" --mtp-parity tests/assets/mtp-lookup.ids --require-lookup
 ```
+
+- `--require-sibling` 要求至少命中一次第二候选，且至少一次两个兄弟均被拒绝后继续核对两个位置。
+- `--require-lookup` 要求至少一次沿父子路径接受两个 Lookup 词元。[专用输入](../assets/mtp-lookup.ids)将英译中提示中从第 21 个词元开始的 8 个 ID 连续重复 8 次，仅用于触发历史续写，不计入吞吐基准。
+- 两个选项互斥，未覆盖指定路径时返回失败。任意提示可省略覆盖选项，仅检查逐位一致性、接受路径和停止恢复。参见[设备端 MTP 设计](../../docs/design.md#qwen4-mtp)。
 
 ## Splash 逐词基准与 DFlash2
 

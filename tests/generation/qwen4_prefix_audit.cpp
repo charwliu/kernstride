@@ -201,7 +201,7 @@ void checkpoint_audit(const std::filesystem::path& model, std::string_view mode,
 // Teacher-force Splash's greedy choices for cross-engine comparison. Restart
 // on the native trajectory to check accepted speculative rows against native FP32.
 void reference_audit(const std::filesystem::path& model, const std::filesystem::path& prompt_file,
-                     const std::filesystem::path& reference_file, bool mtp = false) {
+                     const std::filesystem::path& reference_file, bool mtp = false, std::string_view coverage = {}) {
     constexpr size_t positions = 128, row_bytes = vocabulary * sizeof(float);
     std::ifstream input(prompt_file);
     std::vector<uint32_t> prompt{std::istream_iterator<uint32_t>(input), {}};
@@ -274,7 +274,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         ++index;
     };
     check(take(session->consume_prefill_tail(prompt, true)));
-    size_t siblings = 0, alternate = 0;
+    size_t siblings = 0, alternate = 0, continuations = 0, rejected = 0;
     while (index < positions) {
         const auto token = top(rows[index - 1]);
         if (index + 1 == positions) {
@@ -286,6 +286,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         }
         runtime::VerificationTrace trace;
         runtime::VerificationTrace::Scope capture(mtp ? &trace : nullptr);
+        const auto before = session->mtp_stats();
         const auto batch = take(session->verify_adaptive(token, {}, std::min<size_t>(8, positions - index), false, 8));
         require(!batch.steps.empty(), ErrorCode::numerical, "Empty verification batch");
         if (!trace.parents.empty()) {
@@ -299,7 +300,11 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
             }
             if (trace.parents.size() == 3 && trace.parents[2] == 0) {
                 ++siblings;
+                rejected += trace.accepted.size() == 1 && index + 2 < positions;
                 alternate += trace.accepted.size() > 1 && trace.accepted[1] == 2;
+            } else if (trace.parents.size() == 3 && trace.parents[2] == 1 && trace.accepted.size() == 3 &&
+                       session->mtp_stats().lookup_accepted == before.lookup_accepted + 2) {
+                ++continuations;
             }
         }
         for (const auto& step : batch.steps) check(step);
@@ -308,6 +313,11 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
     if (mtp) {
         std::println("MTP max depth={} sibling rounds={} second sibling accepted={}",
                      session->mtp_stats().max_draft_depth, siblings, alternate);
+        std::println("MTP rejected sibling pairs={} accepted lookup continuations={}", rejected, continuations);
+        if (coverage == "--require-sibling")
+            require(alternate && rejected, ErrorCode::numerical, "Missing second sibling hit or rejected sibling pair with follow-up");
+        if (coverage == "--require-lookup")
+            require(continuations, ErrorCode::numerical, "Missing accepted two-token Lookup continuation");
         // Force every draft to terminate before its first candidate. The next window
         // must see only the committed anchor in its N-gram history and recurrent state.
         take(session->reset());
@@ -329,13 +339,15 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --mtp-parity PROMPT_IDS");
+        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
         return 2;
     }
     try {
         if (std::string_view(argv[2]) == "--mtp-parity") {
-            require(argc == 4, ErrorCode::invalid_argument, "Expected --mtp-parity PROMPT_IDS");
-            reference_audit(argv[1], argv[3], {}, true);
+            const std::string_view coverage = argc == 5 ? argv[4] : "";
+            require(argc == 4 || coverage == "--require-sibling" || coverage == "--require-lookup",
+                    ErrorCode::invalid_argument, "Invalid MTP parity option");
+            reference_audit(argv[1], argv[3], {}, true, coverage);
             return 0;
         }
         if (std::string_view(argv[2]) == "--reference") {
