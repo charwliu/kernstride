@@ -298,10 +298,33 @@ namespace {
         reg(name, dest, context, &checksums);
     }
 
-    V probe_response(const O& request);
+    // Pin the control socket identity across related HTTP and management requests.
+    // A new service on the same port must not inherit an existing conversation.
+    struct ControlSocket {
+        dev_t device;
+        ino_t inode;
+
+        static std::optional<ControlSocket> current() {
+            struct stat info{};
+            if (lstat(opt.admin.c_str(), &info)) {
+                check(errno == ENOENT, "Cannot inspect KernStride control socket");
+                return std::nullopt;
+            }
+            if (!S_ISSOCK(info.st_mode)) {
+                return std::nullopt;
+            }
+            return ControlSocket{info.st_dev, info.st_ino};
+        }
+        void verify() const {
+            auto socket = current();
+            check(socket && device == socket->device && inode == socket->inode,
+                  "KernStride control socket changed");
+        }
+    };
+    V probe_response(const O& request, const ControlSocket& socket);
     // A local Responses probe ties the catalog to a live image path. No user media
     // or remote service is involved. Offline catalogs intentionally advertise text.
-    bool image_probe(const S& name) {
+    bool image_probe(const S& name, const ControlSocket& socket) {
         static constexpr char image[] =
             "data:image/"
             "png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAB+"
@@ -317,11 +340,11 @@ namespace {
         auto result = probe_response(O{{"model", name},
                                        {"input", A{O{{"role", "user"}, {"content", content}}}},
                                        {"max_output_tokens", 16},
-                                       {"temperature", 0}});
+                                       {"temperature", 0}}, socket);
         return accepts_red_probe(result, name);
     }
 
-    V probe_response(const O& request) {
+    V probe_response(const O& request, const ControlSocket& socket) {
         const auto body = serialize(request);
         Curl curl;
         S response;
@@ -333,7 +356,9 @@ namespace {
         curl_easy_setopt(curl.p, CURLOPT_PROXY, "");
         curl_easy_setopt(curl.p, CURLOPT_POSTFIELDS, body.c_str());
         curl.collect_json(response);
+        socket.verify();
         curl.go("http://" + opt.host + "/v1/responses");
+        socket.verify();
         check(bool(engine::json::parse(response)), "invalid probe JSON");
         return j::parse(response);
     }
@@ -367,16 +392,20 @@ namespace {
         const int cap = checked_context(get(m, "context"), "model context");
         bool images = false, parallel = false;
         S profileID = "offline";
-        const bool online = !config || fs::is_socket(opt.admin);
+        const auto socket = ControlSocket::current();
+        const bool online = socket.has_value();
+        check(online || (config && !fs::exists(fs::symlink_status(opt.admin))), "No matching KernStride control socket");
         if (online) {
+            auto send = [&](const O& request) { return probe_response(request, *socket); };
             auto profile = control("capabilities", name);
+            socket->verify();
             check(profile.at("revision") == m.at("revision") && profile.at("context") == m.at("context") &&
                       str(profile.at("identity")) == sha(serialize(A{m.at("manifest"), engine_identity()})),
                   "model changed");
             profileID = str(profile.at("profile"));
             if (profile.at("image").as_bool() && visual(m)) {
                 try {
-                    images = image_probe(name);
+                    images = image_probe(name, *socket);
                 }
                 catch (...) {
                     images = false;
@@ -385,10 +414,10 @@ namespace {
                     std::cerr << "Responses image probe failed, advertising text only\n";
                 }
             }
-            check(probe_tools(name, false, probe_response), "model failed tool call and continuation probe", 503);
+            check(probe_tools(name, false, send), "model failed tool call and continuation probe", 503);
             auto probe = [&](int mode) {
                 try {
-                    return probe_tools(name, mode, probe_response);
+                    return probe_tools(name, mode, send);
                 }
                 catch (const std::exception&) {
                     return false;
@@ -397,7 +426,9 @@ namespace {
             parallel = probe(1);
             std::cerr << "tool_probe auto=1 parallel=" << parallel << " required=" << probe(2) << " named=" << probe(3)
                       << "\n";
+            socket->verify();
             check(control("capabilities", name) == profile, "server capabilities changed");
+            socket->verify();
         }
         O info{{"slug", name},
                {"display_name", name},
@@ -458,6 +489,10 @@ stream_idle_timeout_ms = 600000
         } else {
             check(!fs::exists(fs::symlink_status(profilePath)), "profile changed");
         }
+        check(registered_model(name) == m, "model changed");
+        if (socket) {
+            socket->verify();
+        }
         if (fs::exists(fs::symlink_status(catalog))) {
             check(regular_contents(catalog) == payload, "unmanaged catalog");
         } else {
@@ -476,6 +511,7 @@ stream_idle_timeout_ms = 600000
         }
         a.push_back(nullptr);
         check(!setenv("CODEX_HOME", root.c_str(), 1), "CODEX_HOME");
+        socket->verify();
         execvp("codex", a.data());
         throw Error("codex launch");
     }
@@ -796,29 +832,6 @@ stream_idle_timeout_ms = 600000
         check(opt.port > 0 && opt.port < 65536, "port");
         opt.admin = opt.home / ("control-" + std::to_string(opt.port) + ".sock");
     }
-    // Pin the control socket identity across model lookup and interactive turns.
-    // A new service on the same port must not inherit an existing conversation.
-    struct ControlSocket {
-        dev_t device;
-        ino_t inode;
-
-        static std::optional<ControlSocket> current() {
-            struct stat info{};
-            if (lstat(opt.admin.c_str(), &info)) {
-                check(errno == ENOENT, "Cannot inspect KernStride control socket");
-                return std::nullopt;
-            }
-            if (!S_ISSOCK(info.st_mode)) {
-                return std::nullopt;
-            }
-            return ControlSocket{info.st_dev, info.st_ino};
-        }
-        void verify() const {
-            auto socket = current();
-            check(socket && device == socket->device && inode == socket->inode,
-                  "KernStride control socket changed");
-        }
-    };
     std::optional<ControlSocket> lookup_server(const S& name) {
         const bool hub = engine::is_hub_model_id(name);
         check(valid_alias(name) || hub, "model");
