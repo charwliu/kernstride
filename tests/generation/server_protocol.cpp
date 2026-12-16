@@ -182,6 +182,20 @@ static void admission_test() {
     mixed.grant(image);
     mixed.cancel(blocked);
     check(mixed.eligible(speech, now, idle), "media queue release");
+    {
+        using namespace std::chrono_literals;
+        AdmissionQueue delays;
+        auto waiting = delays.push("m", "large", end);
+        delays.pressure(waiting, now);
+        check(delays.backing_off(waiting, now + 90ms) && delays.wake_at(waiting, now + 90ms) == now + 100ms,
+              "unrelated wakeup must not postpone memory retry");
+        auto urgent = delays.push("@image", "@image", now + 40ms);
+        delays.pressure(urgent, now);
+        check(delays.wake_at(urgent, now + 20ms) == now + 40ms, "queue deadline caps reservation wait");
+        delays.released();
+        check(!delays.backing_off(waiting, now) && delays.eligible(waiting, now, idle),
+              "released preview memory ends backoff");
+    }
     AdmissionQueue bounded;
     auto large = bounded.push("m", "large", end);
     auto later = bounded.push("m", "large", end);
@@ -863,6 +877,48 @@ int main(int argc, char** argv) {
     check(header.preview_denials == 3 && !header.preview_host && !header.preview_device, "preview reservation");
     header.device_limit = 1;
     preview(); // cached preview does not allocate a texture
+    auto expect_control = [](auto operation, int status, const S& code) {
+        try {
+            operation();
+        } catch (const Error& error) {
+            check(error.status == status && error.code == code, "cached media cancellation classification");
+            return;
+        }
+        throw Error("cached media ignored request control");
+    };
+    auto cached_preview = [&](const MediaControl& control) {
+        Media m;
+        A parts;
+        m.append(parts, O{{"type","input_image"},{"image_url",previewURL}}, false, false, {}, "content", control);
+    };
+    MediaControl expired;
+    expired.deadline = AdmissionClock::now();
+    MediaControl revoked;
+    revoked.cancelled = [] { return true; };
+    expect_control([&] { cached_preview(expired); }, 504, "service_timeout");
+    expect_control([&] { cached_preview(revoked); }, 499, "cancelled");
+    {
+        // Pause the owner at its first check inside the preview gate.
+        std::promise<void> entered, release;
+        auto resume = release.get_future().share();
+        MediaControl owner;
+        owner.cancelled = [&, checks = 0]() mutable {
+            if (++checks == 2) {
+                entered.set_value();
+                resume.wait_for(std::chrono::seconds(2));
+            }
+            return false;
+        };
+        auto active = std::async(std::launch::async, [&] { cached_preview(owner); });
+        check(entered.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready, "preview owner");
+        MediaControl waiter;
+        auto start = AdmissionClock::now();
+        waiter.deadline = start + std::chrono::milliseconds(30);
+        expect_control([&] { cached_preview(waiter); }, 504, "service_timeout");
+        release.set_value();
+        active.get();
+        check(AdmissionClock::now() - start < std::chrono::seconds(1), "preview wait respects earlier deadline");
+    }
     header.device_limit = 64 << 20;
     for (const S detail : {"auto", "low", "original", "high"}) {
         Media media;
@@ -937,6 +993,8 @@ int main(int argc, char** argv) {
     paired.append(standard, video_part, false, true);
     check(automatic.resolve("a").size() == 3, "overlapping media digests");
     auto expected = paired.resolve("a");
+    expect_control([&] { paired.resolve("a", nullptr, expired); }, 504, "service_timeout");
+    expect_control([&] { paired.resolve("a", nullptr, revoked); }, 499, "cancelled");
     auto pinned = paired.pin("a");
     pinned.verify("a");
     rejects([&] { pinned.verify("b"); });

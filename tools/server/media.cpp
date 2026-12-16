@@ -175,7 +175,8 @@ namespace {
     struct PreviewLease {
         using Memory = engine::runtime::WorkerMemory;
         Memory& memory = engine::runtime::memory;
-        explicit PreviewLease(uint64_t pixels) {
+        std::unique_lock<std::timed_mutex>& gate;
+        PreviewLease(uint64_t pixels, std::unique_lock<std::timed_mutex>& gate) : gate(gate) {
             check(memory.data && pixels && pixels <= 16777216, "preview admission", 503);
             Memory::Lease lock(memory, 0);
             auto& h = *memory.data;
@@ -193,8 +194,13 @@ namespace {
             h.preview_device = device;
         }
         ~PreviewLease() {
-            Memory::Lease lock(memory, 0);
-            memory.data->preview_host = memory.data->preview_device = 0;
+            {
+                Memory::Lease lock(memory, 0);
+                memory.data->preview_host = memory.data->preview_device = 0;
+            }
+            // Cache clear takes the admission mutex before the preview gate.
+            gate.unlock();
+            preview_released();
         }
         PreviewLease(const PreviewLease&) = delete;
     };
@@ -210,7 +216,17 @@ namespace {
     A preview(std::vector<S> args, const S& digest, const MediaControl& control) {
         const auto key = decoder_identity() + digest;
         std::unique_lock gate(previewGate, std::defer_lock);
-        check(gate.try_lock_for(std::chrono::seconds(10)), "preview busy", 429);
+        using Clock = std::chrono::steady_clock;
+        const auto limit = std::min(control.deadline, Clock::now() + std::chrono::seconds(10));
+        for (;;) {
+            control.check_service();
+            const auto now = Clock::now();
+            check(now < limit, "preview busy", 429);
+            if (gate.try_lock_until(std::min(limit, now + std::chrono::milliseconds(100)))) {
+                break;
+            }
+        }
+        control.check_service();
         {
             std::lock_guard lock(mappingMutex);
             if (auto it = previews.find(key); it != previews.end()) {
@@ -218,7 +234,7 @@ namespace {
             }
         }
         auto metadata = media_plan(args, control);
-        PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>());
+        PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>(), gate);
         args.emplace_back("statistics");
         auto plan = media_plan(args, control);
         check(plan.size() == 5 && metadata.size() == 4 && std::equal(metadata.begin(), metadata.end(), plan.begin()),
@@ -545,6 +561,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
     A result;
     size_t cursor = 0;
     for (auto& job : jobs) {
+        control.check_service();
         const auto groups = (job.plan.at(2).as_array().size() + 1) / 2;
         auto id = mapping_key(job, scope);
         check(hash_file(job.args[2]) == job.digest, "media changed", 503);
@@ -602,6 +619,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
             }
             mappings[id] = std::move(verified);
         }
+        control.check_service();
         for (auto& digest : job.patches) {
             result.emplace_back(digest);
         }

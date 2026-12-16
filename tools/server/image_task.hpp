@@ -47,7 +47,8 @@ struct ImageTask {
     S event;
     std::exception_ptr error;
     std::jthread worker;
-    explicit ImageTask(std::shared_ptr<const engine::image::Plan> p) : plan(std::move(p)) {
+    ImageTask(std::shared_ptr<const engine::image::Plan> p, const std::function<void()>& validate) :
+        plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         for (;;) {
             {
@@ -64,6 +65,7 @@ struct ImageTask {
                     used += std::max(w.current, w.planned);
                 }
                 if (h.reserved() <= h.budget - plan->bytes && used <= h.device_limit - plan->bytes) {
+                    validate();
                     image.planned = plan->bytes;
                     owns = true;
                     return;

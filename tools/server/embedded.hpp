@@ -202,13 +202,13 @@ media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const s
         p->image->verify();
     }
 #endif
-    ks::runtime.admit_media(bool(p->speech), wait, probe, [&] {
+    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate) {
         if (p->speech) {
-            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech);
+            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate);
         }
 #ifdef ENGINE_HAS_METAL_PROJECTION
         else if (p->image)
-            ticket->image = std::make_unique<embedded::ImageTask>(p->image);
+            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate);
 #endif
         else
             throw ks::Error("media plan");

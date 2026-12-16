@@ -661,6 +661,11 @@ namespace {
         }
     }
 } // namespace
+void preview_released() {
+    std::lock_guard lock(runtime.mutex);
+    runtime.queue.released();
+    runtime.changed.notify_all();
+}
 A media_plan(const std::vector<S>& args, const MediaControl& control) {
     Child p;
     p.deadline = std::min(control.deadline, AdmissionClock::now() + std::chrono::seconds(45));

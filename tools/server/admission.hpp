@@ -61,6 +61,14 @@ public:
     void pressure(Ticket ticket, AdmissionClock::time_point now) {
         ticket->retry = now + std::chrono::milliseconds(100);
     }
+    // Unrelated notifications must not restart a reservation's 100 ms delay.
+    AdmissionClock::time_point wake_at(Ticket ticket, AdmissionClock::time_point now) const {
+        auto wake = std::min(ticket->expiry, now + std::chrono::milliseconds(100));
+        return ticket->retry > now ? std::min(wake, ticket->retry) : wake;
+    }
+    bool backing_off(Ticket ticket, AdmissionClock::time_point now) const {
+        return ticket->retry > now;
+    }
     void released() {
         for (auto& entry : pending) {
             if (entry.retry != AdmissionClock::time_point{}) {

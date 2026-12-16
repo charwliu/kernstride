@@ -257,25 +257,27 @@ struct Runtime {
         const auto start = Clock::now(), end = wait.count() ? start + wait : Clock::time_point::max();
         const S name = speech ? "@speech" : "@image";
         std::unique_lock lock(mutex);
-        const auto id = queue.push(name, name, end);
         Clock::duration memory{};
+        const std::function<void()> validate = [&] {
+            connected();
+            check(!stopping, "shutdown", 503);
+            AdmissionDeadline{end, Clock::time_point::max()}.check_at(Clock::now());
+        };
+        const auto id = queue.push(name, name, end);
         try {
             for (;;) {
-                connected();
-                check(!stopping, "shutdown", 503);
-                auto now = Clock::now();
-                if (now >= end) {
-                    throw Error("media queue timeout", 429, "queue_timeout");
-                }
-                bool pressure = false;
+                validate();
+                const auto now = Clock::now();
+                bool pressure = queue.backing_off(id, now);
                 if (!draining &&
                     queue.eligible(id, now, [&](auto& model, auto& target) { return unavailable(model, target); })) {
                     try {
-                        reserve();
+                        // Evicting idle workers can block. Validate again at the ledger commit.
+                        reserve(validate);
                         media_busy[speech] = true;
                         media_memory_ms[speech] = std::chrono::duration<double, std::milli>(memory).count();
                         media_queue_ms[speech] =
-                            std::chrono::duration<double, std::milli>(now - start - memory).count();
+                            std::chrono::duration<double, std::milli>(Clock::now() - start - memory).count();
                         queue.grant(id);
                         changed.notify_all();
                         return;
@@ -293,8 +295,7 @@ struct Runtime {
                     throw Error("media busy", 429);
                 }
                 const auto before = Clock::now();
-                // Releases wake waiters immediately. Only the peer liveness check needs a timeout.
-                changed.wait_until(lock, std::min(end, before + std::chrono::milliseconds(100)));
+                changed.wait_until(lock, queue.wake_at(id, before));
                 if (pressure) {
                     memory += Clock::now() - before;
                 }
@@ -462,18 +463,17 @@ struct Runtime {
         check(temporary <= maximum && model->bytes <= maximum - temporary, "media memory budget", 503);
 
         std::unique_lock lock(mutex);
-        const auto expiry = limits.expiry();
         auto label = field(model->entry, "id");
         auto identity = model->digest;
         const auto capacity = model->entry.at("context").to_number<uint64_t>();
-        const auto id = queue.push(model->digest, target, expiry, label);
+        const auto id = queue.push(model->digest, target, limits.expiry(), label);
         bool queued = true;
         Clock::duration memory_wait{};
         auto wait_for_memory = [&] {
             const auto before = Clock::now();
             queue.pressure(id, before);
             changed.notify_all();
-            changed.wait_until(lock, std::min(expiry, before + std::chrono::milliseconds(100)));
+            changed.wait_until(lock, queue.wake_at(id, before));
             memory_wait += Clock::now() - before;
         };
         auto busy = [&](const S& digest, const S& session) { return unavailable(digest, session); };
@@ -484,13 +484,13 @@ struct Runtime {
                 }
                 check(!stopping, "shutdown", 503);
                 auto now = Clock::now();
+                limits.check_at(now);
                 for (auto& s : slots) {
                     if (s.busy && s.model->digest == model->digest && s.retries &&
                         std::string_view(s.phase.load()) != "ready") {
                         throw Error("worker recovering", 503, "worker_recovering");
                     }
                 }
-                limits.check_at(now);
                 if (!draining && queue.eligible(id, now, busy)) {
                     Resident* selected = nullptr;
                     uint64_t live = 0;
@@ -561,6 +561,10 @@ struct Runtime {
                         // Recheck atomically, then release the ledger before waiting.
                         auto reserve = [&] {
                             SharedMemory::Lease ledger(shared_memory, 0);
+                            if (connected) {
+                                connected();
+                            }
+                            check(!stopping, "shutdown", 503);
                             limits.check_at(Clock::now());
                             const auto extra = selected->model ? temporary : requested;
                             const auto device = selected->model ? 0 : requested - model->host - temporary;
@@ -623,8 +627,9 @@ struct Runtime {
                     queue.pressure(id, t);
                     changed.notify_all();
                 }
-                changed.wait_until(lock, std::min(expiry, t + std::chrono::milliseconds(100)));
-                if (waiting_memory) {
+                const bool pressure = waiting_memory || queue.backing_off(id, t);
+                changed.wait_until(lock, queue.wake_at(id, t));
+                if (pressure) {
                     memory_wait += Clock::now() - t;
                 }
             }

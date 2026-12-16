@@ -136,7 +136,16 @@ struct MediaLimits {
 struct MediaControl {
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     std::function<bool()> cancelled;
+    void check_service() const {
+        if (cancelled && cancelled()) {
+            throw Error("cancelled", 499, "cancelled");
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw Error("media service timeout", 504, "service_timeout");
+        }
+    }
 };
+void preview_released();
 struct Media {
     Temp root;
     struct Job {

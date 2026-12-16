@@ -185,7 +185,8 @@ struct SpeechTask {
     S event;
     uint32_t frames = 0, rate = 0;
     bool done = false;
-    explicit SpeechTask(std::shared_ptr<const SpeechPlan> p) : plan(std::move(p)) {
+    SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate) :
+        plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         std::lock_guard guard(QwenSpeech::slotMutex);
         check(!QwenSpeech::busy, "speech busy", 429);
@@ -216,6 +217,7 @@ struct SpeechTask {
                     fits = used <= h.device_limit - device;
                 }
                 if (fits) {
+                    validate();
                     slot.planned = device;
                     slot.host = host;
                     QwenSpeech::busy = true;
