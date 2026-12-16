@@ -38,6 +38,19 @@ with tempfile.TemporaryDirectory() as directory:
         finally:
             conn.close()
 
+    def expect_response(extra, status):
+        # Withhold the body until the server either accepts the upload or rejects the headers.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn, conn.makefile("rb") as stream:
+            headers = (f"POST /v1/responses HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer registry-test\r\n"
+                       f"Content-Length: 2\r\nContent-Type: application/json\r\n{extra}\r\n\r\n")
+            conn.sendall(headers.encode())
+            line = stream.readline()
+            assert line.startswith(f"HTTP/1.1 {status} ".encode()), (extra, line)
+            if status == 100:
+                assert stream.readline() == b"\r\n"
+                conn.sendall(b"{}")
+                assert stream.readline().startswith(b"HTTP/1.1 400 ")
+
     with subprocess.Popen([exe, "serve", "--cache-ram-mib", "0"], env=env) as server:
         try:
             for _ in range(200):
@@ -47,6 +60,12 @@ with tempfile.TemporaryDirectory() as directory:
                 time.sleep(0.05)
             else:
                 raise AssertionError("startup timeout")
+            expect_response("Expect: 100-Continue", 100)
+            expect_response("Expect: unsupported", 417)
+            expect_response("Expect: 100-continue\r\nexpect: 100-continue", 417)
+            expect_response("Expect: 100-continue\r\ncontent-type: multipart/form-data", 400)
+            expect_response("Expect: 100-continue\r\nHost: localhost", 403)
+            expect_response("Expect: 100-continue\r\nAuthorization: Bearer other", 401)
             assert request("models/copy", 401, auth=False)["error"]["code"] == "invalid_api_key"
             assert request("models", 503)["error"]["code"] == "invalid_registration"
             assert request("models/copy", 503)["error"]["code"] == "invalid_registration"

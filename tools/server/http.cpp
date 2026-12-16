@@ -422,11 +422,13 @@ namespace {
             check(!ec, "headers");
             auto& req = parser.get();
             auto host = S(req[http::field::host]);
-            check(std::regex_match(host, std::regex(R"((localhost|127\.0\.0\.1)(:\d+)?)")) &&
+            check(req.count(http::field::host) == 1 &&
+                      std::regex_match(host, std::regex(R"((localhost|127\.0\.0\.1)(:\d+)?)")) &&
                       !req.count(http::field::origin),
                   "host",
                   403);
-            if (!opt.key.empty() && sha(S(req[http::field::authorization])) != sha("Bearer " + opt.key)) {
+            if (!opt.key.empty() && (req.count(http::field::authorization) != 1 ||
+                                     sha(S(req[http::field::authorization])) != sha("Bearer " + opt.key))) {
                 throw Error("API key", 401, "invalid_api_key");
             }
             S path(req.target());
@@ -474,15 +476,22 @@ namespace {
             };
             auto wait = limit("X-KernStride-Queue-Ms", 120000, 120000);
             auto service = limit("X-KernStride-Service-Ms", 3600000, 0);
+            auto read_body = [&] {
+                check(!req.count(http::field::transfer_encoding) && parser.content_length().value_or(0) > 0, "body");
+                check(req.count(http::field::content_type) <= 1, "Content-Type");
+                if (req.count(http::field::expect)) {
+                    check(req.count(http::field::expect) == 1 &&
+                              boost::beast::iequals(req[http::field::expect], "100-continue"),
+                          "Expect", 417);
+                    write("HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                http::read(s, buffer, parser);
+            };
             chat = path == "/v1/chat/completions";
             bool video = opt.video && path == "/kernstride/v1/responses";
             if (req.method() == http::verb::post && MediaEndpoints::matches(path)) {
                 check(media.enabled(path), "endpoint", 404);
-                check(!req.count(http::field::transfer_encoding) && parser.content_length().value_or(0) > 0, "body");
-                if (req[http::field::expect] == "100-continue") {
-                    write("HTTP/1.1 100 Continue\r\n\r\n");
-                }
-                http::read(s, buffer, parser);
+                read_body();
                 auto input = MediaEndpoints::parse(S(req[http::field::content_type]), req.body());
                 if (auto stream = input.if_contains("stream")) {
                     check(stream->is_bool(), "stream");
@@ -521,11 +530,7 @@ namespace {
             check(req.method() == http::verb::post && (video || chat || path == "/v1/responses"), "endpoint", 404);
 
             check(req.count("X-KernStride-Session") <= 1, "duplicate session");
-            check(!req.count(http::field::transfer_encoding) && parser.content_length().value_or(0) > 0, "body");
-            if (req[http::field::expect] == "100-continue") {
-                write("HTTP/1.1 100 Continue\r\n\r\n");
-            }
-            http::read(s, buffer, parser);
+            read_body();
             check(bool(engine::json::parse(req.body())), "JSON");
             auto body = j::parse(req.body(), ec);
             check(!ec && body.is_object(), "body");

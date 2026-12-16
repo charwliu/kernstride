@@ -841,6 +841,19 @@ int main(int argc, char** argv) {
         };
         rejects([&] { form("input", S(1, char(255))); });
         check(field(form("file", S(1, char(255))), "file") == "/w==", "raw bytes allowed for files");
+        for (S tail : {"; boundary", ";boundary=", ";charset=\"unfinished", ";charset=utf-8 junk"}) {
+            rejects([&] { MediaEndpoints::parse(mime + tail, part + "--ks--"); });
+        }
+        for (S bad : {"ks ", "ks\t", "ks@", "ks[1]"}) {
+            rejects([&] { MediaEndpoints::parse("multipart/form-data; boundary=\"" + bad + "\"", "--" + bad + "--"); });
+        }
+        for (S bad : {"input; name=", "input;filename=\"unfinished", "input junk", "input\r\nBad Header: a",
+                      "input\r\n: x", "input\r\nX-Test: a\x7f"}) {
+            rejects([&] { form(bad, "text"); });
+        }
+        auto quoted = MediaEndpoints::parse("multipart/form-data; boundary=\"a b:c\"",
+            "--a b:c\r\nContent-Disposition: form-data; filename=\"a\\\";b\"; name=\"文本\"\r\n\r\nok\r\n--a b:c--");
+        check(field(quoted, "文本") == "ok", "escaped multipart filename and UTF-8 field name");
         auto upload = [](S name, S bytes) {
             return "--ks\r\nContent-Disposition: form-data; name=\"" + name +
                    "\"; filename=\"ignored\"\r\n\r\n" + bytes + "\r\n";

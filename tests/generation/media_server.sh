@@ -52,6 +52,12 @@ for fields, key in [
 ]:
     status, result = request("images/edits", common + fields + b"--ks--\r\n", "multipart/form-data; boundary=ks")
     assert status == 400 and result["error"]["param"] == key, (status, result)
+for body, mime, key in [
+    (common, "multipart/form-data; boundary=ks; boundary=", "multipart boundary"),
+    (field('image";name="', b"bad"), "multipart/form-data; boundary=ks", "multipart name"),
+]:
+    status, result = request("images/edits", body + b"--ks--\r\n", mime)
+    assert status == 400 and result["error"]["param"] == key, (status, result)
 # Complete a two-reference edit with synthetic black and white pixels.
 white = png[:33] + chunk(b"IDAT", zlib.compress(bytes([0, 255]))) + chunk(b"IEND", b"")
 edit = (field("model", b"qwen-image-2.1") + field("prompt", b"black and white squares") +

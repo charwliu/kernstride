@@ -1,7 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <boost/beast/core/string.hpp>
-#include <boost/beast/http/rfc7230.hpp>
+#include <string_view>
 #include <mutex>
 #include <thread>
 #include "kernstride/inference_bridge.h"
@@ -120,17 +121,55 @@ struct MediaEndpoints {
         return ids;
     }
     // Client data never supplies a path. Only the server chooses local filenames.
+    static bool tokenChar(char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               std::string_view("!#$%&'*+-.^_`|~").find(c) != S::npos;
+    }
+    static bool headerChar(unsigned char c) {
+        return c == '\t' || (c >= 32 && c != 127);
+    }
+    // Consume the entire suffix. A valid prefix must not hide a malformed second parameter.
     static S parameter(const S& header, const S& name) {
-        auto start = header.find(';');
-        check(start != S::npos, "multipart " + name);
+        const auto error = "multipart " + name;
+        auto pos = header.find(';');
+        check(pos != S::npos, error);
+        auto space = [&] {
+            while (pos < header.size() && (header[pos] == ' ' || header[pos] == '\t')) ++pos;
+        };
+        auto token = [&] {
+            auto first = pos;
+            while (pos < header.size() && tokenChar(header[pos])) ++pos;
+            check(pos > first, error);
+            return header.substr(first, pos - first);
+        };
         S value;
-        for (auto [key, text] : boost::beast::http::param_list{std::string_view(header).substr(start)}) {
-            if (boost::beast::iequals(key, name)) {
-                check(value.empty() && !text.empty(), "multipart " + name);
-                value = text;
+        while (pos < header.size()) {
+            check(header[pos++] == ';', error);
+            space();
+            auto key = token();
+            space();
+            check(pos < header.size() && header[pos++] == '=', error);
+            space();
+            S text;
+            if (pos < header.size() && header[pos] == '"') {
+                ++pos;
+                while (pos < header.size() && header[pos] != '"') {
+                    if (header[pos] == '\\') ++pos;
+                    check(pos < header.size() && headerChar(header[pos]), error);
+                    text += header[pos++];
+                }
+                check(pos < header.size(), error);
+                ++pos;
+            } else {
+                text = token();
             }
+            if (boost::beast::iequals(key, name)) {
+                check(value.empty() && !text.empty(), error);
+                value = std::move(text);
+            }
+            space();
         }
-        check(!value.empty(), "multipart " + name);
+        check(!value.empty(), error);
         return value;
     }
     static O parse(const S& content, const S& body) {
@@ -142,7 +181,9 @@ struct MediaEndpoints {
             return std::move(value.as_object());
         }
         S boundary = parameter(content, "boundary");
-        check(!boundary.empty() && boundary.size() <= 70 && boundary.find_first_of("\r\n") == S::npos,
+        check(boundary.size() <= 70 && boundary.back() != ' ' &&
+                  boundary.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                             "'()+_,-./:=? ") == S::npos,
               "multipart boundary");
         auto marker = "--" + boundary;
         O result;
@@ -164,7 +205,8 @@ struct MediaEndpoints {
                 auto next = body.find("\r\n", line);
                 auto header = body.substr(line, next - line);
                 auto colon = header.find(':');
-                check(colon != S::npos, "multipart header");
+                check(colon != S::npos && colon > 0 && std::all_of(header.begin(), header.begin() + colon, tokenChar) &&
+                          std::all_of(header.begin() + colon + 1, header.end(), headerChar), "multipart header");
                 if (boost::beast::iequals(header.substr(0, colon), "Content-Disposition")) {
                     auto disposition = header.substr(colon + 1);
                     check(key.empty() &&
