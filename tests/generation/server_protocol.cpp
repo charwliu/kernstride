@@ -774,6 +774,15 @@ int main(int argc, char** argv) {
         rejects([&] { collect(plain, "<think>unfinished"); });
         rejects([&] { collect(plain, "prefix<thin"); });
         rejects([&] { collect(plain, "prefix<tool_ca"); });
+        for (auto suffix : {"<t", "<to", "<too", "<tool", "<tool_ca"}) {
+            rejects([&] { collect(plain, "visible"s + suffix, false); });
+        }
+        for (auto suffix : {"<", "</", "<th", "</th", "<think"}) {
+            auto truncated = collect(plain, "visible"s + suffix, false);
+            check(truncated.at("output").at(0).at("content").at(0).at("text") == "visible", "partial marker");
+        }
+        check(collect(plain, "a < b <table> <").at("output").at(0).at("content").at(0).at("text") ==
+              "a < b <table> <", "ordinary angle brackets");
         rejects([&] { collect(plain, "<think><think>nested</think>"); });
         auto partial = collect(plain, "visible<thin", false);
         check(partial.at("output").at(0).at("content").at(0).at("text") == "visible", "partial reasoning marker");
@@ -841,11 +850,33 @@ int main(int argc, char** argv) {
     follow["input"] = items;
     rejects([&] { Request x(follow, false, false); });
     for (int i : {1, 0}) {
-        items.emplace_back(O{{"type", "function_call_output"}, {"call_id", items[i].at("call_id")}, {"output", "ok"}});
+        items.emplace_back(O{{"type", "function_call_output"}, {"call_id", items[i].at("call_id")},
+                             {"output", i ? "red" : "blue"}});
     }
+    auto check_pairing = [&](O request, bool chat) {
+        auto& history = request.at(chat ? "messages" : "input").as_array();
+        auto key = chat ? "tool_call_id" : "call_id";
+        Request original(request, chat, false);
+        auto& first = history[history.size()-2].at(key);
+        auto& second = history.back().at(key);
+        first.swap(second);
+        Request swapped(request, chat, false);
+        check(original.segments != swapped.segments, "result binding lost");
+        auto red = std::ranges::find(original.segments, V(A{false, "Result for tool call #2:\nred"}));
+        auto blue = std::ranges::find(original.segments, V(A{false, "Result for tool call #1:\nblue"}));
+        check(red < blue && blue != original.segments.end(), "out-of-order tool results");
+        first = second;
+        rejects([&] { Request duplicate(request, chat, false); });
+    };
     follow["input"] = items;
-    Request answer(follow, false, false);
-    check(std::ranges::find(answer.segments, V(A{false, "ok"})) != answer.segments.end(), "tool output");
+    check_pairing(follow, false);
+    auto chatHistory = j::parse(R"({"model":"q","messages":[
+        {"role":"assistant","tool_calls":[
+            {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":"red"},
+        {"role":"tool","tool_call_id":"a","content":"blue"}]})");
+    check_pairing(chatHistory.as_object(), true);
     rejects([&] { collect(r, S(call).replace(call.find("read"), 4, "bad")); });
     rejects([&] { collect(r, S(call).replace(call.find("3"), 1, "bad")); });
     rejects([&] { collect(r, call, false); });

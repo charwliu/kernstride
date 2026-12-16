@@ -89,13 +89,22 @@ int main(int argc, char** argv) try {
     auto cancelled = take(Runtime::begin(q, std::move(ticket)));
     cancelled.cancel();
     cancelled.cancel();
+    // Keep the cancelled generation alive without advancing it. No named
+    // session should remain queued behind a reader that has stopped polling.
+    auto retry = take(model.prepare(ChatRequest::text("same session", 1)));
+    auto waiting = std::async(std::launch::async, [&] { return Runtime::admit(retry, "other"); });
+    if (waiting.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+        retry.cancel();
+        return 34;
+    }
+    { auto replacement = take(waiting.get()); }
     auto error = cancelled.next();
     if (error || error.error().code != 499) {
         return 5;
     }
     auto other = take(model.prepare(
         ChatRequest::text("请用中文解释什么是前缀复用，字数限制在一百字之内。", 32)));
-    auto permit = take(Runtime::admit(other, "test"));
+    auto permit = take(Runtime::admit(other)); // anonymous chat
     auto stream = take(Runtime::begin(other, std::move(permit)));
     if (Runtime::begin(other, std::move(permit))) {
         return 6;

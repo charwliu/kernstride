@@ -223,7 +223,11 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             std::cout << "dropped" << std::endl;
             continue;
         }
-        require(line == "begin", ErrorCode::invalid_argument, "Invalid prefix lease");
+        require(line == "begin" || (line.starts_with("begin req_") && line.size() == 42 &&
+                                     line.find_first_not_of("0123456789abcdef", 10) == std::string::npos),
+                ErrorCode::invalid_argument, "Invalid prefix lease");
+        const auto activation = line;
+        const auto request_id = line == "begin" ? std::string("legacy") : line.substr(6);
         using Clock = std::chrono::steady_clock;
         auto elapsed_ms = [](Clock::time_point start) {
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -276,7 +280,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             snapshot = cache.pin(std::span(ids).first(snapshot.position), 0);
             std::cout << "[" << snapshot.position << "," << snapshot.bytes() << ",\"" << snapshot.source << "\"]"
                       << std::endl;
-            require(bool(std::getline(std::cin, line)) && line == "begin",
+            require(bool(std::getline(std::cin, line)) && line == activation,
                     ErrorCode::invalid_argument,
                     "Invalid replacement lease");
             begin = Clock::now();
@@ -384,9 +388,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         unwrap(session.set_visual_inputs(std::move(spans)));
         const auto& metrics = cache.metrics;
         const auto restore_ms = metrics.pin_ms + retries_ms + elapsed_ms(begin);
-        std::fprintf(stderr, "cache pin_ms=%.3f ssd_read_bytes=%llu ssd_read_ms=%.3f ssd_verify_ms=%.3f upload_ms=%.3f\n",
+        std::fprintf(stderr, "cache pin_ms=%.3f ssd_read_bytes=%llu ssd_read_ms=%.3f ssd_verify_ms=%.3f upload_ms=%.3f request_id=%s\n",
                      metrics.pin_ms, static_cast<unsigned long long>(metrics.read_bytes), metrics.read_ms,
-                     metrics.verify_ms, metrics.upload_ms);
+                     metrics.verify_ms, metrics.upload_ms, request_id.c_str());
         send(V(V::Object{{"cached", json::number(uint64_t(committed.size()))}, {"source", V(source)},
                          {"restore_ms", json::number(restore_ms)}}));
         auto select = [&](uint32_t token) {
@@ -401,7 +405,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 }
                 greedy = next;
             } else {
-                next = sample(unwrap(session.consume(token, true)).logits, temperature, top_p);
+                auto logits = unwrap(session.consume(token, true)).logits;
+                if (audit) record(logits);
+                next = sample(logits, temperature, top_p);
                 greedy.reset();
             }
             committed.push_back(token);
@@ -485,8 +491,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             }
         };
         std::fprintf(stderr,
-                     "worker_first_token_ms %.3f suffix_prefill_ms=%.3f selection_ms=%.3f\n",
-                     metrics.pin_ms + retries_ms + elapsed_ms(begin), suffix_ms, selection_ms);
+                     "worker_first_token_ms %.3f suffix_prefill_ms=%.3f selection_ms=%.3f request_id=%s\n",
+                     metrics.pin_ms + retries_ms + elapsed_ms(begin), suffix_ms, selection_ms, request_id.c_str());
         const auto decoding = std::chrono::steady_clock::now();
         emit_token(next);
         record_boundary();
@@ -576,21 +582,22 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             }
         }
         std::fprintf(stderr,
-                     "worker_decode_ms %.3f tokens=%llu\n",
+                     "worker_decode_ms %.3f tokens=%llu request_id=%s\n",
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decoding).count(),
-                     static_cast<unsigned long long>(count - 1));
+                     static_cast<unsigned long long>(count - 1), request_id.c_str());
         if (audit_root) {
             require(std::fclose(audit_rows.release()) == 0, ErrorCode::io, "Close visual audit");
         }
         std::fprintf(stderr,
-                     "proposed=%llu accepted=%llu tree_rows=%u\n",
+                     "proposed=%llu accepted=%llu tree_rows=%u request_id=%s\n",
                      static_cast<unsigned long long>(proposed),
                      static_cast<unsigned long long>(accepted),
-                     physical);
-        std::fprintf(stderr, "verification max_physical_rows=%u max_valid_rows=%u max_depth=%u\n", physical, valid, depth);
-        std::fprintf(stderr, "decode=%s verified=%llu rounds=%llu\n", temperature ? "sample" : mode.c_str(),
+                     physical, request_id.c_str());
+        std::fprintf(stderr, "verification max_physical_rows=%u max_valid_rows=%u max_depth=%u request_id=%s\n",
+                     physical, valid, depth, request_id.c_str());
+        std::fprintf(stderr, "decode=%s verified=%llu rounds=%llu request_id=%s\n", temperature ? "sample" : mode.c_str(),
                      static_cast<unsigned long long>(verified),
-                     static_cast<unsigned long long>(rounds));
+                     static_cast<unsigned long long>(rounds), request_id.c_str());
         const auto last = unwrap(utf8.finish());
         if (!last.empty()) send(V(last));
         runtime::memory.sample();

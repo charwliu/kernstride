@@ -437,7 +437,8 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
         }
         auto ticket = std::make_unique<KSPermit>();
         auto& input = *p->input;
-        auto id = embedded::key(*input.model, session);
+        // A one-shot chat still needs an independent writable session.
+        auto id = session ? embedded::key(*input.model, session) : uid("anonymous_");
         auto slot = embedded::slot(id);
         auto lease = std::make_shared<embedded::Lease>();
         check(!input.leased.exchange(true), "prepared request already leased", 409);
@@ -593,7 +594,12 @@ void ks_cancel(KSGeneration* g) {
             return;
         }
 #endif
-        g->lease->cancelled = true;
+        auto& lease = *g->lease;
+        // Signal first so an in-flight receive can leave the critical section.
+        // An idle reader may never call next() again.
+        lease.cancelled = true;
+        std::lock_guard guard(lease.mutex);
+        lease.release();
     }
 }
 int ks_reset(const KSModel* m, const char* session) {

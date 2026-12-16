@@ -6,7 +6,7 @@ exe=$(cd "$1" && pwd)/kernstride
 model=$(cd "$2" && pwd)
 work=$(mktemp -d "${TMPDIR:?}/ks-recovery.XXXXXX")
 export KERNSTRIDE_HOME=$work KERNSTRIDE_HOST=127.0.0.1:${KS_TEST_PORT:-31509}
-unset KERNSTRIDE_API_KEY
+unset KERNSTRIDE_API_KEY KS_VISION_AUDIT_DIR
 server=
 trap 'status=$?; if [ -n "$server" ]; then kill "$server" 2>/dev/null || :; wait "$server" || :; fi; if [ "$status" != 0 ]; then tail -25 "$work/log"; fi; rm -rf "$work"' EXIT
 printf 'FROM "%s"\nPARAMETER num_ctx 2048\n' "$model" >"$work/Modelfile"
@@ -28,7 +28,7 @@ interrupt_worker() {
 }
 await_match 'KernStride http' "$work/log"
 request() {
-    curl -fsSN --max-time 300 -H 'Content-Type: application/json' --data "$1" "http://$KERNSTRIDE_HOST/v1/responses"
+    curl -sSN -D "$work/headers" --max-time 300 -H 'Content-Type: application/json' --data "$1" "http://$KERNSTRIDE_HOST/v1/responses"
 }
 prompt=$(awk 'BEGIN {for(i=0;i<1014;i++) printf " A"}')
 request "{\"model\":\"test\",\"input\":\"$prompt\",\"max_output_tokens\":1}" >"$work/result" &
@@ -36,12 +36,34 @@ client=$!
 await_match '^prefix ' "$work/log"
 interrupt_worker
 wait "$client"
+request_id() {
+    awk 'tolower($1)=="x-request-id:" {gsub(/\r/,"",$2); print $2}' "$work/headers"
+}
+first_id=$(request_id)
+echo "$first_id" | grep -Eq '^req_[0-9a-f]{32}$'
+if [ "${KS_VISION_AUDIT+x}" = x ]; then
+    grep -q '^HTTP/1.1 503 ' "$work/headers"
+    grep -q '"error"' "$work/result"
+    grep -q "^request failed .*request_id=$first_id" "$work/log"
+    if grep -q '^prefill recovery ' "$work/log"; then exit 1; fi
+    echo 'Logit audit failed without prefill replay'
+    exit 0
+fi
+grep -q '^HTTP/1.1 200 ' "$work/headers"
 grep -q '"output"' "$work/result"
+await_match "^execution_ms .*request_id=$first_id" "$work/log"
+for stage in session cache prefix worker_first_token_ms worker_decode_ms 'decode=native' execution_ms 'prefill recovery' 'test input'; do
+    grep -q "^$stage .*request_id=$first_id" "$work/log"
+done
+test "$(grep -c "^session .*request_id=$first_id" "$work/log")" = 2
 request '{"model":"test","input":"请依次列出一到一百。","stream":true,"max_output_tokens":128}' >"$work/stream" &
 client=$!
 await_match '^event: response.output_text.delta' "$work/stream"
 interrupt_worker
 wait "$client"
+second_id=$(request_id)
+test "$second_id" != "$first_id"
+grep -q "^request failed .*request_id=$second_id" "$work/log"
 python3 - "$work/stream" <<'PYTHON'
 import json, sys
 with open(sys.argv[1]) as stream:

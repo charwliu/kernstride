@@ -80,6 +80,15 @@ PYTHON
             test "$(grep -c 'prefix published' "$work/log")" -ge "$publications"
         fi
     done
+    if [ "$mode" = cold ]; then
+        curl -fsS --max-time 300 -H 'Content-Type: application/json' --data '{"model":"test","input":"Repeat this sentence exactly as written. This sentence should contain enough tokens to create a persistent prefix for the next run.","max_output_tokens":3,"temperature":0.7}' "http://$KERNSTRIDE_HOST/v1/responses" >"$work/sampled"
+        count=$(plutil -extract usage.output_tokens raw "$work/sampled")
+        test "$count" -gt 0
+        test "$(wc -c <"$work/output.f32")" -eq $((count * 248320 * 4))
+        head -c 993280 "$work/output.f32" | cmp "$work/reference" -
+        mv "$work/output.f32" "$work/sample.f32"
+        echo "sampled audit rows=$count"
+    fi
     grep -q "^prefix $mode " "$work/log"
     grep -q 'suffix_prefill_ms=.*selection_ms=' "$work/log"
     if [ "$mode" = ssd ]; then

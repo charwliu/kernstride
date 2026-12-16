@@ -59,7 +59,7 @@ run() {
         curl -fsS --max-time 3600 -H 'Content-Type: application/json' --data-binary "@$work/input" \
             "http://$KERNSTRIDE_HOST/v1/responses" >"$out/response" || { tail "$out/log"; exit 1; }
         "$exe" ps --json >"$out/$trial.stats"
-        grep '^test input ' "$out/log" | tail -1 | grep -qx "test input $tokens cached 0 output 12"
+        grep '^test input ' "$out/log" | tail -1 | grep -Eq "^test input $tokens cached 0 output 12 response_id=resp_[0-9a-f]{32} request_id=req_[0-9a-f]{32}$"
         test "$(plutil -extract usage.input_tokens_details.cached_tokens raw "$out/response")" = 0
         expected_rows=12
         if [ "$trial" = hot ]; then expected_rows=24; fi
@@ -67,7 +67,7 @@ run() {
         grep '^audit token=' "$out/log" | tail -12 >"$out/$trial.positions"
         test "$(wc -l <"$out/$trial.positions")" -eq 12
         if [ "$mode" != native ]; then
-            grep '^decode=' "$out/log" | tail -1 | grep -Eq "^decode=$mode verified=[1-9][0-9]* rounds=[1-9][0-9]*$"
+            grep '^decode=' "$out/log" | tail -1 | grep -Eq "^decode=$mode verified=[1-9][0-9]* rounds=[1-9][0-9]* request_id=req_[0-9a-f]{32}$"
         fi
         if [ "$mode" = mtp ]; then
             # A paired trace can match every token and still miss the production tree.
@@ -87,7 +87,7 @@ run() {
             cmp "$ref.tree" "$out/$trial.tree"
         fi
         if [ "$mode" = dflash2 ]; then
-            grep '^proposed=' "$out/log" | tail -1 | grep -q " tree_rows=$rows$"
+            grep '^proposed=' "$out/log" | tail -1 | grep -Eq " tree_rows=$rows request_id=req_[0-9a-f]{32}$"
         fi
         plutil -extract status raw "$out/response" >>"$out/$trial.positions"
         test "$(wc -c <"$out/output.f32")" -eq $((12 * 248320 * 4))

@@ -162,6 +162,16 @@ struct LocalInferenceAudit {
         guard (try? runtime.contextLimit(session:"prepared")) == nil else {
             throw InferenceError("Reset session still resident")
         }
+        var anonymous = ChatRequest(input:[.message(.user,[.text("Hello")])])
+        anonymous.maxOutputTokens = 1
+        var terminal = false
+        for try await data in runtime.events(.chat(anonymous)) {
+            let event = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+            if let type = event?["type"] as? String, ["response.completed","response.incomplete"].contains(type) {
+                terminal = true
+            }
+        }
+        guard terminal else { throw InferenceError("Anonymous chat failed") }
         print("Prepared request budget, single consumption and draft diagnostics passed")
         if ProcessInfo.processInfo.environment["KS_TEST_PREPARED_ONLY"] == "1" { return }
         let model = try KernstrideLanguageModel(runtime:runtime,session:id,ledger:ledger)

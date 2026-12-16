@@ -194,14 +194,22 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  auto items=b.at(chat?"messages":"input");
  if(!chat&&items.is_string())items=A{O{{"role","user"},{"content",items}}};
  check(!items.as_array().empty(),"input");
- std::set<S>pending,seen;
+ // Keep the original call ordinal even when results arrive out of order.
+ // Random protocol IDs must not become part of the model's token history.
+ std::map<S,size_t> pending;
+ std::set<S> seen;
+ size_t groupSize=0;
  struct Turn{S role;V value;std::vector<S>calls;};
  std::vector<Turn> turns;
  for(auto&v:items.as_array()){
  auto&o=v.as_object();auto kind=field(o,"type","message"),role=field(o,"role");A calls;
  if((chat&&role=="tool")||(!chat&&kind=="function_call_output")){
- check(pending.erase(field(o,chat?"tool_call_id":"call_id")),"call_id");
- turns.push_back({"tool",V(content(o.at(chat?"content":"output"))),{}});continue;
+ auto call=pending.find(field(o,chat?"tool_call_id":"call_id"));
+ check(call!=pending.end(),"call_id");
+ auto result=content(o.at(chat?"content":"output"));
+ if(groupSize>1)result="Result for tool call #"+std::to_string(call->second)+":\n"+result;
+ pending.erase(call);
+ turns.push_back({"tool",V(std::move(result)),{}});continue;
  }
  if(!chat&&kind=="function_call"){
  if(turns.empty()||turns.back().role!="assistant"){check(pending.empty(),"call_id");turns.push_back({"assistant","",{}});}
@@ -215,8 +223,9 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  turns.push_back({role,value,{}});
  calls=get(o,"tool_calls",A{}).as_array();check(calls.empty()||(chat&&role=="assistant"),"tool_calls");
  }
+ if(pending.empty())groupSize=0;
  for(auto&call:calls){
- auto id=str(call.at(chat?"id":"call_id"));check(!id.empty()&&seen.insert(id).second,"call_id");pending.insert(id);
+ auto id=str(call.at(chat?"id":"call_id"));check(!id.empty()&&seen.insert(id).second,"call_id");pending.emplace(id,++groupSize);
  auto&f=(chat?call.at("function"):call).as_object();
  auto args=j::parse(field(f,"arguments"));S name=field(f,"name");if(f.contains("namespace"))name=field(f,"namespace")+"."+name;
  S body="<function="+name+">\n";
@@ -347,13 +356,15 @@ O Output::finish(int n,bool stopped,int reasoningTokens,O diagnostics){
  if(reasoningTokens<0||reasoningTokens>n||(thinking&&stopped))
     throw Error("Invalid reasoning segment",502,"invalid_model_output");
  if(thinking)pending.clear();
- if(pending.size()>=3&&(std::string_view("<think>").starts_with(pending)||
-                        std::string_view("</think>").starts_with(pending))){
+ // push() buffers only undecided marker prefixes. A lone comparison
+ // operator at a normal stop is ordinary text.
+ if(!pending.empty() && pending!="<"){
+    if(open.starts_with(pending))throw Error("Truncated tool call",502,"invalid_tool_call");
     if(stopped)throw Error("Incomplete reasoning marker",502,"invalid_model_output");
     pending.clear();
  }
- if((!stopped&&!raw.empty())||(pending.size()>=5&&open.starts_with(pending)))
-    throw Error("Truncated tool call",502,"invalid_tool_call");
+ if(!stopped && pending=="<")pending.clear();
+ if(!stopped&&!raw.empty())throw Error("Truncated tool call",502,"invalid_tool_call");
  append(pending);A calls;
  try{if(stopped)calls=r.calls(raw);}catch(...){throw Error("Invalid generated tool call",502,"invalid_tool_call");}
  O usage{{"total_tokens",tokens+n}},details{{"cached_tokens",cached}};

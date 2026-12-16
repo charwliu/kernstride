@@ -33,7 +33,7 @@ struct Resident {
         phase = "idle";
         ++generation;
     }
-    void open() {
+    void open(const S& request_id) {
         retries = 0;
         retryStage = "";
         retryReason = "";
@@ -71,9 +71,8 @@ struct Resident {
                 }
                 auto delay = std::chrono::milliseconds(100 << retries.load());
                 ++retries;
-                std::cerr << "recovery model=" << model->digest << " slot=" << index << " stage=" << retryStage.load()
-                          << " reason=" << retryReason.load() << " attempt=" << retries.load()
-                          << " delay_ms=" << delay.count() << std::endl;
+                diagnostic(request_id, "recovery model=", model->digest, " slot=", index, " stage=", retryStage.load(),
+                           " reason=", retryReason.load(), " attempt=", retries.load(), " delay_ms=", delay.count());
                 std::this_thread::sleep_until(std::min(child.deadline, std::chrono::steady_clock::now() + delay));
                 child.check_service();
                 check(!stopping, "shutdown", 503);
@@ -292,9 +291,10 @@ struct Runtime {
         uint64_t next, temporary = 0;
         Media::Lease media;
         Clock::time_point started = Clock::now(), activated{};
-        Permit(Runtime& o, Resident& s, uint64_t bytes) :
+        const S request_id;
+        Permit(Runtime& o, Resident& s, uint64_t bytes, S id) :
             owner(o), slot(s), generation(s.generation), expiry(Clock::now() + std::chrono::seconds(60)),
-            position(s.committed), next(position), temporary(bytes) {
+            position(s.committed), next(position), temporary(bytes), request_id(std::move(id)) {
         }
         Permit(const Permit&) = delete;
         Child& begin() {
@@ -307,7 +307,7 @@ struct Runtime {
             }
             consumed = true;
             const auto previous = slot.child.pid;
-            slot.open();
+            slot.open(request_id);
             if (previous != slot.child.pid) {
                 next = 0;
             }
@@ -341,7 +341,7 @@ struct Runtime {
             if (activated == Clock::time_point{}) {
                 activated = Clock::now();
             }
-            slot.child.send("begin");
+            slot.child.send("begin " + request_id);
             return slot.child;
         }
         ~Permit() {
@@ -387,7 +387,7 @@ struct Runtime {
             slot.execution_ms = activated == Clock::time_point{}
                                     ? 0
                                     : std::chrono::duration<double, std::milli>(slot.last - activated).count();
-            std::cerr << "execution_ms " << slot.execution_ms << std::endl;
+            diagnostic(request_id, "execution_ms ", slot.execution_ms);
             slot.busy = false;
             owner.queue.released();
             slot.pinned_bytes = slot.pinned_position = 0;
@@ -396,7 +396,8 @@ struct Runtime {
         }
     };
     Permit admit(std::shared_ptr<const Model> model, S target = {}, std::function<void()> connected = {},
-                 uint64_t temporary = 0, std::chrono::milliseconds wait = std::chrono::seconds(120)) {
+                 uint64_t temporary = 0, std::chrono::milliseconds wait = std::chrono::seconds(120),
+                 S request_id = uid("req_")) {
         const auto start = Clock::now();
         auto& h = *shared_memory.data;
         // The expert pool is permanent. Use the same ceiling for a cold
@@ -529,10 +530,10 @@ struct Runtime {
                         queue.grant(id);
                         queued = false;
                         changed.notify_all();
-                        std::cerr << "session " << (selected - slots.data()) << " generation " << selected->generation
-                                  << " reserved_bytes " << selected->model->bytes << " queue_ms " << selected->queue_ms
-                                  << " memory_wait_ms " << selected->memory_ms << std::endl;
-                        return Permit(*this, *selected, temporary);
+                        diagnostic(request_id, "session ", selected - slots.data(), " generation ", selected->generation,
+                                   " reserved_bytes ", selected->model->bytes, " queue_ms ", selected->queue_ms,
+                                   " memory_wait_ms ", selected->memory_ms);
+                        return Permit(*this, *selected, temporary, std::move(request_id));
                     }
                 }
                 const bool waiting_memory =

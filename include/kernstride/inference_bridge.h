@@ -60,6 +60,7 @@ typedef struct {
 KSAudioFormat ks_audio_format(const KSPrepared*);
 // Sticky cancellation for admission and activation. Cancel a running generation with ks_cancel.
 void ks_cancel_prepared(KSPrepared*);
+// A null chat session creates a fresh anonymous target. Named sessions support reset and capacity queries.
 KSPermit* ks_admit(KSPrepared*, const char* session);
 // Lifetime starts after admission. Range 1..60000 ms. Close expired handles normally.
 KSPermit* ks_admit_for(KSPrepared*, const char* session, uint32_t permit_ms);

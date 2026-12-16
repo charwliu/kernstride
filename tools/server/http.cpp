@@ -136,6 +136,14 @@ void clean(bool all){
  Lock l(cache());std::regex match(all?R"(\.writing-\d+|[a-f0-9]{64}-[a-f0-9]{64}\.ks[pv])":R"(\.writing-\d+)");
  for(auto&f:fs::directory_iterator(cache()))if(std::regex_match(f.path().filename().string(),match))fs::remove(f);
 }
+// Format a whole line before writing so concurrent requests cannot mix fields.
+template<class... Fields> void diagnostic(const S& id, const Fields&... fields) noexcept try {
+    std::ostringstream line;
+    (line << ... << fields);
+    std::fprintf(stderr, "%s request_id=%s\n", line.str().c_str(), id.c_str());
+} catch (...) {
+    // Diagnostic allocation failures must not interrupt lease cleanup.
+}
 #include "runtime.hpp"
 void pin_prefix(Runtime::Permit& permit,Request& r,const PreparedRequest& prepared,const Model& model){
  auto& child=permit.begin();
@@ -209,14 +217,17 @@ void manage(Local::socket s,MediaEndpoints& media){
  net::write(s,net::buffer(serialize(result)+"\n"));
 }
 void handle(Socket s, MediaEndpoints& media){
+ const auto request_id=uid("req_");
+ const auto request_header="X-Request-ID: "+request_id+"\r\n";
  timeout(s.native_handle(),30);bool streaming=false,chat=false,media_stream=false;
  auto write=[&](const S& x){net::write(s,net::buffer(x));};
  auto reply=[&](O data,int status=200){
- auto body=serialize(data);write("HTTP/1.1 "+std::to_string(status)+(status==200?" OK":" Error")+"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body);};
+ auto body=serialize(data);write("HTTP/1.1 "+std::to_string(status)+(status==200?" OK":" Error")+"\r\n"+request_header+"Connection: close\r\nContent-Type: application/json\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body);};
  auto event=[&](O data){if(streaming)write((chat?S{}:"event: "+field(data,"type")+"\n")+"data: "+serialize(data)+"\n\n");};
  std::optional<Request> request;
  std::optional<Output> output;
  auto fail=[&](const Error&e){
+ diagnostic(request_id,"request failed status=",e.status," code=",e.code);
  O error{{"code",e.code},{"type",e.status>=500?"server_error":"invalid_request_error"},{"message",e.what()},{"param",e.what()}};
  if(!streaming)reply({{"error",error}},e.status);
  else if(media_stream)event({{"type","error"},{"error",error}});
@@ -261,7 +272,7 @@ void handle(Socket s, MediaEndpoints& media){
      media_stream=get(input,"stream",false).as_bool();
      auto emit=[&](const O& item){
          if(!streaming){
-             write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+             write("HTTP/1.1 200 OK\r\n"+request_header+"Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
              streaming=true;
          }
          event(item);
@@ -276,7 +287,7 @@ void handle(Socket s, MediaEndpoints& media){
          emit(result);
          return;
      }
-     write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "+mime+"\r\nContent-Length: "+std::to_string(data.size())+"\r\n\r\n");
+     write("HTTP/1.1 200 OK\r\n"+request_header+"Connection: close\r\nContent-Type: "+mime+"\r\nContent-Length: "+std::to_string(data.size())+"\r\n\r\n");
      write(data);
      return;
  }
@@ -298,7 +309,7 @@ void handle(Socket s, MediaEndpoints& media){
  for(unsigned attempt=0;;++attempt) {
  bool replayable=false;
  try {
- connected();auto permit=runtime.admit(descriptor,target.empty()?S{}:sha(target),connected,r.media.reservation(),wait);
+ connected();auto permit=runtime.admit(descriptor,target.empty()?S{}:sha(target),connected,r.media.reservation(),wait,request_id);
  if(service.count()){
      deadline=std::min(deadline,permit.started+service);
      permit.slot.child.deadline=deadline;
@@ -306,9 +317,9 @@ void handle(Socket s, MediaEndpoints& media){
  permit.slot.child.cancelled=[&]{ connected();return false; };
  permit.media=r.media.pin(descriptor->digest);connected();
  pin_prefix(permit,r,prepared,*descriptor);connected();
- replayable=r.temperature==0 && r.media.jobs.empty() && opt.capture.empty() && !std::getenv("KS_VISION_AUDIT_DIR");
+ replayable=r.temperature==0 && r.media.jobs.empty() && opt.capture.empty() && !std::getenv("KS_VISION_AUDIT");
  auto&child=permit.slot.child;const int tokens=prepared.tokens;auto prefix=prepare_prefix(permit,r,*descriptor);int cached=prefix.at("cached").to_number<int>();
- std::cerr<<"prefix "<<field(prefix.as_object(),"source")<<" "<<cached<<" restore_ms "<<prefix.at("restore_ms")<<std::endl;
+ diagnostic(request_id,"prefix ",field(prefix.as_object(),"source")," ",cached," restore_ms ",prefix.at("restore_ms"));
  // Hold back SSE headers until prefill succeeds. No external calls or
  // user-visible events have been issued before this boundary.
  V part;
@@ -319,14 +330,14 @@ void handle(Socket s, MediaEndpoints& media){
  }
  replayable=false;
  auto& out=output.emplace(Output{r,event,tokens,cached});connected();child.check_service();
- if(r.stream){write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");streaming=true;}
+ if(r.stream){write("HTTP/1.1 200 OK\r\n"+request_header+"Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");streaming=true;}
  out.start();
  while(true){
  connected();child.check_service();
  if(part.is_array()){
  permit.next=part.at(2).to_number<uint64_t>();
  int count=part.at(0).to_number<int>();auto response=out.finish(count,part.at(1).as_bool(),part.at(3).to_number<int>(),part.at(4).as_object());
- std::cerr<<model<<" input "<<tokens<<" cached "<<cached<<" output "<<count<<std::endl;
+ diagnostic(request_id,model," input ",tokens," cached ",cached," output ",count," response_id=",out.id);
  if(!streaming)reply(response);else if(chat)write("data: [DONE]\n\n");break;
  }
  out.push(str(part));
@@ -343,7 +354,7 @@ void handle(Socket s, MediaEndpoints& media){
         if(left.count()<=0)throw Error("service timeout",504,"service_timeout");
         wait=std::min(wait,left);
     }
-    std::cerr<<"prefill recovery model="<<descriptor->digest<<" attempt=1"<<std::endl;
+    diagnostic(request_id,"prefill recovery model=",descriptor->digest," attempt=1");
  }
  }
  }catch(const Error&e){fail(e);}catch(...){fail(Error("Malformed request"));}
@@ -381,7 +392,9 @@ int serve(){
  auto socket=http.accept();
  if(!slots.try_acquire()){
  boost::system::error_code ec;
- net::write(socket,net::buffer("HTTP/1.0 429 Busy\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"queue_full\",\"message\":\"queue full\",\"type\":\"server_error\",\"param\":null}}"s),ec);
+ const auto id=uid("req_");
+ diagnostic(id,"request failed status=429 code=queue_full");
+ net::write(socket,net::buffer("HTTP/1.0 429 Busy\r\nX-Request-ID: "+id+"\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"queue_full\",\"message\":\"queue full\",\"type\":\"server_error\",\"param\":null}}"s),ec);
  }
  else net::post(pool,[x=std::move(socket),&slots,&media]()mutable{try{handle(std::move(x),media);}catch(...){}slots.release();});
  }
