@@ -19,6 +19,18 @@ with tempfile.TemporaryDirectory() as directory:
         port = probe.getsockname()[1]
     host = f"127.0.0.1:{port}"
     env = dict(os.environ, KERNSTRIDE_HOME=directory, KERNSTRIDE_HOST=host, KERNSTRIDE_API_KEY="registry-test")
+    sources = home / "sources.json"
+    for kind in ("fifo", "oversized"):
+        if kind == "fifo":
+            os.mkfifo(sources)
+        else:
+            with sources.open("wb") as stream:
+                stream.truncate(64 * 1024 * 1024 + 1)
+        result = subprocess.run([exe, "pull", "test"], env=env, capture_output=True, timeout=5)
+        assert result.returncode == 1 and b"invalid source manifest" in result.stderr, result
+        assert not (home / "model-test.json").exists()
+        sources.unlink()
+
     model = "org/fixture"
     digest = hashlib.sha256(model.encode()).hexdigest()
     record = home / f"model-hf@{digest}.json"

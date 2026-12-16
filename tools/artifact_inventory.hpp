@@ -11,6 +11,19 @@ namespace engine::cli {
 using ArtifactStamp = std::array<int64_t, 7>;
 using ArtifactFiles = std::map<std::string, ArtifactStamp>;
 
+inline bool is_model_artifact(const std::filesystem::path& path) {
+    const auto ext = path.extension();
+    return ext == ".json" || ext == ".safetensors" || ext == ".jinja" || ext == ".model" ||
+           ext == ".tiktoken" || ext == ".txt" || ext == ".tmpl";
+}
+
+inline std::vector<std::string> artifact_directories(bool image) {
+    if (image) {
+        return {"", "processor", "text_encoder", "transformer", "vae", "scheduler"};
+    }
+    return {"", "dflash2", "tokenizer-compat"};
+}
+
 // Use lexical names in the manifest. HF snapshots may symlink into a blob store.
 inline ArtifactFiles artifact_inventory(const std::filesystem::path& root) {
     namespace fs = std::filesystem;
@@ -32,18 +45,13 @@ inline ArtifactFiles artifact_inventory(const std::filesystem::path& root) {
     if (!fs::is_directory(root)) {
         add(root, root.filename().string());
     } else {
-        std::vector<std::string> dirs{"", "dflash2", "tokenizer-compat"};
-        if (fs::is_regular_file(root / "model_index.json")) {
-            dirs = {"", "processor", "text_encoder", "transformer", "vae", "scheduler"};
-        }
+        const auto dirs = artifact_directories(fs::is_regular_file(root / "model_index.json"));
         for (const std::string& dir : dirs) {
             if (!fs::is_directory(root / dir)) {
                 continue;
             }
             for (auto& f : fs::directory_iterator(root / dir)) {
-                auto ext = f.path().extension();
-                if (f.is_regular_file() && (ext == ".json" || ext == ".safetensors" || ext == ".jinja" ||
-                                            ext == ".model" || ext == ".tiktoken" || ext == ".txt" || ext == ".tmpl")) {
+                if (is_model_artifact(f.path()) && f.is_regular_file()) {
                     add(f.path(), f.path().lexically_relative(root).string());
                 }
             }

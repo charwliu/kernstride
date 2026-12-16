@@ -233,9 +233,12 @@ namespace {
 
     void pull(const S& name) {
         tag(name);
-        auto sources = read(opt.home / "sources.json");
-        check(bool(engine::json::parse(sources)), "invalid source manifest");
-        auto catalog = j::parse(sources);
+        std::error_code ec;
+        const auto manifest = fs::canonical(opt.home / "sources.json", ec);
+        check(!ec, "invalid source manifest");
+        auto sources = regular_contents(manifest);
+        check(sources && engine::json::parse(*sources), "invalid source manifest");
+        auto catalog = j::parse(*sources);
         check(catalog.is_object(), "invalid source manifest");
         auto selected = catalog.as_object().if_contains(name);
         check(selected, "unknown source");
@@ -268,12 +271,43 @@ namespace {
         }
         // Validate all destinations before starting the first transfer.
         // Inventory visits both subdirectories even when the manifest omits them.
-        for (const auto& dir : {dest, dest / "dflash2", dest / "tokenizer-compat"}) {
+        auto validate_dir = [](const P& dir) {
             check(!fs::is_symlink(dir) && (!fs::exists(dir) || fs::is_directory(dir)), "snapshot directory");
+        };
+        validate_dir(dest.parent_path());
+        std::vector<P> artifact_dirs;
+        for (const auto& subdir : engine::cli::artifact_directories(false)) {
+            artifact_dirs.push_back(subdir.empty() ? dest : dest / subdir);
+        }
+        if (checksums.contains("model_index.json")) {
+            for (const auto& subdir : engine::cli::artifact_directories(true)) {
+                if (!subdir.empty()) {
+                    artifact_dirs.push_back(dest / subdir);
+                }
+            }
+        }
+        for (const auto& dir : artifact_dirs) {
+            validate_dir(dir);
         }
         for (const auto& [k, v] : checksums) {
             auto path = dest / S(k);
             check(!fs::is_symlink(path) && (!fs::exists(path) || fs::is_regular_file(path)), "snapshot file");
+        }
+        // A managed pull destination is a pinned snapshot, never a Hub cache root.
+        check(!fs::is_symlink(dest / "refs") && !fs::exists(fs::symlink_status(dest / "refs/main")),
+              "unexpected snapshot redirect");
+        for (const auto& dir : artifact_dirs) {
+            if (!fs::exists(dir)) {
+                continue;
+            }
+            for (const auto& file : fs::directory_iterator(dir)) {
+                if (!engine::cli::is_model_artifact(file.path())) {
+                    continue;
+                }
+                check(fs::is_regular_file(file.symlink_status()), "snapshot file");
+                const auto relative = file.path().lexically_relative(dest).string();
+                check(checksums.contains(relative), "unlisted artifact: " + relative);
+            }
         }
         for (const auto& dir : directories) {
             fs::create_directories(dir);
@@ -1343,7 +1377,8 @@ int main_cli(int argc, char** argv) {
         const auto record = tag(name);
         check(has_registration(name), "model");
         RegistrationLock lock(name, RegistrationLock::Mode::exclusive);
-        check(fs::remove(record), "model");
+        check(fs::is_regular_file(fs::symlink_status(record)), "registration file");
+        check(unlink(record.c_str()) == 0, "model");
     } else if (cmd == "stop") {
         control("stop", next());
     } else if (cmd == "load") {
