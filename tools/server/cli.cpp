@@ -27,12 +27,48 @@ namespace {
         return s;
     }
 
+    bool valid_alias(const S& name) {
+        static const std::regex pattern("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}");
+        return std::regex_match(name, pattern);
+    }
+
     P tag(const S& name) {
         if (engine::is_hub_model_id(name)) {
             return opt.home / ("model-hf@" + sha(name) + ".json");
         }
-        check(std::regex_match(name, std::regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")), "model");
+        check(valid_alias(name), "model");
         return opt.home / ("model-" + name + ".json");
+    }
+
+    O registration(const P& file) {
+        auto require = [](bool valid) {
+            if (!valid) {
+                throw Error("invalid model registration", 503, "invalid_registration");
+            }
+        };
+        // Pin one registration across concurrent tag replacement and validate the opened file.
+        const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        require(fd >= 0);
+        std::unique_ptr<FILE, decltype(&fclose)> input(fdopen(fd, "rb"), fclose);
+        if (!input) {
+            close(fd);
+            require(false);
+        }
+        struct stat st{};
+        require(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                uint64_t(st.st_size) <= engine::json::Limits{}.max_bytes);
+        S bytes(size_t(st.st_size), '\0');
+        require(fread(bytes.data(), 1, bytes.size(), input.get()) == bytes.size() &&
+                fgetc(input.get()) == EOF && !ferror(input.get()));
+        require(bool(engine::json::parse(bytes)));
+        boost::system::error_code ec;
+        auto value = j::parse(bytes, ec);
+        require(!ec && value.is_object());
+        auto& entry = value.as_object();
+        require(get(entry, "id").is_string());
+        auto id = field(entry, "id");
+        require((valid_alias(id) || engine::is_hub_model_id(id)) && tag(id) == file);
+        return std::move(entry);
     }
 
     void reg(S name, const P& source, int cap, const O* checksums = nullptr) {
@@ -72,7 +108,7 @@ namespace {
 
     // Only local CLI actions can register cached repos. HTTP clients see the registry alone.
     void ensure_cached(const S& name) {
-        if (engine::is_hub_model_id(name) && !fs::exists(tag(name))) {
+        if (engine::is_hub_model_id(name) && !has_registration(name)) {
             reg(name, name, 65536);
         }
     }
@@ -279,12 +315,15 @@ namespace {
 
     void launch(S name, bool config, std::vector<S> args) {
         ensure_cached(name);
-        auto all = models();
-        if (name.empty() && !all.empty()) {
+        O m;
+        if (name.empty()) {
+            auto all = models();
+            check(!all.empty(), "model");
             name = all.begin()->key();
+            m = std::move(all.begin()->value().as_object());
+        } else {
+            m = registered_model(name);
         }
-        check(all.contains(name), "model");
-        auto m = all.at(name).as_object();
         bool images = false, parallel = false;
         S profileID = "offline";
         const bool online = !config || fs::is_socket(opt.admin);
@@ -689,13 +728,17 @@ stream_idle_timeout_ms = 600000
         check(opt.port > 0 && opt.port < 65536, "port");
         opt.admin = opt.home / ("control-" + std::to_string(opt.port) + ".sock");
     }
-    bool server_available() {
+    bool server_available(const S& name) {
         Curl curl;
         const bool managed = fs::is_socket(opt.admin);
         if (managed && !opt.key.empty()) {
             curl.header("Authorization: Bearer " + opt.key);
         }
-        const S url = "http://" + opt.host + "/v1/models";
+        // Probe only the requested ID. An uncached Hub name may be registered after this probe.
+        S url = "http://" + opt.host + "/v1/models";
+        if (managed && (valid_alias(name) || engine::is_hub_model_id(name))) {
+            url += "/" + name;
+        }
         curl_easy_setopt(curl.p, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl.p, CURLOPT_PROXY, "");
         curl_easy_setopt(curl.p, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -711,7 +754,7 @@ stream_idle_timeout_ms = 600000
         }
         check(rc == CURLE_OK, curl_easy_strerror(rc));
         check(managed, "No matching KernStride control socket");
-        check(status == 200, "HTTP " + std::to_string(status));
+        check(status == 200 || status == 404, "HTTP " + std::to_string(status));
         return true;
     }
     void run_remote(const S& name, const engine::cli::GenerationRequest& request) {
@@ -852,6 +895,17 @@ void atomic(const P& p, const S& s) {
     }
 }
 
+bool has_registration(const S& name) {
+    return (valid_alias(name) || engine::is_hub_model_id(name)) && fs::exists(fs::symlink_status(tag(name)));
+}
+
+O registered_model(const S& name) {
+    if (!has_registration(name)) {
+        throw Error("model", 404, "model_not_found");
+    }
+    return registration(tag(name));
+}
+
 O models() {
     O out;
     if (!fs::is_directory(opt.home)) {
@@ -864,8 +918,9 @@ O models() {
         }
     }
     for (auto& p : files) {
-        auto m = object(p);
-        out[field(m, "id")] = m;
+        auto m = registration(p);
+        const auto id = field(m, "id");
+        out.emplace(id, std::move(m));
     }
     return out;
 }
@@ -876,7 +931,7 @@ bool run_on_server(engine::cli::GenerationRequest& request) {
         fs::exists(request.model) || fs::is_symlink(request.model) || (!hub && request.model.has_parent_path());
     if (!path && !request.local_options) {
         configure_endpoint();
-        if (server_available()) {
+        if (server_available(name)) {
             umask(077);
             run_remote(name, request);
             return true;
@@ -885,9 +940,8 @@ bool run_on_server(engine::cli::GenerationRequest& request) {
     check(request.parts.empty(), "Image and video inputs require a running server and a model name");
     if (!path) {
         const auto record = tag(name);
-        if (fs::exists(record)) {
-            auto entry = object(record);
-            check(field(entry, "id") == name, "invalid model registration");
+        if (fs::exists(fs::symlink_status(record))) {
+            auto entry = registration(record);
             request.model = field(entry, "path");
             check(request.model.is_absolute() && fs::exists(request.model), "registered checkpoint unavailable");
             check(entry.contains("manifest") && entry.at("manifest").is_object(),
@@ -1131,26 +1185,28 @@ int main_cli(int argc, char** argv) {
         ensure_cached(name);
         control("load", name);
     } else {
-        O all = cmd == "ps" ? control("ps").as_object() : models();
-        auto name = cmd == "show" ? next() : S{};
-        check(name.empty() || all.contains(name), "model");
+        O all;
+        if (cmd == "show") {
+            auto name = next();
+            all.emplace(name, registered_model(name));
+        } else {
+            all = cmd == "ps" ? control("ps").as_object() : models();
+        }
         for (auto& [k, v] : all) {
-            if (name.empty() || name == k) {
-                auto& entry = v.as_object();
-                std::cout << field(entry, "id") << '\t'
-                          << (v.at("bits").is_string() ? str(v.at("bits")) : serialize(v.at("bits"))) << '\t'
-                          << v.at("context") << '\t' << str(v.at("path"));
-                if (cmd == "show") {
-                    std::cout << "\tvisual=" << std::boolalpha << visual(entry)
-                              << "\tdescriptor=" << v.at("descriptor");
-                } else if (cmd == "ps") {
-                    auto& idle = v.at("idle_unload_seconds");
-                    std::cout << "\tslot=" << k << "\treserved_bytes=" << v.at("reserved_bytes")
-                              << "\tdevice_bytes=" << v.at("device_bytes")
-                              << "\tidle_unload_seconds=" << (idle.is_null() ? "busy" : serialize(idle));
-                }
-                std::cout << '\n';
+            auto& entry = v.as_object();
+            std::cout << field(entry, "id") << '\t'
+                      << (v.at("bits").is_string() ? str(v.at("bits")) : serialize(v.at("bits"))) << '\t'
+                      << v.at("context") << '\t' << str(v.at("path"));
+            if (cmd == "show") {
+                std::cout << "\tvisual=" << std::boolalpha << visual(entry)
+                          << "\tdescriptor=" << v.at("descriptor");
+            } else if (cmd == "ps") {
+                auto& idle = v.at("idle_unload_seconds");
+                std::cout << "\tslot=" << k << "\treserved_bytes=" << v.at("reserved_bytes")
+                          << "\tdevice_bytes=" << v.at("device_bytes")
+                          << "\tidle_unload_seconds=" << (idle.is_null() ? "busy" : serialize(idle));
             }
+            std::cout << '\n';
         }
     }
     return 0;

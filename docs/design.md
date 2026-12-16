@@ -667,6 +667,8 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 **本地仓库名解析。** CLI 和嵌入式模型入口先检查现有路径。两段式仓库名在 `HF_HUB_CACHE` 或 `$HF_HOME/hub` 下映射到 `models--组织名--模型名`，校验 `refs/main` 的 40 位小写十六进制版本号后进入对应快照，沿用模型结构和文件身份校验。缺失或损坏时离线报错。语言模型的 `run`、`load` 和 `launch codex --model` 可在本机首次登记仓库名，固定快照路径和默认上下文。登记文件名使用仓库名的 SHA-256，HTTP 请求只能选择已登记模型。`--image-model` 和 `--tts-model` 在服务启动时解析快照。
 
+**登记记录校验。** 按名称查询、装载和运行模型时只读取对应的登记文件。文件必须是普通文件，JSON 各层的键必须唯一，内部 `id` 必须与标签文件名或仓库名摘要对应。完整列表发现错配时报告错误，避免把错放的记录显示为其他模型。HTTP 单项查询对缺失模型返回 404 和 `model_not_found`，对损坏的登记记录返回 503 和 `invalid_registration`。使用 `python3 tests/generation/registry.py build` 可在隔离目录验证这些行为，无需模型权重。
+
 沿用 [Ollama CLI](https://docs.ollama.com/cli) 的命令名和参数顺序，程序名为 `kernstride`。以下命令展示目标用法。第一个终端运行服务，其余命令在另一个终端执行。
 
 ```sh

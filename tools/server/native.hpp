@@ -236,6 +236,8 @@ struct Output {
 void atomic(const P&, const S&);
 S sha(const S&);
 S hash_file(const P&);
+bool has_registration(const S& name);
+O registered_model(const S& name);
 O models();
 V control(S, S = "");
 int main_cli(int, char**);

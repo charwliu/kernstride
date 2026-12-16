@@ -39,9 +39,8 @@ struct MediaEndpoints {
         for (const auto& [name, item] : registry) {
             registrations.emplace(name, std::make_unique<RegistrationLock>(name, true));
         }
-        auto text = models();
         for (auto& [name, item] : registry) {
-            check(!text.contains(name), "duplicate model id", 409);
+            check(!has_registration(name), "duplicate model id", 409);
             load(name);
         }
     }

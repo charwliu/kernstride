@@ -329,7 +329,7 @@ namespace {
                 }
                 result = media.status();
             } else if (op == "load" || op == "capabilities") {
-                auto model = Model::resolve(models().at(str(a.at(1))).as_object());
+                auto model = Model::resolve(registered_model(str(a.at(1))));
                 auto permit = runtime.admit(model);
                 permit.begin();
                 permit.healthy = true;
@@ -435,30 +435,36 @@ namespace {
                 const S prefix = "/v1/models/";
                 const auto id =
                     path.starts_with(prefix) ? decode_model_id(std::string_view(path).substr(prefix.size())) : S{};
+                auto media_model = [&](const S& name) {
+                    return O{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", 0},
+                             {"endpoints", media.endpoints(name)}};
+                };
+                auto text_model = [](const S& name, const O& entry) {
+                    auto created = entry.if_contains("created");
+                    if (!created || !(created->is_uint64() || (created->is_int64() && created->as_int64() >= 0))) {
+                        throw Error("invalid model registration", 503, "invalid_registration");
+                    }
+                    return O{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", *created}};
+                };
+                if (!id.empty()) {
+                    if (media.registry.contains(id)) {
+                        check(!has_registration(id), "duplicate model id", 409);
+                        reply(media_model(id));
+                    } else {
+                        reply(text_model(id, registered_model(id)));
+                    }
+                    return;
+                }
+                check(path == "/v1/models", "endpoint", 404);
                 A list;
                 auto registry = models();
                 for (const auto& name : media.names()) {
                     check(!registry.contains(name), "duplicate model id", 409);
-                    O x{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", 0},
-                        {"endpoints", media.endpoints(name)}};
-                    if (id == name) {
-                        reply(x);
-                        return;
-                    }
-                    list.emplace_back(x);
+                    list.emplace_back(media_model(name));
                 }
                 for (auto& [name, m] : registry) {
-                    O x{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", m.at("created")}};
-                    if (id == S(name)) {
-                        reply(x);
-                        return;
-                    }
-                    list.emplace_back(x);
+                    list.emplace_back(text_model(S(name), m.as_object()));
                 }
-                if (!id.empty()) {
-                    throw Error("model", 404, "model_not_found");
-                }
-                check(path == "/v1/models", "endpoint", 404);
                 reply({{"object", "list"}, {"data", list}});
                 return;
             }
@@ -527,11 +533,7 @@ namespace {
             check(target.size() <= 128, "session");
             O m;
             auto resolve = [&](const S& name, const S& first_media) {
-                auto registry = models();
-                if (!registry.contains(name)) {
-                    throw Error("model", 404, "model_not_found");
-                }
-                m = std::move(registry.at(name).as_object());
+                m = registered_model(name);
                 return request_profile(m, first_media);
             };
             auto connected = [&] {
