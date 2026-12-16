@@ -118,12 +118,60 @@ struct LocalInferenceAudit {
             return
         }
         guard args.count == 4 else { throw InferenceError("Expected executable checkpoint mode") }
-        let runtime = try KernstrideRuntime(executable:URL(fileURLWithPath:args[1]),checkpoint:args[2],
+        let executable = URL(fileURLWithPath:args[1])
+        let remote = URL(string:"https://example.invalid/model")!
+        for (binary, checkpoint) in [(remote, executable), (executable, remote)] {
+            do {
+                _ = try KernstrideRuntime(executable:binary, checkpoint:checkpoint, context:8192)
+                throw InferenceError("Non-file URL accepted")
+            } catch let e as InferenceError where e.description.hasPrefix("Expected a local") {}
+        }
+        let speech = try KernstrideRuntime(speechExecutable:executable)
+        guard (try? KernstrideLanguageModel(runtime:speech)) == nil else {
+            throw InferenceError("Speech accepted as chat")
+        }
+        let runtime = try KernstrideRuntime(executable:executable,checkpoint:args[2],
                                             context:8192,mode:args[3])
         var query = ChatRequest(input:[.message(.user,[.text("List the planets in order.")])])
         query.maxOutputTokens = 24
         let prepared = try runtime.prepare(.chat(query))
         let budget = prepared.countInputTokens
+        guard prepared.chatResources.output_tokens == 24, prepared.chatResources.input_tokens == budget,
+              prepared.chatResources.state_bytes > 0, prepared.mediaResources.isEmpty else {
+            throw InferenceError("Incorrect chat resources")
+        }
+        let info = try JSONSerialization.jsonObject(with:runtime.descriptor) as! [String:Any]
+        if info["visual"] as? Bool == true {
+            guard info["max_visual_tokens"] as? Int == 4096, info["max_media_items"] as? Int == 16,
+                  info["max_media_bytes"] as? Int == 536870912, info["max_video_frames"] as? Int == 16,
+                  info["max_video_duration_us"] as? Int == 600000000,
+                  (info["input_combinations"] as? [[String]])?.contains(["text","image","video"]) == true
+            else { throw InferenceError("Incomplete vision limits") }
+            let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAJ0lEQVR4nO3NQQkAAAgEMA/sn9kUPg62Ass8W4FAIBAIBAKBQNASHAgtAH50KtfgAAAAAElFTkSuQmCC"
+            var parts: [ContentPart] = [.text("Inspect"), .image(dataURL:png, detail:.original)]
+            // Optional fixture: three 64x64 frames at one frame per second.
+            if let path = ProcessInfo.processInfo.environment["KS_TEST_RESOURCE_VIDEO"] {
+                let data = try Data(contentsOf:URL(fileURLWithPath:path))
+                parts.append(.video(dataURL:"data:video/mp4;base64," + data.base64EncodedString()))
+            }
+            let visual = try runtime.prepare(.chat(ChatRequest(input:[.message(.user, parts)])))
+            let chat = visual.chatResources
+            guard visual.mediaResources.count == parts.count - 1, let first = visual.mediaResources.first,
+                  first.width == 32, first.height == 32, first.grid_width == 1, first.grid_height == 1,
+                  first.visual_tokens == 1, first.video == 0, chat.media_workspace_bytes > chat.decoded_bytes,
+                  chat.input_tokens == visual.countInputTokens, chat.output_tokens == 4096 else {
+                throw InferenceError("Incorrect image resources")
+            }
+            if visual.mediaResources.count == 2 {
+                let video = visual.mediaResources[1]
+                guard video.video == 1, video.sampled_frames == 3, video.temporal_groups == 3,
+                      video.visual_tokens == 12, chat.visual_tokens == 13, chat.video_frames == 3,
+                      chat.input_pixels == 13312, chat.decoded_bytes == 106496 else {
+                    throw InferenceError("Incorrect mixed resources")
+                }
+                print("Mixed image and overlapping video resources passed")
+            }
+        }
         query.input = []
         var invalid = prepared.events(session:"prepared\0x").makeAsyncIterator()
         do {

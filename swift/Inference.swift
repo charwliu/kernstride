@@ -139,8 +139,14 @@ public final class KernstrideRuntime: @unchecked Sendable {
         ks_model_probe_tools(handle, probe.rawValue) == 1
     }
 
+    private static func localFile(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return url.isFileURL && (host.isEmpty || host == "localhost") &&
+            !url.path.isEmpty && !url.path.utf8.contains(0)
+    }
+
     public init(speechExecutable: URL) throws {
-        guard speechExecutable.isFileURL, !speechExecutable.path.utf8.contains(0) else {
+        guard Self.localFile(speechExecutable) else {
             throw InferenceError("Expected a local executable")
         }
         guard let m = ks_speech_open(speechExecutable.path) else { throw InferenceError.current() }
@@ -149,11 +155,13 @@ public final class KernstrideRuntime: @unchecked Sendable {
     }
 
     public convenience init(executable: URL, checkpoint: URL, context: UInt32 = 0, mode: String = "native", kv: KVFormat = .bf16) throws {
+        guard Self.localFile(checkpoint) else { throw InferenceError("Expected a local checkpoint") }
         try self.init(executable: executable, checkpoint: checkpoint.path, context: context, mode: mode, kv: kv)
     }
 
     // Keep Hub IDs relative until the native resolver checks the local cache.
     public init(executable: URL, checkpoint: String, context: UInt32 = 0, mode: String = "native", kv: KVFormat = .bf16) throws {
+        guard Self.localFile(executable) else { throw InferenceError("Expected a local executable") }
         guard !checkpoint.utf8.contains(0), !mode.utf8.contains(0) else {
             throw InferenceError("Embedded NUL in model configuration")
         }
@@ -205,6 +213,8 @@ public final class KernstrideRuntime: @unchecked Sendable {
         fileprivate let owner: KernstrideRuntime
         fileprivate let value: OpaquePointer
         public let resources: KSResources
+        public let chatResources: KSChatResources
+        public let mediaResources: [KSMediaResources]
         public let audioFormat: KSAudioFormat
         public var countInputTokens: Int { Int(resources.input_tokens) }
         private let lock = NSLock()
@@ -214,6 +224,9 @@ public final class KernstrideRuntime: @unchecked Sendable {
             self.owner = owner
             self.value = value
             resources = ks_resources(value)
+            let chat = ks_chat_resources(value)
+            chatResources = chat
+            mediaResources = (0..<chat.media_count).map { ks_media_resources(value, $0) }
             audioFormat = ks_audio_format(value)
         }
         deinit { ks_prepared_close(value) }

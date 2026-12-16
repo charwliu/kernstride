@@ -105,6 +105,12 @@ struct PreparedRequest : Owner<KSPrepared, ks_prepared_close> {
     KSResources resources() const {
         return ks_resources(handle.get());
     }
+    KSChatResources chatResources() const {
+        return ks_chat_resources(handle.get());
+    }
+    KSMediaResources mediaResources(uint32_t index) const {
+        return ks_media_resources(handle.get(), index);
+    }
     KSAudioFormat audioFormat() const {
         return ks_audio_format(handle.get());
     }

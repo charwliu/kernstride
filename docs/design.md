@@ -384,6 +384,10 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 - 同一请求事件流可发布文本、工具事件、图像去噪进度、媒体产物或音频块，各任务只发布其实际支持的事件。进度以已完成的工作单元为准。音频块声明固定格式和起始帧，按顺序交付，消费方落后时通过有界缓冲暂停生产。图像完成编码后原子发布文件或拥有型产物句柄。请求只发布一个终态，失败或取消时清理未发布的产物，并按 Metal 完成边界回收资源。
 - `prepare` 生成与任务匹配的资源描述。文本计编码词元、输出预算和状态空间。视觉理解计输入像素、视频采样帧、视觉网格、展开后的总词元数和视觉工作区。图像生成与编辑计条件序列、潜变量、实际去噪步数和峰值工作区。音频计时长、帧数及前后处理工作区。接纳时按会同时存活的编码器、主模型、解码器和暂存分配计峰值，之后才创建设备执行。可复用的媒体条件特征以处理后的输入身份、模型、布局、数值配置和权限范围为键。
 
+**准备结果查询。** 保留按值返回的 `KSResources` 布局。C 接口另提供 `ks_chat_resources` 与按输入顺序、从零编号的 `ks_media_resources`。C++ 在 `PreparedRequest` 上调用 `chatResources()` 和 `mediaResources(index)`，Swift 读取 `chatResources` 和 `mediaResources` 数组。非聊天任务及越界索引返回零值。输出预算取显式值，省略时取 4096 与剩余窗口的较小值。状态估算和媒体工作区已计入总预留，不能再次累加。
+
+媒体明细报告定向后的源尺寸、合并后网格、源采样帧数、时间组数和视觉词元数。输入像素按每次媒体出现的源采样帧计，重叠窗口和末尾补帧不增加该项。解码字节预算按每个时间组两个光栅槽计。给 Swift 推理验收设置 `KS_TEST_RESOURCE_VIDEO` 指向 64×64、每秒一帧、共三帧的 MP4，可核对图片与重叠视频的合并预算。
+
 ### 本机语音识别与合成
 
 **已实现。** C++ 以 `Model::openSpeech(executable)` 打开本地语音后端，传入 KernStride 可执行文件的路径。同目录的 `ks_speech_worker` 是独立的 Swift 进程，使用 Speech 和 AVFoundation，不请求麦克风权限，不下载语音资源。语言用 BCP 47 标记，默认 `zh-CN`。缺少对应资源或指定音色时返回错误。HTTP 服务须显式开启语音端点，文件由服务接收后写入私有临时目录。
@@ -827,9 +831,13 @@ API 变更一次完成。C++ 公开头、Clang module map、Swift 适配器、�
 | `Model::open` | 打开并校验本地 checkpoint，持有模型产物和对应的 tokenizer、处理器或调度配置。 |
 | `Model::prepare(request)` | 校验 `InferenceRequest` 的任务和输入，锁定编码或媒体处理参数，返回不透明的 `PreparedRequest` 和任务资源描述。 |
 | `Runtime::admit(prepared, target)` | 接受现有会话 ID、新会话配置或单次任务目标。文本请求省略会话 ID 时自动分配独立的匿名会话。需要按名称查询或重置时传入显式 ID。返回可移交、一次性消费的执行许可，持有目标、预算和所需租约。丢弃许可时归还未使用的资源。 |
-| `Runtime::begin(prepared, permit)` | 消费许可，创建或租用绑定的会话或单次执行资源，返回与该目标绑定的 `Generation`。各执行任务可复用只读权重。 |
-| `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | C++ 用 `contextLimit(model)` 查询配置容量，用 `contextLimit(model, session)` 查询驻留会话。Swift 对应 `contextLimit` 和 `contextLimit(session:)`。查询不创建会话，尚未接纳、已重置或已逐出的会话返回 404。重置推进会话代际、作废旧许可并在安全边界释放租约。即使调用方仍持有失效许可，未取消的 C++ 准备请求也可重新接纳。旧许可析构不会释放新租约。 |
+| `Runtime::begin(prepared, permit)` | 消费许可，创建或租用绑定的会话或单次执行资源，返回与该目标绑定的 `Generation`。图像许可与请求匹配后即消费，激活时若产物复核失败，立即释放图像槽，原许可不能重试。各执行任务可复用只读权重。 |
+| `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | C++ 用 `contextLimit(model)` 查询配置容量，用 `contextLimit(model, session)` 查询驻留会话。Swift 对应 `contextLimit` 和 `contextLimit(session:)`。查询不创建会话，尚未接纳、已重置或已逐出的会话返回 404。重置推进会话代际、作废旧许可并在安全边界释放租约。排队、启动或前缀固定期间重置时，旧申请返回 409，容量查询立即隐藏旧代际，归还槽位时丢弃其状态。即使调用方仍持有失效许可，未取消的 C++ 准备请求也可重新接纳。旧许可析构不会释放新租约。 |
 | `Generation::next()` / `Generation::cancel()` | 拉取任务支持的文本、工具、进度、媒体或终态事件。取消可与推进并发请求且可重复，在下个安全提交边界生效。文本、语音和图像生成取消时主动归还执行席位。持有取消后的句柄无需再调用 `next()`，继续拉取返回 499。图像任务暂停在进度回调时，取消会唤醒并等待工作线程退出。语音任务取消时终止未完成的工作进程并清理未发布的 WAV。失败通过错误结果返回。 |
+
+C++ 文本生成在终态、失败或取消时解除准备请求的租约。保留旧生成句柄不会阻止再次接纳，也不会释放后续租约。Swift 的准备请求仍只能消费一次。Swift 的可执行文件及快照 URL 必须指向本地文件系统，字符串形式的本地 Hub ID 仍由原生解析器处理。`KernstrideLanguageModel` 在工具探测前核对聊天任务、文本输入输出和有效上下文，拒绝语音或图像生成后端。
+
+嵌入式聊天描述的 `input_combinations` 列出可混合的输入类型。具备视觉能力时还提供每个请求的 `max_media_items`、`max_visual_tokens`、`max_media_bytes`，单图、视频时间组的视觉预算，以及源尺寸、帧数、采样帧数和时长上限。每次请求还须通过实际上下文与内存检查。
 
 每个文本会话独立持有 KV、递推状态和增量解码状态。文字、图像和视频理解共用 `ChatRequest`，Swift 保留消息中媒体引用和文本的顺序。Foundation Models 适配器将框架已公开且模型已验收的媒体输入映射到请求，Swift 推理接口可直接提交图像与视频理解、文生图和图像编辑。Swift 使用 `KernstrideRuntime(speechExecutable:)` 提交 `.recognize(audio:locale:)` 和 `.synthesize(text:locale:voice:speed:output:)`。C++ 运行时按[前缀复用合同](#前缀复用与状态发布)续算或恢复匹配的状态。Harness 在授权后可将任务注册为工具，返回文本结果或受控的媒体产物引用。
 

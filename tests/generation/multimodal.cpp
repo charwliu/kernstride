@@ -117,6 +117,16 @@ int main(int argc, char** argv) try {
     check(read(root / "edited/manifest.json").contains("\"alpha\":\"straight\""), "edit");
     q.output = root / "stale";
     auto stale = take(model.prepare(q));
+    {
+        auto invalidated = take(Runtime::admit(stale));
+        auto extra = snapshot / "change.txt";
+        std::ofstream(extra) << "temporary inventory change";
+        auto failed = Runtime::begin(stale, std::move(invalidated));
+        check(!failed && failed.error().code == 409, "reject changed inventory");
+        fs::remove(extra);
+        check(bool(Runtime::admit(stale)), "failed activation must release the image slot");
+        check(!Runtime::begin(stale, std::move(invalidated)), "failed activation consumes the ticket");
+    }
     auto ticket = take(Runtime::admit(stale));
     std::ofstream(snapshot / "model_index.json", std::ios::app) << ' ';
     auto rejected = Runtime::begin(stale, std::move(ticket));

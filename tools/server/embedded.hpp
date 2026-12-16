@@ -67,7 +67,7 @@ struct Lease {
 };
 struct Slot {
     std::mutex mutex;
-    uint64_t epoch = 0;
+    std::atomic<uint64_t> epoch{0};
     std::weak_ptr<Lease> active;
 };
 std::mutex registry, setup;
@@ -349,9 +349,32 @@ KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t 
         descriptor["context"] = context;
         descriptor["mode"] = mode;
         descriptor["kv_format"] = opt.kv;
-        descriptor["visual"] = visual(m->entry);
+        const bool vision = visual(m->entry);
+        descriptor["visual"] = vision;
         descriptor["tasks"] = A{"chat"};
-        descriptor["inputs"] = visual(m->entry) ? A{"text", "image", "video"} : A{"text"};
+        descriptor["inputs"] = vision ? A{"text", "image", "video"} : A{"text"};
+        A combinations{A{"text"}};
+        descriptor["default_max_output_tokens"] = 4096;
+        descriptor["max_output_tokens"] = context - 1;
+        if (vision) {
+            combinations.emplace_back(A{"text", "image"});
+            combinations.emplace_back(A{"text", "video"});
+            combinations.emplace_back(A{"text", "image", "video"});
+            descriptor["max_visual_tokens"] = MediaLimits::visualTokens;
+            descriptor["max_media_items"] = MediaLimits::items;
+            descriptor["max_media_bytes"] = MediaLimits::decodedBytes;
+            descriptor["max_image_tokens"] = MediaLimits::imageTokens;
+            descriptor["max_original_pixels"] = MediaLimits::originalPixels;
+            descriptor["max_video_group_tokens"] = MediaLimits::videoGroupTokens;
+            descriptor["max_video_frames"] = MediaLimits::sampledFrames;
+            descriptor["max_video_duration_us"] = MediaLimits::videoDurationUs;
+            descriptor["max_video_source_frames"] = 72000;
+            descriptor["max_video_raster_pixels"] = 67108864;
+            descriptor["max_source_pixels"] = 16777216;
+            descriptor["max_source_dimension"] = 8192;
+            descriptor["max_aspect_ratio"] = 64;
+        }
+        descriptor["input_combinations"] = std::move(combinations);
         descriptor["outputs"] = A{"text"};
         descriptor["tool_probe"] = true;
         auto* opened = new KSModel{m, serialize(descriptor), context};
@@ -372,7 +395,7 @@ uint32_t ks_session_context_limit(const KSModel* m, const char* session) {
         const auto id = embedded::key(*m->model, session);
         std::lock_guard lock(runtime.mutex);
         for (const auto& resident : runtime.slots) {
-            if (resident.model && resident.target == id && resident.model->digest == m->model->digest)
+            if (resident.model && !resident.discard_on_release && resident.target == id && resident.model->digest == m->model->digest)
                 return resident.model->entry.at("context").to_number<uint32_t>();
         }
         throw Error("Session not resident", 404);
@@ -418,6 +441,38 @@ KSResources ks_resources(const KSPrepared* p) {
     return {
         p->input->model->bytes + p->input->request.media.reservation(), uint32_t(p->input->prepared.tokens), 0, 0, 0};
 }
+KSMediaResources ks_media_resources(const KSPrepared* p, uint32_t index) {
+    if (!p || !p->input || index >= p->input->request.media.jobs.size()) return {};
+    const auto& job = p->input->request.media.jobs[index];
+    const bool video = job.args[3] == "video";
+    const auto slots = uint32_t(job.plan[2].as_array().size());
+    const auto groups = (slots + 1) / 2;
+    // Sliding windows [A,B,B,C,C] use three source frames, not five.
+    const auto frames = video && job.plan[3].as_bool() ? groups : slots;
+    return {uint32_t(job.plan[0].as_int64()), uint32_t(job.plan[1].as_int64()),
+            uint32_t(job.w), uint32_t(job.h), uint32_t(video), frames, groups, groups * job.w * job.h};
+}
+KSChatResources ks_chat_resources(const KSPrepared* p) {
+    if (!p || !p->input) return {};
+    const auto& input = *p->input;
+    const auto& media = input.request.media;
+    KSChatResources result{};
+    result.input_tokens = input.prepared.tokens;
+    result.context = input.model->entry.at("context").to_number<uint32_t>();
+    result.output_tokens = input.request.limit ? uint32_t(input.request.limit)
+                                              : std::min(4096u, result.context - result.input_tokens);
+    result.state_bytes = input.model->restore_budget;
+    result.media_workspace_bytes = media.reservation();
+    result.decoded_bytes = media.bytes;
+    result.visual_tokens = uint32_t(media.rows);
+    result.media_count = uint32_t(media.jobs.size());
+    for (uint32_t i = 0; i < result.media_count; ++i) {
+        const auto item = ks_media_resources(p, i);
+        result.input_pixels += uint64_t(item.width) * item.height * item.sampled_frames;
+        if (item.video) result.video_frames += item.sampled_frames;
+    }
+    return result;
+}
 void ks_cancel_prepared(KSPrepared* p) {
     if (p) {
         *p->cancelled = true;
@@ -448,16 +503,26 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
         check(!input.leased.exchange(true), "prepared request already leased", 409);
         lease->input = p->input;
         std::unique_lock guard(slot->mutex);
-        auto epoch = slot->epoch;
+        const auto epoch = slot->epoch.load();
         guard.unlock();
+        // Admission invokes this while holding the runtime mutex. Never take
+        // the session mutex here: reset acquires the two in the opposite order.
+        auto current = [slot, epoch] { check(slot->epoch.load() == epoch, "session reset", 409); };
         auto& media = input.request.media;
-        lease->permit.reset(new Runtime::Permit(runtime.admit(input.model, id, probe, media.reservation())));
+        lease->permit.reset(new Runtime::Permit(runtime.admit(input.model, id, [current, probe] {
+            current();
+            probe();
+        }, media.reservation())));
+        current();
         lease->permit->media = media.pin(input.model->digest);
-        lease->permit->slot.child.cancelled = [flag = p->cancelled] { return flag->load(); };
+        lease->permit->slot.child.cancelled = [current, flag = p->cancelled] {
+            current();
+            return flag->load();
+        };
         pin_prefix(*lease->permit, input.request, input.prepared, *input.model);
         probe();
         guard.lock();
-        check(epoch == slot->epoch, "session reset", 409);
+        current();
         slot->active = lease;
         ticket->slot = slot;
         ticket->lease = lease;
@@ -485,9 +550,12 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
             check(input->image == ticket->image->plan && std::chrono::steady_clock::now() < ticket->image->expiry,
                   "image permit mismatch or expired",
                   409);
-            input->image->verify();
+            // Only a matching request consumes the ticket. The local owner
+            // releases its reservation even if verification or allocation fails.
             ticket->disarm();
-            return new KSGeneration{nullptr, nullptr, std::move(ticket->image)};
+            auto task = std::move(ticket->image);
+            input->image->verify();
+            return new KSGeneration{nullptr, nullptr, std::move(task)};
         }
 #endif
         check(input && ticket && ticket->lease, "permit", 409);
@@ -545,14 +613,17 @@ const char* ks_next(KSGeneration* g) {
                     l.output->finish(part.at(0).to_number<int>(), part.at(1).as_bool(), part.at(3).to_number<int>(),
                                      part.at(4).as_object());
                     l.permit->healthy = true;
-                    l.permit.reset();
+                    // Remaining events own their serialized bytes. Neither the
+                    // output adapter nor the prepared input is needed to drain them.
+                    l.release();
                 } else {
                     l.output->push(str(part));
                 }
             }
         }
         catch (...) {
-            l.permit.reset();
+            l.events.clear();
+            l.release();
             throw;
         }
     });
@@ -621,10 +692,11 @@ int ks_reset(const KSModel* m, const char* session) {
         }
         std::lock_guard lock(runtime.mutex);
         for (auto& resident : runtime.slots) {
-            if (!resident.busy && resident.target == id) {
-                resident.close();
-            }
+            if (resident.target != id) continue;
+            if (resident.busy) resident.discard_on_release = true;
+            else resident.close();
         }
+        runtime.changed.notify_all();
         return 1;
     });
 }

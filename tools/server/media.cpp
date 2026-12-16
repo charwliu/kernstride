@@ -60,7 +60,7 @@ bool vision_config_supported(const O& cfg, const O& image, const O& video) {
 // Include the entire sampling plan. Two distinct frame pairs can render the
 // same timestamp at the template's 0.1 s precision.
 S frame_identity(const A& times, size_t group, int64_t start, int64_t end) {
-    check(!times.empty() && times.size() <= 16 && group < (times.size() + 1) / 2, "frame group");
+    check(!times.empty() && times.size() <= MediaLimits::sampledFrames && group < (times.size() + 1) / 2, "frame group");
     return sha(serialize(A{"video-us-v1", start, end, times, group}));
 }
 bool visual(const O& model) {
@@ -232,7 +232,7 @@ namespace {
 }
 void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile,
                    const S& path) {
-    check(jobs.size() < 16, path, 413);
+    check(jobs.size() < MediaLimits::items, path, 413);
     bool video = native && get(o, "type") == "input_video";
     S url, detail = "auto", temporal = "auto";
     const auto source = path + (video ? ".video_data" : chat ? ".image_url.url" : ".image_url");
@@ -246,7 +246,7 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
             auto timestamp = [&](const S& key) {
                 auto value = get(o, key);
                 check((value.is_int64() && value.as_int64() >= 0) || value.is_uint64(), path + "." + key);
-                check(value.to_number<uint64_t>() <= 600000000, path + "." + key);
+                check(value.to_number<uint64_t>() <= MediaLimits::videoDurationUs, path + "." + key);
                 return value.to_number<int64_t>();
             };
             start = timestamp("start_us");
@@ -303,12 +303,12 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
     args[1] = "decode";
     auto sw = plan.at(0).to_number<int>(), sh = plan.at(1).to_number<int>();
     auto& times = plan.at(2).as_array();
-    check(!times.empty() && times.size() <= 16, source);
+    check(!times.empty() && times.size() <= MediaLimits::sampledFrames, source);
     auto groups = (times.size() + 1) / 2;
     bytes += size_t(sw) * sh * 8 * groups;
     auto budget = profile.high();
     if (video) {
-        budget = {4, 512};
+        budget = {4, MediaLimits::videoGroupTokens};
     } else if (adaptive) {
         const auto& n = plan.back().as_array();
         const image_grid::Statistics stats{n[0].to_number<unsigned>(), n[1].to_number<unsigned>(),
@@ -319,18 +319,18 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
     } else if (detail == "low") {
         budget = {64, 256};
     } else if (detail == "original") {
-        check(sw * sh <= 1048576, source, 413);
-        budget = {1, 1024};
+        check(sw * sh <= MediaLimits::originalPixels, source, 413);
+        budget = {1, MediaLimits::imageTokens};
     }
     const auto [w, h] = image_grid::fit(sw, sh, budget);
     rows += w * h * groups;
     jobs.push_back({std::move(args), std::move(plan), segments.size(), 0, w, h, digest, {}, false, path});
     jobs.back().render(segments);
     jobs.back().length = segments.size() - jobs.back().offset;
-    if (rows > 4096 || bytes > 536870912) {
+    if (rows > MediaLimits::visualTokens || bytes > MediaLimits::decodedBytes) {
         compact(segments);
     }
-    check(w * h <= 1024 && rows <= 4096 && bytes <= 536870912, path, 413);
+    check(w * h <= int(MediaLimits::imageTokens) && rows <= MediaLimits::visualTokens && bytes <= MediaLimits::decodedBytes, path, 413);
 }
 
 void Media::Job::render(A& segments) const {

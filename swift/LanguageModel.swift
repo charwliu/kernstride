@@ -18,12 +18,18 @@ public struct KernstrideLanguageModel: LanguageModel {
         self.ledger = ledger
         self.runtime = runtime
         self.executorConfiguration = session
-        let info = try JSONSerialization.jsonObject(with: runtime.descriptor) as? [String: Any]
-        let tools = info?["tool_probe"] as? Bool == true && runtime.probeTools()
+        guard let info = try JSONSerialization.jsonObject(with: runtime.descriptor) as? [String: Any],
+              (info["tasks"] as? [String])?.contains("chat") == true,
+              (info["inputs"] as? [String])?.contains("text") == true,
+              (info["outputs"] as? [String])?.contains("text") == true,
+              runtime.contextLimit > 0, info["context"] as? Int == runtime.contextLimit else {
+            throw InferenceError("Expected a text chat model with a valid context")
+        }
+        let tools = info["tool_probe"] as? Bool == true && runtime.probeTools()
         parallelTools = tools && runtime.probeTools(.parallel)
         requiredTools = tools && runtime.probeTools(.required)
         namedTools = tools && runtime.probeTools(.named)
-        if info?["visual"] as? Bool == true {
+        if info["visual"] as? Bool == true {
             self.capabilities = .init(tools ? [.vision, .toolCalling] : [.vision])
         } else {
             self.capabilities = .init(tools ? [.toolCalling] : [])

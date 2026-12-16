@@ -9,6 +9,9 @@ struct Resident {
     Child child;
     std::shared_ptr<const Model> model;
     bool busy = false;
+    // A reset can race with startup before the lease is published. Keep the
+    // slot exclusive until its owner unwinds, but never restore its target.
+    bool discard_on_release = false;
     std::atomic<const char*> phase{"idle"};
     std::atomic<unsigned> retries{0};
     std::atomic<const char*> retryStage{""};
@@ -369,7 +372,10 @@ struct Runtime {
                 slot.child.close();
             }
             std::lock_guard lock(owner.mutex);
-            if (consumed && !healthy) {
+            if (slot.discard_on_release) {
+                slot.discard_on_release = false;
+                slot.close();
+            } else if (consumed && !healthy) {
                 slot.failure = slot.phase.load();
                 slot.close();
                 slot.phase = "failed";

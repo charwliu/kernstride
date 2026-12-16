@@ -50,6 +50,19 @@ int main(int argc, char** argv) try {
     auto p = take(model.prepare(
         ChatRequest::text("请用中文解释什么是前缀复用，字数限制在一百字之内。", 32)));
     auto q = take(model.prepare(ChatRequest::text("other")));
+    const auto budget = p.chatResources();
+    if (budget.input_tokens != p.countInputTokens() || budget.output_tokens != 32 ||
+        budget.context != 8192 || !budget.state_bytes || budget.media_count || budget.media_workspace_bytes ||
+        q.chatResources().output_tokens != 4096 || p.mediaResources(0).width) return 35;
+    // A cold slot becomes visible before the worker finishes warming up.
+    using namespace std::chrono_literals;
+    auto opening = std::async(std::launch::async, [&] { return Runtime::admit(p, "starting"); });
+    while (!Runtime::contextLimit(model, "starting")) {
+        if (opening.wait_for(1ms) == std::future_status::ready) return 36;
+    }
+    if (!Runtime::reset(model, "starting") || Runtime::contextLimit(model, "starting")) return 37;
+    auto obsolete = opening.get();
+    if (obsolete || obsolete.error().code != 409 || Runtime::contextLimit(model, "starting")) return 38;
     auto dormant = take(model.prepare(ChatRequest::text("cancel before activation")));
     const std::string invalid_id("test\0x", 6);
     if (Runtime::admit(dormant, invalid_id)) return 33;
@@ -64,7 +77,6 @@ int main(int argc, char** argv) try {
     }
     auto pending = take(model.prepare(ChatRequest::text("cancel queued admission")));
     auto queued = std::async(std::launch::async, [&] { return Runtime::admit(pending, "test"); });
-    using namespace std::chrono_literals;
     if (queued.wait_for(50ms) != std::future_status::timeout) {
         return 8;
     }
@@ -117,6 +129,9 @@ int main(int argc, char** argv) try {
             if (!delta || !event.contains("\"input_tokens\":" + std::to_string(other.countInputTokens()))) {
                 return 7;
             }
+            auto fresh = take(Runtime::admit(other, "reused"));
+            stream.cancel(); // stale generation cannot release the new lease
+            if (Runtime::admit(other, "another") || !Runtime::reset(model, "reused")) return 39;
             std::cout << "Prepared input matched generated usage and streamed text\n";
             return 0;
         }

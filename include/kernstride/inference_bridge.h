@@ -52,6 +52,21 @@ typedef struct {
     uint32_t input_tokens, steps, latent_tokens, references;
 } KSResources;
 KSResources ks_resources(const KSPrepared*);
+// Supplemental queries leave KSResources unchanged. Zero for non-chat tasks.
+// State and media reservations are components of estimated_bytes, not additions.
+typedef struct {
+    uint64_t state_bytes, media_workspace_bytes, decoded_bytes, input_pixels;
+    uint32_t input_tokens, output_tokens, context, visual_tokens, media_count, video_frames;
+} KSChatResources;
+KSChatResources ks_chat_resources(const KSPrepared*);
+// One entry per media occurrence, in input order. The grid is post-merge.
+// sampled_frames excludes overlap and padding. temporal_groups includes both.
+// An out-of-range index returns a zero record.
+typedef struct {
+    uint32_t width, height, grid_width, grid_height;
+    uint32_t video, sampled_frames, temporal_groups, visual_tokens;
+} KSMediaResources;
+KSMediaResources ks_media_resources(const KSPrepared*, uint32_t index);
 // Keep KSResources' by-value ABI unchanged. Zero for tasks without audio input.
 typedef struct {
     uint64_t audio_frames;

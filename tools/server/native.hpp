@@ -120,6 +120,11 @@ struct Temp {
         fs::remove_all(path, e);
     }
 };
+struct MediaLimits {
+    static constexpr unsigned items = 16, visualTokens = 4096, imageTokens = 1024, videoGroupTokens = 512;
+    static constexpr unsigned decodedBytes = 536870912, originalPixels = 1048576;
+    static constexpr unsigned videoDurationUs = 600000000, sampledFrames = 16;
+};
 struct Media {
     Temp root;
     struct Job {
