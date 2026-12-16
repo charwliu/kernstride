@@ -201,11 +201,6 @@ struct KSGeneration {
 static KSPermit*
 media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const std::function<void()>& probe) {
     auto ticket = std::make_unique<KSPermit>();
-#ifdef ENGINE_HAS_METAL_PROJECTION
-    if (p->image) {
-        p->image->verify();
-    }
-#endif
     ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate) {
         if (p->speech) {
             ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate);

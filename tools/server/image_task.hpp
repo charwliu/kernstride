@@ -1,5 +1,6 @@
 #pragma once
 #include "../../src/metal/qwen/image_runtime.hpp"
+#include "../image_interrupt.hpp"
 
 namespace embedded {
 using namespace ks;
@@ -40,7 +41,11 @@ struct ImageTask {
 
     std::shared_ptr<const engine::image::Plan> plan;
     std::chrono::steady_clock::time_point expiry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    std::atomic<bool> cancelled = false;
+    enum class State { running, cancelled, publishing };
+    std::atomic<State> state{State::running};
+    bool cancelled() const {
+        return state.load() == State::cancelled || engine::cli::image_interrupted;
+    }
     std::mutex advance;
     std::binary_semaphore ready{0}, resume{0};
     bool finished = false, paused = false, owns = false;
@@ -51,6 +56,9 @@ struct ImageTask {
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         for (;;) {
+            // Waiting for a slot or evicting a worker can invalidate the snapshot.
+            // Check its inventory outside the ledger lock, before charging this task.
+            plan->verify();
             {
                 SharedMemory::Lease lock(shared_memory, 0);
                 auto& h = *shared_memory.data;
@@ -77,16 +85,20 @@ struct ImageTask {
             }
         }
     }
-    void release() {
+    bool release() {
         if (owns) {
             std::lock_guard admission(runtime.mutex);
             runtime.media_busy[0] = false;
             runtime.queue.released();
             SharedMemory::Lease lock(shared_memory, 0);
-            shared_memory.data->workers[8] = {};
+            auto& slot = shared_memory.data->workers[8];
+            const bool denied = slot.denied != 0;
+            slot = {};
             owns = false;
             runtime.changed.notify_all();
+            return denied;
         }
+        return false;
     }
     ~ImageTask() {
         cancel();
@@ -94,7 +106,8 @@ struct ImageTask {
     void cancel() {
         // A pending next() may be waiting for a device step. Signal before
         // taking its lock, then drain any outstanding progress rendezvous.
-        cancelled = true;
+        auto expected = State::running;
+        state.compare_exchange_strong(expected, State::cancelled);
         std::lock_guard guard(advance);
         if (paused) {
             paused = false;
@@ -109,12 +122,19 @@ struct ImageTask {
         try {
             plan->verify();
             auto result =
-                plan->execute({[this] { return cancelled.load(); },
+                plan->execute({[this] { return cancelled(); },
                                [this](unsigned i, unsigned n) {
                                    event = serialize(O{{"type", "image.progress"}, {"completed", i}, {"total", n}});
                                    ready.release();
                                    resume.acquire();
-                                   check(!cancelled, "cancelled", 499);
+                                   check(!cancelled(), "cancelled", 499);
+                               },
+                               [this] {
+                                   // Once publication wins this race, cancellation only waits for it.
+                                   auto expected = State::running;
+                                   check(state.compare_exchange_strong(expected, State::publishing) &&
+                                             !engine::cli::image_interrupted,
+                                         "cancelled", 499);
                                }});
             event = serialize(O{{"type", "image.completed"},
                                 {"png", result.png.string()},
@@ -132,7 +152,7 @@ struct ImageTask {
     }
     const char* next() {
         std::lock_guard guard(advance);
-        check(!cancelled, "cancelled", 499);
+        check(!cancelled(), "cancelled", 499);
         check(!finished, "finished", 410);
         if (!worker.joinable()) {
             worker = std::jthread([this] { run(); });
@@ -144,9 +164,10 @@ struct ImageTask {
         paused = !finished;
         if (finished) {
             worker.join();
-            release();
+            const bool denied = release();
             if (error) {
-                check(!cancelled, "cancelled", 499);
+                check(!cancelled(), "cancelled", 499);
+                check_device_budget(!denied);
                 std::rethrow_exception(error);
             }
         }

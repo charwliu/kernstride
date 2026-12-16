@@ -7,6 +7,18 @@ import Foundation
         request.steps = 2
         request.width = 128
         request.height = 128
+        let manager = FileManager.default
+        let parent = URL(fileURLWithPath: request.output).deletingLastPathComponent()
+        let link = parent.appendingPathComponent("dangling")
+        try manager.createSymbolicLink(at: link, withDestinationURL: parent.appendingPathComponent("absent"))
+        for output in [parent.appendingPathComponent("missing/result"), link] {
+            var invalid = request
+            invalid.output = output.path
+            do {
+                _ = try runtime.prepare(.generate(invalid))
+                fatalError("Accepted invalid output path")
+            } catch is InferenceError {}
+        }
         let task = InferenceRequest.generate(request)
         let count = try runtime.countInputTokens(task)
         precondition(count > 0)
@@ -16,6 +28,8 @@ import Foundation
             break
         }
         precondition(!FileManager.default.fileExists(atPath: request.output))
+        let contents = try manager.contentsOfDirectory(atPath: parent.path)
+        precondition(!contents.contains { $0.hasPrefix("result.partial.") })
         var types: [String] = []
         for try await bytes in runtime.events(task) {
             let obj = try JSONSerialization.jsonObject(with: bytes) as! [String:Any]

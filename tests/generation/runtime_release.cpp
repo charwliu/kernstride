@@ -40,6 +40,93 @@ static void worker_errors() {
     expect_error(400, "invalid_request", [] { MediaEndpoints::checked(ks_next(nullptr)); });
 }
 
+#ifdef ENGINE_HAS_METAL_PROJECTION
+static void image_failures() {
+    using namespace std::chrono_literals;
+    using Plan = engine::image::Plan;
+    auto plan = std::make_shared<Plan>();
+    plan->bytes = 4096;
+    plan->verify = [] {};
+    auto run = [&](MediaEndpoints::Transfer transfer) {
+        auto request = std::make_unique<KSPrepared>();
+        request->image = plan;
+        MediaEndpoints::run(request.release(), transfer);
+    };
+    const MediaEndpoints::Transfer transfer{[] {}, {}, 1s, 0ms, false};
+    auto& image = shared_memory.data->workers[8];
+    auto released = [&] {
+        check(!runtime.media_busy[0] && !image.charge() && !image.denied && !runtime.queue.size(),
+              "image reservation leaked");
+    };
+    shared_memory.slot = 8;
+    plan->execute = [](auto) -> engine::image::Result {
+        shared_memory.measure = []() -> uint64_t { return 17ULL << 30; };
+        shared_memory.sample();
+        throw Error("device overrun went undetected");
+    };
+    expect_error(503, "device_memory_limit", [&] { run(transfer); });
+    shared_memory.measure = nullptr;
+    released();
+
+    plan->verify = [] {
+        if (runtime.media_busy[0]) {
+            std::this_thread::sleep_for(40ms);
+            throw Error("changed", 409, "model_changed");
+        }
+    };
+    expect_error(504, "service_timeout", [&] { run({[] {}, {}, 1s, 5ms, false}); });
+    expect_error(409, "model_changed", [&] { run(transfer); });
+    released();
+
+    // Simulate the previous image task releasing its slot after the snapshot changes.
+    runtime.media_busy[0] = true;
+    int polls = 0;
+    bool stale = false;
+    plan->verify = [&] {
+        if (stale) {
+            check(!image.charge(), "stale model reserved before verification");
+            throw Error("changed", 409, "model_changed");
+        }
+    };
+    auto probe = [&] {
+        if (++polls == 2) {
+            stale = true;
+            runtime.media_busy[0] = false;
+        }
+    };
+    expect_error(409, "model_changed", [&] { run({probe, {}, 1s, 0ms, false}); });
+    released();
+
+    // Hold the worker at the final identity check until cancellation wins.
+    std::binary_semaphore verifying{0};
+    bool published = false;
+    plan->verify = [] {};
+    plan->execute = [&](engine::image::Callbacks callbacks) -> engine::image::Result {
+        verifying.release();
+        const auto until = AdmissionClock::now() + 2s;
+        while (!callbacks.cancelled() && AdmissionClock::now() < until) {
+            std::this_thread::sleep_for(1ms);
+        }
+        callbacks.begin_publish();
+        published = true;
+        return {};
+    };
+    KSGeneration generation{};
+    runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate) {
+        generation.image = std::make_unique<embedded::ImageTask>(plan, validate);
+    });
+    std::jthread cancel([&] {
+        if (verifying.try_acquire_for(2s)) {
+            ks_cancel(&generation);
+        }
+    });
+    auto result = ks_next(&generation);
+    cancel.join();
+    check(!result && ks_error_code() == 499 && !published, "cancelled image was published");
+    released();
+}
+#endif
+
 // Reserve real CustomVoice plans, simulating completion without launching a GPU worker.
 static void speech_release(const ks::P& root) {
     using namespace ks;
@@ -113,6 +200,9 @@ int main(int argc, char** argv) try {
     opt.expert_mib = 0;
     shared_memory.create(fs::temp_directory_path().string(), 16ULL << 30, 16ULL << 30, 0);
     worker_errors();
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    image_failures();
+#endif
     stopping = true;
     const auto end = shutdown_deadline();
     check_drain(end - 1ms);

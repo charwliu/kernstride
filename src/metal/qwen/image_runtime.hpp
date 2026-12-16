@@ -12,6 +12,7 @@ struct Result {
 struct Callbacks {
     std::function<bool()> cancelled;
     std::function<void(unsigned, unsigned)> progress;
+    std::function<void()> begin_publish;
 };
 struct Plan {
     unsigned tokens;

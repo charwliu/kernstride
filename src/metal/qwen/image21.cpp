@@ -1514,7 +1514,9 @@ namespace {
         auto start = Clock::now();
         check(!q.prompt.empty() && q.prompt.size() <= 32768 && q.negative_prompt.size() <= 32768,
               "Invalid image prompt or model");
-        check(!q.output.empty() && q.output.has_filename() && !fs::exists(q.output), "Expected new output directory");
+        check(q.output.has_filename() && !fs::exists(fs::symlink_status(q.output)), "Expected new output directory");
+        const auto parent = q.output.has_parent_path() ? q.output.parent_path() : fs::path(".");
+        check(fs::is_directory(parent) && access(parent.c_str(), W_OK | X_OK) == 0, "Expected writable output parent");
         check(q.width >= 32 && q.height >= 32 && q.width <= 4096 && q.height <= 4096 &&
                   !(q.width % 32 || q.height % 32) && q.width * q.height <= image::max_latent_tokens * 256,
               "Expected dimensions divisible by 32 and at most 16384 latent tokens");
@@ -1637,16 +1639,15 @@ namespace {
         static_cast<image::Callbacks&>(q) = std::move(callbacks);
         auto& model = *checkpoint;
         cancel(q);
-        check(!fs::exists(q.output), "Expected new output directory");
+        check(!fs::exists(fs::symlink_status(q.output)), "Expected new output directory");
+        Publication pub(q.output);
         Pipeline engine(q, model, images);
         engine.allocation_limit = budget;
         engine.default_ordered = model.direct_mma || (mma && !model.mlx && q.width == 256 && q.height == 256);
         engine.audit = audit;
         engine.shard = shard;
-        optional<Publication> trace;
         if (reference) {
-            trace.emplace(q.output);
-            engine.reference = trace->tmp;
+            engine.reference = pub.tmp;
         }
         require(budget <= engine.device->recommendedMaxWorkingSetSize(),
                 ErrorCode::resource_limit,
@@ -1712,7 +1713,6 @@ namespace {
         engine.digest("vae.pixels", output.x);
         cancel(q);
         ImageResult result{q.output / "image.png", q.output / "manifest.json", q.width, q.height, q.rgba};
-        auto& pub = trace ? *trace : trace.emplace(q.output);
         t = Clock::now();
         png(pub.tmp / "image.png", static_cast<const float*>(output.x->contents()), q.width, q.height, q.rgba);
         double write = elapsed(t);
@@ -1783,6 +1783,7 @@ namespace {
         f.close();
         cancel(q);
         model.verify();
+        q.begin_publish();
         pub.publish(q.output);
         return result;
     }

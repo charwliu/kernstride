@@ -282,8 +282,12 @@ struct MediaEndpoints {
             }
             transfer.connected();
         };
-        std::unique_ptr<KSGeneration, decltype(&ks_generation_close)> g(checked(ks_begin(p.get(), ticket.get())),
+        connected();
+        std::unique_ptr<KSGeneration, decltype(&ks_generation_close)> g(ks_begin(p.get(), ticket.get()),
                                                                         ks_generation_close);
+        // Activation can block on identity checks. Apply the service deadline on both outcomes.
+        connected();
+        checked(g.get());
         std::jthread monitor([&](std::stop_token stop) {
             while (!stop.stop_requested()) {
                 try {

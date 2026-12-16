@@ -7,10 +7,11 @@
 
 #include <boost/json.hpp>
 
+#include "image_interrupt.hpp"
 #include "kernstride/inference.hpp"
 
 namespace {
-volatile std::sig_atomic_t interrupted = 0;
+using engine::cli::image_interrupted;
 template <class T>
 T number(std::string_view value) {
     T n{};
@@ -87,7 +88,7 @@ int image_command(int argc, char** argv) {
                 throw std::invalid_argument(usage);
             }
         }
-        std::signal(SIGINT, [](int) { interrupted = 1; });
+        std::signal(SIGINT, [](int) { image_interrupted = true; });
         auto take = [](auto result) {
             if (!result) {
                 throw std::runtime_error(result.error().message);
@@ -100,7 +101,7 @@ int image_command(int argc, char** argv) {
         auto permit = take(Runtime::admit(prepared));
         auto stream = take(Runtime::begin(prepared, std::move(permit)));
         for (;;) {
-            if (interrupted) {
+            if (image_interrupted) {
                 stream.cancel();
             }
             auto event = boost::json::parse(take(stream.next())).as_object();
@@ -113,6 +114,6 @@ int image_command(int argc, char** argv) {
     }
     catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
-        return interrupted ? 130 : 1;
+        return image_interrupted ? 130 : 1;
     }
 }

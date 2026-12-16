@@ -6,6 +6,7 @@ import signal
 import struct
 import subprocess
 import tempfile
+import time
 import zlib
 
 
@@ -107,6 +108,15 @@ def test(cli, model, root):
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=120) == 130
     assert not (root / "abort").exists() and not list(root.glob("*.partial.*"))
+    # The CLI is waiting inside next() during VAE decoding, with no further progress events.
+    with subprocess.Popen([cli, "image", "generate", model, *prompt, "--steps", "1",
+                           "--width", "544", "--height", "544", "--output", root / "late-abort"],
+                          stderr=subprocess.PIPE) as process:
+        assert process.stderr.readline().startswith(b"Denoising 1/1")
+        time.sleep(0.05)
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=120) == 130
+    assert not (root / "late-abort").exists() and not list(root.glob("*.partial.*"))
 
 
 if __name__ == "__main__":
