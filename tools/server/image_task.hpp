@@ -52,13 +52,15 @@ struct ImageTask {
     S event;
     std::exception_ptr error;
     std::jthread worker;
-    ImageTask(std::shared_ptr<const engine::image::Plan> p, const std::function<void()>& validate) :
+    template <class Verify>
+    ImageTask(std::shared_ptr<const engine::image::Plan> p, const std::function<void()>& validate,
+              const Verify& verify_image) :
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         for (;;) {
             // Waiting for a slot or evicting a worker can invalidate the snapshot.
             // Check its inventory outside the ledger lock, before charging this task.
-            plan->verify();
+            verify_image(plan->verify);
             {
                 SharedMemory::Lease lock(shared_memory, 0);
                 auto& h = *shared_memory.data;
@@ -79,6 +81,7 @@ struct ImageTask {
                     return;
                 }
             }
+            validate();
             // Closing a worker takes the accounting lock independently.
             if (!evict_idle_speech() && !runtime.evict_language()) {
                 throw Error("image memory budget", 503, "memory_busy");

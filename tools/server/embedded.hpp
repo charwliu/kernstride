@@ -201,13 +201,13 @@ struct KSGeneration {
 static KSPermit*
 media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const std::function<void()>& probe) {
     auto ticket = std::make_unique<KSPermit>();
-    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate) {
+    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate, [[maybe_unused]] const auto& verify_image) {
         if (p->speech) {
             ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate);
         }
 #ifdef ENGINE_HAS_METAL_PROJECTION
         else if (p->image)
-            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate);
+            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate, verify_image);
 #endif
         else
             throw ks::Error("media plan");

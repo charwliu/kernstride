@@ -455,6 +455,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         uint32_t next = greedy.value_or(0);
         if (ids.size() > committed.size()) {
             const auto restored_position = committed.size();
+            const auto final_safe = cache.safe_boundary(ids.size() - 1);
             auto prefix = std::span(ids).subspan(committed.size());
             prefix = prefix.first(prefix.size() - 1);
             if (!prefix.empty()) {
@@ -485,10 +486,12 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     committed.insert(committed.end(), part.begin(), part.end());
                     prefix = prefix.subspan(part.size());
                     record_boundary();
-                    if (committed.size() == safe && (safe < target || target >= ids.size() || prefix.size() >= 2048) &&
-                        safe >= 16 && !prefix.empty()) {
-                        runtime::memory.executing(Command::save);
-                        cache.save(session, committed, writes);
+                    if (committed.size() == safe && !prefix.empty()) {
+                        const auto kind = cache.snapshot_at(safe, target, ids.size(), final_safe);
+                        if (kind != PrefixCache::Snapshot::skip) {
+                            runtime::memory.executing(Command::save);
+                            cache.save(session, committed, writes, kind);
+                        }
                     }
                     // At long-prefill boundaries give the transport a cancellation point.
                     if (!prefix.empty()) {
@@ -500,9 +503,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 }
             }
             // Leave the last input outside the snapshot. It must feed the head on every hit.
-            if (committed.size() >= 16 && committed.size() > restored_position) {
+            if (committed.size() == final_safe && final_safe >= 16 && final_safe > restored_position) {
                 runtime::memory.executing(Command::save);
-                cache.save(session, committed, writes, true);
+                cache.save(session, committed, writes, PrefixCache::Snapshot::final);
             }
             suffix_ms = elapsed_ms(suffix_start);
             const auto selection_start = Clock::now();

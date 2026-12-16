@@ -41,7 +41,7 @@ static void worker_errors() {
 }
 
 #ifdef ENGINE_HAS_METAL_PROJECTION
-static void image_failures() {
+static void image_failures(const KSModel& model) {
     using namespace std::chrono_literals;
     using Plan = engine::image::Plan;
     auto plan = std::make_shared<Plan>();
@@ -55,7 +55,7 @@ static void image_failures() {
     const MediaEndpoints::Transfer transfer{[] {}, {}, 1s, 0ms, false};
     auto& image = shared_memory.data->workers[8];
     auto released = [&] {
-        check(!runtime.media_busy[0] && !image.charge() && !image.denied && !runtime.queue.size(),
+        check(!runtime.media_busy[0] && !runtime.verifying_image && !image.charge() && !image.denied && !runtime.queue.size(),
               "image reservation leaked");
     };
     shared_memory.slot = 8;
@@ -97,6 +97,49 @@ static void image_failures() {
     expect_error(409, "model_changed", [&] { run({probe, {}, 1s, 0ms, false}); });
     released();
 
+    // Both successful and failed verification must yield to an expired queue deadline.
+    auto& h = *shared_memory.data;
+    auto& slot = runtime.slots[0];
+    slot.model = model.model;
+    h.workers[0].planned = h.device_limit - 1024;
+    for (bool changed : {true, false}) {
+        plan->verify = [changed] {
+            std::this_thread::sleep_for(40ms);
+            if (changed) {
+                throw Error("changed", 409, "model_changed");
+            }
+        };
+        expect_error(429, "queue_timeout", [&] { run({[] {}, {}, 5ms, 0ms, false}); });
+        check(slot.model == model.model && h.workers[0].planned == h.device_limit - 1024,
+              "expired image evicted language slot");
+        released();
+    }
+    h.workers[0] = {};
+    slot.model.reset();
+
+    // Keep the image turn, but allow speech to acquire its independent slot.
+    std::binary_semaphore entered{0}, admitted{0};
+    std::jthread speech([&] {
+        if (!entered.try_acquire_for(2s)) {
+            return;
+        }
+        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto&) {
+            validate();
+            check(runtime.unavailable("@image", ""), "concurrent image verification");
+        });
+        std::lock_guard guard(runtime.mutex);
+        runtime.media_busy[1] = false;
+        admitted.release();
+    });
+    plan->verify = [&] {
+        entered.release();
+        check(admitted.try_acquire_for(2s), "speech blocked by image verification");
+        throw Error("changed", 409, "model_changed");
+    };
+    expect_error(409, "model_changed", [&] { run({[] {}, {}, 5s, 0ms, false}); });
+    speech.join();
+    released();
+
     // Hold the worker at the final identity check until cancellation wins.
     std::binary_semaphore verifying{0};
     bool published = false;
@@ -112,8 +155,8 @@ static void image_failures() {
         return {};
     };
     KSGeneration generation{};
-    runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate) {
-        generation.image = std::make_unique<embedded::ImageTask>(plan, validate);
+    runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate, const auto& verify_image) {
+        generation.image = std::make_unique<embedded::ImageTask>(plan, validate, verify_image);
     });
     std::jthread cancel([&] {
         if (verifying.try_acquire_for(2s)) {
@@ -135,7 +178,7 @@ static void speech_release(const ks::P& root) {
     auto plan = std::make_shared<embedded::SpeechPlan>("", KS_SPEECH_SYNTHESIZE, "test", "en", "", 1, "", speech);
     auto reserve = [&] {
         std::unique_ptr<embedded::SpeechTask> task;
-        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate) {
+        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto&) {
             task = std::make_unique<embedded::SpeechTask>(plan, validate);
         });
         {
@@ -172,6 +215,23 @@ static void speech_release(const ks::P& root) {
         complete();
         complete(); // Reuse an already resident slot.
         check(worker.charge() && embedded::QwenSpeech::resident == speech.get(), "speech residency");
+        if (!unload) {
+            auto other = std::make_shared<embedded::QwenSpeech>(root, object(root / "config.json"), "");
+            auto replacement = std::make_shared<embedded::SpeechPlan>(
+                "", KS_SPEECH_SYNTHESIZE, "test", "en", "", 1, "", other);
+            auto& limit = shared_memory.data->device_limit;
+            const auto previous = limit;
+            const auto charge = worker.charge();
+            limit = 1;
+            expect_error(503, "device_memory_limit", [&] {
+                runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto&) {
+                    embedded::SpeechTask task(replacement, validate);
+                });
+            });
+            limit = previous;
+            check(embedded::QwenSpeech::resident == speech.get() && worker.charge() == charge,
+                  "hard budget denial evicted resident speech");
+        }
         const auto now = AdmissionClock::now();
         auto ticket = runtime.queue.push("other", "wait", now + 50ms);
         runtime.queue.pressure(ticket, now);
@@ -200,16 +260,13 @@ int main(int argc, char** argv) try {
     opt.expert_mib = 0;
     shared_memory.create(fs::temp_directory_path().string(), 16ULL << 30, 16ULL << 30, 0);
     worker_errors();
-#ifdef ENGINE_HAS_METAL_PROJECTION
-    image_failures();
-#endif
     stopping = true;
     const auto end = shutdown_deadline();
     check_drain(end - 1ms);
     expect_error(503, "shutdown", [&] { check_drain(end); });
     for (bool speech : {false, true}) {
         try {
-            runtime.admit_media(speech, 0ms, [] {}, [](const auto&) {});
+            runtime.admit_media(speech, 0ms, [] {}, [](const auto&, const auto&) {});
             throw Error("accepted media during shutdown");
         } catch (const Error& e) {
             check(e.status == 503 && S(e.what()) == "shutdown", "shutdown admission");
@@ -219,6 +276,9 @@ int main(int argc, char** argv) try {
     KSModel model{};
     model.model = std::make_shared<Model>(Model{O{{"context", 4096}}, {}, std::move(*tokenizer), 0, 0, 0, "fixture"});
     auto& slot = runtime.slots[0];
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    image_failures(model);
+#endif
     auto install = [&] {
         slot.model = model.model;
         slot.label = "test";

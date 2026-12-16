@@ -732,9 +732,23 @@ struct PrefixCacheTest {
         shared.payload()[h.cursor - 1] ^= std::byte{1};
         auto earlier = cache.shared_match(prompt, 0);
         check(earlier && earlier->ids == std::vector<uint32_t>{7}, "fallback to intact shorter prefix");
+        using Snapshot = PrefixCache::Snapshot;
+        for (size_t total : {18431u, 18432u, 18433u}) {
+            check(cache.snapshot_at(16384, 16384, total, cache.safe_boundary(total - 1)) ==
+                      (total < 18432 ? Snapshot::skip : Snapshot::periodic), "2K periodic snapshot threshold");
+        }
         cache.add_media(16380, 2, 4, "pixels");
+        check(cache.snapshot_at(16380, 16384, 16388, cache.safe_boundary(16387)) == Snapshot::final &&
+                  cache.snapshot_at(16380, 16384, 16383, cache.safe_boundary(16382)) == Snapshot::final &&
+                  cache.snapshot_at(16380, 16384, 18432, cache.safe_boundary(18431)) == Snapshot::periodic,
+              "visual fallback preserves final write priority");
         check(cache.safe_boundary(16384) == 16380 && cache.safe_boundary(16388) == 16388 &&
                   cache.media_identity(16384) == "partial", "16K visual cut");
+        bool finished = false;
+        cache.writer = std::async(std::launch::deferred, [&] { finished = true; });
+        check(!cache.writer_ready(Snapshot::periodic) && !finished, "periodic export must not wait");
+        const auto last = cache.snapshot_at(16380, 16384, 16388, cache.safe_boundary(16387));
+        check(cache.writer_ready(last) && finished, "last safe visual export must wait");
         const auto previous = cache.media_identity(16388);
         cache.add_media(16390, 1, 2, "extra");
         check(previous == cache.media_identity(16388), "append preserves media prefix");

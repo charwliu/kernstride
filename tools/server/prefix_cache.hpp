@@ -745,14 +745,36 @@ public:
         }
         return row;
     }
+    enum class Snapshot { skip, periodic, final };
+    static Snapshot snapshot_at(size_t position, size_t target, size_t total, size_t final_safe) {
+        if (position < 16) {
+            return Snapshot::skip;
+        }
+        if (position == final_safe) {
+            return Snapshot::final;
+        }
+        // The held-back head token counts towards the remaining prompt.
+        return target < total && total - target >= 2048 ? Snapshot::periodic : Snapshot::skip;
+    }
+    bool writer_ready(Snapshot kind) {
+        if (!writer.valid()) {
+            return true;
+        }
+        // Bound staging to one image without dropping the last safe snapshot.
+        if (kind == Snapshot::final) {
+            writer.wait();
+            return true;
+        }
+        return writer.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
     ~PrefixCache() {
         if (writer.valid()) {
             writer.wait();
         }
     }
     void save(Qwen4Session& session, const std::vector<uint32_t>& ids, const WriteLog& log,
-              bool final = false) noexcept {
-        if (!session.uses_metal_graph() || ids.empty() || (!memory && !log) ||
+              Snapshot kind) noexcept {
+        if (kind == Snapshot::skip || !session.uses_metal_graph() || ids.empty() || (!memory && !log) ||
             session.prefill_position() != ids.size()) {
             return;
         }
@@ -762,12 +784,7 @@ public:
             if (media == "partial") {
                 return;
             }
-            // Bound staging to one image without dropping P-1 behind a periodic export.
-            if (final && log && writer.valid()) {
-                writer.wait();
-            }
-            write = log && log->bytes < write_budget &&
-                    (!writer.valid() || writer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+            write = log && writer_ready(kind) && log->bytes < write_budget;
             if (log && !write) {
                 ++log->skipped;
             }

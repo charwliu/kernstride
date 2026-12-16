@@ -204,10 +204,8 @@ struct SpeechTask {
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         check(!runtime.media_busy[1], "speech busy", 429);
-        if (QwenSpeech::resident != plan->qwen.get()) {
-            QwenSpeech::evict();
-        }
         for (;;) {
+            const bool replace = QwenSpeech::resident && QwenSpeech::resident != plan->qwen.get();
             {
                 SharedMemory::Lease lock(shared_memory, 0);
                 auto& h = *shared_memory.data;
@@ -215,7 +213,9 @@ struct SpeechTask {
                 auto bytes = plan->resources.estimated_bytes;
                 uint64_t device = plan->qwen ? plan->qwen->deviceBytes : 0;
                 auto host = bytes - device;
-                device = std::max(device, slot.current);
+                if (!replace) {
+                    device = std::max(device, slot.current);
+                }
                 check(host + device <= h.budget - sizeof(h) - h.capacity - h.workers[10].charge(),
                       "speech memory budget",
                       503);
@@ -230,12 +230,17 @@ struct SpeechTask {
                     }
                     fits = used <= h.device_limit - device;
                 }
-                if (fits) {
+                if (fits && !replace) {
                     validate();
                     slot.planned = device;
                     slot.host = host;
                     return;
                 }
+            }
+            validate();
+            if (replace) {
+                QwenSpeech::evict();
+                continue;
             }
             if (!runtime.evict_language()) {
                 throw Error("speech memory budget", 503, "memory_busy");
