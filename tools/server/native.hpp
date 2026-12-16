@@ -28,6 +28,8 @@ using O = j::object;
 using A = j::array;
 using S = std::string;
 using P = fs::path;
+inline constexpr int max_language_sessions = 8;
+inline constexpr std::chrono::seconds language_idle_timeout = std::chrono::minutes(5);
 inline image_grid::VisionProfile vision_profile(const O& entry) {
     const auto& descriptor = entry.at("descriptor").as_object();
     return image_grid::for_bits(descriptor.at("bits").to_number<unsigned>());

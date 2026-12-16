@@ -5,10 +5,12 @@ import json
 import os
 import pathlib
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import time
+import threading
 
 
 exe = pathlib.Path(sys.argv[1]).resolve() / "kernstride"
@@ -60,6 +62,46 @@ with tempfile.TemporaryDirectory() as directory:
     assert query("list", ok=True) == row + b'\nzeta\tGGUF\t131072\t"/space here/a\\tb\\nc"\n'
     last.unlink()
     first.unlink()
+
+    class Status(socketserver.StreamRequestHandler):
+        def handle(self):
+            assert json.loads(self.rfile.readline()) == ["ps", ""]
+            self.wfile.write(json.dumps(self.server.reply).encode() + b"\n")
+
+    control = home / f"control-{port}.sock"
+    with socketserver.UnixStreamServer(str(control), Status) as admin:
+        def ps(reply, expected=None):
+            admin.reply = reply
+            result = subprocess.run([exe, "ps"], env=env, capture_output=True, timeout=5)
+            if expected is None:
+                assert result.returncode == 1 and not result.stdout, result
+                assert result.stderr.strip() == b"invalid model status", result
+            else:
+                assert result.returncode == 0 and not result.stderr and result.stdout == expected, result
+
+        thread = threading.Thread(target=admin.serve_forever, daemon=True)
+        thread.start()
+        try:
+            slot = dict(entry, reserved_bytes=123, device_bytes=0, idle_unload_seconds=None)
+            busy = row + b"\tslot=0\treserved_bytes=123\tdevice_bytes=0\tidle_unload_seconds=busy\n"
+            ps({}, b"")
+            ps({"0": slot, "7": dict(slot, idle_unload_seconds=0)},
+               busy + busy.replace(b"slot=0", b"slot=7").replace(b"busy", b"0"))
+            ps({"0": dict(slot, id="org/fixture", idle_unload_seconds=300)},
+               busy.replace(b"alpha", b"org/fixture").replace(b"busy", b"300"))
+            ps([])
+            ps({"0": slot, "1": None})
+            for field in ("device_bytes", "reserved_bytes", "idle_unload_seconds", "context"):
+                ps({"0": slot, "1": {k: v for k, v in slot.items() if k != field}})
+            for key in ("8", "01", "1\n"):
+                ps({"0": slot, key: slot})
+            for bad in (dict(id="bad\tid"), dict(id=None), dict(device_bytes=False), dict(reserved_bytes=-1),
+                        dict(idle_unload_seconds=1.5), dict(idle_unload_seconds=-1), dict(idle_unload_seconds=301)):
+                ps({"0": slot, "1": dict(slot, **bad)})
+        finally:
+            admin.shutdown()
+            thread.join()
+    control.unlink()
 
     model = "org/fixture"
     digest = hashlib.sha256(model.encode()).hexdigest()

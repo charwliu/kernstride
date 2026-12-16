@@ -233,15 +233,32 @@ namespace {
         return value.to_number<int>();
     }
 
-    void validate_display(const O& entry, bool show) {
+    void validate_display(const O& entry, bool show, const S& error) {
         const auto bits = entry.if_contains("bits");
         const auto path = entry.if_contains("path");
         const auto descriptor = entry.if_contains("descriptor");
         check(bits && (positive_integer(*bits) || (bits->is_string() && bits->as_string() == "GGUF")) &&
                   path && path->is_string() && !path->as_string().empty() &&
                   path->as_string().find('\0') == j::string::npos && (!show || (descriptor && descriptor->is_object())),
-              "invalid model registration");
-        checked_context(get(entry, "context"), "invalid model registration");
+              error);
+        checked_context(get(entry, "context"), error);
+    }
+
+    void validate_slot(std::string_view key, const O& entry) {
+        const S error = "invalid model status";
+        unsigned index = 0;
+        const auto end = key.data() + key.size();
+        auto [ptr, ec] = std::from_chars(key.data(), end, index);
+        check(ec == std::errc{} && ptr == end && index < max_language_sessions && key == std::to_string(index), error);
+        const auto id = entry.if_contains("id");
+        check(id && id->is_string() && (valid_alias(str(*id)) || engine::is_hub_model_id(str(*id))), error);
+        auto count = [](const V* value) {
+            return value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0));
+        };
+        check(count(entry.if_contains("reserved_bytes")) && count(entry.if_contains("device_bytes")), error);
+        const auto idle = entry.if_contains("idle_unload_seconds");
+        constexpr auto max_idle = uint64_t(language_idle_timeout.count());
+        check(idle && (idle->is_null() || (count(idle) && idle->to_number<uint64_t>() <= max_idle)), error);
     }
 
     S display_path(const V& path) {
@@ -1273,7 +1290,7 @@ int main_cli(int argc, char** argv) {
         if (opt.expert_mib) {
             check(opt.expert_mib >= 14 && opt.expert_mib <= 32640, "expert cache");
         }
-        check(opt.sessions >= 1 && opt.sessions <= 8 && opt.ram <= 65536 && opt.disk <= opt.global &&
+        check(opt.sessions >= 1 && opt.sessions <= max_language_sessions && opt.ram <= 65536 && opt.disk <= opt.global &&
                   opt.global <= 1048576 && opt.write_mib <= 1048576 &&
                   opt.features <= 4096 && opt.visual_disk <= 1048576,
               "budget");
@@ -1410,12 +1427,21 @@ int main_cli(int argc, char** argv) {
         if (cmd == "show") {
             auto name = next();
             all.emplace(name, registered_model(name));
+        } else if (cmd == "ps") {
+            auto status = control("ps");
+            check(status.is_object(), "invalid model status");
+            all = std::move(status.as_object());
         } else {
-            all = cmd == "ps" ? control("ps").as_object() : models();
+            all = models();
         }
         // Validate the entire selection before publishing even the first column.
         for (const auto& [key, entry] : all) {
-            validate_display(entry.as_object(), cmd == "show");
+            if (cmd == "ps") {
+                check(entry.is_object(), "invalid model status");
+                validate_slot(key, entry.as_object());
+            }
+            validate_display(entry.as_object(), cmd == "show",
+                             cmd == "ps" ? "invalid model status" : "invalid model registration");
         }
         for (auto& [k, v] : all) {
             auto& entry = v.as_object();

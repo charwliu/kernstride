@@ -29,13 +29,12 @@ struct Resident {
     double queue_ms = 0, memory_ms = 0, execution_ms = 0;
     uint64_t generation = 0;
     std::chrono::steady_clock::time_point last{};
-    static constexpr auto idleTimeout = std::chrono::minutes(5);
     V idle_seconds() const {
         if (busy || !model) {
             return nullptr;
         }
         return std::max<int64_t>(
-            0, std::chrono::ceil<std::chrono::seconds>(last + idleTimeout - std::chrono::steady_clock::now()).count());
+            0, std::chrono::ceil<std::chrono::seconds>(last + language_idle_timeout - std::chrono::steady_clock::now()).count());
     }
     void close() {
         child.close();
@@ -232,7 +231,7 @@ struct Runtime {
     using Clock = std::chrono::steady_clock;
     std::mutex mutex;
     std::condition_variable changed;
-    std::array<Resident, 8> slots;
+    std::array<Resident, max_language_sessions> slots;
     AdmissionQueue queue;
     bool draining = false;
     bool media_busy[2]{};
@@ -494,7 +493,7 @@ struct Runtime {
                 if (!draining && queue.eligible(id, now, busy)) {
                     Resident* selected = nullptr;
                     uint64_t live = 0;
-                    std::array<uint64_t, 8> charge{};
+                    std::array<uint64_t, max_language_sessions> charge{};
                     {
                         SharedMemory::Lease ledger(shared_memory, 0);
                         live = h.media_charge();
@@ -770,7 +769,7 @@ struct Runtime {
         O result;
         for (auto& s : slots) {
             if (s.model) {
-                if (expire && !s.busy && Clock::now() - s.last >= Resident::idleTimeout) {
+                if (expire && !s.busy && Clock::now() - s.last >= language_idle_timeout) {
                     s.close();
                 } else if (!expire) {
                     auto& m = s.model->entry;
