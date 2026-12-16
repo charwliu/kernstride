@@ -27,7 +27,7 @@ void reject(std::vector<std::string_view> arguments) {
 int main() {
     try {
         std::string model = "模型目录", output = "新目录", prompt = " 你好\n ";
-        const std::array<std::string_view, 7> cpu_args{
+        const std::array<std::string_view, 8> cpu_args{"bench",
             model, "--output", output, "--prompt", prompt, "--backend", "cpu"};
         const auto owned = parse_generation_request(cpu_args);
         check(bool(owned), "Valid CPU request refused");
@@ -37,7 +37,7 @@ int main() {
         check(owned->backend == GenerationBackend::cpu && owned->input_mode == InputMode::raw &&
                   owned->capacity == 4096 && owned->max_tokens == 32 && !owned->trace && !owned->metrics,
               "Default raw/count/trace policy differs");
-        const std::array<std::string_view, 14> metal_args{"model",
+        const std::array<std::string_view, 15> metal_args{"bench", "model",
                                                           "--output",
                                                           "out",
                                                           "--prompt",
@@ -56,26 +56,26 @@ int main() {
                   metal->trace && metal->capacity == 1 && metal->max_tokens == std::numeric_limits<uint64_t>::max() &&
                   metal->prompt == "--literal-text",
               "Explicit Metal/chat or full unsigned count changed");
-        reject({"model", "--output", "out", "--prompt", "text", "--backend", "metal-graph-batch"});
-        reject({"model", "--output", "out", "--prompt", "text", "--device-experts"});
-        reject({"model", "--output", "out", "--prompt", "text", "--prefill-chunk", "8"});
-        reject({"chat", "model", "--current-date", "2026-12-12"});
-        const std::array<std::string_view, 5> defaults{
+        reject({"bench", "model", "--output", "out", "--prompt", "text", "--backend", "metal-graph-batch"});
+        reject({"bench", "model", "--output", "out", "--prompt", "text", "--device-experts"});
+        reject({"bench", "model", "--output", "out", "--prompt", "text", "--prefill-chunk", "8"});
+        reject({"run", "model", "--current-date", "2026-12-12"});
+        const std::array<std::string_view, 6> defaults{"bench",
             "model", "--output", "out", "--prompt", ""};
         const auto default_metal = parse_generation_request(defaults);
         check(default_metal && default_metal->backend == GenerationBackend::metal && default_metal->prompt.empty(),
               "Default backend changed or empty text was silently replaced");
         const auto dflash = parse_generation_request(
-            std::array<std::string_view, 4>{"chat", "model", "--draft-model", "draft"});
+            std::array<std::string_view, 4>{"run", "model", "--draft-model", "draft"});
         check(dflash && dflash->draft_model == "draft" && !dflash->mtp,
               "DFlash2 requires only the draft model option");
         check(!dflash->learn_lookup && !dflash->verify_rows, "Lookup calibration must be opt-in");
         const auto calibrated = parse_generation_request(std::array<std::string_view, 7>{
-            "chat", "model", "--draft-model", "draft", "--verify-rows", "16", "--learn-lookup"});
+            "run", "model", "--draft-model", "draft", "--verify-rows", "16", "--learn-lookup"});
         check(calibrated && calibrated->verify_rows == 16 && calibrated->learn_lookup, "DFlash2 tree options");
-        reject({"chat", "model", "--learn-lookup"});
-        reject({"chat", "model", "--verify-rows", "16"});
-        reject({"chat", "model", "--draft-model", "draft", "--verify-rows", "17"});
+        reject({"run", "model", "--learn-lookup"});
+        reject({"run", "model", "--verify-rows", "16"});
+        reject({"run", "model", "--draft-model", "draft", "--verify-rows", "17"});
         using A = qwen4_lookup::LookupAgreement;
         qwen4_lookup::LookupAcceptance learner;
         const auto prior = learner.rate(3, 0, A::Top);
@@ -90,48 +90,62 @@ int main() {
         for (int i = 0; i < 4096; ++i) learner.observe(4, std::array{A::Unknown}, 1);
         check(learner.rate(3, 0, A::Top) == float((prior * 4.0 + 0.5) / 4.5),
               "Lookup history should halve after 4096 labels");
-        reject({"chat", "model", "--draft-model", "draft", "--mtp"});
-        reject({"model", "--output", "out", "--prompt", "text", "--draft-model", "draft", "--trace"});
-        reject({"chat", "model", "--draft-model", "draft", "--backend", "cpu"});
-        reject({"chat", "model", "--splash-math"});
-        reject({"chat", "model", "--splash-moe", "fixed"});
+        reject({"run", "model", "--draft-model", "draft", "--mtp"});
+        reject({"bench", "model", "--output", "out", "--prompt", "text", "--draft-model", "draft", "--trace"});
+        reject({"run", "model", "--draft-model", "draft", "--backend", "cpu"});
+        reject({"run", "model", "--splash-math"});
+        reject({"run", "model", "--splash-moe", "fixed"});
         const auto bf16_kv = parse_generation_request(
-            std::array<std::string_view, 4>{"chat", "model", "--kv-format", "bf16"});
+            std::array<std::string_view, 4>{"run", "model", "--kv-format", "bf16"});
         const auto int8_kv = parse_generation_request(
-            std::array<std::string_view, 4>{"chat", "model", "--kv-format", "int8"});
+            std::array<std::string_view, 4>{"run", "model", "--kv-format", "int8"});
         check(bf16_kv && bf16_kv->kv_format == Qwen4KvFormat::bf16, "BF16 KV option refused");
         check(int8_kv && int8_kv->kv_format == Qwen4KvFormat::int8, "INT8 KV option refused");
-        reject({"chat", "model", "--kv-format", "f16"});
-        reject({"chat", "model", "--backend", "cpu", "--kv-format", "int8"});
-        reject({"chat", "model", "--omlx-math"});
-        reject({"chat", "model", "--splash-hc"});
-        const std::array<std::string_view, 2> chat_args{"chat", "model"};
+        reject({"run", "model", "--kv-format", "f16"});
+        reject({"run", "model", "--backend", "cpu", "--kv-format", "int8"});
+        reject({"run", "model", "--omlx-math"});
+        reject({"run", "model", "--splash-hc"});
+        const std::array<std::string_view, 2> chat_args{"run", "model"};
         const auto chat = parse_generation_request(chat_args);
-        check(chat && chat->interactive && chat->input_mode == InputMode::chat && chat->model == "model" &&
+        check(chat && chat->conversation && chat->input_mode == InputMode::chat && chat->model == "model" &&
                   chat->capacity == 4096 && chat->max_tokens == 256 && chat->output.empty(),
               "Interactive defaults or output isolation differ");
         const std::array<std::string_view, 8> chat_options{
-            "chat", "model", "--backend", "cpu", "--capacity", "128", "--max-tokens", "16"};
+            "run", "model", "--backend", "cpu", "--capacity", "128", "--max-tokens", "16"};
         const auto explicit_chat = parse_generation_request(chat_options);
         check(explicit_chat && explicit_chat->backend == GenerationBackend::cpu && explicit_chat->capacity == 128 &&
                   explicit_chat->max_tokens == 16,
               "Interactive model options were lost");
-        reject({"chat"});
-        reject({"chat", "model", "--output", "out"});
-        reject({"chat", "model", "--prompt", "text"});
-        reject({"chat", "model", "--input-mode", "raw"});
-        reject({"chat", "model", "--trace"});
-        reject({"chat", "model", "--metrics"});
-        reject({"chat", "model", "--runtime-diagnostics"});
-        const std::array<std::string_view, 3> mtp_chat{"chat", "model", "--mtp"};
+        reject({"chat", "model"});
+        reject({"run", "--local"});
+        reject({"run", "--local", "model"});
+        reject({"run", "model", "--local"});
+        reject({"run", "model", "--text", "hi", "there"});
+        reject({"run", "model", "--video", "a.mp4", "--mtp"});
+        auto words = parse_generation_request(std::array<std::string_view, 6>{"run","model","one","two","--","--three"});
+        check(words && words->single_turn && words->prompt == "one two --three" && !words->local_options,
+              "Prompt words or option terminator changed");
+        auto local = parse_generation_request(std::array<std::string_view, 5>{"run","model","hello","--backend","metal"});
+        check(local && local->local_options && local->single_turn && local->prompt == "hello", "Explicit defaults must run locally");
+        auto media = parse_generation_request(std::array<std::string_view, 8>{"run","model","--text","a","--image","pic","--text","b"});
+        check(media && media->parts.size()==3 && media->parts[1].second=="pic" && !media->local_options, "Media order");
+        reject({"run", "model", "--output", "out"});
+        reject({"run", "model", "--prompt", "text"});
+        reject({"run", "model", "--input-mode", "raw"});
+        reject({"run", "model", "--trace"});
+        reject({"run", "model", "--metrics"});
+        reject({"run", "model", "--runtime-diagnostics"});
+        const std::array<std::string_view, 3> mtp_chat{"run", "model", "--mtp"};
         const auto mtp = parse_generation_request(mtp_chat);
-        check(mtp && mtp->interactive && mtp->mtp && !chat->mtp, "MTP must be explicit in chat");
-        reject({"chat", "model", "--mtp", "--mtp"});
-        reject({"chat", "model", "--affine-mma"});
+        check(mtp && mtp->conversation && mtp->mtp && !chat->mtp, "MTP must be explicit in chat");
+        reject({"run", "model", "--mtp", "--mtp"});
+        reject({"run", "model", "--affine-mma"});
         reject({});
         reject({""});
         reject({"--help"});
-        const std::vector<std::string_view> base{"model", "--output", "out", "--prompt", "text", "--backend", "cpu"};
+        reject({"bench"});
+        reject({"model", "--output", "out", "--prompt", "text"});
+        const std::vector<std::string_view> base{"bench", "model", "--output", "out", "--prompt", "text", "--backend", "cpu"};
         auto measured = base;
         measured.insert(measured.end(), {"--metrics", "--trace"});
         const auto measurement = parse_generation_request(measured);
@@ -184,13 +198,13 @@ int main() {
             arguments.insert(arguments.end(), {pair.first, pair.second});
             reject(arguments);
         }
-        reject({"model", "--output", "out", "--prompt", "text", "--backend", "gpu"});
-        reject({"model", "--output", "out", "--backend", "cpu"});
-        reject({"model", "--prompt", "text", "--backend", "cpu"});
+        reject({"bench", "model", "--output", "out", "--prompt", "text", "--backend", "gpu"});
+        reject({"bench", "model", "--output", "out", "--backend", "cpu"});
+        reject({"bench", "model", "--prompt", "text", "--backend", "cpu"});
         std::string invalid_utf8("\xc0\x80", 2), nul("a\0b", 3), oversized(16 * 1024 * 1024 + 1, 'x');
         for (const auto& text : {invalid_utf8, nul, oversized}) {
             auto arguments = base;
-            arguments[4] = text;
+            arguments[5] = text;
             reject(arguments);
         }
         std::println("PASS {} unified generation argument assertions; no filesystem/model/GPU", checks);

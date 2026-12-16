@@ -2,6 +2,7 @@
  * @brief 统一生成请求的参数、UTF-8、计数和后端组合验证。
  */
 #include "generation_request.hpp"
+#include <algorithm>
 #include <set>
 #include "kernstride/generation.hpp"
 #include "kernstride/json.hpp"
@@ -10,12 +11,15 @@ namespace engine::cli {
 Result<GenerationRequest> parse_generation_request(std::span<const std::string_view> arguments) {
     return attempt([&] {
         GenerationRequest request;
-        if (!arguments.empty() && arguments.front() == "chat") {
-            request.interactive = true;
+        if (!arguments.empty() && arguments.front() == "run") {
+            request.conversation = true;
             request.input_mode = InputMode::chat;
             request.max_tokens = 256;
-            arguments = arguments.subspan(1);
+        } else {
+            require(!arguments.empty() && arguments.front() == "bench", ErrorCode::invalid_argument,
+                    "Unknown command");
         }
+        arguments = arguments.subspan(1);
         require(!arguments.empty() && !arguments.front().empty() && !arguments.front().starts_with("--"),
                 ErrorCode::invalid_argument,
                 "Expected MODEL_PATH");
@@ -24,11 +28,29 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
         }
         request.model = arguments.front();
         std::set<std::string_view> seen;
-        bool has_prompt = false;
+        bool has_prompt = false, positional = false;
         for (size_t i = 1; i < arguments.size(); ++i) {
             const auto flag = arguments[i];
+            if (request.conversation) {
+                if (!positional && flag == "--") {
+                    positional = true;
+                    continue;
+                }
+                if (positional || !flag.starts_with("--")) {
+                    if (request.single_turn) request.prompt += ' ';
+                    request.prompt += flag;
+                    request.single_turn = true;
+                    continue;
+                }
+                if (flag == "--text" || flag == "--image" || flag == "--video") {
+                    require(i + 1 < arguments.size(), ErrorCode::invalid_argument, "Missing content value");
+                    request.parts.emplace_back(flag, arguments[++i]);
+                    continue;
+                }
+                request.local_options = true;
+            }
             require(seen.insert(flag).second, ErrorCode::invalid_argument, "Repeated generation option");
-            require(!request.interactive ||
+            require(!request.conversation ||
                         (flag != "--output" && flag != "--prompt" && flag != "--input-mode" && flag != "--trace" &&
                          flag != "--metrics"),
                     ErrorCode::invalid_argument,
@@ -94,7 +116,17 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                 request.output = value;
             }
         }
-        require(request.interactive || (has_prompt && !request.output.empty()),
+        if (!request.parts.empty()) {
+            require(!request.single_turn, ErrorCode::invalid_argument, "Use --text with ordered input");
+            const bool media = std::ranges::any_of(request.parts, [](const auto& p) { return p.first != "--text"; });
+            require(!media || !request.local_options, ErrorCode::invalid_argument, "Media requires server execution");
+            if (!media) {
+                for (const auto& part : request.parts) request.prompt += part.second;
+                request.parts.clear();
+            }
+            request.single_turn = true;
+        }
+        require(request.conversation || (has_prompt && !request.output.empty()),
                 ErrorCode::invalid_argument, "Expected --prompt and --output");
         require(!request.kv_format || request.backend == GenerationBackend::metal,
                 ErrorCode::invalid_argument, "KV format requires the Qwen4 Metal graph");

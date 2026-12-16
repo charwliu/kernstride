@@ -33,14 +33,21 @@ build/kernstride --capabilities
 
 ## 本地对话
 
-已有模型时，直接运行 `chat` 即可，无需启动服务。下面的示例使用已经缓存在本机的模型，也可以将 `MODEL` 换成快照目录或 GGUF 文件路径。
+`run MODEL` 支持已登记的别名、本机缓存的 Hugging Face 仓库名、快照目录和 GGUF 文件。可以直接开始对话，也可以附上提示词。
 
 ```sh
 MODEL=Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16
-build/kernstride chat "$MODEL"
+build/kernstride run "$MODEL"
+build/kernstride run "$MODEL" "你好"
+printf '2 + 3' | build/kernstride run "$MODEL" "计算下面的式子"
+build/kernstride run "$MODEL" --mtp
 ```
 
-每行输入一条消息，进程内保留多轮上下文。输入 `/reset` 开始新对话，输入 `/exit` 或按 Ctrl-D 退出。
+终端中省略提示词即可逐行对话。输入 `/reset` 开始新对话，输入 `/exit` 或按 Ctrl-D 退出。位置提示词和管道正文用换行连接，合为一次请求。提示词以 `--` 开头时，先给出独立的 `--`。
+
+- 别名和仓库名优先使用正在运行的本机服务。服务未启动时，直接加载登记的路径或本机缓存。鉴权、超时、加载或生成失败会直接报错。
+- 指定快照路径、GGUF 文件或执行选项（如 `--backend`、`--capacity`、`--max-tokens`、`--kv-format`、`--mtp`、`--draft-model`）会在当前进程加载模型，服务已启动时也一样。
+- 图像和视频输入需要已启动的服务。使用别名或仓库名，按顺序传入 `--text`、`--image` 和 `--video`。
 
 ### 从本地 Hugging Face 缓存加载模型
 
@@ -49,7 +56,7 @@ build/kernstride chat "$MODEL"
 ### 单次生成和解码选项
 
 ```sh
-build/kernstride "$MODEL" --input-mode chat --prompt "你好" \
+build/kernstride bench "$MODEL" --input-mode chat --prompt "你好" \
   --max-tokens 128 --metrics --output reply
 ```
 
@@ -122,7 +129,7 @@ build/kernstride run "$MODEL" "你好"
 build/kernstride ps --json
 ```
 
-`run`、`load` 和 `launch codex --model` 首次使用仓库名时会登记本地 Qwen4 快照，默认上下文为 65,536 个词元，最大 131,072，实际容量受内存限制。后续沿用已登记版本。切换到新的 `refs/main` 时先用 `rm` 解除登记，本地缓存文件会保留。
+服务模式下，`run`、`load` 和 `launch codex --model` 首次使用仓库名时会登记本地 Qwen4 快照，默认上下文为 65,536 个词元，最大 131,072，实际容量受内存限制。后续沿用已登记版本。切换到新的 `refs/main` 时先用 `rm` 解除登记，本地缓存文件会保留。
 
 ### 模型别名与 Codex
 
@@ -309,7 +316,7 @@ out=$(mktemp -d)
       native)  set -- ;;
       dflash2) set -- --draft-model "$MODEL/dflash2" --verify-rows 8 ;;
     esac
-    build/kernstride "$MODEL" --input-mode chat --prompt "$prompt" --capacity 4096 \
+    build/kernstride bench "$MODEL" --input-mode chat --prompt "$prompt" --capacity 4096 \
       --kv-format bf16 --max-tokens 128 --metrics --output "$out/$mode" "$@"
   done
 )

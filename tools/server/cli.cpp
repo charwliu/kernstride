@@ -1,5 +1,7 @@
 #include "native.hpp"
+#include "../generation_request.hpp"
 #include "model.hpp"
+#include <cerrno>
 #include "tool_probe.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #include "../../src/metal/streamed_experts.hpp"
@@ -180,11 +182,37 @@ struct Stream{
  }catch(...){return 0;}
  }
 };
-void run(S name,std::vector<S> args){
- A parts,messages;bool video=false;std::vector<S>words;
- for(size_t i=0;i<args.size();i++){
- auto arg=args[i];if(!arg.starts_with("--")){words.push_back(arg);continue;}
- check(++i<args.size(),"argument");auto x=args[i];
+void configure_endpoint(){
+ opt.host=env("KERNSTRIDE_HOST","127.0.0.1:11435");
+ if(opt.host.starts_with("http://"))opt.host.erase(0,7);
+ check(std::regex_match(opt.host,std::regex(R"((localhost|127\.0\.0\.1):[0-9]{1,5})")),"host");
+ opt.port=std::stoi(opt.host.substr(opt.host.find(':')+1));check(opt.port>0&&opt.port<65536,"port");
+ opt.admin=opt.home/("control-"+std::to_string(opt.port)+".sock");
+}
+bool server_available(){
+ Curl curl;
+ const bool managed=fs::is_socket(opt.admin);
+ if(managed&&!opt.key.empty())curl.header("Authorization: Bearer "+opt.key);
+ const S url="http://"+opt.host+"/v1/models";
+ curl_easy_setopt(curl.p,CURLOPT_URL,url.c_str());
+ curl_easy_setopt(curl.p,CURLOPT_PROXY,"");
+ curl_easy_setopt(curl.p,CURLOPT_IPRESOLVE,CURL_IPRESOLVE_V4);
+ curl_easy_setopt(curl.p,CURLOPT_TIMEOUT,10L);
+ curl_easy_setopt(curl.p,CURLOPT_WRITEFUNCTION,+[](char*,size_t a,size_t b,void*){return a*b;});
+ const auto rc=curl_easy_perform(curl.p);
+ long status=0,os_error=0;
+ curl_easy_getinfo(curl.p,CURLINFO_OS_ERRNO,&os_error);
+ curl_easy_getinfo(curl.p,CURLINFO_RESPONSE_CODE,&status);
+ // Only a refused initial connection allows local execution. Never replay a request.
+ if(rc==CURLE_COULDNT_CONNECT&&os_error==ECONNREFUSED)return false;
+ check(rc==CURLE_OK,curl_easy_strerror(rc));
+ check(managed,"No matching KernStride control socket");
+ check(status==200,"HTTP "+std::to_string(status));
+ return true;
+}
+void run_remote(const S& name,const engine::cli::GenerationRequest& request){
+ A parts,messages;bool video=false;
+ for(const auto& [arg,x]:request.parts){
  if(arg=="--text"){parts.emplace_back(O{{"type","input_text"},{"text",x}});continue;}
  bool vid=arg=="--video";video|=vid;check(vid||arg=="--image","argument");
  auto ext=P(x).extension().string();for(auto&c:ext)c=tolower((unsigned char)c);
@@ -192,16 +220,23 @@ void run(S name,std::vector<S> args){
  check(mime.contains(ext)&&fs::is_regular_file(x)&&fs::file_size(x)<=24*1024*1024,"media");
  parts.emplace_back(O{{"type",vid?"input_video":"input_image"},{vid?"video_data":"image_url","data:"+mime.at(ext)+";base64,"+base64(read(x),false)}});
  }
- bool media=!parts.empty(),interactive=!media&&words.empty()&&isatty(0);check(!media||words.empty(),"use --text");
+ const bool media=!parts.empty(),interactive=!request.single_turn;
  ensure_cached(name);
  do{
- S line=join(words," ");
- if(interactive){std::cout<<">>> "<<std::flush;if(!std::getline(std::cin,line)||line=="/exit"||line=="/quit"||line=="/bye")return;
- if(line=="/reset"){messages.clear();continue;}}
- else if(!media&&!isatty(0)){S input(std::istreambuf_iterator<char>(std::cin),{});if(!input.empty())line+=(line.empty()?"":"\n")+input;}
+ S line=request.prompt;
+ if(interactive){
+    std::cerr<<"you> "<<std::flush;
+    if(!std::getline(std::cin,line)){check(std::cin.eof()&&!std::cin.bad(),"Chat input failed");return;}
+    if(line.ends_with('\r'))line.pop_back();
+    if(line=="/exit"||line=="/quit"||line=="/bye")return;
+    if(line=="/reset"){messages.clear();continue;}
+    if(line.empty())continue;
+ }
  messages.emplace_back(O{{"role","user"},{"content",media?V(parts):V(line)}});
  S body=serialize(O{{"model",name},{media?"input":"messages",messages},{"stream",true}});
- Curl curl;Stream stream;curl.header("Content-Type: application/json");curl.header("Expect:");
+ Curl curl;Stream stream;
+ curl_easy_setopt(curl.p,CURLOPT_IPRESOLVE,CURL_IPRESOLVE_V4);
+ curl.header("Content-Type: application/json");curl.header("Expect:");
  if(!opt.key.empty())curl.header("Authorization: Bearer "+opt.key);
  curl_easy_setopt(curl.p,CURLOPT_PROXY,"");curl_easy_setopt(curl.p,CURLOPT_POSTFIELDS,body.c_str());
  curl_easy_setopt(curl.p,CURLOPT_WRITEFUNCTION,Stream::write);curl_easy_setopt(curl.p,CURLOPT_WRITEDATA,&stream);
@@ -227,15 +262,36 @@ O models(){
  for(auto&f:fs::directory_iterator(opt.home))if(f.path().filename().string().starts_with("model-")&&f.path().extension()==".json")files.insert(f.path());
  for(auto&p:files){auto m=object(p);out[field(m,"id")]=m;}return out;
 }
+bool run_on_server(engine::cli::GenerationRequest& request){
+ const auto name=request.model.string();
+ const bool hub=engine::is_hub_model_id(name);
+ const bool path=fs::exists(request.model)||fs::is_symlink(request.model)||
+                 (!hub&&request.model.has_parent_path());
+ if(!path&&!request.local_options){
+    configure_endpoint();
+    if(server_available()){
+        umask(077);
+        run_remote(name,request);
+        return true;
+    }
+ }
+ check(request.parts.empty(),"Image and video inputs require a running server and a model name");
+ if(!path){
+    const auto record=tag(name);
+    if(fs::exists(record)){
+        auto entry=object(record);
+        check(field(entry,"id")==name,"invalid model registration");
+        request.model=field(entry,"path");
+        check(fs::exists(request.model),"registered checkpoint unavailable");
+    }else check(hub,"unknown model");
+ }
+ return false;
+}
 int main_cli(int argc,char**argv){
  S cmd=argv[1];std::vector<S>args(argv+2,argv+argc);
  signal(SIGPIPE,SIG_IGN);umask(077);
  uint32_t size=0;_NSGetExecutablePath(nullptr,&size);std::vector<char> exe(size);check(!_NSGetExecutablePath(exe.data(),&size),"executable");opt.exe=fs::canonical(exe.data());
- opt.host=env("KERNSTRIDE_HOST","127.0.0.1:11435");
- if(opt.host.starts_with("http://"))opt.host.erase(0,7);
- check(std::regex_match(opt.host,std::regex(R"((localhost|127\.0\.0\.1):[0-9]{1,5})")),"host");
- opt.port=std::stoi(opt.host.substr(opt.host.find(':')+1));check(opt.port>0&&opt.port<65536,"port");
- opt.admin=opt.home/("control-"+std::to_string(opt.port)+".sock");
+ configure_endpoint();
  auto next=[&](){check(!args.empty(),"argument");auto x=args.front();args.erase(args.begin());return x;};
 #ifdef ENGINE_HAS_METAL_PROJECTION
  if(cmd=="pack-experts"){
@@ -294,7 +350,6 @@ int main_cli(int argc,char**argv){
  while(!args.empty()){auto x=next();if(x=="--")break;if(x=="--model")model=next();else if(x=="--config")config=true;else throw Error("argument");}
  launch(model,config,args);
  }else if(cmd=="clear-cache")control("clear");
- else if(cmd=="run"){auto name=next();run(name,args);}
  else if(cmd=="create"){
  auto name=next();P file="Modelfile";if(!args.empty()){check(next()=="-f","argument");file=next();}
  std::istringstream input(read(file));S line,source;int context=65536;

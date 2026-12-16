@@ -87,23 +87,27 @@ KernStride 的张量层用 C++23 描述形状、存储和算子，Metal 后端�
 
 ### 统一生成命令
 
-**已实现。** 当前 `kernstride` 支持交互式对话和单次生成。单次请求显式给出模型位置、提示和新的输出目录。下列示例记录当前行为。目标命令行见[本地 Server 模式](#本地-server-模式)，切换时同步更新示例、脚本和测试。
+**已实现。** `kernstride run MODEL [PROMPT]` 统一处理交互对话和单次问答。`bench` 显式指定模型、提示和新的输出目录。
+
+1. 已有路径优先。显式模型路径或任一进程内执行选项直接选择当前进程，包括显式指定默认值。执行选项包括 `--backend`、`--capacity`、`--max-tokens`、`--kv-format`、`--mtp`、`--draft-model`、`--verify-rows` 和 `--learn-lookup`。
+2. 对别名或仓库名，先向本机服务请求 `GET /v1/models`。仅当 `KERNSTRIDE_HOME` 下存在对应端口的控制套接字时才携带密钥并允许后续推理。成功后按登记版本运行，未登记的仓库名先从本机缓存登记。只有初次连接明确被拒绝时才直接打开登记路径或缓存快照。鉴权、超时、模型加载、内存接纳及请求执行失败均直接返回错误，不重放请求。
+3. 媒体输入沿用[本地 Server](#本地-server-模式)的有序内容接口，要求服务可用。单独的文本输入支持位置参数和管道，管道内容保留内部换行，和位置提示合并为一轮。
 
 #### 终端聊天
 
 ```sh
-kernstride chat /path/to/model.gguf
+kernstride run /path/to/model.gguf
 ```
 
-每行是一条用户消息。助手回复实时写入 stdout，交互提示写入 stderr。模型、分词器和会话在同一进程内复用，下一轮接着已消费的上下文。`/reset` 清空上下文，`/exit`、`/quit` 或 EOF 退出。
+终端未提供提示词时每行是一条用户消息。助手回复实时写入 stdout，交互提示写入 stderr。进程内模式复用模型、分词器和会话，服务模式逐轮提交对话历史。`/reset` 清空上下文，`/exit`、`/quit` 或 EOF 退出。
 
-默认使用 Metal、4096 词元总容量、每轮最多 256 次选择。可用 `--backend`、`--capacity` 和 `--max-tokens` 调整。在上下文不足时，当前输入保持未消费，可用 `/reset` 开始新的对话。聊天无需输出目录，也可从管道读取逐行输入。
+进程内模式默认使用 Metal、4096 词元总容量、每轮最多 256 次选择。可用 `--backend`、`--capacity` 和 `--max-tokens` 调整。在上下文不足时，当前输入保持未消费，可用 `/reset` 开始新的对话。聊天无需输出目录。
 
 #### 单次生成
 
 ```sh
 kernstride --capabilities
-kernstride /path/to/model.gguf --output /path/to/new-output \
+kernstride bench /path/to/model.gguf --output /path/to/new-output \
   --prompt "你好" --input-mode chat
 ```
 
@@ -135,9 +139,9 @@ C++ 模型工厂提供完整词表、设备选词及仅消费前缀的执行接�
 
 ### Qwen4-35B-A3B
 ```sh
-kernstride /path/to/Qwen4-35B-A3B --backend metal --mtp \
+kernstride bench /path/to/Qwen4-35B-A3B --backend metal --mtp \
   --output /path/to/new-qwen4-output --prompt "你好" --input-mode chat
-kernstride chat /path/to/models--Qwen--Qwen4-35B-A3B --backend metal --mtp
+kernstride run /path/to/models--Qwen--Qwen4-35B-A3B --backend metal --mtp
 ```
 
 Safetensors 目录包含 `config.json`、权重索引和分片，以及 `tiktoken.model` 与 `tokenizer_config.json`。已有的 `tokenizer-compat/tokenizer.json` 目录布局也可加载。运行时直接映射分片并按需访问 N-gram 表。单文件 GGUF 也可作为模型路径。 [Qwen 官方快照](https://huggingface.co/Qwen/Qwen4-35B-A3B)
@@ -172,7 +176,7 @@ Safetensors 目录包含 `config.json`、权重索引和分片，以及 `tiktoke
 `--draft-model DIR` 使用本地 Qwen4-35B-A3B DFlash2 BF16 Safetensors 目录，例如 `incoai/Qwen4-35B-A3B-DFlash2`〔2〕。主模型使用 MLX affine Safetensors。DFlash2 与 `--mtp`、`--trace` 互斥。
 
 ```sh
-kernstride /path/to/Qwen4-35B-A3B-oQ4e \
+kernstride bench /path/to/Qwen4-35B-A3B-oQ4e \
   --draft-model /path/to/Qwen4-35B-A3B-DFlash2 \
   --prompt "Write a Python function to merge two sorted lists." \
   --max-tokens 128 --metrics --output /path/to/output
@@ -622,7 +626,7 @@ kernstride stop qwen4:oq4e
 | `stop <model>` | 停止接纳该模型的新请求，排空在途工作后卸载，保留标签和服务进程。 |
 | `launch codex [--model <model>] [--config]` | 选择通过工具调用验收的模型。默认启动 Codex，`--config` 只生成配置。 |
 
-标签如 `qwen4:oq4e`、`qwen4:8bit` 分别绑定实际模型产物，不能通过改名改变精度。请求接纳时固定修订和量化身份，重绑标签不改变在途请求。登记、下载、卸载走当前用户专属的本地管理通道，HTTP 请求只能引用已登记模型名。命令切换时用 `run` 取代 `chat`，原有输出目录、固定输入及 trace 参数归入独立的 `kernstride bench`，保留可复现的进程内测试。删除被替代的入口。
+标签如 `qwen4:oq4e`、`qwen4:8bit` 分别绑定实际模型产物，不能通过改名改变精度。请求接纳时固定修订和量化身份，重绑标签不改变在途请求。登记、下载、卸载走当前用户专属的本地管理通道，HTTP 请求只能引用已登记模型名。`kernstride bench` 使用固定输入在进程内生成，输出目录、执行轨迹和性能指标只用于该命令。
 
 ### OpenAI API 兼容范围
 
@@ -826,7 +830,7 @@ Harness 持有任务状态、工具授权和验收条件。研究、实现和验
 默认不创建计量器、不读取计量时钟/进程账本、不新增该对象。计量围绕生成控制器和公开输出边界采样。
 
 ```sh
-kernstride /path/to/model --output /path/to/new-output --prompt "你好" \
+kernstride bench /path/to/model --output /path/to/new-output --prompt "你好" \
   --backend metal --metrics
 ```
 
@@ -874,7 +878,7 @@ finish在调用任何外部读取器之前占用关闭状态，读取器同步�
 
 ### Server 与 Codex 验收
 
-- **命令和模型。** 用临时模型目录及独立端口运行 `serve`，分别登记 oQ4e 和 8bit。验证 `list/show/ps`、交互与管道 `run`、`stop` 后重载、标签重绑、下载中断及移除标签后原始权重仍可用。验证 `bench` 保留固定输入与诊断能力。
+- **命令和模型。** 用临时模型目录及独立端口运行 `serve`，分别登记 oQ4e 和 8bit。用 `sh tests/generation/run.sh build` 验证服务开关、自动登记、管道、显式执行选项和错误响应。另验证 `list/show/ps`、交互 `run`、`stop` 后重载、标签重绑、下载中断及移除标签后原始权重仍可用。验证 `bench` 保留固定输入与诊断能力。
 - **OpenAI 客户端。** 用官方 Python 和 JavaScript SDK 指向本地 `/v1`，覆盖模型查询、Chat Completions 和 Responses 的流式与非流式请求。固定模型、模板、历史和贪心参数，对照进程内生成的词元、停止原因和计量。检查任意 UTF-8 分块、工具参数跨块、并行调用、截断、唯一终态及 SSE 聚合结果。
 - **Codex 实机。** 在隔离的 `CODEX_HOME` 执行 `launch codex --config`，检查重复执行、配置冲突和原默认提供方不变。运行 `codex --profile kernstride exec` 和交互式 `launch codex`，用临时仓库完成读取文件、按授权修改、运行测试和汇报结果。核对实际 Responses 请求字段、工具调用 ID、结果回填、取消和后续多轮。记录 Codex 版本及脱敏协议样本，验证模型请求只到本地地址，断开服务时不会切换提供方。
 - **上下文与资源。** 两种量化都测试 64K 窗口内含工具历史的长请求和超限一词元的拒绝行为。覆盖并发排队、鉴权失败、慢读、首块前后断连、GPU 失败与停服排空。核对无遗留租约、无跨授权缓存命中、无重复工具派发。分别记录排队、首词、解码速度和缓存命中，分开统计 HTTP 与 GPU 耗时。

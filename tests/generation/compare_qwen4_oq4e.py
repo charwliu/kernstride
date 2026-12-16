@@ -163,7 +163,7 @@ def main():
     prompt = prompt_bytes.decode("utf-8")
     args.output.mkdir()
     with (args.output / "kernstride.log").open("xb") as log:
-        subprocess.run([str(args.kernstride.resolve(strict=True)), str(model), "--backend", "metal",
+        subprocess.run([str(args.kernstride.resolve(strict=True)), "bench", str(model), "--backend", "metal",
                         "--trace", "--input-mode", "raw", "--capacity", str(args.capacity),
                         "--max-tokens", str(args.max_tokens), "--prompt", prompt,
                         "--output", str(args.output / "kernstride")], stdout=log, stderr=subprocess.STDOUT, check=True)

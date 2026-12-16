@@ -8,7 +8,7 @@ using namespace engine::cli;
 using namespace boost::ut;
 
 std::vector<std::string_view> arguments() {
-    return {"qwen.gguf", "--output", "new-output", "--prompt", "你好"};
+    return {"bench", "qwen.gguf", "--output", "new-output", "--prompt", "你好"};
 }
 
 suite tests = [] {

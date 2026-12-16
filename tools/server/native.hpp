@@ -17,6 +17,7 @@ namespace engine::cli {
 int media_command(int, char**);
 int serve_worker(const char*, const char*);
 int server_command(int, char**);
+struct GenerationRequest;
 } // namespace engine::cli
 namespace ks {
 namespace j = boost::json;
@@ -188,6 +189,7 @@ S hash_file(const P&);
 O models();
 V control(S, S = "");
 int main_cli(int, char**);
+bool run_on_server(engine::cli::GenerationRequest&);
 int serve();
 S process(const std::vector<S>&);
 

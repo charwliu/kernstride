@@ -5,7 +5,10 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 #include "kernstride/error.hpp"
 #include "kernstride/qwen4_model.hpp"
 
@@ -33,7 +36,10 @@ struct GenerationRequest {
     InputMode input_mode = InputMode::raw;                ///< 默认原始文本。
     bool metrics = false;                                 ///< 显式记录主机时间和进程内存；默认不计量。
     bool trace = false;                                   ///< 显式诊断导出。
-    bool interactive = false;         ///< 从标准输入读取多轮对话并复用模型会话。
+    bool conversation = false;        ///< run 使用聊天模板，bench 写入输出目录。
+    bool single_turn = false;         ///< 位置提示或管道输入只提交一次。
+    bool local_options = false;       ///< 指定了进程内执行参数，包括显式默认值。
+    std::vector<std::pair<std::string, std::string>> parts; ///< 有序的文本和媒体参数。
     bool mtp = false;                 ///< Qwen4 官方快照的单词元 MTP 草稿验证。
     std::optional<Qwen4KvFormat> kv_format;
     std::optional<uint32_t> verify_rows;
@@ -41,7 +47,7 @@ struct GenerationRequest {
     std::filesystem::path draft_model; ///< Qwen4 DFlash2 的 BF16 Safetensors 草稿目录。
 };
 /** @brief 解析不含程序名的完整参数；重复、未知和不完整选项均拒绝。
- * @param arguments MODEL_PATH 及选项，可用 chat 子命令选择交互模式；不访问文件系统、模型、tokenizer或GPU。
+ * @param arguments bench 或 run、模型位置及其选项；不访问文件系统、模型、tokenizer或GPU。
  * @return 拥有参数字节的请求，或指定的参数/资源错误。 */
 Result<GenerationRequest> parse_generation_request(std::span<const std::string_view> arguments);
 } // namespace engine::cli

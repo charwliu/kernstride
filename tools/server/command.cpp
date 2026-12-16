@@ -8,7 +8,6 @@ int server_command(int argc, char** argv) {
         for (std::string_view cmd : {"serve",
                                      "load",
                                      "clear-cache",
-                                     "run",
                                      "launch",
                                      "list",
                                      "ls",

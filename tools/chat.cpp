@@ -141,40 +141,42 @@ namespace {
 
     /** @brief 单序列对话循环。失败的输入尚未消费，生成失败则终止会话。 */
     template <class Encode, class Observe, class Finish>
-    int chat_loop(const ChatBackend& backend, const GenerationConfig& config, Encode encode, Observe observe,
+    int chat_loop(const GenerationRequest& request, const ChatBackend& backend, const GenerationConfig& config, Encode encode, Observe observe,
                   Finish finish) {
         uint64_t position = 0;
         std::optional<uint32_t> last_unconsumed;
-        const bool terminal = ::isatty(STDIN_FILENO) != 0;
+        const bool terminal = !request.single_turn;
         std::string line;
         for (;;) {
             if (terminal) {
                 std::print(stderr, "you> ");
                 require(std::fflush(stderr) == 0, ErrorCode::io, "Chat prompt output failed");
             }
-            if (!std::getline(std::cin, line)) {
+            if (!terminal) {
+                line = request.prompt;
+            } else if (!std::getline(std::cin, line)) {
                 require(std::cin.eof() && !std::cin.bad(), ErrorCode::io, "Chat input failed");
                 return 0;
             }
-            if (line.ends_with('\r')) {
+            if (terminal && line.ends_with('\r')) {
                 line.pop_back();
             }
-            if (line == "/exit" || line == "/quit") {
+            if (terminal && (line == "/exit" || line == "/quit" || line == "/bye")) {
                 return 0;
             }
-            if (line == "/reset") {
+            if (terminal && line == "/reset") {
                 take(backend.reset());
                 position = 0;
                 last_unconsumed.reset();
                 continue;
             }
-            if (line.empty()) {
+            if (terminal && line.empty()) {
                 continue;
             }
             auto encoded = encode(line, position != 0);
             if (!encoded) {
-                if (encoded.error().code != ErrorCode::invalid_argument &&
-                    encoded.error().code != ErrorCode::resource_limit) {
+                if (!terminal || (encoded.error().code != ErrorCode::invalid_argument &&
+                                  encoded.error().code != ErrorCode::resource_limit)) {
                     fail_owned(std::move(encoded).error());
                 }
                 std::println(stderr, "{}", encoded.error().message);
@@ -186,6 +188,7 @@ namespace {
                 prompt.insert(prompt.begin(), *last_unconsumed);
             }
             if (prompt.size() > config.capacity - position) {
+                require(terminal, ErrorCode::invalid_argument, "Prompt exceeds chat capacity");
                 std::println(stderr, "Chat context is full or the message is too long. Use /reset to start over.");
                 continue;
             }
@@ -194,6 +197,7 @@ namespace {
             last_unconsumed = result.stop == StopReason::eos ? std::nullopt : std::optional(result.selected_ids.back());
             finish();
             emit("\n");
+            if (!terminal) return 0;
         }
     }
 
@@ -203,7 +207,7 @@ namespace {
                   std::span<const uint32_t> eog, uint32_t vocab, Encode encode) {
         IncrementalUtf8 display;
         return chat_loop(
-            backend,
+            request, backend,
             {vocab, request.capacity, request.max_tokens, eog},
             encode,
             [&](const SelectedGenerationSelection& step) {
