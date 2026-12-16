@@ -224,11 +224,31 @@ namespace {
         }
     };
 
+    bool positive_integer(const V& value) {
+        return (value.is_int64() && value.as_int64() > 0) || (value.is_uint64() && value.as_uint64() > 0);
+    }
+
     int checked_context(const V& value, const S& error) {
-        check((value.is_int64() && value.as_int64() > 0 && value.as_int64() <= 131072) ||
-                  (value.is_uint64() && value.as_uint64() > 0 && value.as_uint64() <= 131072),
-              error);
+        check(positive_integer(value) && value.to_number<uint64_t>() <= 131072, error);
         return value.to_number<int>();
+    }
+
+    void validate_display(const O& entry, bool show) {
+        const auto bits = entry.if_contains("bits");
+        const auto path = entry.if_contains("path");
+        const auto descriptor = entry.if_contains("descriptor");
+        check(bits && (positive_integer(*bits) || (bits->is_string() && bits->as_string() == "GGUF")) &&
+                  path && path->is_string() && !path->as_string().empty() &&
+                  path->as_string().find('\0') == j::string::npos && (!show || (descriptor && descriptor->is_object())),
+              "invalid model registration");
+        checked_context(get(entry, "context"), "invalid model registration");
+    }
+
+    S display_path(const V& path) {
+        const auto& text = path.as_string();
+        return std::ranges::any_of(text, [](unsigned char c) { return c < 0x20; })
+                   ? serialize(path)
+                   : S(text);
     }
 
     void pull(const S& name) {
@@ -1393,11 +1413,15 @@ int main_cli(int argc, char** argv) {
         } else {
             all = cmd == "ps" ? control("ps").as_object() : models();
         }
+        // Validate the entire selection before publishing even the first column.
+        for (const auto& [key, entry] : all) {
+            validate_display(entry.as_object(), cmd == "show");
+        }
         for (auto& [k, v] : all) {
             auto& entry = v.as_object();
             std::cout << field(entry, "id") << '\t'
                       << (v.at("bits").is_string() ? str(v.at("bits")) : serialize(v.at("bits"))) << '\t'
-                      << v.at("context") << '\t' << str(v.at("path"));
+                      << v.at("context") << '\t' << display_path(v.at("path"));
             if (cmd == "show") {
                 std::cout << "\tvisual=" << std::boolalpha << visual(entry)
                           << "\tdescriptor=" << v.at("descriptor");

@@ -31,6 +31,36 @@ with tempfile.TemporaryDirectory() as directory:
         assert not (home / "model-test.json").exists()
         sources.unlink()
 
+    def query(*args, ok=False):
+        result = subprocess.run([exe, *args], env=env, capture_output=True, timeout=5)
+        if ok:
+            assert result.returncode == 0 and not result.stderr, result
+        else:
+            assert result.returncode == 1 and not result.stdout, result
+            assert result.stderr.strip() == b"invalid model registration", result
+        return result.stdout
+
+    first = home / "model-alpha.json"
+    last = home / "model-zeta.json"
+    entry = dict(id="alpha", bits="GGUF", context=131072, path="/fixture.gguf", descriptor={})
+    first.write_text(json.dumps(entry))
+    row = b"alpha\tGGUF\t131072\t/fixture.gguf"
+    last.write_text(json.dumps(dict(id="zeta")))
+    query("list")
+    query("show", "zeta")
+    for invalid in (dict(bits=None), dict(bits=True), dict(bits="4\nextra"), dict(context=0),
+                    dict(context=131073), dict(context=1.5), dict(path=""), dict(path=1), dict(path="a\0b")):
+        last.write_text(json.dumps(dict(entry, id="zeta", **invalid)))
+        query("show", "zeta")
+        query("list")
+        query("ls")
+    assert query("show", "alpha", ok=True).startswith(row + b"\tvisual=")
+    last.write_text(json.dumps(dict(entry, id="zeta", descriptor=[], path="/space here/a\tb\nc")))
+    query("show", "zeta")
+    assert query("list", ok=True) == row + b'\nzeta\tGGUF\t131072\t"/space here/a\\tb\\nc"\n'
+    last.unlink()
+    first.unlink()
+
     model = "org/fixture"
     digest = hashlib.sha256(model.encode()).hexdigest()
     record = home / f"model-hf@{digest}.json"
