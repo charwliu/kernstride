@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 #include "dispatch_policy.hpp"
@@ -450,12 +451,68 @@ public:
     graph::Description description;
 
 private:
-    ModelTensorBindings semantics_{description};
+    std::optional<ModelTensorBindings> semantics_{std::in_place, description};
+    std::vector<Id> variant_slots_;
+    std::optional<size_t> variant_cursor_;
+
+    Id allocate(std::string name, uint64_t bytes, Kind kind, bool local) {
+        auto id = static_cast<Id>(description.resources.size());
+        if (local && variant_cursor_) {
+            auto& cursor = *variant_cursor_;
+            if (cursor == variant_slots_.size()) {
+                variant_slots_.push_back(id);
+            }
+            id = variant_slots_[cursor++];
+        }
+        graph::Resource res{std::move(name), bytes, 256, kind};
+        if (id == description.resources.size()) {
+            description.resources.push_back(std::move(res));
+        } else {
+            description.resources[id] = std::move(res);
+        }
+        return id;
+    }
+
+    Id counters_resource(std::string name, uint64_t bytes) {
+        const auto id = allocate(std::move(name), bytes, Kind::state, true);
+        initial_.emplace(id, std::vector<std::byte>(bytes));
+        return id;
+    }
 
 public:
+    // Compiled graphs own their descriptions and retain their Metal buffers.
+    // Only reuse builder slots for graph-local data, never shared state or packed weights.
+    class VariantScope {
+        MetalTensorGraphBuilder& builder_;
+
+    public:
+        explicit VariantScope(MetalTensorGraphBuilder& builder) : builder_(builder) {
+            require(!builder_.variant_cursor_, ErrorCode::invalid_argument, "Nested graph variant");
+            builder_.variant_cursor_ = 0;
+        }
+        VariantScope(const VariantScope&) = delete;
+        VariantScope& operator=(const VariantScope&) = delete;
+        ~VariantScope() {
+            auto& b = builder_;
+            for (size_t i = 0; i < *b.variant_cursor_; ++i) {
+                const auto id = b.variant_slots_[i];
+                b.external_.erase(id);
+                b.initial_.erase(id);
+                b.routes_.erase(id);
+            }
+            std::erase_if(b.streamed_gate_ids_, [&](const auto& entry) { return !b.routes_.contains(entry.second); });
+            b.semantics_.emplace(b.description);
+            b.variant_cursor_.reset();
+        }
+    };
+
     Id resource(std::string name, uint64_t bytes, Kind kind = Kind::temporary) {
-        const auto id = static_cast<Id>(description.resources.size());
-        description.resources.push_back({std::move(name), bytes, 256, kind});
+        return allocate(std::move(name), bytes, kind, kind != Kind::state && kind != Kind::weight);
+    }
+
+    Id local_constant(std::string name, std::span<const std::byte> bytes) {
+        const auto id = allocate(std::move(name), bytes.size(), Kind::weight, true);
+        initial_.emplace(id, std::vector<std::byte>(bytes.begin(), bytes.end()));
         return id;
     }
 
@@ -2762,9 +2819,7 @@ public:
             bindings.push_back(write(floats(elements * splits, "Q8 register split-K partials")));
             // Each dispatch owns its counters. The last threadgroup resets each tile before dispatch completion.
             const auto tiles = p.out_stride / GGUF_TILE_COLUMNS;
-            const auto counter =
-                resource("Q8 register split-K counters", uint64_t{tiles} * sizeof(uint32_t), Kind::state);
-            initial_.emplace(counter, std::vector<std::byte>(uint64_t{tiles} * sizeof(uint32_t)));
+            const auto counter = counters_resource("Q8 register split-K counters", uint64_t{tiles} * sizeof(uint32_t));
             bindings.push_back(update(counter));
         } else {
             // Scratch operands are unused in the unsplit kernel.
@@ -2805,8 +2860,7 @@ public:
         auto counter = read(input.sums);
         if (splits > 1) {
             const uint64_t count_bytes = tiles * sizeof(uint32_t);
-            const auto id = resource("Q4 register split-K counters", count_bytes, Kind::state);
-            initial_.emplace(id, std::vector<std::byte>(count_bytes));
+            const auto id = counters_resource("Q4 register split-K counters", count_bytes);
             counter = update(id);
         }
         require(!gate || size(*gate) == elements * 2, ErrorCode::invalid_argument, "Metal Q4 register gate shape");
@@ -2901,8 +2955,7 @@ public:
         auto counters = metadata;
         if (splits > 1) {
             const uint64_t bytes = uint64_t{tiles} * panels * sizeof(uint32_t);
-            const auto id = resource("column split-K counters", bytes, Kind::state);
-            initial_.emplace(id, std::vector<std::byte>(bytes));
+            const auto id = counters_resource("column split-K counters", bytes);
             counters = update(id);
         }
         kernel(std::string(kernel_name) + (tokens == 3 ? "_r3"
@@ -2999,8 +3052,7 @@ public:
         auto partials = read(input), counters = read(input);
         if (p.splits > 1) {
             const auto bytes = uint64_t{panels} * tiles * 4;
-            const auto counter = resource("fused column split-K counters", bytes, Kind::state);
-            initial_.emplace(counter, std::vector<std::byte>(bytes));
+            const auto counter = counters_resource("fused column split-K counters", bytes);
             partials = write(floats(uint64_t{tokens} * stride * p.splits));
             counters = update(counter);
         }
@@ -3094,8 +3146,7 @@ public:
         auto counter = read(input);
         if (p.splits > 1) {
             const uint64_t bytes = uint64_t{groups} * (stride / 64) * 4;
-            const auto counters = resource("Staged Q8 split counters", bytes, Kind::state);
-            initial_.emplace(counters, std::vector<std::byte>(bytes));
+            const auto counters = counters_resource("Staged Q8 split counters", bytes);
             counter = update(counters);
         }
         kernel("tensor_tiled_q8_staged_m" + std::to_string(tile),
@@ -4366,7 +4417,7 @@ public:
     }
 
     void bf16_matmul_id(Id weights, Id input, Id output, Id ids, graph::Binding status, Bf16ProjectionShape shape) {
-        const auto op = semantics_.project_experts(weights,
+        const auto op = semantics_->project_experts(weights,
                                                    input,
                                                    ids,
                                                    DType::bf16,
@@ -4378,7 +4429,7 @@ public:
                                                    shape.per_slot_input,
                                                    DType::f32,
                                                    {.order = tensor::ProjectionOrder::arm_matrix_fma64});
-        semantics_.assign(op.output, output);
+        semantics_->assign(op.output, output);
         bf16_tile(
             shape, op.arithmetic.order, read(op.weights), read(op.activation), write(output), status, read(op.indices));
     }
@@ -4581,8 +4632,7 @@ public:
                     "Packed-only stream RMS requires three or eight BF16 branch rows and four 2048-wide streams");
             const auto parts = floats(tokens * streams * streams);
             const auto bytes = tokens * sizeof(uint32_t);
-            const auto counters = resource("stream injection arrivals", bytes, Kind::state);
-            initial_.emplace(counters, std::vector<std::byte>(bytes));
+            const auto counters = counters_resource("stream injection arrivals", bytes);
             kernel("tensor_stream_residual_bf16_rms_inject_packed",
                    {streams, tokens, 1},
                    256,

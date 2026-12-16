@@ -178,6 +178,48 @@ void check(const std::vector<std::byte>& bytes, const std::array<T, N>& expected
     }
 }
 
+void check_variant_slots(const std::filesystem::path& library) {
+    using Builder = gpu::detail::MetalTensorGraphBuilder;
+    using Kind = graph::ResourceKind;
+    auto device = take(gpu::MetalMatvec::create(library, 8u << 20));
+    Builder builder;
+    auto& desc = builder.description;
+    desc.key = {"variant", "arm-fma64", "variant-slots-v1", device.graph_device_generation(), 1, 1,
+                graph::OutputMode::full_logits};
+    std::optional<gpu::MetalGraph> first, last;
+    std::optional<graph::ResourceId> state;
+    for (uint32_t i = 1; i <= 1024; ++i) {
+        Builder::VariantScope scope(builder);
+        desc.nodes.clear();
+        const auto value = builder.local_constant("value", std::as_bytes(std::span(&i, 1)));
+        if (!state) {
+            state = builder.resource("shared", 4, Kind::state);
+        }
+        const auto output = builder.resource("result", 4, Kind::output);
+        builder.copy(value, *state, 4);
+        builder.copy(*state, output, 4);
+        desc.observables = {output};
+        for (uint32_t j = 0; j < i % 7; ++j) {
+            builder.floats(i);
+        }
+        require(desc.resources.size() <= 9 && desc.resources[*state].kind == Kind::state,
+                ErrorCode::bounds, "Variant slots must stay bounded and preserve shared state");
+        if (i == 1 || i == 1024) {
+            (i == 1 ? first : last).emplace(builder.compile(device, desc, 1u << 20));
+        }
+    }
+    auto verify = [&](gpu::MetalGraph& plan, uint32_t expected) {
+        const auto& key = plan.plan().key();
+        const std::array reads{gpu::MetalGraphRead{plan.plan().description().observables.front(), 0, 4}};
+        const auto result = take(plan.execute(key, {}, reads));
+        require(std::memcmp(result.front().data(), &expected, 4) == 0 &&
+                    std::memcmp(builder.idle_state(device, *state).data(), &expected, 4) == 0,
+                ErrorCode::numerical, "Variant bindings must outlive builder slot reuse");
+    };
+    verify(*last, 1024);
+    verify(*first, 1);
+}
+
 void check_unaligned_bf16(const std::filesystem::path& library) {
     Fixture fixture;
     tensor::Graph graph;
@@ -5126,6 +5168,7 @@ int main(int argc, char** argv) {
     }
     try {
         const Fixture fixture;
+        check_variant_slots(argv[1]);
         auto plan = compile(argv[1], fixture);
         const auto missing = plan.execute({});
         require(!missing && missing.error().code == ErrorCode::invalid_argument,

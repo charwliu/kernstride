@@ -847,7 +847,7 @@ namespace {
                     std::memcpy(&bits, raw.data() + i * sizeof(bits), sizeof(bits));
                     factors[i] = 1.f + std::bit_cast<float>(uint32_t{bits} << 16);
                 }
-                return tensor_.constant(name + ".gain", std::as_bytes(std::span(factors)));
+                return tensor_.local_constant(name + ".gain", std::as_bytes(std::span(factors)));
             };
             tensor_.kernel("tensor_stream_gate_bf16", {4, tokens, 1}, 256,
                            {tensor_.read(residual), tensor_.read(key), tensor_.read(values),
@@ -1247,7 +1247,7 @@ namespace {
             const auto pending = sparse_index_pending(p), index = sparse_index_blocks(p);
             {
                 constexpr uint32_t one = 1;
-                const auto count = tensor_.constant("Single QSA index row", std::as_bytes(std::span(&one, 1)));
+                const auto count = tensor_.local_constant("Single QSA index row", std::as_bytes(std::span(&one, 1)));
                 commit_tiled_index({k, pending, index, position_, weight(p + "indexer.k_norm.weight")}, count);
                 return index;
             }
@@ -2224,14 +2224,16 @@ namespace {
             return tensor_.repeat_row_f32(embedding, rows, hidden, residual_width / hidden, bf16_embedding_);
         }
 
-        void begin_variant(std::string name) {
+        void begin_variant(std::string name, bool local_status = false) {
             auto& desc = tensor_.description;
             desc.nodes.clear();
             desc.statuses.clear();
             desc.observables.clear();
             desc.key.execution_profile = graph_profile(name);
             status_bytes_ = 0;
-            status_ = state(name + " numerical status", sizeof(uint32_t));
+            // Prefill initializes the entire status buffer and never consumes it across runs.
+            status_ = local_status ? tensor_.resource(name + " numerical status", sizeof(uint32_t), Kind::output)
+                                   : state(name + " numerical status", sizeof(uint32_t));
             tensor_.zero(status_);
             desc.observables.push_back(status_);
         }
@@ -2239,9 +2241,10 @@ namespace {
         void wide_prefix_plan(PrefillPlan& prefill, uint32_t width, bool tiled_qsa,
                               uint32_t ngram_bits, bool select_tail, bool device) {
             auto& desc = tensor_.description;
+            MetalTensorGraphBuilder::VariantScope scope(tensor_);
             prefill.tiled_qsa = tiled_qsa;
             const auto attention = prefill.sparse_qsa ? "-paged-sparse" : "-paged";
-            begin_variant(std::format("qwen4-prefix-{}{}{}{}", width, attention, device ? "-device" : "-host", select_tail ? "-head" : ""));
+            begin_variant(std::format("qwen4-prefix-{}{}{}{}", width, attention, device ? "-device" : "-host", select_tail ? "-head" : ""), true);
             start_dflash_capture(width);
             desc.key.output = select_tail ? graph::OutputMode::full_logits : graph::OutputMode::prefix;
             prefill.use_first_position = !mtp_ || supports_packed_bf16_draft();
