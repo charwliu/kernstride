@@ -3689,7 +3689,7 @@ void check_dflash_edges(const std::filesystem::path& library) {
         const auto eog = b.constant("EOG mask", std::as_bytes(std::span(&zero, 1)));
         const auto tokens = b.resource("Tokens", width * 4, Kind::output);
         const auto tree = b.resource("Tree", width * 16, Kind::output);
-        const auto count = b.resource("Count", 12, Kind::output);
+        const auto count = b.resource("Count", 16, Kind::output);
         b.kernel("qwen4_dflash2_select_tree", {1, 1, 1}, 32,
                  {b.read(merged), b.read(edges), b.read(start), b.read(eog), b.write(tokens), b.write(tree),
                   b.write(count), b.read(chain)}, {b.arg(8, width)});
@@ -3710,7 +3710,7 @@ void check_dflash_edges(const std::filesystem::path& library) {
         b.description.observables = {edges, tokens, tree, count, committed, path, output, decision};
         auto plan = b.compile(device, std::move(b.description), 1u << 20);
         const std::array reads{gpu::MetalGraphRead{edges, 0, bytes}, gpu::MetalGraphRead{tokens, 0, width * 4},
-                               gpu::MetalGraphRead{tree, 0, width * 16}, gpu::MetalGraphRead{count, 0, 12},
+                               gpu::MetalGraphRead{tree, 0, width * 16}, gpu::MetalGraphRead{count, 0, 16},
                                gpu::MetalGraphRead{committed, 0, 4}, gpu::MetalGraphRead{path, 0, width * 4},
                                gpu::MetalGraphRead{output, 0, width * 4}, gpu::MetalGraphRead{decision, 0, 4}};
         const auto result = take(plan.execute(plan.plan().key(), {}, reads));
@@ -3724,7 +3724,8 @@ void check_dflash_edges(const std::filesystem::path& library) {
         for (uint32_t i = 0; i < width; ++i)
             require(word(5, i) == (i < limit ? i : 0u) && word(6, i) == (i < limit ? 17u : 0u),
                     ErrorCode::numerical, "DFlash2 bounded acceptance path");
-        require(word(3, 0) == width && word(3, 1) == width - 1 && word(1, 0) == anchor, ErrorCode::numerical, "DFlash2 tree width");
+        require(word(3, 0) == width && word(3, 1) == width - 1 && word(3, 3) == width - 1 &&
+                    word(1, 0) == anchor, ErrorCode::numerical, "DFlash2 tree width and depth");
         for (uint32_t i = 1; i < width; ++i)
             require(((word(3, 2) >> (2 * (i - 1))) & 3u) == (i <= 7 ? 2u : 3u) &&
                         word(1, i) == 17 && word(2, 4 * i) == (2u << i) - 1 &&

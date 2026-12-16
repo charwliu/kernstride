@@ -720,7 +720,17 @@ int main(int argc, char** argv) {
         check(truncated.at("status") == "incomplete" && truncated.at("output").as_array().empty(), "hidden truncation");
         Output probe{thinking, [](O){}, 3, 0};
         probe.push("private</think>done");
-        check(probe.finish(4, true, 2).at("usage").at("output_tokens_details").at("reasoning_tokens") == 2, "reasoning usage");
+        const O diagnostics{{"rejected_draft_tokens", 7}};
+        auto usage = probe.finish(4, true, 2, diagnostics).at("usage");
+        check(usage.at("output_tokens_details").at("reasoning_tokens") == 2 &&
+                  usage.at("output_tokens_details").at("rejected_draft_tokens") == 7 &&
+                  usage.at("total_tokens") == 7, "Responses draft diagnostics");
+        chat["reasoning_effort"] = "none";
+        Request chatRequest(chat, true, false);
+        Output chatProbe{chatRequest, [](O){}, 3, 0};
+        chatProbe.push("done");
+        check(chatProbe.finish(1, true, 0, diagnostics).at("usage").at("completion_tokens_details")
+                  .at("rejected_draft_tokens") == 7, "Chat draft diagnostics");
     }
     auto huge = body;
     huge.at("tools").at(0).at("parameters").at("properties").at("n").as_object()["maximum"] = 9007199254740992LL;

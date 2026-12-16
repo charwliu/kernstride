@@ -229,6 +229,10 @@ kernstride bench /path/to/Qwen4-35B-A3B-oQ4e \
 | 最大草稿深度 | `max_draft_depth` | MTP 树按候选的最大逻辑深度计，两个兄弟只算一层 |
 | 解码吞吐 | 首词之后的选择次数除以解码墙钟秒数 | 计入逐词收尾，计时边界见[时间边界与分母](#时间边界与分母) |
 
+**实际行数。** 服务能力中的 `verify_rows` 和 `visual_verify_rows` 表示文本验证树与视觉验证的行数上限。设备端 MTP 文本树最多 3 行，视觉 MTP 采用双位置验证。DFlash2 按配置选择树宽。无相应能力时为 0。每个请求分别统计实际物理行数峰值 `max_physical_rows`、有效行数峰值 `max_valid_rows` 和逻辑深度峰值 `max_draft_depth`。前两项含锚点，有效行排除填充，逻辑深度排除锚点。三项峰值可以来自不同轮次。worker 日志的 `tree_rows` 取实际物理行数峰值。未进入验证时三项均为 0。
+
+**请求计数。** Responses 和 Swift 原始终态事件使用 `usage.output_tokens_details`，Chat Completions 使用 `usage.completion_tokens_details`。其中 `draft_tokens`、`accepted_draft_tokens`、`rejected_draft_tokens` 分别对应验证轮内的提议数、接受数、两者之差。未选中的兄弟候选也计入差额。另报 `verification_batches` 和上述三项峰值。逐词收尾与非零温度采样不增加验证计数，候选不计入输出用量。Foundation Models 标准用量通道仅映射框架支持的字段。支持验证的 `bench` 在模式对象中按相同口径记录 `proposed`、`accepted`、`rejected`。无验证能力的后端保留单步草稿对照计数。
+
 双位置回退按草稿 ID 与主模型选词相等计一次接受。若匹配的是结束词元，仍只提交锚点，因此应直接读取 `verified_tokens`。分母为零时标为无样本。常规清单没有逐轮命中数，不能从接受总数推算多层树的命中率。例如每轮两个兄弟且总能接受一个时，候选接受率为 50%，验证轮命中率为 100%，平均每轮提交两个词元。
 
 设同一前缀下逐词耗时为 t，验证轮平均墙钟耗时为 T，平均提交量为 c。忽略收尾时，只有 T/c 小于 t 才能加速。T 包含起草、验证、提交和主机等待，重叠的时间只计一次。最终以整段解码墙钟为准。若还需比较端到端延迟，应另计预填充和首词开销。
@@ -818,7 +822,7 @@ API 变更一次完成。C++ 公开头、Clang module map、Swift 适配器、�
 | `Model::prepare(request)` | 校验 `InferenceRequest` 的任务和输入，锁定编码或媒体处理参数，返回不透明的 `PreparedRequest` 和任务资源描述。 |
 | `Runtime::admit(prepared, target)` | 接受现有会话 ID、新会话配置或单次任务目标。返回可移交、一次性消费的执行许可，持有目标、预算和所需租约。丢弃许可时归还未使用的资源。 |
 | `Runtime::begin(prepared, permit)` | 消费许可，创建或租用绑定的会话或单次执行资源，返回与该目标绑定的 `Generation`。各执行任务可复用只读权重。 |
-| `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | 查询指定会话或配置的实际上下文容量。重置先停止该会话的接纳并作废未使用许可，再在在途工作结束后清空状态和推进会话代际。 |
+| `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | 查询指定会话或配置的实际上下文容量。重置推进会话代际、作废旧许可并在安全边界释放租约。即使调用方仍持有失效许可，未取消的 C++ 准备请求也可重新接纳。旧许可析构不会释放新租约。 |
 | `Generation::next()` / `Generation::cancel()` | 拉取任务支持的文本、工具、进度、媒体或终态事件。取消可与推进并发请求且可重复，在下个安全提交边界生效。失败通过错误结果返回。 |
 
 每个文本会话独立持有 KV、递推状态和增量解码状态。文字、图像和视频理解共用 `ChatRequest`，Swift 保留消息中媒体引用和文本的顺序。Foundation Models 适配器将框架已公开且模型已验收的媒体输入映射到请求，Swift 推理接口可直接提交图像与视频理解、文生图和图像编辑。Swift 使用 `KernstrideRuntime(speechExecutable:)` 提交 `.recognize(audio:locale:)` 和 `.synthesize(text:locale:voice:speed:output:)`。C++ 运行时按[前缀复用合同](#前缀复用与状态发布)续算或恢复匹配的状态。Harness 在授权后可将任务注册为工具，返回文本结果或受控的媒体产物引用。
@@ -830,8 +834,8 @@ C++ 通过 `Model::open(exe, checkpoint, context, mode, KVFormat::int8)` 选择 
 App 的主要接口是结构化 `ChatRequest`，包含角色消息、工具定义、工具结果和生成选项。模板渲染、控制标记编码、tokenizer 和跨词元 UTF-8 解码由模型适配器管理。协议分隔符与用户正文分别编码，正文里的标记字样按正文处理。
 
 - `prepare` 统计实际送进模型的完整输入，包括系统指令、对话历史、工具定义和工具结果。仅查询预算的调用方可通过同一条准备路径获得 `countInputTokens`。
-- 接纳检查实际容量和输出预算，`begin` 校验执行许可并使用 `prepare` 生成的同一份编码。已准备请求绑定模型产物、模板版本和生效的请求参数。精确计数、内存接纳和生成共用一次分词。
-- `finished.usage` 返回输入、输出和复用的上下文词元数。复用量计入输入总数，推测解码时被拒绝的候选单列为诊断计数。
+- 接纳检查实际容量和输出预算，`begin` 校验执行许可并使用 `prepare` 生成的同一份编码。已准备请求绑定模型产物、模板版本和生效的请求参数。调用 Swift 的 `let prepared = try runtime.prepare(.chat(request))` 后，可重复读取 `prepared.countInputTokens` 和 `prepared.resources`，再用 `prepared.events(session: id)` 消费同一份编码。首次拉取时独占该准备结果，重复消费返回错误。分别调用 `runtime.countInputTokens(request)` 和 `runtime.events(request, session: id)` 仍会独立准备两次。
+- 终态事件的 `response.usage` 返回输入、输出和复用的上下文词元数。复用量计入输入总数，推测解码的拒绝候选见[请求计数](#推测解码计量)。
 - 原始 `encode`、`decode` 和 token ID 可作为诊断接口，用于模板回归、词元重放和跨引擎数值对照。诊断结果应标明所用 tokenizer 或 checkpoint。
 
 ### 统一文本流与 Tool Calling
@@ -967,7 +971,7 @@ finish在调用任何外部读取器之前占用关闭状态，读取器同步�
 
 以同一 Kernstride checkpoint 的全驻留路径为基线，固定输入、路由权重、批宽、KV 与数学配置。算子 A/B 注入相同激活及 Top‑K ID 和系数，依序比对槽内量化码及系数、gate/up 与 SwiGLU 中间输出、down 输出和按原路由槽合并后的输出，各自比较实际存储类型的原始位模式。整模型 A/B 比较全驻留、串行流式和重叠流式，使用相同提示与固定续写逐位比对每个对应位置的完整 FP32 logits，并另跑贪心生成核对首词、序列和停止原因。
 
-验收从正常生成所用的图采集已有输出，诊断仅在生产分派锁定后保全并读取对应的 logits，记录批宽、有效行、内核和数学配置。现有 `--trace` 会改变 MTP 验证批宽，逐位验收使用独立的内部捕获入口。覆盖 1K 提示的主块、最后一个输入 token、单 token 解码，以及 MTP 和 DFlash2 各自支持的生产验证宽度。推测验证 A/B 固定候选序列、实际验证行、批宽和提交边界，分别比较 logits、接受序列和提交位置。各路径另跑正常自适应调度，记录实际分派、已提交序列、停止原因和耗时。缺少生产路径的完整 logits 或出现位差时，该配置验收失败。诊断记录首个差异位置及可定位的层、专家、路由槽和内核。
+验收从正常生成所用的图采集已有输出，诊断仅在生产分派锁定后保全并读取对应的 logits，记录批宽、有效行、内核和数学配置。`bench --trace` 会改变 MTP 验证批宽。服务端设置 `KS_VISION_AUDIT` 时沿用正常验证分派，从图中读回 logits。设备端三行 MTP 测试还要核对实际物理行、有效行、父节点、逻辑深度和接受路径。覆盖 1K 提示的主块、最后一个输入 token、单 token 解码，以及 MTP 和 DFlash2 各自支持的生产验证宽度。推测验证 A/B 固定候选序列、实际验证行、批宽和提交边界，分别比较 logits、接受序列和提交位置。各路径另跑正常自适应调度，记录实际分派、已提交序列、停止原因和耗时。缺少生产路径的完整 logits 或出现位差时，该配置验收失败。诊断记录首个差异位置及可定位的层、专家、路由槽和内核。
 
 用同一 1K 提示正反序测量冷、热槽池。报告命中率、逻辑读量、进程磁盘读量、槽池容量和暂存上界、宿主等待、独立 GPU 命令耗时、实际重叠时间、首词延迟和解码耗时。以串行流式与重叠流式的端到端差值衡量重叠收益。
 

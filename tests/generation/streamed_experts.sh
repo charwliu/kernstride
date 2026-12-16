@@ -69,6 +69,23 @@ run() {
         if [ "$mode" != native ]; then
             grep '^decode=' "$out/log" | tail -1 | grep -Eq "^decode=$mode verified=[1-9][0-9]* rounds=[1-9][0-9]*$"
         fi
+        if [ "$mode" = mtp ]; then
+            # A paired trace can match every token and still miss the production tree.
+            details=usage.output_tokens_details
+            test "$(plutil -extract "$details.max_physical_rows" raw "$out/response")" = 3
+            test "$(plutil -extract "$details.max_valid_rows" raw "$out/response")" = 3
+            proposed=$(plutil -extract "$details.draft_tokens" raw "$out/response")
+            accepted=$(plutil -extract "$details.accepted_draft_tokens" raw "$out/response")
+            rejected=$(plutil -extract "$details.rejected_draft_tokens" raw "$out/response")
+            test "$proposed" -eq "$((accepted + rejected))"
+            rounds=$(plutil -extract "$details.verification_batches" raw "$out/response")
+            grep '^audit round=' "$out/log" | tail -n "$rounds" >"$out/$trial.tree"
+            grep -Eq 'valid=3 parents=0,0,[01], .*physical=3 depth=[12]$' "$out/$trial.tree"
+            if [ "$variant" = full ] && [ "$trial" = cold ] && [ "$order" = forward ]; then
+                cp "$out/$trial.tree" "$ref.tree"
+            fi
+            cmp "$ref.tree" "$out/$trial.tree"
+        fi
         if [ "$mode" = dflash2 ]; then
             grep '^proposed=' "$out/log" | tail -1 | grep -q " tree_rows=$rows$"
         fi

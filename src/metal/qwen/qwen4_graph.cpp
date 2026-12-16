@@ -2605,7 +2605,7 @@ namespace {
                     tensor_.resource("DFlash2 anchor token", sizeof(uint32_t), Kind::input),
                     tensor_.resource("DFlash2 token predecessors", 2 * sizeof(uint32_t), Kind::input),
                     tensor_.resource("DFlash2 end of generation mask", eog_words * sizeof(uint32_t), Kind::input),
-                    tensor_.resource("DFlash2 tree outcome", (use_tree ? 3u : 1u) * sizeof(uint32_t), Kind::output),
+                    tensor_.resource("DFlash2 tree outcome", (use_tree ? 4u : 1u) * sizeof(uint32_t), Kind::output),
                     tensor_.resource("DFlash2 verification input tokens", width * sizeof(uint32_t)),
                     tensor_.resource("DFlash2 lookup and commit limit", sizeof(TreeInput), Kind::input)};
                 const auto& device = *window.device;
@@ -3157,7 +3157,7 @@ namespace {
             std::vector<MetalGraphRead> reads{
                 MetalGraphRead{window.committed, 0, sizeof(uint32_t)},
                 MetalGraphRead{window.path_output.value_or(window.selected), 0, width * sizeof(uint32_t)},
-                MetalGraphRead{device.length, 0, (tree ? 3u : 1u) * sizeof(uint32_t)}};
+                MetalGraphRead{device.length, 0, (tree ? 4u : 1u) * sizeof(uint32_t)}};
             auto* trace = runtime::VerificationTrace::active;
             const bool read_logits = window.audit_logits && (trace || std::getenv("KS_VISION_AUDIT"));
             if (read_logits) {
@@ -3219,9 +3219,14 @@ namespace {
             }
             Qwen4DeviceDraftBatch result;
             result.proposed = length - 1;
+            result.verification.physical_rows = width;
+            result.verification.valid_rows = length;
+            result.verification.draft_depth = length - 1;
             if (tree) {
                 std::memcpy(&result.lookup_rows, raw[2].data() + 4, 4);
                 std::memcpy(&result.lookup_agreements, raw[2].data() + 8, 4);
+                std::memcpy(&result.verification.draft_depth, raw[2].data() + 12, 4);
+                require(result.verification.draft_depth < length, ErrorCode::numerical, "Invalid verification depth");
             }
             result.verification.steps.resize(committed);
             for (uint32_t i = 0; i < committed; ++i) {

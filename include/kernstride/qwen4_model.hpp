@@ -48,8 +48,10 @@ struct Qwen4Verification {
 };
 
 struct Qwen4VerificationBatch {
+    // Both row counts include the anchor. Depth excludes it and ignores sibling breadth.
     std::vector<Qwen4GraphStep> steps;
     uint64_t next_position = 0;
+    uint32_t physical_rows = 0, valid_rows = 0, draft_depth = 0;
 };
 
 struct Qwen4DeviceDraftBatch {

@@ -1,6 +1,7 @@
 /** @file
  * @brief 统一命令的 Qwen4 文本生成适配器。
  */
+#include <algorithm>
 #include <cstdio>
 #include <deque>
 #include <format>
@@ -98,6 +99,8 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
 
     const GenerationConfig config{248320, request.capacity, request.max_tokens, eog};
     uint64_t consumed = 0, selections = 0;
+    uint32_t physical_rows = 0, valid_rows = 0;
+    uint64_t proposed = 0, accepted = 0;
     std::deque<std::pair<uint32_t, Qwen4GraphStep>> pending;
     const auto feed = [&](uint32_t id, bool select) -> Result<Qwen4GraphStep> {
         return attempt([&] {
@@ -110,7 +113,13 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
             } else if (select && session.supports_verification() && consumed >= prompt.size() &&
                        request.max_tokens - selections >= 2 && request.capacity - consumed >= 2) {
                 const auto remaining = std::min(request.max_tokens - selections, request.capacity - consumed);
+                const auto before = session.mtp_stats();
                 auto batch = take(session.verify_adaptive(id, eog, remaining, request.trace, request.verify_rows.value_or(8), request.learn_lookup));
+                const auto after = session.mtp_stats();
+                proposed += after.proposed - before.proposed;
+                accepted += after.accepted - before.accepted;
+                physical_rows = std::max(physical_rows, batch.physical_rows);
+                valid_rows = std::max(valid_rows, batch.valid_rows);
                 require(!batch.steps.empty() && batch.next_position == consumed + batch.steps.size(),
                         ErrorCode::numerical, "Qwen4 verification position mismatch");
                 for (size_t i = 1; i < batch.steps.size(); ++i) {
@@ -236,10 +245,18 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
     }
     if (request.mtp || !request.draft_model.empty()) {
         const auto stats = session.mtp_stats();
+        // Backends without verification report their single-step draft comparisons.
+        if (!session.supports_verification()) {
+            proposed = stats.proposed;
+            accepted = stats.accepted;
+        }
         manifest.emplace(
             request.mtp ? "mtp" : "dflash2",
-            V(V::Object{{"proposed", json::number(stats.proposed)},
-                        {"accepted", json::number(stats.accepted)},
+            V(V::Object{{"proposed", json::number(proposed)},
+                        {"accepted", json::number(accepted)},
+                        {"rejected", json::number(proposed - accepted)},
+                        {"max_physical_rows", json::number(uint64_t(physical_rows))},
+                        {"max_valid_rows", json::number(uint64_t(valid_rows))},
                         {"max_draft_depth", json::number(uint64_t(stats.max_draft_depth))},
                         {"verification_batches", json::number(stats.verification_batches)},
                         {"verified_tokens", json::number(stats.verified_tokens)}}));

@@ -120,6 +120,34 @@ struct LocalInferenceAudit {
         guard args.count == 4 else { throw InferenceError("Expected executable checkpoint mode") }
         let runtime = try KernstrideRuntime(executable:URL(fileURLWithPath:args[1]),checkpoint:args[2],
                                             context:8192,mode:args[3])
+        var query = ChatRequest(input:[.message(.user,[.text("List the planets in order.")])])
+        query.maxOutputTokens = 24
+        let prepared = try runtime.prepare(.chat(query))
+        let budget = prepared.countInputTokens
+        query.input = []
+        var checked = false
+        for try await data in prepared.events(session:"prepared") {
+            let event = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+            guard let response = event?["response"] as? [String:Any],
+                  let usage = response["usage"] as? [String:Any] else { continue }
+            guard budget > 0, usage["input_tokens"] as? Int == budget,
+                  let details = usage["output_tokens_details"] as? [String:Any],
+                  let proposed = details["draft_tokens"] as? Int,
+                  let accepted = details["accepted_draft_tokens"] as? Int,
+                  let rejected = details["rejected_draft_tokens"] as? Int,
+                  proposed == accepted + rejected,
+                  args[3] != "mtp" || (details["max_physical_rows"] as? Int == 3 && rejected > 0)
+            else { throw InferenceError("Prepared token budget or draft diagnostics") }
+            checked = true
+        }
+        var duplicate = prepared.events(session:"prepared").makeAsyncIterator()
+        guard checked else { throw InferenceError("Missing terminal usage") }
+        do {
+            _ = try await duplicate.next()
+            throw InferenceError("Duplicate prepared generation")
+        } catch let error as InferenceError where error.description == "Prepared request already consumed" {}
+        print("Prepared request budget, single consumption and draft diagnostics passed")
+        if ProcessInfo.processInfo.environment["KS_TEST_PREPARED_ONLY"] == "1" { return }
         let model = try KernstrideLanguageModel(runtime:runtime,session:id,ledger:ledger)
         print("Tool probes parallel=\(model.parallelTools) required=\(model.requiredTools) named=\(model.namedTools)")
         var question = ChatRequest(input:[.message(.user,[.text("What is 7+5? Respond only with the number.")])])

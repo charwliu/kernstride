@@ -75,6 +75,11 @@ int main(int argc, char** argv) try {
     if (Runtime::begin(q, std::move(old)) || !Runtime::reset(model, "test") || Runtime::begin(p, std::move(old))) {
         return 4;
     }
+    {
+        auto fresh = take(Runtime::admit(p, "test"));
+        old = std::move(fresh); // Destroy the stale ticket while the new lease is live.
+        if (Runtime::admit(p, "other") || !Runtime::reset(model, "test")) return 13;
+    }
     auto ticket = take(Runtime::admit(q, "other"));
     auto cancelled = take(Runtime::begin(q, std::move(ticket)));
     cancelled.cancel();

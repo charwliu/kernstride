@@ -290,7 +290,8 @@ void Output::push(S piece){
  pending.erase(0,1);
  }
 }
-O Output::finish(int n,bool stopped,int reasoningTokens){
+O Output::finish(int n,bool stopped,int reasoningTokens,O diagnostics){
+ diagnostics["reasoning_tokens"]=reasoningTokens;
  if(reasoningTokens<0||reasoningTokens>n||(thinking&&stopped))
     throw Error("Invalid reasoning segment",502,"invalid_model_output");
  if(thinking)pending.clear();
@@ -305,14 +306,14 @@ O Output::finish(int n,bool stopped,int reasoningTokens){
  try{if(stopped)calls=r.calls(raw);}catch(...){throw Error("Invalid generated tool call",502,"invalid_tool_call");}
  O usage{{"total_tokens",tokens+n}},details{{"cached_tokens",cached}};
  if(r.chat){
- usage["prompt_tokens"]=tokens;usage["completion_tokens"]=n;usage["completion_tokens_details"]=O{{"reasoning_tokens",reasoningTokens}};usage["prompt_tokens_details"]=details;
+ usage["prompt_tokens"]=tokens;usage["completion_tokens"]=n;usage["completion_tokens_details"]=std::move(diagnostics);usage["prompt_tokens_details"]=details;
  O msg{{"role","assistant"},{"content",text.empty()?V(nullptr):V(text)}};A tc;
  for(auto&v:calls){auto&f=v.as_object();auto key=f.at("call_id");f.erase("call_id");O x{{"id",key},{"type","function"},{"function",f}};tc.emplace_back(x);x["index"]=tc.size()-1;chunk({{"tool_calls",A{x}}});}
  if(!tc.empty())msg["tool_calls"]=tc;
  V reason=!stopped?"length":tc.empty()?"stop":"tool_calls";
  chunk({},reason);if(r.usage)emit(chat({},usage));return chat(A{O{{"index",0},{"message",msg},{"finish_reason",reason}}},usage,false);
  }
- usage["input_tokens"]=tokens;usage["output_tokens"]=n;usage["input_tokens_details"]=details;usage["output_tokens_details"]=O{{"reasoning_tokens",reasoningTokens}};
+ usage["input_tokens"]=tokens;usage["output_tokens"]=n;usage["input_tokens_details"]=details;usage["output_tokens_details"]=std::move(diagnostics);
  S status=stopped?"completed":"incomplete";
  if(!text.empty()){
  auto&part=items[0].at("content").at(0).as_object();part["text"]=text;

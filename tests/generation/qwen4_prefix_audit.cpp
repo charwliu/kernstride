@@ -290,6 +290,8 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         const auto batch = take(session->verify_adaptive(token, {}, std::min<size_t>(8, positions - index), false, 8));
         require(!batch.steps.empty(), ErrorCode::numerical, "Empty verification batch");
         if (!trace.parents.empty()) {
+            require(batch.valid_rows == trace.parents.size() && batch.physical_rows >= batch.valid_rows,
+                    ErrorCode::numerical, "Reported verification width differs from captured tree");
             require(trace.accepted.size() == batch.steps.size() && trace.accepted.front() == 0,
                     ErrorCode::numerical, "Invalid accepted path");
             for (size_t i = 1; i < trace.accepted.size(); ++i) {
@@ -299,11 +301,13 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
                         ErrorCode::numerical, "Accepted token outside its branch");
             }
             if (trace.parents.size() == 3 && trace.parents[2] == 0) {
+                require(batch.draft_depth == 1, ErrorCode::numerical, "Sibling depth mismatch");
                 ++siblings;
                 rejected += trace.accepted.size() == 1 && index + 2 < positions;
                 alternate += trace.accepted.size() > 1 && trace.accepted[1] == 2;
             } else if (trace.parents.size() == 3 && trace.parents[2] == 1 && trace.accepted.size() == 3 &&
                        session->mtp_stats().lookup_accepted == before.lookup_accepted + 2) {
+                require(batch.draft_depth == 2, ErrorCode::numerical, "Lookup depth mismatch");
                 ++continuations;
             }
         }

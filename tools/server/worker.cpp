@@ -444,7 +444,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         uint64_t count = 0, reasoning_tokens = 0;
         bool thinking = args.size() > 4 && args.at(4).boolean();
         bool tool_body = false;
-        const auto before = session.mtp_stats();
+        uint64_t proposed = 0, accepted = 0, rounds = 0, verified = 0;
+        uint32_t physical = 0, valid = 0, depth = 0;
         const auto emit_token = [&](uint32_t token) {
             if (audit_root) {
                 int64_t rope = int64_t(committed.size());
@@ -485,24 +486,39 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     trace.tokens.push_back(next);
                 }
                 runtime::VerificationTrace::Scope guard(capturing || audit_root ? &trace : nullptr);
+                const auto before = session.mtp_stats();
+                // Diagnostic reads are enabled on the graph. The capture argument
+                // selects the CLI trace path and would disable production MTP trees.
                 if (!media.empty() && mode == "mtp") {
                     runtime::DeviceTurn turn;
-                    auto pair = unwrap(session.verify_next(next, decoder.model_end_tokens(), audit));
+                    auto pair = unwrap(session.verify_next(next, decoder.model_end_tokens(), false));
                     batch.steps.push_back(std::move(pair.first));
                     if (pair.second) {
                         batch.steps.push_back(std::move(*pair.second));
                     }
                     batch.next_position = pair.next_position;
+                    batch.physical_rows = batch.valid_rows = 2;
+                    batch.draft_depth = 1;
                 } else {
                     runtime::DeviceTurn turn;
                     batch = unwrap(session.verify_adaptive(
-                        next, decoder.model_end_tokens(), left, audit && mode != "dflash2", tree_rows));
+                        next, decoder.model_end_tokens(), left, false, tree_rows));
                 }
                 require(!batch.steps.empty() && batch.steps.size() <= left &&
                             batch.next_position == committed.size() + batch.steps.size(),
                         ErrorCode::numerical, "Invalid verification commit");
+                const auto after = session.mtp_stats();
+                proposed += after.proposed - before.proposed;
+                accepted += after.accepted - before.accepted;
+                verified += after.verified_tokens - before.verified_tokens;
+                rounds += after.verification_batches - before.verification_batches;
+                require(batch.physical_rows >= batch.valid_rows && batch.valid_rows >= batch.steps.size() &&
+                            batch.draft_depth < batch.valid_rows, ErrorCode::numerical, "Invalid verification shape");
+                physical = std::max(physical, batch.physical_rows);
+                valid = std::max(valid, batch.valid_rows);
+                depth = std::max(depth, batch.draft_depth);
                 if (audit_root && !trace.accepted.empty()) {
-                    require(trace.tokens.size() == trace.parents.size() && trace.accepted.size() == batch.steps.size(),
+                    require(trace.tokens.size() == batch.valid_rows && trace.tokens.size() == trace.parents.size() && trace.accepted.size() == batch.steps.size(),
                             ErrorCode::numerical, "Audit trace dimensions");
                     std::string path;
                     for (size_t i=0; i<trace.accepted.size(); ++i) {
@@ -515,8 +531,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     }
                     std::string parents;
                     for (auto p : trace.parents) parents += std::to_string(p) + ",";
-                    std::fprintf(stderr,"audit round=%zu valid=%zu parents=%s accepted=%s\n",
-                                 round,trace.tokens.size(),parents.c_str(),path.c_str());
+                    std::fprintf(stderr,"audit round=%zu valid=%zu parents=%s accepted=%s physical=%u depth=%u\n",
+                                 round,trace.tokens.size(),parents.c_str(),path.c_str(),batch.physical_rows,batch.draft_depth);
                 }
                 for (const auto& step : batch.steps) {
                     require(!stopped, ErrorCode::numerical, "Committed past end token");
@@ -531,7 +547,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 }
                 record_boundary();
                 if (capturing) {
-                    auto profile = mode + "/" + kv + "/" + std::to_string(tree_rows) + "/" +
+                    auto profile = mode + "/" + kv + "/" + std::to_string(batch.physical_rows) + "/" +
                                    std::getenv("KS_WORKER_PROFILE") + "/" +
                                    capture::hash(std::as_bytes(std::span(active_media)));
                     capture::save(session, trace, committed, chunks, request.capacity, profile, next);
@@ -542,7 +558,6 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 if (audit_root) record_boundary();
             }
         }
-        const auto after = session.mtp_stats();
         std::fprintf(stderr,
                      "worker_decode_ms %.3f tokens=%llu\n",
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decoding).count(),
@@ -552,16 +567,26 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         }
         std::fprintf(stderr,
                      "proposed=%llu accepted=%llu tree_rows=%u\n",
-                     static_cast<unsigned long long>(after.proposed - before.proposed),
-                     static_cast<unsigned long long>(after.accepted - before.accepted),
-                     tree_rows);
+                     static_cast<unsigned long long>(proposed),
+                     static_cast<unsigned long long>(accepted),
+                     physical);
+        std::fprintf(stderr, "verification max_physical_rows=%u max_valid_rows=%u max_depth=%u\n", physical, valid, depth);
         std::fprintf(stderr, "decode=%s verified=%llu rounds=%llu\n", temperature ? "sample" : mode.c_str(),
-                     static_cast<unsigned long long>(after.verified_tokens - before.verified_tokens),
-                     static_cast<unsigned long long>(after.verification_batches - before.verification_batches));
+                     static_cast<unsigned long long>(verified),
+                     static_cast<unsigned long long>(rounds));
         const auto last = unwrap(utf8.finish());
         if (!last.empty()) send(V(last));
         runtime::memory.sample();
-        std::cout << "[" << count << "," << (stopped ? "true" : "false") << "," << committed.size() << "," << reasoning_tokens << "]" << std::endl;
+        require(accepted <= proposed, ErrorCode::numerical, "Invalid draft accounting");
+        send(V(V::Array{json::number(count), V(stopped), json::number(uint64_t(committed.size())),
+                        json::number(reasoning_tokens), V(V::Object{
+                            {"draft_tokens", json::number(proposed)},
+                            {"accepted_draft_tokens", json::number(accepted)},
+                            {"rejected_draft_tokens", json::number(proposed - accepted)},
+                            {"verification_batches", json::number(rounds)},
+                            {"max_physical_rows", json::number(uint64_t(physical))},
+                            {"max_valid_rows", json::number(uint64_t(valid))},
+                            {"max_draft_depth", json::number(uint64_t(depth))}})}));
     }
     return 0;
 }

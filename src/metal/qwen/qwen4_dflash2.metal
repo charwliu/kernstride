@@ -204,7 +204,7 @@ kernel void qwen4_dflash2_select_tree(
     // Lay the selected rows out in preorder, retaining earlier siblings'
     // precedence. All consumers still use the physical-to-logical map.
     uint placed[Rows] = {};
-    uint chain_rows = 0;
+    uint chain_rows = 0, max_depth = 0;
     for (uint row = 0; row < live; ++row) {
         const uint path = nodes[row].x;
         for (uint other = 0; other < live; ++other) {
@@ -223,6 +223,7 @@ kernel void qwen4_dflash2_select_tree(
         uint ancestors = 0;
         for (uint rest = nodes[row].x; rest; rest &= rest - 1)
             ancestors |= 1u << placed[ctz(rest)];
+        max_depth = max(max_depth, nodes[row].z);
         if (chained[row]) chain_rows = max(chain_rows, nodes[row].z);
         const uint at = placed[row];
         tokens[at] = ids[row];
@@ -232,6 +233,7 @@ kernel void qwen4_dflash2_select_tree(
     outcome[0] = live;
     outcome[1] = chain_rows;
     outcome[2] = agreements;
+    outcome[3] = max_depth;
     for (uint row = live; row < width; ++row) {
         tokens[row] = anchor;
         tree[row] = uint4(1, 0, 0, 0);

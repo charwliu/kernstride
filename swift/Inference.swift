@@ -165,7 +165,7 @@ public final class KernstrideRuntime: @unchecked Sendable {
     }
     deinit { ks_model_close(handle) }
 
-    private func prepare(_ input: InferenceRequest) throws -> OpaquePointer {
+    private func prepareHandle(_ input: InferenceRequest) throws -> OpaquePointer {
         let request: Data
         switch input {
         case .generate(let image): return try image.prepare(handle, edit: false)
@@ -200,26 +200,48 @@ public final class KernstrideRuntime: @unchecked Sendable {
         guard let p = ks_prepare(handle, KS_CHAT, json, nil) else { throw InferenceError.current() }
         return p
     }
+    /// Read the budget repeatedly, then start one stream with the same encoded input.
+    public final class PreparedRequest: @unchecked Sendable {
+        fileprivate let owner: KernstrideRuntime
+        fileprivate let value: OpaquePointer
+        public let resources: KSResources
+        public let audioFormat: KSAudioFormat
+        public var countInputTokens: Int { Int(resources.input_tokens) }
+        private let lock = NSLock()
+        private var claimed = false
+
+        fileprivate init(_ owner: KernstrideRuntime, _ value: OpaquePointer) {
+            self.owner = owner
+            self.value = value
+            resources = ks_resources(value)
+            audioFormat = ks_audio_format(value)
+        }
+        deinit { ks_prepared_close(value) }
+
+        fileprivate func claim() throws {
+            try lock.withLock {
+                guard !claimed else { throw InferenceError("Prepared request already consumed") }
+                claimed = true
+            }
+        }
+        public func events(session: String? = nil) -> AsyncThrowingStream<Data, Error> {
+            owner.stream(session: session) { self }
+        }
+    }
+    public func prepare(_ request: InferenceRequest) throws -> PreparedRequest {
+        PreparedRequest(self, try prepareHandle(request))
+    }
     public func resources(_ request: InferenceRequest) throws -> KSResources {
-        let input = try prepare(request)
-        defer { ks_prepared_close(input) }
-        return ks_resources(input)
+        try prepare(request).resources
     }
     public func audioFormat(_ request: InferenceRequest) throws -> KSAudioFormat {
-        let input = try prepare(request)
-        defer { ks_prepared_close(input) }
-        return ks_audio_format(input)
+        try prepare(request).audioFormat
     }
     public func countInputTokens(_ request: InferenceRequest) throws -> Int {
         Int(try resources(request).input_tokens)
     }
     public func reset(session: String) throws {
         guard ks_reset(handle, session) != 0 else { throw InferenceError.current() }
-    }
-    private final class Pending: @unchecked Sendable {
-        let value: OpaquePointer
-        init(_ value: OpaquePointer) { self.value = value }
-        deinit { ks_prepared_close(value) }
     }
     private final class Reader: @unchecked Sendable {
         let value: OpaquePointer
@@ -232,11 +254,11 @@ public final class KernstrideRuntime: @unchecked Sendable {
         var reader: Reader?
         var done = false
         let owner: KernstrideRuntime
-        let request: InferenceRequest
+        var prepare: (@Sendable () throws -> PreparedRequest)?
         let session: String?
-        init(_ owner: KernstrideRuntime, _ request: InferenceRequest, _ session: String?) {
+        init(_ owner: KernstrideRuntime, _ prepare: @escaping @Sendable () throws -> PreparedRequest, _ session: String?) {
             self.owner = owner
-            self.request = request
+            self.prepare = prepare
             self.session = session
         }
         func next() async throws -> Data? {
@@ -244,7 +266,10 @@ public final class KernstrideRuntime: @unchecked Sendable {
             do {
                 try Task.checkCancellation()
                 if reader == nil {
-                    let pending = Pending(try owner.prepare(request))
+                    guard let prepare else { throw InferenceError("Concurrent stream read") }
+                    self.prepare = nil
+                    let pending = try prepare()
+                    try pending.claim()
                     reader = try await withTaskCancellationHandler {
                         guard let ticket = ks_admit(pending.value, session) else { throw InferenceError.current() }
                         defer { ks_permit_close(ticket) }
@@ -273,7 +298,11 @@ public final class KernstrideRuntime: @unchecked Sendable {
         }
     }
     public func events(_ request: InferenceRequest, session: String? = nil) -> AsyncThrowingStream<Data, Error> {
-        let cursor = Cursor(self, request, session)
+        stream(session: session) { try self.prepare(request) }
+    }
+    private func stream(session: String?, prepare: @escaping @Sendable () throws -> PreparedRequest)
+        -> AsyncThrowingStream<Data, Error> {
+        let cursor = Cursor(self, prepare, session)
         return AsyncThrowingStream(unfolding: { try await cursor.next() })
     }
 }

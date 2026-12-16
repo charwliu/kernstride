@@ -483,6 +483,7 @@ kernel void qwen4_mtp_select_tree(
     outcome[0] = live;
     outcome[1] = matched;
     outcome[2] = agreements;
+    outcome[3] = nodes[live - 1].z;
 }
 
 kernel void qwen4_accept_verify_tree(

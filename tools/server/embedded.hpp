@@ -54,12 +54,16 @@ struct Lease {
     std::deque<S> events;
     std::unique_ptr<Output> output;
     S current;
-    ~Lease() {
+    void release() {
+        output.reset();
         permit.reset();
+        // A stale ticket can outlive reset and a newer lease of the same input.
         if (input) {
             input->leased = false;
+            input.reset();
         }
     }
+    ~Lease() { release(); }
 };
 struct Slot {
     std::mutex mutex;
@@ -520,7 +524,8 @@ const char* ks_next(KSGeneration* g) {
                 }
                 if (part.is_array()) {
                     l.permit->next = part.at(2).to_number<uint64_t>();
-                    l.output->finish(part.at(0).to_number<int>(), part.at(1).as_bool(), part.at(3).to_number<int>());
+                    l.output->finish(part.at(0).to_number<int>(), part.at(1).as_bool(), part.at(3).to_number<int>(),
+                                     part.at(4).as_object());
                     l.permit->healthy = true;
                     l.permit.reset();
                 } else {
@@ -589,7 +594,7 @@ int ks_reset(const KSModel* m, const char* session) {
         if (auto l = slot->active.lock()) {
             l->cancelled = true;
             std::lock_guard state(l->mutex);
-            l->permit.reset();
+            l->release();
         }
         std::lock_guard lock(runtime.mutex);
         for (auto& resident : runtime.slots) {

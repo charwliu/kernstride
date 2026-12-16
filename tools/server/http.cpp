@@ -198,7 +198,7 @@ void manage(Local::socket s,MediaEndpoints& media){
  if(op=="capabilities"){
    auto& m=model->entry;
    const bool vision=visual(m);
-   O profile{{"identity",model->digest},{"mode",opt.mode},{"kv_format",opt.kv},{"verify_rows",opt.rows},{"image",vision},{"video",vision&&opt.video},{"max_visual_tokens",4096},{"max_media_bytes",536870912},{"context",m.at("context")},{"revision",m.at("revision")}};
+   O profile{{"identity",model->digest},{"mode",opt.mode},{"kv_format",opt.kv},{"verify_rows",opt.mode=="mtp"?3:opt.mode=="dflash2"?opt.rows:0},{"visual_verify_rows",vision?(opt.mode=="mtp"?2:opt.mode=="dflash2"?opt.rows:0):0},{"image",vision},{"video",vision&&opt.video},{"max_visual_tokens",4096},{"max_media_bytes",536870912},{"context",m.at("context")},{"revision",m.at("revision")}};
    profile["profile"]=sha(serialize(profile));result=profile;
  }}
  else if(op=="clear")runtime.release({},true);
@@ -323,7 +323,7 @@ void handle(Socket s, MediaEndpoints& media){
  connected();child.check_service();
  if(part.is_array()){
  permit.next=part.at(2).to_number<uint64_t>();
- int count=part.at(0).to_number<int>();auto response=out.finish(count,part.at(1).as_bool(),part.at(3).to_number<int>());
+ int count=part.at(0).to_number<int>();auto response=out.finish(count,part.at(1).as_bool(),part.at(3).to_number<int>(),part.at(4).as_object());
  std::cerr<<model<<" input "<<tokens<<" cached "<<cached<<" output "<<count<<std::endl;
  if(!streaming)reply(response);else if(chat)write("data: [DONE]\n\n");break;
  }

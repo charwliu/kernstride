@@ -1427,7 +1427,7 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             return std::unexpected(std::move(paired.error()));
         }
         observe(1, paired->second.has_value());
-        Qwen4VerificationBatch result{{std::move(paired->first)}, paired->next_position};
+        Qwen4VerificationBatch result{{std::move(paired->first)}, paired->next_position, 2, 2, 1};
         if (paired->second) {
             result.steps.push_back(std::move(*paired->second));
         }
@@ -1436,7 +1436,7 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
     return impl_->consume(token, [&] {
         constexpr uint32_t width = Qwen4GraphBackend::max_tree_rows;
         const auto start = static_cast<uint32_t>(impl_->position);
-        const auto finish = [&](Qwen4VerificationBatch verified, std::span<const uint32_t> ids, uint32_t used, uint32_t lookup_rows = 0) {
+        const auto finish = [&](Qwen4VerificationBatch verified, std::span<const uint32_t> ids, uint32_t used) {
             const auto committed = static_cast<uint32_t>(verified.steps.size());
             require(committed && committed <= used + 1 && ids.size() >= committed,
                     ErrorCode::numerical, "Qwen4 invalid window commit count");
@@ -1445,11 +1445,14 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
                 require(selected < vocab && (i + 1 == committed || selected == ids[i + 1]),
                         ErrorCode::numerical, "Qwen4 invalid speculative window result");
             }
+            if (!tree) {
+                verified.physical_rows = verified.valid_rows = used + 1;
+                verified.draft_depth = used;
+            }
             if (used || !parallel) {
                 impl_->draft_stats.proposed += used;
                 impl_->draft_stats.accepted += committed - 1;
-                // Siblings count separately for acceptance, but share the same logical depth.
-                const auto levels = mtp_tree ? std::max(std::min(used, 1u), lookup_rows) : used;
+                const auto levels = verified.draft_depth;
                 impl_->draft_stats.max_draft_depth = std::max(impl_->draft_stats.max_draft_depth, levels);
                 ++impl_->draft_stats.verification_batches;
                 impl_->draft_stats.verified_tokens += committed;
@@ -1498,7 +1501,7 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
                 ++accepted;
             }
             const auto length = lookup.match().length;
-            auto result = finish(std::move(round.verification), ids, round.proposed, round.lookup_rows);
+            auto result = finish(std::move(round.verification), ids, round.proposed);
             if (learn_lookup && count)
                 impl_->lookup_acceptance.observe(length, std::span(labels).first(count), accepted);
             impl_->draft_stats.lookup_verified += count;
@@ -1537,7 +1540,7 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
         }
         if (parallel && !used) {
             auto step = impl_->advance_graph(token, true, false);
-            return Qwen4VerificationBatch{{std::move(step)}, impl_->position};
+            return Qwen4VerificationBatch{{std::move(step)}, impl_->position, 1, 1, 0};
         }
         const auto proposals = std::span(ids).subspan(1, used);
         return finish(take(impl_->graph->verify_window(start, std::span(inputs).first(used + 1), proposals)),
