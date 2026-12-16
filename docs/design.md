@@ -805,6 +805,8 @@ supports_websockets = false
 
 启动器检查服务、模型、工具能力及有效上下文，按本机 Codex 支持的目录格式生成 `model_catalog_json` 并将绝对路径写入该 profile。只公开已验证的文本、函数工具和上下文能力，使用 Codex 实际声明的函数和命名空间工具，关闭未实现的服务端搜索和远端压缩。若启用鉴权，提供方设置 `env_key = "KERNSTRIDE_API_KEY"`，密钥通过环境传入。原子更新受管配置，保留用户默认提供方、凭据和其他 profile，遇到同名非受管配置报冲突。启动等价于 `codex --profile kernstride`。服务不可用时明确报错，禁止自动转发到云端。
 
+显式指定 `--model` 时必须提供非空模型名，`--model` 和 `--config` 各限一次。`--config` 仅生成文件，不接受 `--` 后的启动参数。`CODEX_HOME` 为空时使用 `$HOME/.codex`。启动器在模型登记和能力探测前检查现有 profile，拒绝非受管文件、符号链接和管道。已有模型目录文件必须是内容相同的普通文件。多个启动器在写入前对配置目录加互斥锁，冲突时返回 `Codex profile busy`。首次写入使用排他式原子重命名，更新前复核受管 profile 在探测期间是否发生变化。登记窗口必须是 1–131072 的整数。使用 Python 3.11 或更高版本运行 `python3 tests/generation/codex_config.py build` 可离线检查配置、目录和冲突处理。
+
 以 [Codex 实际请求](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) 和本机版本录制的脱敏样本验证兼容性。接收 `store=false`、空 `include`、普通文本格式和非语义的客户端元数据。非空值按本地接口限制校验。`metadata` 和 Responses 的 `client_metadata` 最多含 16 个字符串键值对，键为 1–64 字节，值最多 512 字节。`prompt_cache_key`、`user` 为最多 512 字节的字符串。以上字符串不允许 NUL，元数据不进入提示。请求 `reasoning.encrypted_content` 时返回 400，`error.param` 为 `include`。模型目录禁用加密推理历史、自由格式工具与服务端工具，禁止将无法解析的历史项丢弃后继续推理。若客户端仍发送不支持的必需字段，验收失败并记录字段路径。配置生成成功和模型列表可见均不足以判定可用。
 
 当前服务默认 64K，支持配置到 128K。Codex 配置取登记窗口，按模型、KV 格式、设备预算和实际验证结果决定可用窗口。启动前核实容量，预留输出和工具历史空间，超限明确报错，禁止静默裁剪系统指令、工具定义或仓库上下文。

@@ -233,7 +233,7 @@ struct Output {
     void chunk(O, V = nullptr);
     void event(S, O);
 };
-void atomic(const P&, const S&);
+void atomic(const P&, const S&, bool replace = true);
 S sha(const S&);
 S hash_file(const P&);
 bool has_registration(const S& name);

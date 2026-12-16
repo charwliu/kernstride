@@ -40,26 +40,39 @@ namespace {
         return opt.home / ("model-" + name + ".json");
     }
 
+    // Read one pinned file. Never block on a pipe or follow a replaced link.
+    std::optional<S> regular_contents(const P& file) {
+        const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) {
+            return std::nullopt;
+        }
+        std::unique_ptr<FILE, decltype(&fclose)> input(fdopen(fd, "rb"), fclose);
+        if (!input) {
+            close(fd);
+            return std::nullopt;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            uint64_t(st.st_size) > engine::json::Limits{}.max_bytes) {
+            return std::nullopt;
+        }
+        S bytes(size_t(st.st_size), '\0');
+        if (fread(bytes.data(), 1, bytes.size(), input.get()) != bytes.size() ||
+            fgetc(input.get()) != EOF || ferror(input.get())) {
+            return std::nullopt;
+        }
+        return bytes;
+    }
+
     O registration(const P& file) {
         auto require = [](bool valid) {
             if (!valid) {
                 throw Error("invalid model registration", 503, "invalid_registration");
             }
         };
-        // Pin one registration across concurrent tag replacement and validate the opened file.
-        const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-        require(fd >= 0);
-        std::unique_ptr<FILE, decltype(&fclose)> input(fdopen(fd, "rb"), fclose);
-        if (!input) {
-            close(fd);
-            require(false);
-        }
-        struct stat st{};
-        require(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-                uint64_t(st.st_size) <= engine::json::Limits{}.max_bytes);
-        S bytes(size_t(st.st_size), '\0');
-        require(fread(bytes.data(), 1, bytes.size(), input.get()) == bytes.size() &&
-                fgetc(input.get()) == EOF && !ferror(input.get()));
+        auto contents = regular_contents(file);
+        require(contents.has_value());
+        const auto& bytes = *contents;
         require(bool(engine::json::parse(bytes)));
         boost::system::error_code ec;
         auto value = j::parse(bytes, ec);
@@ -184,6 +197,13 @@ namespace {
         }
     };
 
+    int checked_context(const V& value, const S& error) {
+        check((value.is_int64() && value.as_int64() > 0 && value.as_int64() <= 131072) ||
+                  (value.is_uint64() && value.as_uint64() > 0 && value.as_uint64() <= 131072),
+              error);
+        return value.to_number<int>();
+    }
+
     void pull(const S& name) {
         tag(name);
         auto sources = read(opt.home / "sources.json");
@@ -198,13 +218,7 @@ namespace {
         check(repo.is_string() && engine::is_hub_model_id(repo.as_string()), "source repository");
         check(revision.is_string() && std::regex_match(str(revision), std::regex("[a-f0-9]{40}")), "source revision");
         const S repoID = str(repo), rev = str(revision);
-        int context = 65536;
-        if (auto value = entry.if_contains("context")) {
-            check((value->is_int64() && value->as_int64() > 0 && value->as_int64() <= 131072) ||
-                      (value->is_uint64() && value->as_uint64() > 0 && value->as_uint64() <= 131072),
-                  "source context");
-            context = value->to_number<int>();
-        }
+        const int context = entry.contains("context") ? checked_context(entry.at("context"), "source context") : 65536;
         check(entry.contains("files") && entry.at("files").is_object() && !entry.at("files").as_object().empty(),
               "empty source manifest");
         const auto& checksums = entry.at("files").as_object();
@@ -319,6 +333,21 @@ namespace {
     }
 
     void launch(S name, bool config, std::vector<S> args) {
+        check(!config || args.empty(), "argument");
+        auto home = env("CODEX_HOME");
+        if (home.empty()) {
+            home = env("HOME");
+            check(!home.empty(), "CODEX_HOME");
+            home += "/.codex";
+        }
+        const auto root = fs::absolute(home);
+        const auto profilePath = root / "kernstride.config.toml";
+        const S mark = "# Managed by KernStride\n";
+        std::optional<S> previous;
+        if (fs::exists(fs::symlink_status(profilePath))) {
+            previous = regular_contents(profilePath);
+            check(previous && previous->starts_with(mark), "unmanaged profile");
+        }
         ensure_cached(name);
         O m;
         if (name.empty()) {
@@ -329,6 +358,7 @@ namespace {
         } else {
             m = registered_model(name);
         }
+        const int cap = checked_context(get(m, "context"), "model context");
         bool images = false, parallel = false;
         S profileID = "offline";
         const bool online = !config || fs::is_socket(opt.admin);
@@ -363,12 +393,6 @@ namespace {
                       << "\n";
             check(control("capabilities", name) == profile, "server capabilities changed");
         }
-        auto root = fs::absolute(env("CODEX_HOME", env("HOME") + "/.codex"));
-        auto profile = root / "kernstride.config.toml";
-        S mark = "# Managed by KernStride\n";
-        check(!fs::is_symlink(profile) && (!fs::exists(profile) || read(profile).starts_with(mark)),
-              "unmanaged profile");
-        auto cap = m.at("context").to_number<int>();
         O info{{"slug", name},
                {"display_name", name},
                {"context_window", cap},
@@ -391,7 +415,6 @@ namespace {
         }
         auto payload = serialize(O{{"models", A{info}}});
         auto catalog = root / ("kernstride-models-" + sha(profileID + payload) + ".json");
-        check(!fs::is_symlink(catalog) && (!fs::exists(catalog) || read(catalog) == payload), "unmanaged catalog");
         auto toml = mark + "model_provider = \"kernstride\"\nmodel = " + serialize(V(name)) +
                     "\nmodel_catalog_json = " + serialize(V(catalog.string())) + "\n";
         if (online) {
@@ -415,12 +438,28 @@ stream_idle_timeout_ms = 600000
         if (!opt.key.empty()) {
             toml += "env_key = \"KERNSTRIDE_API_KEY\"\n";
         }
-        if (!fs::exists(catalog)) {
-            atomic(catalog, payload);
+        // Serialize the last checks and publication across launchers, never the probes.
+        fs::create_directories(root);
+        struct DirectoryLock {
+            int fd;
+            ~DirectoryLock() {
+                if (fd >= 0) close(fd);
+            }
+        } lock{open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+        check(lock.fd >= 0 && flock(lock.fd, LOCK_EX | LOCK_NB) == 0, "Codex profile busy");
+        if (previous) {
+            check(regular_contents(profilePath) == previous, "profile changed");
+        } else {
+            check(!fs::exists(fs::symlink_status(profilePath)), "profile changed");
         }
-        atomic(profile, toml);
+        if (fs::exists(fs::symlink_status(catalog))) {
+            check(regular_contents(catalog) == payload, "unmanaged catalog");
+        } else {
+            atomic(catalog, payload, false);
+        }
+        atomic(profilePath, toml, previous.has_value());
         if (config) {
-            std::cout << profile.string() << '\n';
+            std::cout << profilePath.string() << '\n';
             return;
         }
         args.insert(args.begin(), {"codex", "--profile", "kernstride"});
@@ -430,6 +469,7 @@ stream_idle_timeout_ms = 600000
             a.push_back(x.data());
         }
         a.push_back(nullptr);
+        check(!setenv("CODEX_HOME", root.c_str(), 1), "CODEX_HOME");
         execvp("codex", a.data());
         throw Error("codex launch");
     }
@@ -881,7 +921,7 @@ S hash_file(const P& p) {
     return hex(d);
 }
 
-void atomic(const P& p, const S& s) {
+void atomic(const P& p, const S& s, bool replace) {
     fs::create_directories(p.parent_path());
     const auto tmp = p.parent_path() / uid(".tmp-");
     const int fd = open(tmp.c_str(), O_WRONLY | O_EXCL | O_CREAT, 0600);
@@ -894,7 +934,7 @@ void atomic(const P& p, const S& s) {
         }
         i += n;
     }
-    if (close(fd) || i < s.size() || rename(tmp.c_str(), p.c_str())) {
+    if (close(fd) || i < s.size() || renamex_np(tmp.c_str(), p.c_str(), replace ? 0 : RENAME_EXCL)) {
         unlink(tmp.c_str());
         throw Error("file write");
     }
@@ -1124,8 +1164,11 @@ int main_cli(int argc, char** argv) {
                 break;
             }
             if (x == "--model") {
+                check(model.empty(), "argument");
                 model = next();
+                check(!model.empty() && !model.starts_with('-'), "argument");
             } else if (x == "--config") {
+                check(!config, "argument");
                 config = true;
             } else {
                 throw Error("argument");

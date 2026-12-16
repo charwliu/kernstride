@@ -787,6 +787,12 @@ int main(int argc, char** argv) {
         Temp home;
         auto previous = opt.home;
         opt.home = home.path;
+        const auto profile = home.path / "kernstride.config.toml";
+        atomic(profile, "user profile", false);
+        rejects([&] { atomic(profile, "generated", false); });
+        check(read(profile) == "user profile", "exclusive publication replaced an existing file");
+        atomic(profile, "updated");
+        check(read(profile) == "updated", "managed profile update");
         MediaEndpoints media;
         auto invalid_image = [&](O request, S key, bool edit = false, int status = 400) {
             request["model"] = "missing";
