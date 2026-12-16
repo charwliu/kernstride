@@ -1,8 +1,8 @@
-#include "native.hpp"
 #include "kernstride/json.hpp"
+#include "native.hpp"
 namespace ks {
 namespace {
-const S prompt=R"TOOLS(# Tools
+    const S prompt = R"TOOLS(# Tools
 
 You may call one or more functions to assist with the user query.
 You are provided with function signatures within <tools></tools> XML tags:
@@ -19,808 +19,1202 @@ PARAMETER_VALUE
 </function>
 </tool_call>
 Use one parameter block per argument. Use raw text for strings and JSON for other values.)TOOLS";
-const S open="<tool_call>",close="</tool_call>";
-bool contains(const V& set,const V& v){
- if(!set.is_array())return set==v;
- return std::ranges::find(set.as_array(),v)!=set.as_array().end();
-}
-// Preserve 64-bit integer bounds even on targets where long double is binary64.
-int numeric_order(const V& a,const V& b){
- if(a.is_double()&&b.is_double())return (a.as_double()>b.as_double())-(a.as_double()<b.as_double());
- if(a.is_double())return -numeric_order(b,a);
- auto integer=[](const V& x)->__int128{return x.is_int64()?__int128(x.as_int64()):__int128(x.as_uint64());};
- const auto x=integer(a);
- if(!b.is_double()){const auto y=integer(b);return (x>y)-(x<y);}
- double d=b.as_double();
- if(d>=0x1p64)return -1;
- if(d< -0x1p63)return 1;
- const auto y=__int128(d);
- if(x!=y)return x>y?1:-1;
- return (std::trunc(d)>d)-(std::trunc(d)<d);
-}
-// Schema equality is recursive. Compare integer storage directly, including
-// when only one side was written with a decimal point or exponent.
-bool equivalent(const V& a, const V& b) {
-    if (a.is_number() && b.is_number()) return numeric_order(a, b) == 0;
-    if (a.is_array() && b.is_array())
-        return std::ranges::equal(a.as_array(), b.as_array(), equivalent);
-    if (a.is_object() && b.is_object()) {
-        if (a.as_object().size() != b.as_object().size()) return false;
-        for (const auto& [name, value] : a.as_object()) {
-            auto other = b.as_object().if_contains(name);
-            if (!other || !equivalent(value, *other)) return false;
+    const S open = "<tool_call>", close = "</tool_call>";
+    bool contains(const V& set, const V& v) {
+        if (!set.is_array()) {
+            return set == v;
+        }
+        return std::ranges::find(set.as_array(), v) != set.as_array().end();
+    }
+    // Preserve 64-bit integer bounds even on targets where long double is binary64.
+    int numeric_order(const V& a, const V& b) {
+        if (a.is_double() && b.is_double()) {
+            return (a.as_double() > b.as_double()) - (a.as_double() < b.as_double());
+        }
+        if (a.is_double()) {
+            return -numeric_order(b, a);
+        }
+        auto integer = [](const V& x) -> __int128 {
+            return x.is_int64() ? __int128(x.as_int64()) : __int128(x.as_uint64());
+        };
+        const auto x = integer(a);
+        if (!b.is_double()) {
+            const auto y = integer(b);
+            return (x > y) - (x < y);
+        }
+        double d = b.as_double();
+        if (d >= 0x1p64) {
+            return -1;
+        }
+        if (d < -0x1p63) {
+            return 1;
+        }
+        const auto y = __int128(d);
+        if (x != y) {
+            return x > y ? 1 : -1;
+        }
+        return (std::trunc(d) > d) - (std::trunc(d) < d);
+    }
+    // Schema equality is recursive. Compare integer storage directly, including
+    // when only one side was written with a decimal point or exponent.
+    bool equivalent(const V& a, const V& b) {
+        if (a.is_number() && b.is_number()) {
+            return numeric_order(a, b) == 0;
+        }
+        if (a.is_array() && b.is_array()) {
+            return std::ranges::equal(a.as_array(), b.as_array(), equivalent);
+        }
+        if (a.is_object() && b.is_object()) {
+            if (a.as_object().size() != b.as_object().size()) {
+                return false;
+            }
+            for (const auto& [name, value] : a.as_object()) {
+                auto other = b.as_object().if_contains(name);
+                if (!other || !equivalent(value, *other)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return a == b;
+    }
+    bool parameter_name(std::string_view name) {
+        return !name.empty() &&
+               std::ranges::none_of(name, [](unsigned char c) { return c == '<' || c == '>' || c < 32 || c == 127; });
+    }
+    bool function_name(const S& name) {
+        static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
+        return std::regex_match(name, pattern);
+    }
+    bool valid(const V&, const O&, const V* knownEnum = nullptr);
+    bool possible(const O&, std::vector<const O*>);
+    void spec(O& o, int strict, const S& path, bool parameters = true) {
+        const auto prefix = path + ".";
+        for (const auto& [name, value] : o) {
+            if (value.is_null()) {
+                check(name == "const" || name == "default", prefix + S(name));
+            }
+        }
+        keys(o,
+             "type properties description required enum items additionalProperties title default minimum maximum "
+             "minItems maxItems anyOf const examples",
+             prefix);
+        for (auto key : {"minimum", "maximum"}) {
+            if (auto v = o.if_contains(key)) {
+                check(v->is_number() && std::isfinite(v->to_number<double>()), prefix + key);
+            }
+        }
+        for (auto key : {"minItems", "maxItems"}) {
+            if (auto v = o.if_contains(key)) {
+                check(v->is_uint64() || (v->is_int64() && v->as_int64() >= 0), prefix + key);
+            }
+        }
+        if (o.contains("minimum") && o.contains("maximum")) {
+            check(numeric_order(o.at("minimum"), o.at("maximum")) <= 0, prefix + "maximum");
+        }
+        if (o.contains("minItems") && o.contains("maxItems")) {
+            check(o.at("minItems").to_number<size_t>() <= o.at("maxItems").to_number<size_t>(), prefix + "maxItems");
+        }
+        for (auto key : {"enum", "anyOf"}) {
+            if (auto a = o.if_contains(key)) {
+                check(a->is_array() && !a->as_array().empty(), prefix + key);
+            }
+        }
+        auto kinds = get(o, "type", A{});
+        if (!kinds.is_array()) {
+            kinds = A{kinds};
+        }
+        check(!o.contains("type") || !kinds.as_array().empty(), prefix + "type");
+        std::set<S> types;
+        for (auto& k : kinds.as_array()) {
+            check(contains(A{"null", "integer", "boolean", "number", "object", "array", "string"}, k) &&
+                      types.insert(str(k)).second,
+                  prefix + "type");
+        }
+        if (types.size() == 1 && types.contains("integer") && o.contains("minimum") && o.contains("maximum")) {
+            auto low = o.at("minimum"), high = o.at("maximum");
+            if (low.is_double()) {
+                low = std::ceil(low.as_double());
+            }
+            if (high.is_double()) {
+                high = std::floor(high.as_double());
+            }
+            check(numeric_order(low, high) <= 0, prefix + "maximum");
+        }
+        auto nested = [&](V& child, const S& key, bool top = false) {
+            check(child.is_object(), prefix + key);
+            spec(child.as_object(), strict, prefix + key, top);
+        };
+        A names;
+        if (auto props = o.if_contains("properties")) {
+            check(props->is_object(), prefix + "properties");
+            for (auto& [k, v] : props->as_object()) {
+                if (parameters) {
+                    check(parameter_name(k), prefix + "properties." + S(k));
+                }
+                names.emplace_back(k);
+                nested(v, "properties." + S(k));
+            }
+        }
+        auto req = get(o, "required", A{});
+        check(req.is_array(), prefix + "required");
+        std::set<S> fields;
+        size_t index = 0;
+        for (auto& x : req.as_array()) {
+            check(contains(names, x) && fields.insert(str(x)).second,
+                  prefix + "required[" + std::to_string(index++) + "]");
+        }
+        if (auto a = o.if_contains("additionalProperties"); a && !a->is_bool()) {
+            nested(*a, "additionalProperties");
+        }
+        if (contains(kinds, "object") || o.contains("properties") || o.contains("required") ||
+            o.contains("additionalProperties")) {
+            // Close each object variant over the union of common and local keys.
+            // The wrapper still validates the common constraints. Empty rules in
+            // the branches allow those keys without duplicating nested schemas.
+            const bool variants =
+                o.contains("anyOf") && std::ranges::all_of(o.at("anyOf").as_array(), [](const V& branch) {
+                    return branch.is_object() && (branch.as_object().contains("properties") ||
+                                                  contains(get(branch.as_object(), "type"), "object"));
+                });
+            if (strict < 0) {
+                o["required"] = names;
+                if (!variants) {
+                    o["additionalProperties"] = false;
+                } else {
+                    o.erase("additionalProperties");
+                    for (auto& branch : o.at("anyOf").as_array()) {
+                        auto& b = branch.as_object();
+                        if (!b.contains("properties")) {
+                            b["properties"] = O{};
+                        }
+                        if (b.at("properties").is_object()) {
+                            for (auto& name : names) {
+                                b.at("properties").as_object().emplace(str(name), O{});
+                            }
+                        }
+                    }
+                }
+            }
+            if (strict > 0) {
+                check(get(o, "additionalProperties") == false, prefix + "additionalProperties");
+                for (auto& k : names) {
+                    check(contains(req, k), prefix + "required");
+                }
+            }
+        }
+        if (auto a = o.if_contains("anyOf")) {
+            size_t branch = 0;
+            for (auto& v : a->as_array()) {
+                auto key = "anyOf[" + std::to_string(branch++) + "]";
+                check(v.is_object() && !v.as_object().empty(), prefix + key);
+                nested(v, key, parameters);
+            }
+        }
+        if (auto a = o.if_contains("items")) {
+            nested(*a, "items");
+        }
+        if (auto literal = o.if_contains("const")) {
+            check(valid(*literal, o), prefix + "const");
+        } else if (auto values = o.if_contains("enum")) {
+            check(std::ranges::any_of(values->as_array(), [&](const V& v) { return valid(v, o, values); }),
+                  prefix + "enum");
+        } else if (o.contains("anyOf")) {
+            check(possible(o, {}), prefix + "anyOf");
+        }
+    }
+    bool valid(const V& v, const O& o, const V* knownEnum) {
+        if (auto k = o.if_contains("type"); k &&
+                                            !contains(*k,
+                                                      v.is_object()   ? "object"
+                                                      : v.is_string() ? "string"
+                                                      : v.is_array()  ? "array"
+                                                      : v.is_bool()   ? "boolean"
+                                                      : v.is_null()   ? "null"
+                                                                      : "number") &&
+                                            !(v.is_number() && contains(*k, "integer") &&
+                                              (!v.is_double() || std::trunc(v.as_double()) == v.as_double()))) {
+            return false;
+        }
+        if (auto a = o.if_contains("anyOf");
+            a && !std::ranges::any_of(a->as_array(), [&](auto& x) { return valid(v, x.as_object(), knownEnum); })) {
+            return false;
+        }
+        if (auto a = o.if_contains("enum");
+            a && a != knownEnum && !std::ranges::any_of(a->as_array(), [&](const V& x) { return equivalent(v, x); })) {
+            return false;
+        }
+        if (auto a = o.if_contains("const"); a && !equivalent(v, *a)) {
+            return false;
+        }
+        if (v.is_object()) {
+            auto props = get(o, "properties", O{}), extra = get(o, "additionalProperties", true),
+                 req = get(o, "required", A{});
+            for (auto& k : req.as_array()) {
+                if (!v.as_object().contains(str(k))) {
+                    return false;
+                }
+            }
+            for (auto& [k, x] : v.as_object()) {
+                auto a = props.as_object().if_contains(k);
+                if (a ? !valid(x, a->as_object())
+                      : extra != true && (!extra.is_object() || !valid(x, extra.as_object()))) {
+                    return false;
+                }
+            }
+        }
+        if (v.is_array()) {
+            auto n = v.as_array().size();
+            if (n < get(o, "minItems", 0).to_number<size_t>() || n > get(o, "maxItems", SIZE_MAX).to_number<size_t>()) {
+                return false;
+            }
+            if (auto a = o.if_contains("items")) {
+                for (auto& x : v.as_array()) {
+                    if (!valid(x, a->as_object())) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if (v.is_number()) {
+            return (!v.is_double() || std::isfinite(v.as_double())) &&
+                   (!o.contains("minimum") || numeric_order(v, o.at("minimum")) >= 0) &&
+                   (!o.contains("maximum") || numeric_order(v, o.at("maximum")) <= 0);
         }
         return true;
     }
-    return a == b;
-}
-bool parameter_name(std::string_view name) {
-    return !name.empty() && std::ranges::none_of(name, [](unsigned char c) {
-        return c == '<' || c == '>' || c < 32 || c == 127;
-    });
-}
-bool function_name(const S& name) {
-    static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
-    return std::regex_match(name, pattern);
-}
-bool valid(const V&,const O&,const V* knownEnum=nullptr);
-bool possible(const O&,std::vector<const O*>);
-void spec(O& o,int strict,const S& path,bool parameters=true){
- const auto prefix=path+".";
- for(const auto& [name,value]:o)if(value.is_null())check(name=="const"||name=="default",prefix+S(name));
- keys(o,"type properties description required enum items additionalProperties title default minimum maximum minItems maxItems anyOf const examples",prefix);
- for(auto key:{"minimum","maximum"})if(auto v=o.if_contains(key))
-     check(v->is_number()&&std::isfinite(v->to_number<double>()),prefix+key);
- for(auto key:{"minItems","maxItems"})if(auto v=o.if_contains(key))
-     check(v->is_uint64()||(v->is_int64()&&v->as_int64()>=0),prefix+key);
- if(o.contains("minimum")&&o.contains("maximum"))
-     check(numeric_order(o.at("minimum"),o.at("maximum"))<=0,prefix+"maximum");
- if(o.contains("minItems")&&o.contains("maxItems"))
-     check(o.at("minItems").to_number<size_t>()<=o.at("maxItems").to_number<size_t>(),prefix+"maxItems");
- for(auto key:{"enum","anyOf"})if(auto a=o.if_contains(key))check(a->is_array()&&!a->as_array().empty(),prefix+key);
- auto kinds=get(o,"type",A{});if(!kinds.is_array())kinds=A{kinds};
- check(!o.contains("type")||!kinds.as_array().empty(),prefix+"type");
- std::set<S> types;
- for(auto& k:kinds.as_array())check(contains(A{"null","integer","boolean","number","object","array","string"},k)&&types.insert(str(k)).second,prefix+"type");
- if(types.size()==1&&types.contains("integer")&&o.contains("minimum")&&o.contains("maximum")){
-    auto low=o.at("minimum"),high=o.at("maximum");
-    if(low.is_double())low=std::ceil(low.as_double());
-    if(high.is_double())high=std::floor(high.as_double());
-    check(numeric_order(low,high)<=0,prefix+"maximum");
- }
- auto nested=[&](V& child,const S& key,bool top=false){
-    check(child.is_object(),prefix+key);
-    spec(child.as_object(),strict,prefix+key,top);
- };
- A names;
- if(auto props=o.if_contains("properties")){
-    check(props->is_object(),prefix+"properties");
-    for(auto& [k,v]:props->as_object()){
-       if(parameters)check(parameter_name(k),prefix+"properties."+S(k));
-       names.emplace_back(k);
-       nested(v,"properties."+S(k));
-    }
- }
- auto req=get(o,"required",A{});
- check(req.is_array(),prefix+"required");
- std::set<S> fields;
- size_t index=0;
- for(auto& x:req.as_array())check(contains(names,x)&&fields.insert(str(x)).second,prefix+"required["+std::to_string(index++)+"]");
- if(auto a=o.if_contains("additionalProperties");a&&!a->is_bool())nested(*a,"additionalProperties");
- if(contains(kinds,"object")||o.contains("properties")||o.contains("required")||o.contains("additionalProperties")){
-    // Close each object variant over the union of common and local keys.
-    // The wrapper still validates the common constraints. Empty rules in
-    // the branches allow those keys without duplicating nested schemas.
-    const bool variants=o.contains("anyOf")&&
-        std::ranges::all_of(o.at("anyOf").as_array(),[](const V& branch){
-            return branch.is_object()&&(branch.as_object().contains("properties")||
-                                        contains(get(branch.as_object(),"type"),"object"));
-        });
-    if(strict<0){
-       o["required"]=names;
-       if(!variants)o["additionalProperties"]=false;
-       else{
-          o.erase("additionalProperties");
-          for(auto& branch:o.at("anyOf").as_array()){
-             auto& b=branch.as_object();
-             if(!b.contains("properties"))b["properties"]=O{};
-             if(b.at("properties").is_object())
-                for(auto& name:names)b.at("properties").as_object().emplace(str(name),O{});
-          }
-       }
-    }
-    if(strict>0){
-       check(get(o,"additionalProperties")==false,prefix+"additionalProperties");
-       for(auto& k:names)check(contains(req,k),prefix+"required");
-    }
- }
- if(auto a=o.if_contains("anyOf")){
-    size_t branch=0;
-    for(auto& v:a->as_array()){
-       auto key="anyOf["+std::to_string(branch++)+"]";
-       check(v.is_object()&&!v.as_object().empty(),prefix+key);
-       nested(v,key,parameters);
-    }
- }
- if(auto a=o.if_contains("items"))nested(*a,"items");
- if(auto literal=o.if_contains("const"))check(valid(*literal,o),prefix+"const");
- else if(auto values=o.if_contains("enum"))
-    check(std::ranges::any_of(values->as_array(),[&](const V& v){return valid(v,o,values);}),prefix+"enum");
- else if(o.contains("anyOf"))check(possible(o,{}),prefix+"anyOf");
-}
-bool valid(const V&v,const O&o,const V* knownEnum){
- if(auto k=o.if_contains("type");k&&!contains(*k,v.is_object()?"object":v.is_string()?"string":v.is_array()?"array":v.is_bool()?"boolean":v.is_null()?"null":"number")&&
- !(v.is_number()&&contains(*k,"integer")&&
-   (!v.is_double()||std::trunc(v.as_double())==v.as_double())))return false;
- if(auto a=o.if_contains("anyOf");a&&!std::ranges::any_of(a->as_array(),[&](auto&x){return valid(v,x.as_object(),knownEnum);}))return false;
- if(auto a=o.if_contains("enum");a&&a!=knownEnum&&!std::ranges::any_of(a->as_array(),[&](const V& x){return equivalent(v,x);}))return false;
- if(auto a=o.if_contains("const");a&&!equivalent(v,*a))return false;
- if(v.is_object()){
- auto props=get(o,"properties",O{}),extra=get(o,"additionalProperties",true),req=get(o,"required",A{});
- for(auto&k:req.as_array())if(!v.as_object().contains(str(k)))return false;
- for(auto&[k,x]:v.as_object()){
- auto a=props.as_object().if_contains(k);
- if(a?!valid(x,a->as_object()):extra!=true&&(!extra.is_object()||!valid(x,extra.as_object())))return false;
- }}
- if(v.is_array()){
- auto n=v.as_array().size();
- if(n<get(o,"minItems",0).to_number<size_t>()||n>get(o,"maxItems",SIZE_MAX).to_number<size_t>())return false;
- if(auto a=o.if_contains("items"))for(auto&x:v.as_array())if(!valid(x,a->as_object()))return false;
- }
- if(v.is_number())return (!v.is_double()||std::isfinite(v.as_double()))&&
-     (!o.contains("minimum")||numeric_order(v,o.at("minimum"))>=0)&&
-     (!o.contains("maximum")||numeric_order(v,o.at("maximum"))<=0);
- return true;
-}
-// Intersect each anyOf path with its enclosing constraints. A branch that
-// cannot match is harmless when another branch still admits a value.
-bool possible(const O& schema, std::vector<const O*> rules) {
-    rules.push_back(&schema);
-    // A literal must satisfy the entire path. Its own enum membership is
-    // already known, so avoid scanning that list again for each candidate.
-    auto matches = [&](const V& value, const V* known = nullptr) {
-        return std::ranges::all_of(rules, [&](const O* rule) { return valid(value, *rule, known); });
-    };
-    if (auto v = schema.if_contains("const")) {
-        return matches(*v);
-    }
-    if (auto values = schema.if_contains("enum")) {
-        return std::ranges::any_of(values->as_array(), [&](const V& v) { return matches(v, values); });
-    }
-    if (auto branches = schema.if_contains("anyOf")) {
-        return std::ranges::any_of(branches->as_array(),
-                                   [&](const V& branch) { return possible(branch.as_object(), rules); });
-    }
-    auto allows = [&](const char* kind) {
-        return std::ranges::all_of(rules, [&](const O* rule) {
-            auto type = rule->if_contains("type");
-            return !type || contains(*type, kind) ||
-                   (std::string_view(kind) == "integer" && contains(*type, "number"));
-        });
-    };
-    for (auto kind : {"null", "string", "boolean"}) {
-        if (allows(kind)) {
-            return true;
+    // Intersect each anyOf path with its enclosing constraints. A branch that
+    // cannot match is harmless when another branch still admits a value.
+    bool possible(const O& schema, std::vector<const O*> rules) {
+        rules.push_back(&schema);
+        // A literal must satisfy the entire path. Its own enum membership is
+        // already known, so avoid scanning that list again for each candidate.
+        auto matches = [&](const V& value, const V* known = nullptr) {
+            return std::ranges::all_of(rules, [&](const O* rule) { return valid(value, *rule, known); });
+        };
+        if (auto v = schema.if_contains("const")) {
+            return matches(*v);
         }
-    }
-    if (allows("integer")) {
-        const V *lo = nullptr, *hi = nullptr;
-        for (auto rule : rules) {
-            if (auto v = rule->if_contains("minimum"); v && (!lo || numeric_order(*v, *lo) > 0)) {
-                lo = v;
-            }
-            if (auto v = rule->if_contains("maximum"); v && (!hi || numeric_order(*v, *hi) < 0)) {
-                hi = v;
-            }
+        if (auto values = schema.if_contains("enum")) {
+            return std::ranges::any_of(values->as_array(), [&](const V& v) { return matches(v, values); });
         }
-        if (!lo || !hi) {
-            return true;
+        if (auto branches = schema.if_contains("anyOf")) {
+            return std::ranges::any_of(branches->as_array(),
+                                       [&](const V& branch) { return possible(branch.as_object(), rules); });
         }
-        if (allows("number")) {
-            if (numeric_order(*lo, *hi) <= 0) {
+        auto allows = [&](const char* kind) {
+            return std::ranges::all_of(rules, [&](const O* rule) {
+                auto type = rule->if_contains("type");
+                return !type || contains(*type, kind) ||
+                       (std::string_view(kind) == "integer" && contains(*type, "number"));
+            });
+        };
+        for (auto kind : {"null", "string", "boolean"}) {
+            if (allows(kind)) {
                 return true;
             }
-        } else if (numeric_order(lo->is_double() ? V(std::ceil(lo->as_double())) : *lo,
-                                 hi->is_double() ? V(std::floor(hi->as_double())) : *hi) <= 0) {
-            return true;
         }
-    }
-    auto compatible_fields = [](std::vector<const O*> fields) {
-        // Prefer a finite domain, then a nested choice, regardless of whether
-        // the constraint came from the common property or the local branch.
-        auto priority = [](const O* field) {
-            return field->contains("const") || field->contains("enum") ? 2 : field->contains("anyOf") ? 1 : 0;
-        };
-        auto it = std::ranges::max_element(fields, {}, priority);
-        const auto* selected = *it;
-        fields.erase(it);
-        return possible(*selected, std::move(fields));
-    };
-    if (allows("array")) {
-        uint64_t low = 0, high = UINT64_MAX;
-        for (auto rule : rules) {
-            if (auto v = rule->if_contains("minItems")) {
-                low = std::max(low, v->to_number<uint64_t>());
-            }
-            if (auto v = rule->if_contains("maxItems")) {
-                high = std::min(high, v->to_number<uint64_t>());
-            }
-        }
-        if (!low) {
-            return true;
-        }
-        if (low <= high) {
-            std::vector<const O*> items;
+        if (allows("integer")) {
+            const V *lo = nullptr, *hi = nullptr;
             for (auto rule : rules) {
-                if (auto v = rule->if_contains("items")) {
-                    items.push_back(&v->as_object());
+                if (auto v = rule->if_contains("minimum"); v && (!lo || numeric_order(*v, *lo) > 0)) {
+                    lo = v;
+                }
+                if (auto v = rule->if_contains("maximum"); v && (!hi || numeric_order(*v, *hi) < 0)) {
+                    hi = v;
                 }
             }
-            if (items.size() < 2 || compatible_fields(std::move(items))) {
+            if (!lo || !hi) {
+                return true;
+            }
+            if (allows("number")) {
+                if (numeric_order(*lo, *hi) <= 0) {
+                    return true;
+                }
+            } else if (numeric_order(lo->is_double() ? V(std::ceil(lo->as_double())) : *lo,
+                                     hi->is_double() ? V(std::floor(hi->as_double())) : *hi) <= 0) {
                 return true;
             }
         }
-    }
-    if (!allows("object")) {
-        return false;
-    }
-    std::set<S> required;
-    for (auto rule : rules) {
-        if (auto keys = rule->if_contains("required")) {
-            for (const auto& key : keys->as_array()) {
-                required.insert(str(key));
+        auto compatible_fields = [](std::vector<const O*> fields) {
+            // Prefer a finite domain, then a nested choice, regardless of whether
+            // the constraint came from the common property or the local branch.
+            auto priority = [](const O* field) {
+                return field->contains("const") || field->contains("enum") ? 2 : field->contains("anyOf") ? 1 : 0;
+            };
+            auto it = std::ranges::max_element(fields, {}, priority);
+            const auto* selected = *it;
+            fields.erase(it);
+            return possible(*selected, std::move(fields));
+        };
+        if (allows("array")) {
+            uint64_t low = 0, high = UINT64_MAX;
+            for (auto rule : rules) {
+                if (auto v = rule->if_contains("minItems")) {
+                    low = std::max(low, v->to_number<uint64_t>());
+                }
+                if (auto v = rule->if_contains("maxItems")) {
+                    high = std::min(high, v->to_number<uint64_t>());
+                }
+            }
+            if (!low) {
+                return true;
+            }
+            if (low <= high) {
+                std::vector<const O*> items;
+                for (auto rule : rules) {
+                    if (auto v = rule->if_contains("items")) {
+                        items.push_back(&v->as_object());
+                    }
+                }
+                if (items.size() < 2 || compatible_fields(std::move(items))) {
+                    return true;
+                }
             }
         }
-    }
-    for (const auto& key : required) {
-        std::vector<const O*> fields;
-        for (auto rule : rules) {
-            auto props = rule->if_contains("properties");
-            auto field = props ? props->as_object().if_contains(key) : nullptr;
-            if (!field) {
-                field = rule->if_contains("additionalProperties");
-            }
-            if (!field || *field == true) {
-                continue;
-            }
-            if (*field == false) {
-                return false;
-            }
-            fields.push_back(&field->as_object());
-        }
-        if (fields.size() > 1 && !compatible_fields(std::move(fields))) {
+        if (!allows("object")) {
             return false;
         }
+        std::set<S> required;
+        for (auto rule : rules) {
+            if (auto keys = rule->if_contains("required")) {
+                for (const auto& key : keys->as_array()) {
+                    required.insert(str(key));
+                }
+            }
+        }
+        for (const auto& key : required) {
+            std::vector<const O*> fields;
+            for (auto rule : rules) {
+                auto props = rule->if_contains("properties");
+                auto field = props ? props->as_object().if_contains(key) : nullptr;
+                if (!field) {
+                    field = rule->if_contains("additionalProperties");
+                }
+                if (!field || *field == true) {
+                    continue;
+                }
+                if (*field == false) {
+                    return false;
+                }
+                fields.push_back(&field->as_object());
+            }
+            if (fields.size() > 1 && !compatible_fields(std::move(fields))) {
+                return false;
+            }
+        }
+        return true;
     }
-    return true;
-}
-bool parse_argument(V& value){
- if(!value.is_string())return false;
- const auto text=str(value);
- if(!engine::json::parse(text))return false; // Reject duplicate keys before Boost collapses them.
- boost::system::error_code ec;
- value=j::parse(text,ec);
- return !ec;
-}
-S render_argument(const V& value,const S& path){
- auto text=value.is_string()?str(value):serialize(value);
- for(auto tag:{"</parameter>","</function>","<tool_call>","</tool_call>"})
-    check(text.find(tag)==S::npos,path);
- return text;
-}
-// Keep raw strings when the schema permits them. Try each object-level
-// alternative as a unit, so values cannot be mixed across incompatible branches.
-bool convert_arguments(const O& raw,const O& schema,O& result,const O& root){
- O candidate=raw;
- auto props=schema.if_contains("properties");
- for(auto& [key,value]:candidate){
-    const V* rule=props?props->as_object().if_contains(key):nullptr;
-    if(!rule)rule=schema.if_contains("additionalProperties");
-    if(!rule||*rule==true)continue;
-    if(*rule==false)return false;
-    if(valid(value,rule->as_object()))continue;
-    if(!parse_argument(value)||!valid(value,rule->as_object()))return false;
- }
- if(valid(candidate,schema) && (&schema == &root || valid(candidate,root))){
-    result=std::move(candidate);
-    return true;
- }
- size_t best=0;
- bool found=false;
- auto consider=[&](O converted){
-    size_t preserved=0;
-    for(const auto& field:converted)preserved+=field.value().is_string();
-    if(!found||preserved>best||(preserved==best&&serialize(converted)<serialize(result))){
-       best=preserved;
-       found=true;
-       result=std::move(converted);
+    bool parse_argument(V& value) {
+        if (!value.is_string()) {
+            return false;
+        }
+        const auto text = str(value);
+        if (!engine::json::parse(text)) {
+            return false; // Reject duplicate keys before Boost collapses them.
+        }
+        boost::system::error_code ec;
+        value = j::parse(text, ec);
+        return !ec;
     }
- };
- // Object literals constrain several fields together. Follow their types
- // directly instead of enumerating every string/JSON combination.
- auto literal=[&](const V& target){
-    if(!target.is_object()||target.as_object().size()!=candidate.size())return;
-    O converted=candidate;
-    for(auto& [key,value]:converted){
-       auto expected=target.as_object().if_contains(key);
-       if(!expected)return;
-       if(value.is_string()&&!expected->is_string()&&!parse_argument(value))return;
-       if(!equivalent(value,*expected))return;
+    S render_argument(const V& value, const S& path) {
+        auto text = value.is_string() ? str(value) : serialize(value);
+        for (auto tag : {"</parameter>", "</function>", "<tool_call>", "</tool_call>"}) {
+            check(text.find(tag) == S::npos, path);
+        }
+        return text;
     }
-    if(valid(converted,schema)&&valid(converted,root))consider(std::move(converted));
- };
- if(auto v=schema.if_contains("const"))literal(*v);
- if(auto values=schema.if_contains("enum"))for(const auto& v:values->as_array())literal(v);
- if(auto branches=schema.if_contains("anyOf")){
-    for(auto& branch:branches->as_array()){
-       O converted;
-       if(convert_arguments(candidate,branch.as_object(),converted,root)&&valid(converted,schema))
-          consider(std::move(converted));
+    // Keep raw strings when the schema permits them. Try each object-level
+    // alternative as a unit, so values cannot be mixed across incompatible branches.
+    bool convert_arguments(const O& raw, const O& schema, O& result, const O& root) {
+        O candidate = raw;
+        auto props = schema.if_contains("properties");
+        for (auto& [key, value] : candidate) {
+            const V* rule = props ? props->as_object().if_contains(key) : nullptr;
+            if (!rule) {
+                rule = schema.if_contains("additionalProperties");
+            }
+            if (!rule || *rule == true) {
+                continue;
+            }
+            if (*rule == false) {
+                return false;
+            }
+            if (valid(value, rule->as_object())) {
+                continue;
+            }
+            if (!parse_argument(value) || !valid(value, rule->as_object())) {
+                return false;
+            }
+        }
+        if (valid(candidate, schema) && (&schema == &root || valid(candidate, root))) {
+            result = std::move(candidate);
+            return true;
+        }
+        size_t best = 0;
+        bool found = false;
+        auto consider = [&](O converted) {
+            size_t preserved = 0;
+            for (const auto& field : converted) {
+                preserved += field.value().is_string();
+            }
+            if (!found || preserved > best || (preserved == best && serialize(converted) < serialize(result))) {
+                best = preserved;
+                found = true;
+                result = std::move(converted);
+            }
+        };
+        // Object literals constrain several fields together. Follow their types
+        // directly instead of enumerating every string/JSON combination.
+        auto literal = [&](const V& target) {
+            if (!target.is_object() || target.as_object().size() != candidate.size()) {
+                return;
+            }
+            O converted = candidate;
+            for (auto& [key, value] : converted) {
+                auto expected = target.as_object().if_contains(key);
+                if (!expected) {
+                    return;
+                }
+                if (value.is_string() && !expected->is_string() && !parse_argument(value)) {
+                    return;
+                }
+                if (!equivalent(value, *expected)) {
+                    return;
+                }
+            }
+            if (valid(converted, schema) && valid(converted, root)) {
+                consider(std::move(converted));
+            }
+        };
+        if (auto v = schema.if_contains("const")) {
+            literal(*v);
+        }
+        if (auto values = schema.if_contains("enum")) {
+            for (const auto& v : values->as_array()) {
+                literal(v);
+            }
+        }
+        if (auto branches = schema.if_contains("anyOf")) {
+            for (auto& branch : branches->as_array()) {
+                O converted;
+                if (convert_arguments(candidate, branch.as_object(), converted, root) && valid(converted, schema)) {
+                    consider(std::move(converted));
+                }
+            }
+        }
+        return found;
     }
- }
- return found;
-}
-// History metadata is validated but never included in the prompt.
-template<class F>
-void history_array(const O& part, const S& key, const S& path, F validate) {
-    auto values = part.if_contains(key);
-    if (!values) return;
-    const auto base = path + "." + key;
-    check(values->is_array(), base);
-    size_t i = 0;
-    for (auto& value : values->as_array()) {
-        const auto item = base + "[" + std::to_string(i++) + "]";
-        check(value.is_object(), item);
-        validate(value.as_object(), item);
-    }
-}
-bool nonnegative_integer(const V& value) {
-    return value.is_uint64() || (value.is_int64() && value.as_int64() >= 0);
-}
-void annotation(const O& item, const S& path) {
-    auto type = get(item, "type");
-    auto fields = [&](const S& strings, const S& indices) {
-        keys(item, "type " + strings + " " + indices, path + ".");
-        std::istringstream names(strings), numbers(indices);
-        S key;
-        while (names >> key) check(get(item, key).is_string(), path + "." + key);
-        while (numbers >> key) check(nonnegative_integer(get(item, key)), path + "." + key);
-    };
-    if (type == "file_citation") fields("file_id filename", "index");
-    else if (type == "file_path") fields("file_id", "index");
-    else {
-        if (type == "url_citation") fields("url title", "start_index end_index");
-        else if (type == "container_file_citation") fields("container_id file_id filename", "start_index end_index");
-        else throw Error(path + ".type");
-        check(numeric_order(item.at("start_index"), item.at("end_index")) <= 0, path + ".end_index");
-    }
-}
-void token_probability(const O& item, const S& path, bool top) {
-    keys(item, top ? "token logprob bytes" : "token logprob bytes top_logprobs", path + ".");
-    check(get(item, "token").is_string(), path + ".token");
-    auto score = get(item, "logprob");
-    check(score.is_number() && std::isfinite(score.to_number<double>()) && score.to_number<double>() <= 0,
-          path + ".logprob");
-    if (auto bytes = item.if_contains("bytes"); bytes && !bytes->is_null()) {
-        check(bytes->is_array(), path + ".bytes");
+    // History metadata is validated but never included in the prompt.
+    template <class F>
+    void history_array(const O& part, const S& key, const S& path, F validate) {
+        auto values = part.if_contains(key);
+        if (!values) {
+            return;
+        }
+        const auto base = path + "." + key;
+        check(values->is_array(), base);
         size_t i = 0;
-        for (auto& byte : bytes->as_array()) {
-            check(nonnegative_integer(byte) && byte.to_number<uint64_t>() <= 255,
-                  path + ".bytes[" + std::to_string(i++) + "]");
+        for (auto& value : values->as_array()) {
+            const auto item = base + "[" + std::to_string(i++) + "]";
+            check(value.is_object(), item);
+            validate(value.as_object(), item);
         }
     }
-    if (!top) history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
-}
-S text_part(const O& part,const S& path){
- auto type=get(part,"type");
- check(contains(A{"input_text","text","output_text"},type),path+".type");
- keys(part,type=="output_text"?"type text annotations logprobs":"type text",path+".");
- if(type=="output_text"){
-    history_array(part,"annotations",path,annotation);
-    history_array(part,"logprobs",path,[](const O& v,const S& p){token_probability(v,p,false);});
- }
- check(get(part,"text").is_string(),path+".text");
- return str(part.at("text"));
-}
-S content(const V& v,const S& path){
- if(v.is_string())return str(v);
- check(v.is_array(),path);
- S s;
- size_t index=0;
- for(auto& x:v.as_array()){
-    auto part=path+"["+std::to_string(index++)+"]";
-    check(x.is_object(),part);
-    s+=text_part(x.as_object(),part);
- }
- return s;
-}
-}
-Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile,const MediaControl& control,const ResolveProfile& resolve):chat(c){
- keys(b,"model stream temperature top_p tools tool_choice parallel_tool_calls store metadata prompt_cache_key user stream_options "s+
- (chat?"messages max_tokens max_completion_tokens n reasoning_effort":"input instructions max_output_tokens include text client_metadata truncation background reasoning previous_response_id"));
- for(auto key:{"metadata","client_metadata"})if(auto map=b.if_contains(key);map&&!map->is_null()){
-    check(map->is_object()&&map->as_object().size()<=16,key);
-    for(const auto& [name,value]:map->as_object()){
-       check(!name.empty()&&name.size()<=64&&name.find('\0')==S::npos,key);
-       check(value.is_string()&&value.as_string().size()<=512&&value.as_string().find('\0')==S::npos,S(key)+"."+S(name));
+    bool nonnegative_integer(const V& value) {
+        return value.is_uint64() || (value.is_int64() && value.as_int64() >= 0);
     }
- }
- for(auto key:{"prompt_cache_key","user"})if(auto v=b.if_contains(key);v&&!v->is_null())
-    check(v->is_string()&&v->as_string().size()<=512&&v->as_string().find('\0')==S::npos,key);
- check(get(b,"model").is_string(),"model");
- model=field(b,"model");check(!model.empty(),"model");
- auto flag=[&](const S& key,bool fallback){
-    auto value=get(b,key,fallback);
-    check(value.is_bool(),key);
-    return value.as_bool();
- };
- stream=flag("stream",false);
- parallel=flag("parallel_tool_calls",true);
- auto options=get(b,"stream_options",O{});
- check(options.is_object(),"stream_options");
- keys(options.as_object(),"include_usage","stream_options.");
- auto includeUsage=get(options.as_object(),"include_usage",false);
- check(includeUsage.is_bool(),"stream_options.include_usage");
- usage=includeUsage.as_bool();
- check(!flag("store",false),"store");
- check(!flag("background",false),"background");
- check(get(b,"previous_response_id").is_null(),"previous_response_id");
- check(get(b,"n",1)==1,"n");
- check(get(b,"truncation","disabled")=="disabled","truncation");
- if(chat){
-   auto effort=get(b,"reasoning_effort","none");
-   check(effort=="none"||effort=="medium","reasoning_effort");
-   reasoning=effort=="medium";
- }
- if(auto option=b.if_contains("reasoning");option&&!option->is_null()){
-   check(option->is_object(),"reasoning");
-   keys(option->as_object(),"effort","reasoning.");
-   check(get(option->as_object(),"effort","none").is_string(),"reasoning.effort");
-   auto effort=field(option->as_object(),"effort","none");
-   check(effort=="none"||effort=="medium","reasoning.effort");
-   reasoning=effort=="medium";
- }
- auto inc=get(b,"include",A{});check(inc==A{},"include");
- auto text=get(b,"text",O{});
- check(text.is_object(),"text");
- keys(text.as_object(),"format","text.");
- auto format=get(text.as_object(),"format",O{});
- check(format.is_object(),"text.format");
- keys(format.as_object(),"type","text.format.");
- check(get(format.as_object(),"type","text")=="text","text.format.type");
- if(chat&&!get(b,"max_completion_tokens").is_null())
-    check(get(b,"max_tokens").is_null(),"max_tokens");
- limit_field=!chat?"max_output_tokens":get(b,"max_completion_tokens").is_null()?"max_tokens":"max_completion_tokens";
- auto cap=get(b,limit_field);
- limit=0;
- if(!cap.is_null()){
-    check((cap.is_int64()&&cap.as_int64()>0)||(cap.is_uint64()&&cap.as_uint64()>0),limit_field);
-    auto count=cap.to_number<uint64_t>();
-    if(count>131072)throw Error(limit_field,400,"context_length_exceeded");
-    limit=static_cast<int>(count);
- }
- auto temp=get(b,"temperature",0),probability=get(b,"top_p",1);
- check(temp.is_number(),"temperature");
- check(probability.is_number(),"top_p");
- temperature=temp.to_number<double>();top=probability.to_number<double>();
- check(temperature>=0&&temperature<=2,"temperature");
- check(top>0&&top<=1,"top_p");
- auto add=[&](const V& tool,S ns,S path){
- check(tool.is_object(),path);
- const auto& t=tool.as_object();
- check(get(t,"type")=="function",path+".type");
- if(chat){
-   keys(t,"type function",path+".");
-   path+=".function";
-   check(t.contains("function")&&t.at("function").is_object(),path);
- }
- const auto& f=chat?t.at("function").as_object():t;
- keys(f,chat?"name description parameters strict":"type name description parameters strict",path+".");
- check(get(f,"name").is_string()&&!field(f,"name").empty(),path+".name");
- check(get(f,"description","").is_string(),path+".description");
- check(!f.contains("strict")||f.at("strict").is_bool(),path+".strict");
- auto name=ns+field(f,"name");check(function_name(name)&&!tools.contains(name),path+".name");
- auto schema=get(f,"parameters",O{{"type","object"},{"properties",O{}}});
- check(schema.is_object()&&get(schema.as_object(),"type")=="object",path+".parameters");
- spec(schema.as_object(),f.contains("strict")?f.at("strict").as_bool():chat?0:-1,path+".parameters");
- if(!ns.empty())namespaces.insert(name);
- tools[name]=O{{"name",name},{"description",field(f,"description")},{"parameters",schema}};
- };
- auto ts=get(b,"tools",A{});
- check(ts.is_array(),"tools");
- size_t index=0;
- for(auto&t:ts.as_array()){
- auto path="tools["+std::to_string(index++)+"]";
- if(!chat&&t.is_object()&&get(t.as_object(),"type")=="namespace"){
- keys(t.as_object(),"type name description tools",path+".");
- check(get(t.as_object(),"description","").is_string(),path+".description");
- check(get(t.as_object(),"name").is_string(),path+".name");
- auto ns=str(t.at("name"));check(std::regex_match(ns,std::regex("[A-Za-z0-9_-]+")),path+".name");
- check(t.as_object().contains("tools")&&t.at("tools").is_array(),path+".tools");
- size_t child=0;
- for(auto&f:t.at("tools").as_array())add(f,ns+".",path+".tools["+std::to_string(child++)+"]");
- }else add(t,"",path);
- }
- auto choice=get(b,"tool_choice","auto");
- if(choice.is_object()){
-   keys(choice.as_object(),chat?"type function":"type name","tool_choice.");
-   check(get(choice.as_object(),"type")=="function","tool_choice.type");
-   if(chat){
-     check(choice.as_object().contains("function")&&choice.at("function").is_object(),"tool_choice.function");
-     keys(choice.at("function").as_object(),"name","tool_choice.function.");
-   }
-   auto name=get((chat?choice.at("function"):choice).as_object(),"name");
-   check(name.is_string()&&tools.contains(str(name)),chat?"tool_choice.function.name":"tool_choice.name");
-   forced=str(name);choice="required";
- }
- check(contains(A{"auto","none","required"},choice),"tool_choice");
- required=choice=="required";if(choice=="none")tools.clear();check(!required||!tools.empty(),"tools");
- std::vector<S> sys,func;
- if(auto x=b.if_contains("instructions");x&&!x->is_null())sys.push_back(content(*x,"instructions"));
- for(auto&[key,f]:tools)func.push_back(serialize(V(O{{"type","function"},{"function",f}})));
- if(!func.empty()){
- sys.push_back(S(prompt).replace(prompt.find("{}"),2,join(func,"\n")));
- if(required)sys.push_back(forced.empty()?"Respond with a tool call using the exact format above.":"Respond with a call to "+forced+" using the exact format above.");
- if(!parallel)sys.push_back("Call at most one function per turn.");
- }
- const S inputKey=chat?"messages":"input";
- auto items=get(b,inputKey);
- if(!chat&&items.is_string())items=A{O{{"role","user"},{"content",items}}};
- check(items.is_array()&&!items.as_array().empty(),inputKey);
- // Keep the original call ordinal even when results arrive out of order.
- // Random protocol IDs must not become part of the model's token history.
- struct PendingCall { size_t ordinal; S path; };
- std::map<S,PendingCall> pending;
- std::set<S> seen;
- size_t groupSize=0;
- struct Turn{S role;V value;std::vector<S>calls;S path{};};
- std::vector<Turn> turns;
- size_t messageIndex=0;
- for(auto& v:items.as_array()){
-    const auto path=inputKey+"["+std::to_string(messageIndex++)+"]";
-    check(v.is_object(),path);
-    auto& o=v.as_object();
-    check(get(o,"type","message").is_string(),path+".type");
-    check(get(o,"role","").is_string(),path+".role");
-    auto kind=field(o,"type","message"),role=field(o,"role");
-    if(!chat && (kind=="function_call" || kind=="function_call_output") && o.contains("status"))
-       check(o.at("status")=="completed",path+".status");
-    if(!chat&&o.contains("id"))check(o.at("id").is_string()&&!field(o,"id").empty(),path+".id");
-    if(chat&&o.contains("name"))check(o.at("name").is_string()&&!field(o,"name").empty(),path+".name");
+    void annotation(const O& item, const S& path) {
+        auto type = get(item, "type");
+        auto fields = [&](const S& strings, const S& indices) {
+            keys(item, "type " + strings + " " + indices, path + ".");
+            std::istringstream names(strings), numbers(indices);
+            S key;
+            while (names >> key) {
+                check(get(item, key).is_string(), path + "." + key);
+            }
+            while (numbers >> key) {
+                check(nonnegative_integer(get(item, key)), path + "." + key);
+            }
+        };
+        if (type == "file_citation") {
+            fields("file_id filename", "index");
+        } else if (type == "file_path") {
+            fields("file_id", "index");
+        } else {
+            if (type == "url_citation") {
+                fields("url title", "start_index end_index");
+            } else if (type == "container_file_citation") {
+                fields("container_id file_id filename", "start_index end_index");
+            } else {
+                throw Error(path + ".type");
+            }
+            check(numeric_order(item.at("start_index"), item.at("end_index")) <= 0, path + ".end_index");
+        }
+    }
+    void token_probability(const O& item, const S& path, bool top) {
+        keys(item, top ? "token logprob bytes" : "token logprob bytes top_logprobs", path + ".");
+        check(get(item, "token").is_string(), path + ".token");
+        auto score = get(item, "logprob");
+        check(score.is_number() && std::isfinite(score.to_number<double>()) && score.to_number<double>() <= 0,
+              path + ".logprob");
+        if (auto bytes = item.if_contains("bytes"); bytes && !bytes->is_null()) {
+            check(bytes->is_array(), path + ".bytes");
+            size_t i = 0;
+            for (auto& byte : bytes->as_array()) {
+                check(nonnegative_integer(byte) && byte.to_number<uint64_t>() <= 255,
+                      path + ".bytes[" + std::to_string(i++) + "]");
+            }
+        }
+        if (!top) {
+            history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
+        }
+    }
+    S text_part(const O& part, const S& path) {
+        auto type = get(part, "type");
+        check(contains(A{"input_text", "text", "output_text"}, type), path + ".type");
+        keys(part, type == "output_text" ? "type text annotations logprobs" : "type text", path + ".");
+        if (type == "output_text") {
+            history_array(part, "annotations", path, annotation);
+            history_array(part, "logprobs", path, [](const O& v, const S& p) { token_probability(v, p, false); });
+        }
+        check(get(part, "text").is_string(), path + ".text");
+        return str(part.at("text"));
+    }
+    S content(const V& v, const S& path) {
+        if (v.is_string()) {
+            return str(v);
+        }
+        check(v.is_array(), path);
+        S s;
+        size_t index = 0;
+        for (auto& x : v.as_array()) {
+            auto part = path + "[" + std::to_string(index++) + "]";
+            check(x.is_object(), part);
+            s += text_part(x.as_object(), part);
+        }
+        return s;
+    }
+} // namespace
+Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile profile, const MediaControl& control,
+                 const ResolveProfile& resolve) : chat(c) {
+    keys(
+        b,
+        "model stream temperature top_p tools tool_choice parallel_tool_calls store metadata prompt_cache_key user stream_options "s +
+            (chat ? "messages max_tokens max_completion_tokens n reasoning_effort"
+                  : "input instructions max_output_tokens include text client_metadata truncation background reasoning "
+                    "previous_response_id"));
+    for (auto key : {"metadata", "client_metadata"}) {
+        if (auto map = b.if_contains(key); map && !map->is_null()) {
+            check(map->is_object() && map->as_object().size() <= 16, key);
+            for (const auto& [name, value] : map->as_object()) {
+                check(!name.empty() && name.size() <= 64 && name.find('\0') == S::npos, key);
+                check(value.is_string() && value.as_string().size() <= 512 && value.as_string().find('\0') == S::npos,
+                      S(key) + "." + S(name));
+            }
+        }
+    }
+    for (auto key : {"prompt_cache_key", "user"}) {
+        if (auto v = b.if_contains(key); v && !v->is_null()) {
+            check(v->is_string() && v->as_string().size() <= 512 && v->as_string().find('\0') == S::npos, key);
+        }
+    }
+    check(get(b, "model").is_string(), "model");
+    model = field(b, "model");
+    check(!model.empty(), "model");
+    auto flag = [&](const S& key, bool fallback) {
+        auto value = get(b, key, fallback);
+        check(value.is_bool(), key);
+        return value.as_bool();
+    };
+    stream = flag("stream", false);
+    parallel = flag("parallel_tool_calls", true);
+    auto options = get(b, "stream_options", O{});
+    check(options.is_object(), "stream_options");
+    keys(options.as_object(), "include_usage", "stream_options.");
+    auto includeUsage = get(options.as_object(), "include_usage", false);
+    check(includeUsage.is_bool(), "stream_options.include_usage");
+    usage = includeUsage.as_bool();
+    check(!flag("store", false), "store");
+    check(!flag("background", false), "background");
+    check(get(b, "previous_response_id").is_null(), "previous_response_id");
+    check(get(b, "n", 1) == 1, "n");
+    check(get(b, "truncation", "disabled") == "disabled", "truncation");
+    if (chat) {
+        auto effort = get(b, "reasoning_effort", "none");
+        check(effort == "none" || effort == "medium", "reasoning_effort");
+        reasoning = effort == "medium";
+    }
+    if (auto option = b.if_contains("reasoning"); option && !option->is_null()) {
+        check(option->is_object(), "reasoning");
+        keys(option->as_object(), "effort", "reasoning.");
+        check(get(option->as_object(), "effort", "none").is_string(), "reasoning.effort");
+        auto effort = field(option->as_object(), "effort", "none");
+        check(effort == "none" || effort == "medium", "reasoning.effort");
+        reasoning = effort == "medium";
+    }
+    auto inc = get(b, "include", A{});
+    check(inc == A{}, "include");
+    auto text = get(b, "text", O{});
+    check(text.is_object(), "text");
+    keys(text.as_object(), "format", "text.");
+    auto format = get(text.as_object(), "format", O{});
+    check(format.is_object(), "text.format");
+    keys(format.as_object(), "type", "text.format.");
+    check(get(format.as_object(), "type", "text") == "text", "text.format.type");
+    if (chat && !get(b, "max_completion_tokens").is_null()) {
+        check(get(b, "max_tokens").is_null(), "max_tokens");
+    }
+    limit_field = !chat                                       ? "max_output_tokens"
+                  : get(b, "max_completion_tokens").is_null() ? "max_tokens"
+                                                              : "max_completion_tokens";
+    auto cap = get(b, limit_field);
+    limit = 0;
+    if (!cap.is_null()) {
+        check((cap.is_int64() && cap.as_int64() > 0) || (cap.is_uint64() && cap.as_uint64() > 0), limit_field);
+        auto count = cap.to_number<uint64_t>();
+        if (count > 131072) {
+            throw Error(limit_field, 400, "context_length_exceeded");
+        }
+        limit = static_cast<int>(count);
+    }
+    auto temp = get(b, "temperature", 0), probability = get(b, "top_p", 1);
+    check(temp.is_number(), "temperature");
+    check(probability.is_number(), "top_p");
+    temperature = temp.to_number<double>();
+    top = probability.to_number<double>();
+    check(temperature >= 0 && temperature <= 2, "temperature");
+    check(top > 0 && top <= 1, "top_p");
+    auto add = [&](const V& tool, S ns, S path) {
+        check(tool.is_object(), path);
+        const auto& t = tool.as_object();
+        check(get(t, "type") == "function", path + ".type");
+        if (chat) {
+            keys(t, "type function", path + ".");
+            path += ".function";
+            check(t.contains("function") && t.at("function").is_object(), path);
+        }
+        const auto& f = chat ? t.at("function").as_object() : t;
+        keys(f, chat ? "name description parameters strict" : "type name description parameters strict", path + ".");
+        check(get(f, "name").is_string() && !field(f, "name").empty(), path + ".name");
+        check(get(f, "description", "").is_string(), path + ".description");
+        check(!f.contains("strict") || f.at("strict").is_bool(), path + ".strict");
+        auto name = ns + field(f, "name");
+        check(function_name(name) && !tools.contains(name), path + ".name");
+        auto schema = get(f, "parameters", O{{"type", "object"}, {"properties", O{}}});
+        check(schema.is_object() && get(schema.as_object(), "type") == "object", path + ".parameters");
+        spec(schema.as_object(), f.contains("strict") ? f.at("strict").as_bool() : chat ? 0 : -1, path + ".parameters");
+        if (!ns.empty()) {
+            namespaces.insert(name);
+        }
+        tools[name] = O{{"name", name}, {"description", field(f, "description")}, {"parameters", schema}};
+    };
+    auto ts = get(b, "tools", A{});
+    check(ts.is_array(), "tools");
+    size_t index = 0;
+    for (auto& t : ts.as_array()) {
+        auto path = "tools[" + std::to_string(index++) + "]";
+        if (!chat && t.is_object() && get(t.as_object(), "type") == "namespace") {
+            keys(t.as_object(), "type name description tools", path + ".");
+            check(get(t.as_object(), "description", "").is_string(), path + ".description");
+            check(get(t.as_object(), "name").is_string(), path + ".name");
+            auto ns = str(t.at("name"));
+            check(std::regex_match(ns, std::regex("[A-Za-z0-9_-]+")), path + ".name");
+            check(t.as_object().contains("tools") && t.at("tools").is_array(), path + ".tools");
+            size_t child = 0;
+            for (auto& f : t.at("tools").as_array()) {
+                add(f, ns + ".", path + ".tools[" + std::to_string(child++) + "]");
+            }
+        } else {
+            add(t, "", path);
+        }
+    }
+    auto choice = get(b, "tool_choice", "auto");
+    if (choice.is_object()) {
+        keys(choice.as_object(), chat ? "type function" : "type name", "tool_choice.");
+        check(get(choice.as_object(), "type") == "function", "tool_choice.type");
+        if (chat) {
+            check(choice.as_object().contains("function") && choice.at("function").is_object(), "tool_choice.function");
+            keys(choice.at("function").as_object(), "name", "tool_choice.function.");
+        }
+        auto name = get((chat ? choice.at("function") : choice).as_object(), "name");
+        check(name.is_string() && tools.contains(str(name)), chat ? "tool_choice.function.name" : "tool_choice.name");
+        forced = str(name);
+        choice = "required";
+    }
+    check(contains(A{"auto", "none", "required"}, choice), "tool_choice");
+    required = choice == "required";
+    if (choice == "none") {
+        tools.clear();
+    }
+    check(!required || !tools.empty(), "tools");
+    std::vector<S> sys, func;
+    if (auto x = b.if_contains("instructions"); x && !x->is_null()) {
+        sys.push_back(content(*x, "instructions"));
+    }
+    for (auto& [key, f] : tools) {
+        func.push_back(serialize(V(O{{"type", "function"}, {"function", f}})));
+    }
+    if (!func.empty()) {
+        sys.push_back(S(prompt).replace(prompt.find("{}"), 2, join(func, "\n")));
+        if (required) {
+            sys.push_back(forced.empty() ? "Respond with a tool call using the exact format above."
+                                         : "Respond with a call to " + forced + " using the exact format above.");
+        }
+        if (!parallel) {
+            sys.push_back("Call at most one function per turn.");
+        }
+    }
+    const S inputKey = chat ? "messages" : "input";
+    auto items = get(b, inputKey);
+    if (!chat && items.is_string()) {
+        items = A{O{{"role", "user"}, {"content", items}}};
+    }
+    check(items.is_array() && !items.as_array().empty(), inputKey);
+    // Keep the original call ordinal even when results arrive out of order.
+    // Random protocol IDs must not become part of the model's token history.
+    struct PendingCall {
+        size_t ordinal;
+        S path;
+    };
+    std::map<S, PendingCall> pending;
+    std::set<S> seen;
+    size_t groupSize = 0;
+    struct Turn {
+        S role;
+        V value;
+        std::vector<S> calls;
+        S path{};
+    };
+    std::vector<Turn> turns;
+    size_t messageIndex = 0;
+    for (auto& v : items.as_array()) {
+        const auto path = inputKey + "[" + std::to_string(messageIndex++) + "]";
+        check(v.is_object(), path);
+        auto& o = v.as_object();
+        check(get(o, "type", "message").is_string(), path + ".type");
+        check(get(o, "role", "").is_string(), path + ".role");
+        auto kind = field(o, "type", "message"), role = field(o, "role");
+        if (!chat && (kind == "function_call" || kind == "function_call_output") && o.contains("status")) {
+            check(o.at("status") == "completed", path + ".status");
+        }
+        if (!chat && o.contains("id")) {
+            check(o.at("id").is_string() && !field(o, "id").empty(), path + ".id");
+        }
+        if (chat && o.contains("name")) {
+            check(o.at("name").is_string() && !field(o, "name").empty(), path + ".name");
+        }
+        A calls;
+        if ((chat && role == "tool") || (!chat && kind == "function_call_output")) {
+            keys(o, chat ? "role tool_call_id content" : "type id status call_id output", path + ".");
+            const S key = chat ? "tool_call_id" : "call_id", output = chat ? "content" : "output";
+            check(get(o, key).is_string(), path + "." + key);
+            auto call = pending.find(field(o, key));
+            check(call != pending.end(), path + "." + key);
+            auto result = content(get(o, output), path + "." + output);
+            if (groupSize > 1) {
+                result = "Result for tool call #" + std::to_string(call->second.ordinal) + ":\n" + result;
+            }
+            pending.erase(call);
+            turns.push_back({"tool", V(std::move(result)), {}});
+            continue;
+        }
+        if (!chat && kind == "function_call") {
+            if (turns.empty() || turns.back().role != "assistant") {
+                if (!pending.empty()) {
+                    throw Error(pending.begin()->second.path);
+                }
+                turns.push_back({"assistant", "", {}});
+            }
+            calls.push_back(v);
+        } else {
+            check(kind == "message", path + ".type");
+            if (!pending.empty()) {
+                throw Error(pending.begin()->second.path);
+            }
+            check(contains(A{"user", "system", "assistant", "developer"}, V(role)), path + ".role");
+            keys(o,
+                 chat ? (role == "assistant" ? "role name content tool_calls" : "role name content")
+                      : "type role content id status phase",
+                 path + ".");
+            if (!chat) {
+                if (auto status = o.if_contains("status")) {
+                    check(*status == "completed" || *status == "incomplete", path + ".status");
+                }
+                if (auto phase = o.if_contains("phase"); phase && !phase->is_null()) {
+                    check(role == "assistant" && (*phase == "commentary" || *phase == "final_answer"), path + ".phase");
+                }
+            }
+            auto value = get(o, "content");
+            if (chat && role == "assistant" && value.is_null() && (o.contains("tool_calls") || o.contains("content"))) {
+                value = "";
+            }
+            if (role == "developer") {
+                role = "system";
+            }
+            if (role == "system" && turns.empty()) {
+                sys.push_back(content(value, path + ".content"));
+                continue;
+            }
+            if (role != "user" || !value.is_array()) {
+                value = content(value, path + ".content");
+            }
+            turns.push_back({role, value, {}, path + ".content"});
+            auto history = get(o, "tool_calls", A{});
+            check(history.is_array(), path + ".tool_calls");
+            calls = std::move(history.as_array());
+        }
+        if (pending.empty()) {
+            groupSize = 0;
+        }
+        size_t callIndex = 0;
+        for (auto& call : calls) {
+            auto base = chat ? path + ".tool_calls[" + std::to_string(callIndex++) + "]" : path;
+            check(call.is_object(), base);
+            auto& item = call.as_object();
+            keys(item, chat ? "id type function" : "id type status call_id name namespace arguments", base + ".");
+            const S idKey = chat ? "id" : "call_id";
+            check(get(item, idKey).is_string(), base + "." + idKey);
+            auto id = field(item, idKey);
+            check(!id.empty() && seen.insert(id).second, base + "." + idKey);
+            pending.emplace(id, PendingCall{++groupSize, base + "." + idKey});
+            if (chat) {
+                check(get(item, "type") == "function", base + ".type");
+                base += ".function";
+                check(item.contains("function") && item.at("function").is_object(), base);
+                keys(item.at("function").as_object(), "name arguments", base + ".");
+            }
+            auto& f = (chat ? call.at("function") : call).as_object();
+            check(get(f, "name").is_string() && !field(f, "name").empty(), base + ".name");
+            S name = field(f, "name");
+            if (!get(f, "namespace").is_null()) {
+                check(f.at("namespace").is_string() &&
+                          std::regex_match(field(f, "namespace"), std::regex("[A-Za-z0-9_-]+")),
+                      base + ".namespace");
+                name = field(f, "namespace") + "." + name;
+            }
+            check(function_name(name), base + ".name");
+            check(get(f, "arguments").is_string(), base + ".arguments");
+            auto encoded = field(f, "arguments");
+            check(bool(engine::json::parse(encoded)), base + ".arguments");
+            boost::system::error_code ec;
+            auto args = j::parse(encoded, ec);
+            check(!ec && args.is_object(), base + ".arguments");
+            S body = "<function=" + name + ">\n";
+            for (auto& [k, x] : args.as_object()) {
+                check(parameter_name(k), base + ".arguments");
+                body += "<parameter=" + S(k) + ">\n" + render_argument(x, base + ".arguments") + "\n</parameter>\n";
+            }
+            turns.back().calls.push_back(body + "</function>\n");
+        }
+    }
+    if (!pending.empty()) {
+        throw Error(pending.begin()->second.path);
+    }
+    if (!sys.empty()) {
+        turns.insert(turns.begin(), Turn{"system", V(join(sys, "\n\n")), {}});
+    }
+    std::vector<std::pair<size_t, Media::Source>> sources;
+    auto part = [&](bool special, const S& t) { segments.emplace_back(A{special, t}); };
+    for (auto& t : turns) {
+        part(true, "<|im_start|>" + t.role + "\n" + (t.role == "assistant" ? "<think></think>" : ""));
+        if (t.value.is_array()) {
+            S buf;
+            size_t partIndex = 0;
+            for (auto& x : t.value.as_array()) {
+                const auto path = t.path + "[" + std::to_string(partIndex++) + "]";
+                check(x.is_object(), path);
+                if (contains(A{"input_text", "text"}, get(x.as_object(), "type"))) {
+                    buf += text_part(x.as_object(), path);
+                } else {
+                    if (!buf.empty()) {
+                        part(false, buf);
+                    }
+                    buf.clear();
+                    sources.emplace_back(segments.size(),
+                                         Media::parse(x.as_object(), chat, native, path, sources.size()));
+                }
+            }
+            if (!buf.empty()) {
+                part(false, buf);
+            }
+        } else {
+            part(false, str(t.value));
+        }
+        for (auto& call : t.calls) {
+            part(true, open + "\n");
+            part(false, call);
+            part(true, close);
+        }
+        part(true, (t.role == "tool" ? "\n"s : ""s) + "<|im_end|>\n");
+    }
+    part(true, reasoning ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
+    // Validate every part before registry access. Probing and grid selection require the resolved model.
+    if (resolve) {
+        profile = resolve(model);
+    }
+    if (!sources.empty()) {
+        A values = std::move(segments);
+        segments.clear();
+        size_t cursor = 0;
+        for (auto& [offset, input] : sources) {
+            while (cursor < offset) {
+                segments.push_back(std::move(values[cursor++]));
+            }
+            media.append(segments, input, profile, control);
+        }
+        while (cursor < values.size()) {
+            segments.push_back(std::move(values[cursor++]));
+        }
+    }
+}
+
+
+A Request::calls(S raw) const {
+    A result;
+    size_t repaired = 0;
+    std::string_view rest(raw);
+    auto ws = [&] {
+        while (!rest.empty() && isspace((unsigned char)rest.front())) {
+            rest.remove_prefix(1);
+        }
+    };
+    auto consume = [&](std::string_view tag) {
+        ws();
+        check(rest.starts_with(tag), "tool_call");
+        rest.remove_prefix(tag.size());
+    };
+    auto take = [&](std::string_view end) {
+        auto i = rest.find(end);
+        check(i != S::npos, "arguments");
+        S x(rest.substr(0, i));
+        rest.remove_prefix(i + end.size());
+        return x;
+    };
+    ws();
+    while (!rest.empty()) {
+        consume(open);
+        consume("<function=");
+        // Some Qwen4 outputs omit just the function opener's final '>'. Never
+        // scan across the next tag or guess a name from a registered prefix.
+        const auto end = rest.find_first_of("<>");
+        check(end != S::npos, "function");
+        S name(rest.substr(0, end));
+        rest.remove_prefix(end);
+        if (rest.front() == '>') {
+            rest.remove_prefix(1);
+        } else {
+            check(rest.starts_with("<parameter=") || rest.starts_with("</function>"), "function");
+            while (!name.empty() && std::string_view(" \t\r\n").find(name.back()) != S::npos) {
+                name.pop_back();
+            }
+            ++repaired;
+        }
+        check(tools.contains(name) && (forced.empty() || forced == name), "tool_choice");
+        auto& schema = tools.at(name).at("parameters").as_object();
+        O rawArgs, args;
+        ws();
+        while (rest.starts_with("<parameter=")) {
+            consume("<parameter=");
+            auto k = take(">");
+            check(parameter_name(k) && !rawArgs.contains(k), "arguments");
+            auto value = take("</parameter>");
+            if (value.starts_with('\n')) {
+                value.erase(0, 1);
+            }
+            if (value.ends_with('\n')) {
+                value.pop_back();
+            }
+            rawArgs[k] = std::move(value);
+            ws();
+        }
+        consume("</function>");
+        consume(close);
+        ws();
+        check(convert_arguments(rawArgs, schema, args, schema), "arguments");
+        for (const auto& field : args) {
+            render_argument(field.value(), "arguments");
+        }
+        O call{{"name", name}, {"arguments", serialize(args)}, {"call_id", uid("call_")}};
+        if (namespaces.contains(name)) {
+            auto pos = name.find('.');
+            call["namespace"] = name.substr(0, pos);
+            call["name"] = name.substr(pos + 1);
+        }
+        result.emplace_back(call);
+    }
+    check((parallel || result.size() < 2) && (!required || !result.empty()), "tool_choice");
+    if (repaired) {
+        std::clog << "tool_function_delimiter_repairs=" << repaired << '\n';
+    }
+    return result;
+}
+void Output::event(S k, O data) {
+    data["type"] = "response." + k;
+    data["sequence_number"] = seq++;
+    emit(data);
+}
+O Output::chat(A choices, V usage, bool chunk) {
+    O o{{"id", id},
+        {"model", r.model},
+        {"created", created},
+        {"choices", choices},
+        {"object", chunk ? "chat.completion.chunk" : "chat.completion"}};
+    if (!usage.is_null() || r.usage) {
+        o["usage"] = usage;
+    }
+    return o;
+}
+void Output::chunk(O delta, V reason) {
+    emit(chat(A{O{{"index", 0}, {"delta", delta}, {"finish_reason", reason}}}));
+}
+O Output::response(S status, V usage, V error) {
+    O o{{"id", id},
+        {"object", "response"},
+        {"created_at", created},
+        {"model", r.model},
+        {"status", status},
+        {"output", items},
+        {"usage", usage},
+        {"error", error},
+        {"store", false},
+        {"parallel_tool_calls", r.parallel},
+        {"incomplete_details", nullptr}};
+    if (status == "incomplete") {
+        o["incomplete_details"] = O{{"reason", "max_output_tokens"}};
+    }
+    return o;
+}
+void Output::failed(O error) {
+    if (terminal) {
+        return;
+    }
+    terminal = true;
+    if (!text.empty()) {
+        items[0].at("status") = "incomplete";
+        items[0].at("content").at(0).at("text") = text;
+    }
+    event("failed", {{"response", response("failed", nullptr, std::move(error))}});
+}
+void Output::start() {
+    if (r.chat) {
+        chunk({{"role", "assistant"}, {"content", ""}});
+    } else {
+        for (auto k : {"created", "in_progress"}) {
+            event(k, {{"response", response("in_progress")}});
+        }
+    }
+}
+void Output::append(S t) {
+    if (t.empty()) {
+        return;
+    }
+    if (r.chat) {
+        chunk({{"content", t}});
+    } else {
+        if (text.empty()) {
+            items.emplace_back(O{
+                {"id", mid}, {"type", "message"}, {"role", "assistant"}, {"status", "in_progress"}, {"content", A{}}});
+            event("output_item.added", {{"output_index", 0}, {"item", items[0]}});
+            O part{{"type", "output_text"}, {"text", ""}, {"annotations", A{}}};
+            items[0].at("content") = A{part};
+            event("content_part.added", {{"item_id", mid}, {"output_index", 0}, {"content_index", 0}, {"part", part}});
+        }
+        event("output_text.delta",
+              {{"item_id", mid}, {"output_index", 0}, {"content_index", 0}, {"delta", t}, {"logprobs", A{}}});
+    }
+    text += t;
+}
+void Output::push(S piece) {
+    try {
+        parser.push(piece, [&](S t) { append(std::move(t)); });
+    }
+    catch (const engine::cli::OutputParser::Invalid& e) {
+        throw Error(e.message, 502, e.code);
+    }
+}
+O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics) {
+    diagnostics["reasoning_tokens"] = reasoningTokens;
+    if (reasoningTokens < 0 || reasoningTokens > n) {
+        throw Error("Invalid reasoning segment", 502, "invalid_model_output");
+    }
+    try {
+        parser.finish(stopped, [&](S t) { append(std::move(t)); });
+    }
+    catch (const engine::cli::OutputParser::Invalid& e) {
+        throw Error(e.message, 502, e.code);
+    }
     A calls;
-    if((chat&&role=="tool")||(!chat&&kind=="function_call_output")){
-       keys(o,chat?"role tool_call_id content":"type id status call_id output",path+".");
-       const S key=chat?"tool_call_id":"call_id",output=chat?"content":"output";
-       check(get(o,key).is_string(),path+"."+key);
-       auto call=pending.find(field(o,key));
-       check(call!=pending.end(),path+"."+key);
-       auto result=content(get(o,output),path+"."+output);
-       if(groupSize>1)result="Result for tool call #"+std::to_string(call->second.ordinal)+":\n"+result;
-       pending.erase(call);
-       turns.push_back({"tool",V(std::move(result)),{}});
-       continue;
+    try {
+        if (stopped) {
+            calls = r.calls(parser.raw);
+        }
     }
-    if(!chat&&kind=="function_call"){
-       if(turns.empty()||turns.back().role!="assistant"){
-          if(!pending.empty())throw Error(pending.begin()->second.path);
-          turns.push_back({"assistant","",{}});
-       }
-       calls.push_back(v);
-    }else{
-       check(kind=="message",path+".type");
-       if(!pending.empty())throw Error(pending.begin()->second.path);
-       check(contains(A{"user","system","assistant","developer"},V(role)),path+".role");
-       keys(o,chat?(role=="assistant"?"role name content tool_calls":"role name content"):
-                   "type role content id status phase",path+".");
-       if(!chat){
-          if(auto status=o.if_contains("status"))
-             check(*status=="completed"||*status=="incomplete",path+".status");
-          if(auto phase=o.if_contains("phase");phase&&!phase->is_null())
-             check(role=="assistant"&&(*phase=="commentary"||*phase=="final_answer"),path+".phase");
-       }
-       auto value=get(o,"content");
-       if(chat&&role=="assistant"&&value.is_null()&&(o.contains("tool_calls")||o.contains("content")))value="";
-       if(role=="developer")role="system";
-       if(role=="system"&&turns.empty()){sys.push_back(content(value,path+".content"));continue;}
-       if(role!="user"||!value.is_array())value=content(value,path+".content");
-       turns.push_back({role,value,{},path+".content"});
-       auto history=get(o,"tool_calls",A{});
-       check(history.is_array(),path+".tool_calls");
-       calls=std::move(history.as_array());
+    catch (...) {
+        throw Error("Invalid generated tool call", 502, "invalid_tool_call");
     }
-    if(pending.empty())groupSize=0;
-    size_t callIndex=0;
-    for(auto& call:calls){
-       auto base=chat?path+".tool_calls["+std::to_string(callIndex++)+"]":path;
-       check(call.is_object(),base);
-       auto& item=call.as_object();
-       keys(item,chat?"id type function":"id type status call_id name namespace arguments",base+".");
-       const S idKey=chat?"id":"call_id";
-       check(get(item,idKey).is_string(),base+"."+idKey);
-       auto id=field(item,idKey);
-       check(!id.empty()&&seen.insert(id).second,base+"."+idKey);
-       pending.emplace(id,PendingCall{++groupSize,base+"."+idKey});
-       if(chat){
-          check(get(item,"type")=="function",base+".type");
-          base+=".function";
-          check(item.contains("function")&&item.at("function").is_object(),base);
-          keys(item.at("function").as_object(),"name arguments",base+".");
-       }
-       auto& f=(chat?call.at("function"):call).as_object();
-       check(get(f,"name").is_string()&&!field(f,"name").empty(),base+".name");
-       S name=field(f,"name");
-       if(!get(f,"namespace").is_null()){
-          check(f.at("namespace").is_string()&&std::regex_match(field(f,"namespace"),std::regex("[A-Za-z0-9_-]+")),base+".namespace");
-          name=field(f,"namespace")+"."+name;
-       }
-       check(function_name(name),base+".name");
-       check(get(f,"arguments").is_string(),base+".arguments");
-       auto encoded=field(f,"arguments");
-       check(bool(engine::json::parse(encoded)),base+".arguments");
-       boost::system::error_code ec;
-       auto args=j::parse(encoded,ec);
-       check(!ec&&args.is_object(),base+".arguments");
-       S body="<function="+name+">\n";
-       for(auto&[k,x]:args.as_object()){
-          check(parameter_name(k),base+".arguments");
-          body+="<parameter="+S(k)+">\n"+render_argument(x,base+".arguments")+"\n</parameter>\n";
-       }
-       turns.back().calls.push_back(body+"</function>\n");
+    O usage{{"total_tokens", tokens + n}}, details{{"cached_tokens", cached}};
+    if (r.chat) {
+        usage["prompt_tokens"] = tokens;
+        usage["completion_tokens"] = n;
+        usage["completion_tokens_details"] = std::move(diagnostics);
+        usage["prompt_tokens_details"] = details;
+        O msg{{"role", "assistant"}, {"content", text.empty() && !calls.empty() ? V(nullptr) : V(text)}};
+        A tc;
+        for (auto& v : calls) {
+            auto& f = v.as_object();
+            auto key = f.at("call_id");
+            f.erase("call_id");
+            O x{{"id", key}, {"type", "function"}, {"function", f}};
+            tc.emplace_back(x);
+            x["index"] = tc.size() - 1;
+            chunk({{"tool_calls", A{x}}});
+        }
+        if (!tc.empty()) {
+            msg["tool_calls"] = tc;
+        }
+        V reason = !stopped ? "length" : tc.empty() ? "stop" : "tool_calls";
+        chunk({}, reason);
+        if (r.usage) {
+            emit(chat({}, usage));
+        }
+        return chat(A{O{{"index", 0}, {"message", msg}, {"finish_reason", reason}}}, usage, false);
     }
- }
- if(!pending.empty())throw Error(pending.begin()->second.path);
- if(!sys.empty())turns.insert(turns.begin(),Turn{"system",V(join(sys,"\n\n")),{}});
- std::vector<std::pair<size_t,Media::Source>> sources;
- auto part=[&](bool special,const S&t){segments.emplace_back(A{special,t});};
- for(auto&t:turns){
- part(true,"<|im_start|>"+t.role+"\n"+(t.role=="assistant"?"<think></think>":""));
- if(t.value.is_array()){
- S buf;
- size_t partIndex=0;
- for(auto&x:t.value.as_array()){
- const auto path=t.path+"["+std::to_string(partIndex++)+"]";
- check(x.is_object(),path);
- if(contains(A{"input_text","text"},get(x.as_object(),"type")))buf+=text_part(x.as_object(),path);
- else{if(!buf.empty())part(false,buf);buf.clear();sources.emplace_back(segments.size(),Media::parse(x.as_object(),chat,native,path,sources.size()));}
- }
- if(!buf.empty())part(false,buf);
- }else part(false,str(t.value));
- for(auto&call:t.calls){part(true,open+"\n");part(false,call);part(true,close);}
- part(true,(t.role=="tool"?"\n"s:""s)+"<|im_end|>\n");
- }
- part(true,reasoning?"<|im_start|>assistant\n<think>":"<|im_start|>assistant\n<think></think>");
- // Validate every part before registry access. Probing and grid selection require the resolved model.
- if(resolve)profile=resolve(model);
- if(!sources.empty()){
-    A text=std::move(segments);
-    segments.clear();
-    size_t cursor=0;
-    for(auto& [offset,input]:sources){
-       while(cursor<offset)segments.push_back(std::move(text[cursor++]));
-       media.append(segments,input,profile,control);
+    usage["input_tokens"] = tokens;
+    usage["output_tokens"] = n;
+    usage["input_tokens_details"] = details;
+    usage["output_tokens_details"] = std::move(diagnostics);
+    S status = stopped ? "completed" : "incomplete";
+    if (!text.empty()) {
+        auto& part = items[0].at("content").at(0).as_object();
+        part["text"] = text;
+        event("output_text.done",
+              {{"item_id", mid}, {"output_index", 0}, {"content_index", 0}, {"text", text}, {"logprobs", A{}}});
+        event("content_part.done", {{"item_id", mid}, {"output_index", 0}, {"content_index", 0}, {"part", part}});
+        items[0].at("status") = status;
+        event("output_item.done", {{"output_index", 0}, {"item", items[0]}});
     }
-    while(cursor<text.size())segments.push_back(std::move(text[cursor++]));
- }
+    for (auto& v : calls) {
+        auto i = items.size();
+        auto& f = v.as_object();
+        auto args = f.at("arguments");
+        auto key = uid("fc_");
+        f["id"] = key;
+        f["arguments"] = "";
+        f["status"] = "in_progress";
+        f["type"] = "function_call";
+        event("output_item.added", {{"output_index", i}, {"item", f}});
+        event("function_call_arguments.delta", {{"item_id", key}, {"output_index", i}, {"delta", args}});
+        event("function_call_arguments.done",
+              {{"item_id", key}, {"output_index", i}, {"arguments", args}, {"name", f.at("name")}});
+        f["arguments"] = args;
+        f["status"] = "completed";
+        items.emplace_back(f);
+        event("output_item.done", {{"output_index", i}, {"item", f}});
+    }
+    auto result = response(status, usage);
+    terminal = true;
+    event(status, {{"response", result}});
+    return result;
 }
-
-
-A Request::calls(S raw)const{
- A result;
- size_t repaired=0;
- std::string_view rest(raw);
- auto ws=[&]{while(rest.size()&&isspace((unsigned char)rest.front()))rest.remove_prefix(1);};
- auto consume=[&](std::string_view tag){ws();check(rest.starts_with(tag),"tool_call");rest.remove_prefix(tag.size());};
- auto take=[&](std::string_view end){auto i=rest.find(end);check(i!=S::npos,"arguments");S x(rest.substr(0,i));rest.remove_prefix(i+end.size());return x;};
- ws();
- while(!rest.empty()){
- consume(open);consume("<function=");
- // Some Qwen4 outputs omit just the function opener's final '>'. Never
- // scan across the next tag or guess a name from a registered prefix.
- const auto end=rest.find_first_of("<>");
- check(end!=S::npos,"function");
- S name(rest.substr(0,end));
- rest.remove_prefix(end);
- if(rest.front()=='>'){
-    rest.remove_prefix(1);
- }else{
-    check(rest.starts_with("<parameter=")||rest.starts_with("</function>"),"function");
-    while(!name.empty()&&std::string_view(" \t\r\n").find(name.back())!=S::npos)name.pop_back();
-    ++repaired;
- }
- check(tools.contains(name)&&(forced.empty()||forced==name),"tool_choice");
- auto&schema=tools.at(name).at("parameters").as_object();
- O rawArgs,args;ws();
- while(rest.starts_with("<parameter=")){
- consume("<parameter=");auto k=take(">");check(parameter_name(k)&&!rawArgs.contains(k),"arguments");
- auto value=take("</parameter>");if(value.starts_with('\n'))value.erase(0,1);if(value.ends_with('\n'))value.pop_back();
- rawArgs[k]=std::move(value);ws();
- }
- consume("</function>");consume(close);ws();
- check(convert_arguments(rawArgs,schema,args,schema),"arguments");
- for(const auto& field:args)render_argument(field.value(),"arguments");
- O call{{"name",name},{"arguments",serialize(args)},{"call_id",uid("call_")}};
- if(namespaces.contains(name)){auto pos=name.find('.');call["namespace"]=name.substr(0,pos);call["name"]=name.substr(pos+1);}
- result.emplace_back(call);
- }
- check((parallel||result.size()<2)&&(!required||!result.empty()),"tool_choice");
- if(repaired)std::clog<<"tool_function_delimiter_repairs="<<repaired<<'\n';
- return result;
-}
-void Output::event(S k,O data){data["type"]="response."+k;data["sequence_number"]=seq++;emit(data);}
-O Output::chat(A choices,V usage,bool chunk){
- O o{{"id",id},{"model",r.model},{"created",created},{"choices",choices},{"object",chunk?"chat.completion.chunk":"chat.completion"}};
- if(!usage.is_null()||r.usage)o["usage"]=usage;return o;
-}
-void Output::chunk(O delta,V reason){emit(chat(A{O{{"index",0},{"delta",delta},{"finish_reason",reason}}}));}
-O Output::response(S status,V usage,V error){
- O o{{"id",id},{"object","response"},{"created_at",created},{"model",r.model},{"status",status},{"output",items},{"usage",usage},{"error",error},{"store",false},{"parallel_tool_calls",r.parallel},{"incomplete_details",nullptr}};
- if(status=="incomplete")o["incomplete_details"]=O{{"reason","max_output_tokens"}};return o;
-}
-void Output::failed(O error){
- if(terminal)return;
- terminal=true;
- if(!text.empty()){
-   items[0].at("status")="incomplete";
-   items[0].at("content").at(0).at("text")=text;
- }
- event("failed",{{"response",response("failed",nullptr,std::move(error))}});
-}
-void Output::start(){
- if(r.chat)chunk({{"role","assistant"},{"content",""}});
- else for(auto k:{"created","in_progress"})event(k,{{"response",response("in_progress")}});
-}
-void Output::append(S t){
- if(t.empty())return;
- if(r.chat)chunk({{"content",t}});
- else{
- if(text.empty()){
- items.emplace_back(O{{"id",mid},{"type","message"},{"role","assistant"},{"status","in_progress"},{"content",A{}}});
- event("output_item.added",{{"output_index",0},{"item",items[0]}});
- O part{{"type","output_text"},{"text",""},{"annotations",A{}}};
- items[0].at("content")=A{part};
- event("content_part.added",{{"item_id",mid},{"output_index",0},{"content_index",0},{"part",part}});
- }
- event("output_text.delta",{{"item_id",mid},{"output_index",0},{"content_index",0},{"delta",t},{"logprobs",A{}}});
- }
- text+=t;
-}
-void Output::push(S piece){
- try{parser.push(piece,[&](S t){append(std::move(t));});}
- catch(const engine::cli::OutputParser::Invalid& e){throw Error(e.message,502,e.code);}
-}
-O Output::finish(int n,bool stopped,int reasoningTokens,O diagnostics){
- diagnostics["reasoning_tokens"]=reasoningTokens;
- if(reasoningTokens<0||reasoningTokens>n)
-    throw Error("Invalid reasoning segment",502,"invalid_model_output");
- try{parser.finish(stopped,[&](S t){append(std::move(t));});}
- catch(const engine::cli::OutputParser::Invalid& e){throw Error(e.message,502,e.code);}
- A calls;
- try{if(stopped)calls=r.calls(parser.raw);}catch(...){throw Error("Invalid generated tool call",502,"invalid_tool_call");}
- O usage{{"total_tokens",tokens+n}},details{{"cached_tokens",cached}};
- if(r.chat){
- usage["prompt_tokens"]=tokens;usage["completion_tokens"]=n;usage["completion_tokens_details"]=std::move(diagnostics);usage["prompt_tokens_details"]=details;
- O msg{{"role","assistant"},{"content",text.empty()&&!calls.empty()?V(nullptr):V(text)}};A tc;
- for(auto&v:calls){auto&f=v.as_object();auto key=f.at("call_id");f.erase("call_id");O x{{"id",key},{"type","function"},{"function",f}};tc.emplace_back(x);x["index"]=tc.size()-1;chunk({{"tool_calls",A{x}}});}
- if(!tc.empty())msg["tool_calls"]=tc;
- V reason=!stopped?"length":tc.empty()?"stop":"tool_calls";
- chunk({},reason);if(r.usage)emit(chat({},usage));return chat(A{O{{"index",0},{"message",msg},{"finish_reason",reason}}},usage,false);
- }
- usage["input_tokens"]=tokens;usage["output_tokens"]=n;usage["input_tokens_details"]=details;usage["output_tokens_details"]=std::move(diagnostics);
- S status=stopped?"completed":"incomplete";
- if(!text.empty()){
- auto&part=items[0].at("content").at(0).as_object();part["text"]=text;
- event("output_text.done",{{"item_id",mid},{"output_index",0},{"content_index",0},{"text",text},{"logprobs",A{}}});
- event("content_part.done",{{"item_id",mid},{"output_index",0},{"content_index",0},{"part",part}});
- items[0].at("status")=status;event("output_item.done",{{"output_index",0},{"item",items[0]}});
- }
- for(auto&v:calls){
- auto i=items.size();auto&f=v.as_object();auto args=f.at("arguments");auto key=uid("fc_");
- f["id"]=key;f["arguments"]="";f["status"]="in_progress";f["type"]="function_call";
- event("output_item.added",{{"output_index",i},{"item",f}});
- event("function_call_arguments.delta",{{"item_id",key},{"output_index",i},{"delta",args}});
- event("function_call_arguments.done",{{"item_id",key},{"output_index",i},{"arguments",args},{"name",f.at("name")}});
- f["arguments"]=args;f["status"]="completed";items.emplace_back(f);event("output_item.done",{{"output_index",i},{"item",f}});
- }
- auto result=response(status,usage);terminal=true;event(status,{{"response",result}});return result;
-}
-}
+} // namespace ks

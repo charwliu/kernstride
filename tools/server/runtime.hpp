@@ -1,5 +1,7 @@
 // Included after the private worker transport. Each slot owns one process and
 // one writable history. Only the lease holder may access the transport.
+#pragma once
+
 using SharedMemory = engine::runtime::WorkerMemory;
 auto& shared_memory = engine::runtime::memory;
 bool evict_idle_speech();
@@ -29,9 +31,11 @@ struct Resident {
     std::chrono::steady_clock::time_point last{};
     static constexpr auto idleTimeout = std::chrono::minutes(5);
     V idle_seconds() const {
-        if (busy || !model) return nullptr;
-        return std::max<int64_t>(0, std::chrono::ceil<std::chrono::seconds>(
-            last + idleTimeout - std::chrono::steady_clock::now()).count());
+        if (busy || !model) {
+            return nullptr;
+        }
+        return std::max<int64_t>(
+            0, std::chrono::ceil<std::chrono::seconds>(last + idleTimeout - std::chrono::steady_clock::now()).count());
     }
     void close() {
         child.close();
@@ -85,8 +89,19 @@ struct Resident {
                 }
                 auto delay = std::chrono::milliseconds(100 << retries.load());
                 ++retries;
-                diagnostic(request_id, "recovery model=", model->digest, " slot=", index, " stage=", retryStage.load(),
-                           " reason=", retryReason.load(), " attempt=", retries.load(), " delay_ms=", delay.count());
+                diagnostic(request_id,
+                           "recovery model=",
+                           model->digest,
+                           " slot=",
+                           index,
+                           " stage=",
+                           retryStage.load(),
+                           " reason=",
+                           retryReason.load(),
+                           " attempt=",
+                           retries.load(),
+                           " delay_ms=",
+                           delay.count());
                 std::this_thread::sleep_until(std::min(child.deadline, std::chrono::steady_clock::now() + delay));
                 child.check_service();
                 check(!stopping, "shutdown", 503);
@@ -115,7 +130,8 @@ struct Resident {
         }
         phase = child.fd >= 0 || retries ? "recovering" : "loading";
         child.close();
-        std::map<S, S> vars{{"DRAFT", opt.mode}, {"KV", opt.kv},
+        std::map<S, S> vars{{"DRAFT", opt.mode},
+                            {"KV", opt.kv},
                             {"ROWS", std::to_string(opt.rows)},
                             {"RAM", std::to_string(effective_ram_bytes() >> 20)},
                             {"RESTORE_BYTES", std::to_string(model->restore_budget)},
@@ -383,11 +399,21 @@ struct Runtime {
             } else if (consumed && !healthy) {
                 slot.failed_command = shared_memory.data->progress[slot.index].load();
                 slot.failure = slot.phase.load();
-                if (slot.failure == "ready" && *slot.failed_command.stage()) slot.failure = slot.failed_command.stage();
+                if (slot.failure == "ready" && *slot.failed_command.stage()) {
+                    slot.failure = slot.failed_command.stage();
+                }
                 slot.failure_code = slot.child.failure_code;
-                diagnostic(request_id, "worker failure model=", slot.identity, " stage=", slot.failure,
-                           " command=", slot.failed_command.name(), " batch_width=", slot.failed_command.width,
-                           " code=", slot.failure_code);
+                diagnostic(request_id,
+                           "worker failure model=",
+                           slot.identity,
+                           " stage=",
+                           slot.failure,
+                           " command=",
+                           slot.failed_command.name(),
+                           " batch_width=",
+                           slot.failed_command.width,
+                           " code=",
+                           slot.failure_code);
                 slot.close();
                 slot.phase = "failed";
             } else if (healthy) {
@@ -485,8 +511,9 @@ struct Runtime {
                             selected = &s;
                         }
                     }
-                    if (selected && selected->model != model)
+                    if (selected && selected->model != model) {
                         check_device_budget(model->bytes - model->host <= h.device_limit - h.expert_size);
+                    }
                     auto requested = selected && selected->model == model ? charge[selected->index] : model->bytes;
                     if (selected && selected->model == model && requested > maximum - temporary) {
                         selected->close();
@@ -573,9 +600,17 @@ struct Runtime {
                         queue.grant(id);
                         queued = false;
                         changed.notify_all();
-                        diagnostic(request_id, "session ", selected - slots.data(), " generation ", selected->generation,
-                                   " reserved_bytes ", selected->model->bytes, " queue_ms ", selected->queue_ms,
-                                   " memory_wait_ms ", selected->memory_ms);
+                        diagnostic(request_id,
+                                   "session ",
+                                   selected - slots.data(),
+                                   " generation ",
+                                   selected->generation,
+                                   " reserved_bytes ",
+                                   selected->model->bytes,
+                                   " queue_ms ",
+                                   selected->queue_ms,
+                                   " memory_wait_ms ",
+                                   selected->memory_ms);
                         return Permit(*this, *selected, temporary, std::move(request_id));
                     }
                 }
@@ -607,9 +642,8 @@ struct Runtime {
         draining = name.empty();
         queue.drain(name);
         changed.notify_all();
-        changed.wait(lock, [&] {
-            return std::ranges::none_of(slots, [&](const auto& s) { return s.busy && matches(s); });
-        });
+        changed.wait(lock,
+                     [&] { return std::ranges::none_of(slots, [&](const auto& s) { return s.busy && matches(s); }); });
         draining = false;
         queue.drain({});
         changed.notify_all();
@@ -650,7 +684,9 @@ struct Runtime {
             auto stats = h.experts[s.index];
             auto progress = s.failure.empty() ? h.progress[s.index].load() : s.failed_command;
             const char* phase = s.phase.load();
-            if (std::string_view(phase) == "ready" && *progress.stage()) phase = progress.stage();
+            if (std::string_view(phase) == "ready" && *progress.stage()) {
+                phase = progress.stage();
+            }
             device += w.current;
             sessions.emplace_back(O{{"slot", &s - slots.data()},
                                     {"generation", s.generation},
@@ -720,7 +756,8 @@ struct Runtime {
                  {"ram_hits", hits},
                  {"budget_bytes", budget()},
                  {"reserved_bytes", reserved},
-                 {"mode", opt.mode}, {"kv_format", opt.kv}};
+                 {"mode", opt.mode},
+                 {"kv_format", opt.kv}};
     }
     V status(bool expire = false) {
         std::lock_guard lock(mutex);
@@ -733,10 +770,13 @@ struct Runtime {
                     auto& m = s.model->entry;
                     SharedMemory::Lease ledger(shared_memory, 0);
                     auto& w = shared_memory.data->workers[s.index];
-                    result[std::to_string(s.index)] =
-                        O{{"id", s.label}, {"path", m.at("path")}, {"context", m.at("context")},
-                          {"bits", m.at("bits")}, {"reserved_bytes", w.charge()}, {"device_bytes", w.current},
-                          {"idle_unload_seconds", s.idle_seconds()}};
+                    result[std::to_string(s.index)] = O{{"id", s.label},
+                                                        {"path", m.at("path")},
+                                                        {"context", m.at("context")},
+                                                        {"bits", m.at("bits")},
+                                                        {"reserved_bytes", w.charge()},
+                                                        {"device_bytes", w.current},
+                                                        {"idle_unload_seconds", s.idle_seconds()}};
                 }
             }
         }

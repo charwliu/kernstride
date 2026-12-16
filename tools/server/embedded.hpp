@@ -1,11 +1,14 @@
 // Local CLI and application entry points. Reuse the server transport, renderer,
 // scheduler and cache protocol without opening a network listener.
+#pragma once
+
 #include "kernstride/inference_bridge.h"
 #include "speech_task.hpp"
 #include "tool_probe.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #include "image_task.hpp"
 #endif
+
 namespace embedded {
 using namespace ks;
 thread_local int code = 0;
@@ -42,7 +45,9 @@ struct Input {
     std::atomic<bool> leased{false};
     Input(std::shared_ptr<const Model> m, const O& o) :
         model(std::move(m)), request(o, false, true, vision_profile(model->entry)), prepared(model->prepare(request)) {
-        if (!request.media.jobs.empty()) check(visual(model->entry), request.media.jobs.front().path + ".type");
+        if (!request.media.jobs.empty()) {
+            check(visual(model->entry), request.media.jobs.front().path + ".type");
+        }
     }
 };
 struct Lease {
@@ -63,7 +68,9 @@ struct Lease {
             input.reset();
         }
     }
-    ~Lease() { release(); }
+    ~Lease() {
+        release();
+    }
 };
 struct Slot {
     std::mutex mutex;
@@ -74,7 +81,9 @@ std::mutex registry, setup;
 void initialize_memory() {
     static std::once_flag once;
     std::call_once(once, [] {
-        if (shared_memory.data) return; // HTTP host already owns the ledger.
+        if (shared_memory.data) {
+            return; // HTTP host already owns the ledger.
+        }
         Temp tmp;
         shared_memory.create(tmp.path, budget(), budget(), uint64_t(opt.ram) << 20);
         shared_memory.slot = 8;
@@ -256,8 +265,7 @@ KSPrepared* ks_prepare_voice_clone(const KSModel* m, const char* text, const cha
                                    const char* transcript, const char* output) {
     using namespace ks;
     return embedded::boundary<KSPrepared*>([&] {
-        check(m && m->qwenSpeech && m->qwenSpeech->base && reference && *reference,
-              "reference_audio");
+        check(m && m->qwenSpeech && m->qwenSpeech->base && reference && *reference, "reference_audio");
         auto p = std::make_unique<KSPrepared>();
         p->speech = std::make_shared<embedded::SpeechPlan>(m->speech,
                                                            KS_SPEECH_SYNTHESIZE,
@@ -272,7 +280,8 @@ KSPrepared* ks_prepare_voice_clone(const KSModel* m, const char* text, const cha
         return p.release();
     });
 }
-KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv) {
+KSModel*
+ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv) {
     using namespace ks;
     return embedded::boundary<KSModel*>([&] {
         check(checkpoint && *checkpoint, "checkpoint");
@@ -288,9 +297,8 @@ KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t 
                 check(false, "Qwen3-TTS requires Metal", 503);
 #endif
                 if (field(cfg, "tts_model_type") == "base") {
-                    check(fs::is_regular_file(worker) && access(worker.c_str(), X_OK) == 0,
-                          "Missing speech worker",
-                          503);
+                    check(
+                        fs::is_regular_file(worker) && access(worker.c_str(), X_OK) == 0, "Missing speech worker", 503);
                 }
                 embedded::initialize_memory();
                 auto m = std::make_unique<KSModel>();
@@ -336,7 +344,9 @@ KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t 
         // Only a successful language open pins process-wide execution settings.
         static bool bound = false;
         if (bound) {
-            check(opt.exe == binary && opt.mode == mode && opt.kv == kv, "process runtime configuration already bound", 409);
+            check(opt.exe == binary && opt.mode == mode && opt.kv == kv,
+                  "process runtime configuration already bound",
+                  409);
         } else {
             opt.exe = binary;
             opt.mode = mode;
@@ -401,8 +411,10 @@ uint32_t ks_session_context_limit(const KSModel* m, const char* session) {
         const auto id = embedded::key(*m->model, session);
         std::lock_guard lock(runtime.mutex);
         for (const auto& resident : runtime.slots) {
-            if (resident.model && !resident.discard_on_release && resident.target == id && resident.model->digest == m->model->digest)
+            if (resident.model && !resident.discard_on_release && resident.target == id &&
+                resident.model->digest == m->model->digest) {
                 return resident.model->entry.at("context").to_number<uint32_t>();
+            }
         }
         throw Error("Session not resident", 404);
     });
@@ -448,25 +460,35 @@ KSResources ks_resources(const KSPrepared* p) {
         p->input->model->bytes + p->input->request.media.reservation(), uint32_t(p->input->prepared.tokens), 0, 0, 0};
 }
 KSMediaResources ks_media_resources(const KSPrepared* p, uint32_t index) {
-    if (!p || !p->input || index >= p->input->request.media.jobs.size()) return {};
+    if (!p || !p->input || index >= p->input->request.media.jobs.size()) {
+        return {};
+    }
     const auto& job = p->input->request.media.jobs[index];
     const bool video = job.args[3] == "video";
     const auto slots = uint32_t(job.plan[2].as_array().size());
     const auto groups = (slots + 1) / 2;
     // Sliding windows [A,B,B,C,C] use three source frames, not five.
     const auto frames = video && job.plan[3].as_bool() ? groups : slots;
-    return {uint32_t(job.plan[0].as_int64()), uint32_t(job.plan[1].as_int64()),
-            uint32_t(job.w), uint32_t(job.h), uint32_t(video), frames, groups, groups * job.w * job.h};
+    return {uint32_t(job.plan[0].as_int64()),
+            uint32_t(job.plan[1].as_int64()),
+            uint32_t(job.w),
+            uint32_t(job.h),
+            uint32_t(video),
+            frames,
+            groups,
+            groups * job.w * job.h};
 }
 KSChatResources ks_chat_resources(const KSPrepared* p) {
-    if (!p || !p->input) return {};
+    if (!p || !p->input) {
+        return {};
+    }
     const auto& input = *p->input;
     const auto& media = input.request.media;
     KSChatResources result{};
     result.input_tokens = input.prepared.tokens;
     result.context = input.model->entry.at("context").to_number<uint32_t>();
-    result.output_tokens = input.request.limit ? uint32_t(input.request.limit)
-                                              : std::min(4096u, result.context - result.input_tokens);
+    result.output_tokens =
+        input.request.limit ? uint32_t(input.request.limit) : std::min(4096u, result.context - result.input_tokens);
     result.state_bytes = input.model->restore_budget;
     result.media_workspace_bytes = media.reservation();
     result.decoded_bytes = media.bytes;
@@ -475,7 +497,9 @@ KSChatResources ks_chat_resources(const KSPrepared* p) {
     for (uint32_t i = 0; i < result.media_count; ++i) {
         const auto item = ks_media_resources(p, i);
         result.input_pixels += uint64_t(item.width) * item.height * item.sampled_frames;
-        if (item.video) result.video_frames += item.sampled_frames;
+        if (item.video) {
+            result.video_frames += item.sampled_frames;
+        }
     }
     return result;
 }
@@ -515,10 +539,14 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
         // the session mutex here: reset acquires the two in the opposite order.
         auto current = [slot, epoch] { check(slot->epoch.load() == epoch, "session reset", 409); };
         auto& media = input.request.media;
-        lease->permit.reset(new Runtime::Permit(runtime.admit(input.model, id, [current, probe] {
-            current();
-            probe();
-        }, media.reservation())));
+        lease->permit.reset(new Runtime::Permit(runtime.admit(
+            input.model,
+            id,
+            [current, probe] {
+                current();
+                probe();
+            },
+            media.reservation())));
         current();
         lease->permit->media = media.pin(input.model->digest);
         lease->permit->slot.child.cancelled = [current, flag = p->cancelled] {
@@ -545,7 +573,8 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
         check(!*input->cancelled, "cancelled", 499);
         if (ticket->speech) {
             check(input->speech == ticket->speech->plan && std::chrono::steady_clock::now() < ticket->speech->expiry,
-                  "speech permit mismatch or expired", 409);
+                  "speech permit mismatch or expired",
+                  409);
             auto g = std::make_unique<KSGeneration>();
             ticket->disarm();
             g->speech = std::move(ticket->speech);
@@ -616,7 +645,9 @@ const char* ks_next(KSGeneration* g) {
                 }
                 if (part.is_array()) {
                     l.permit->next = part.at(2).to_number<uint64_t>();
-                    l.output->finish(part.at(0).to_number<int>(), part.at(1).as_bool(), part.at(3).to_number<int>(),
+                    l.output->finish(part.at(0).to_number<int>(),
+                                     part.at(1).as_bool(),
+                                     part.at(3).to_number<int>(),
                                      part.at(4).as_object());
                     l.permit->healthy = true;
                     // Remaining events own their serialized bytes. Neither the
@@ -698,9 +729,14 @@ int ks_reset(const KSModel* m, const char* session) {
         }
         std::lock_guard lock(runtime.mutex);
         for (auto& resident : runtime.slots) {
-            if (resident.target != id) continue;
-            if (resident.busy) resident.discard_on_release = true;
-            else resident.close();
+            if (resident.target != id) {
+                continue;
+            }
+            if (resident.busy) {
+                resident.discard_on_release = true;
+            } else {
+                resident.close();
+            }
         }
         runtime.changed.notify_all();
         return 1;
