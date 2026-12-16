@@ -204,9 +204,19 @@ int main() {
         std::string invalid_utf8("\xc0\x80", 2), nul("a\0b", 3), oversized(16 * 1024 * 1024 + 1, 'x');
         for (const auto& text : {invalid_utf8, nul, oversized}) {
             auto arguments = base;
+            reject({"run", "model", text});
+            reject({"run", "model", "--text", text});
+            reject({"run", "model", "--image", "x.png", "--text", text});
             arguments[5] = text;
             reject(arguments);
         }
+        reject({"run", "model", "--text", "\xc3", "--text", "\xa9"});
+        const auto half = std::string_view(oversized).substr(0, 8 * 1024 * 1024);
+        reject({"run", "model", half, half}); // The space between words also counts.
+        reject({"run", "model", "--text", half, "--image", "x.png", "--text", half, "--text", "!"});
+        check(bool(parse_generation_request(std::array<std::string_view, 8>{
+                  "run", "model", "--text", half, "--image", "x.png", "--text", half})),
+              "Exactly 16 MiB of ordered text should be accepted");
         std::println("PASS {} unified generation argument assertions; no filesystem/model/GPU", checks);
         return 0;
     }

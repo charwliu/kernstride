@@ -988,9 +988,6 @@ stream_idle_timeout_ms = 600000
                     check(std::cin.eof() && !std::cin.bad(), "Chat input failed");
                     return;
                 }
-                if (line.ends_with('\r')) {
-                    line.pop_back();
-                }
                 if (line == "/exit" || line == "/quit" || line == "/bye") {
                     return;
                 }

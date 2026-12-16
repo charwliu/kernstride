@@ -184,7 +184,6 @@ int main(int argc, char** argv) {
         }
         auto request = take(parse_generation_request(arguments));
         if (request.conversation) {
-            constexpr size_t max_bytes = 16 * 1024 * 1024;
             if (request.parts.empty() && !isatty(STDIN_FILENO)) {
                 std::array<char, 16384> chunk;
                 bool separate = !request.prompt.empty();
@@ -194,14 +193,12 @@ int main(int argc, char** argv) {
                     }
                     separate = false;
                     request.prompt.append(chunk.data(), static_cast<size_t>(std::cin.gcount()));
-                    require(request.prompt.size() <= max_bytes, ErrorCode::invalid_argument, "Prompt exceeds 16 MiB");
+                    require(request.prompt.size() <= prompt_byte_limit, ErrorCode::invalid_argument, "Prompt exceeds 16 MiB");
                 }
                 require(std::cin.eof() && !std::cin.bad(), ErrorCode::io, "Cannot read prompt");
                 request.single_turn = true;
+                require(valid_prompt(request.prompt), ErrorCode::invalid_argument, prompt_error);
             }
-            require(request.prompt.size() <= max_bytes && json::valid_utf8(request.prompt),
-                    ErrorCode::invalid_argument,
-                    "Prompt must be UTF-8 within 16 MiB");
             if (ks::run_on_server(request)) {
                 return 0;
             }

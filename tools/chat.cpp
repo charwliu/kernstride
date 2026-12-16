@@ -169,9 +169,6 @@ namespace {
                 require(std::cin.eof() && !std::cin.bad(), ErrorCode::io, "Chat input failed");
                 return 0;
             }
-            if (terminal && line.ends_with('\r')) {
-                line.pop_back();
-            }
             if (terminal && (line == "/exit" || line == "/quit" || line == "/bye")) {
                 return 0;
             }

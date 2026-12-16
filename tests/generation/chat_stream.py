@@ -317,6 +317,12 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         out.write(fixture.read_bytes())
         out.truncate(24 * 1024 * 1024)
     server.media = "ok"
+    for args, stdin in [(["--image", str(fixture), "--text", b"\xff"], b""),
+                        (["--text", b"\xc3", "--text", b"\xa9"], b""),
+                        (["prefix"], b"\xff")]:
+        result = subprocess.run(cli + args, input=stdin, capture_output=True, timeout=10)
+        assert result.returncode == 2 and b"UTF-8" in result.stderr and not result.stdout, result
+        assert not server.lookups and not requests
     for args, reason in [
         (["--image", str(wrong)], b"--image signature"),
         (["--video", str(fixture)], b"--video format"),
@@ -391,11 +397,12 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
     master, slave = pty.openpty()
     with subprocess.Popen(cli, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
-            os.write(master, b"cancel\n")
+            os.write(master, b"\xff\ncancel\n")
             assert started.wait(5)
             proc.send_signal(signal.SIGINT)
             os.write(master, b"next\n/exit\n")
             out, err = proc.communicate(timeout=8)
+            assert b"UTF-8" in err, err
             assert proc.returncode == 0 and b"Cancelled" in err and out.endswith(b"visible\n"), (out, err)
             assert len(requests) == 2 and requests[-1]["messages"] == [{"role":"user","content":"next"}]
         finally:

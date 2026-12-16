@@ -29,6 +29,7 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
         request.model = arguments.front();
         std::set<std::string_view> seen;
         bool has_prompt = false, positional = false;
+        size_t ordered_bytes = 0;
         for (size_t i = 1; i < arguments.size(); ++i) {
             const auto flag = arguments[i];
             if (request.conversation) {
@@ -37,6 +38,8 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                     continue;
                 }
                 if (positional || !flag.starts_with("--")) {
+                    const auto used = request.prompt.size() + (request.single_turn ? 1 : 0);
+                    require(valid_prompt(flag, used), ErrorCode::invalid_argument, prompt_error);
                     if (request.single_turn) {
                         request.prompt += ' ';
                     }
@@ -46,7 +49,12 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                 }
                 if (flag == "--text" || flag == "--image" || flag == "--video") {
                     require(i + 1 < arguments.size(), ErrorCode::invalid_argument, "Missing content value");
-                    request.parts.emplace_back(flag, arguments[++i]);
+                    const auto value = arguments[++i];
+                    if (flag == "--text") {
+                        require(valid_prompt(value, ordered_bytes), ErrorCode::invalid_argument, prompt_error);
+                        ordered_bytes += value.size();
+                    }
+                    request.parts.emplace_back(flag, value);
                     continue;
                 }
                 request.local_options = true;
@@ -80,9 +88,7 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
             require(i + 1 < arguments.size(), ErrorCode::invalid_argument, "Missing generation option value");
             const auto value = arguments[++i];
             if (flag == "--prompt") {
-                require(value.size() <= 16 * 1024 * 1024 && json::valid_utf8(value),
-                        ErrorCode::invalid_argument,
-                        "Prompt must be UTF-8 within16MiB");
+                require(valid_prompt(value), ErrorCode::invalid_argument, prompt_error);
                 request.prompt = value;
                 has_prompt = true;
             } else if (flag == "--verify-rows") {

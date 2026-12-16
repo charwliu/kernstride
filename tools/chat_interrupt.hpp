@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include "generation_request.hpp"
 
 namespace engine::cli {
 // Only interactive run owns SIGINT. Check the flag at transport or backend
@@ -47,6 +48,13 @@ public:
             }
             bool ok = bool(std::getline(std::cin, line));
             if (!requested()) {
+                if (ok && line.ends_with('\r')) {
+                    line.pop_back();
+                }
+                if (ok && !valid_prompt(line)) {
+                    std::cerr << prompt_error << '\n';
+                    continue;
+                }
                 return ok;
             }
             std::clearerr(stdin);

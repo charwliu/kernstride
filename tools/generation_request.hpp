@@ -11,9 +11,16 @@
 #include <utility>
 #include <vector>
 #include "kernstride/error.hpp"
+#include "kernstride/json.hpp"
 #include "kernstride/qwen4_model.hpp"
 
 namespace engine::cli {
+
+inline constexpr size_t prompt_byte_limit = 16 * 1024 * 1024;
+inline constexpr char prompt_error[] = "Prompt must be UTF-8 within 16 MiB";
+inline bool valid_prompt(std::string_view text, size_t used = 0) {
+    return used <= prompt_byte_limit && text.size() <= prompt_byte_limit - used && json::valid_utf8(text);
+}
 
 /** @brief 统一入口允许的显式执行后端。 */
 enum class GenerationBackend {
