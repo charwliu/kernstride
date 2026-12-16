@@ -1,4 +1,4 @@
-#include "native.hpp"
+#include "registry.hpp"
 #include "../generation_request.hpp"
 #include "model.hpp"
 #include <cerrno>
@@ -24,13 +24,15 @@ P tag(S name){
 }
 void reg(S name,P source,int cap){
  check(cap>0&&cap<=131072&&!source.empty(),"model context");
+ auto record=tag(name);
+ RegistrationLock lock(name,false);
  auto path=checkpoint_path(source);
  auto files=inventory(path);
  auto descriptor=describe(path);
  check(uint64_t(cap)<=descriptor.at("context").to_number<uint64_t>(),"capacity");
  V bits=fs::is_directory(path)?descriptor.at("bits"):V("GGUF");
  auto manifest=seal(path,files);
- atomic(tag(name),serialize(O{{"descriptor",descriptor},{"manifest",manifest},{"id",name},{"path",path.string()},{"context",cap},{"bits",bits},{"created",time(nullptr)},{"revision",uid("rev_")}}));
+ atomic(record,serialize(O{{"descriptor",descriptor},{"manifest",manifest},{"id",name},{"path",path.string()},{"context",cap},{"bits",bits},{"created",time(nullptr)},{"revision",uid("rev_")}}));
 }
 // Only local CLI actions can register cached repos. HTTP clients see the registry alone.
 void ensure_cached(const S& name){
@@ -122,7 +124,8 @@ void launch(S name,bool config,std::vector<S> args){
  auto all=models();if(name.empty()&&!all.empty())name=all.begin()->key();
  check(all.contains(name),"model");auto m=all.at(name).as_object();
  bool images=false,parallel=false;S profileID="offline";
- if(!config||fs::is_socket(opt.admin)){
+ const bool online=!config||fs::is_socket(opt.admin);
+ if(online){
  auto profile=control("capabilities",name);
  check(profile.at("revision")==m.at("revision")&&profile.at("context")==m.at("context")&&
       str(profile.at("identity"))==sha(serialize(A{m.at("manifest"),engine_identity()})),"model changed");
@@ -142,9 +145,12 @@ void launch(S name,bool config,std::vector<S> args){
  check(!fs::is_symlink(profile)&&(!fs::exists(profile)||read(profile).starts_with(mark)),"unmanaged profile");
  auto cap=m.at("context").to_number<int>();
  O info{{"slug",name},{"display_name",name},{"context_window",cap},{"priority",0},{"visibility","list"},{"supported_in_api",true},{"supported_reasoning_levels",A{}},{"supports_reasoning_summaries",false},{"support_verbosity",false},{"supports_parallel_tool_calls",parallel},{"input_modalities",images?A{"text","image"}:A{"text"}},{"shell_type","shell_command"},{"experimental_supported_tools",A{}},{"truncation_policy",O{{"mode","tokens"},{"limit",std::min(10000,cap/4)}}},{"base_instructions","You are a coding assistant. Use available functions to inspect the workspace, make requested changes and verify them. Report results accurately."}};
+ if(!online)info.erase("context_window");
  auto payload=serialize(O{{"models",A{info}}});auto catalog=root/("kernstride-models-"+sha(profileID+payload)+".json");
  check(!fs::is_symlink(catalog)&&(!fs::exists(catalog)||read(catalog)==payload),"unmanaged catalog");
- auto toml=mark+"model_provider = \"kernstride\"\nmodel = "+serialize(V(name))+"\nmodel_catalog_json = "+serialize(V(catalog.string()))+"\nmodel_context_window = "+std::to_string(cap)+"\nmodel_auto_compact_token_limit = "+std::to_string(cap*8/10)+R"(
+ auto toml=mark+"model_provider = \"kernstride\"\nmodel = "+serialize(V(name))+"\nmodel_catalog_json = "+serialize(V(catalog.string()))+"\n";
+ if(online)toml+="model_context_window = "+std::to_string(cap)+"\nmodel_auto_compact_token_limit = "+std::to_string(cap*8/10);
+ toml+=R"(
 web_search = "disabled"
 
 [model_providers.kernstride]
@@ -372,7 +378,19 @@ int main_cli(int argc,char**argv){
  else{
  O all=cmd=="ps"?control("ps").as_object():models();
  auto name=cmd=="show"?next():S{};check(name.empty()||all.contains(name),"model");
- for(auto&[k,v]:all)if(name.empty()||name==k)std::cout<<k<<'\t'<<(v.at("bits").is_string()?str(v.at("bits")):serialize(v.at("bits")))<<'\t'<<v.at("context")<<'\t'<<str(v.at("path"))<<'\n';
+ for(auto&[k,v]:all)if(name.empty()||name==k){
+    auto& entry=v.as_object();
+    std::cout<<field(entry,"id")<<'\t'<<(v.at("bits").is_string()?str(v.at("bits")):serialize(v.at("bits")))
+             <<'\t'<<v.at("context")<<'\t'<<str(v.at("path"));
+    if(cmd=="show"){
+        std::cout<<"\tvisual="<<std::boolalpha<<visual(entry)<<"\tdescriptor="<<v.at("descriptor");
+    }else if(cmd=="ps"){
+        auto& idle=v.at("idle_unload_seconds");
+        std::cout<<"\tslot="<<k<<"\treserved_bytes="<<v.at("reserved_bytes")<<"\tdevice_bytes="<<v.at("device_bytes")
+                 <<"\tidle_unload_seconds="<<(idle.is_null()?"busy":serialize(idle));
+    }
+    std::cout<<'\n';
+ }
  }
  return 0;
 }

@@ -192,10 +192,10 @@ void timeout(int fd,int seconds){
 template<class T> S readline(T&s){
  net::streambuf b(65536);net::read_until(s,b,"\n");S line;std::getline(std::istream(&b),line);return line;
 }
-void manage(Local::socket s,MediaEndpoints& media){
- timeout(s.native_handle(),30);V result;
+void manage(Local::socket s,MediaEndpoints& media,V a){
+ V result;
  try{
- auto a=j::parse(readline(s));auto op=str(a.at(0));
+ auto op=str(a.at(0));
  if((op=="load"||op=="stop") && media.registry.contains(str(a.at(1)))) {
     auto id=str(a.at(1));
     if(op=="load") media.load(id); else media.stop(id);
@@ -210,7 +210,7 @@ void manage(Local::socket s,MediaEndpoints& media){
    profile["profile"]=sha(serialize(profile));result=profile;
  }}
  else if(op=="clear")runtime.release({},true);
- else if(op=="stop")runtime.release(str(a.at(1)));
+ else if(op=="stop"){auto name=str(a.at(1));check(!name.empty(),"model");runtime.release(name);}
  else if(op=="runtime"){result=runtime.report();result.as_object()["media_models"]=media.status();}
  else result=runtime.status();
  }catch(...){result=O{{"error","model not available"}};}
@@ -244,15 +244,17 @@ void handle(Socket s, MediaEndpoints& media){
  if(!opt.key.empty()&&sha(S(req[http::field::authorization]))!=sha("Bearer "+opt.key))throw Error("API key",401,"invalid_api_key");
  S path(req.target());path=path.substr(0,path.find('?'));
  if(req.method()==http::verb::get){
+ const S prefix="/v1/models/";
+ const auto id=path.starts_with(prefix)?decode_model_id(std::string_view(path).substr(prefix.size())):S{};
  A list;auto registry=models();
  for(const auto& name:media.names()){
     check(!registry.contains(name),"duplicate model id",409);
     O x{{"object","model"},{"id",name},{"owned_by","kernstride"},{"created",0}};
-    if(path=="/v1/models/"+name){reply(x);return;}list.emplace_back(x);
+    if(id==name){reply(x);return;}list.emplace_back(x);
  }
  for(auto&[name,m]:registry){
  O x{{"object","model"},{"id",name},{"owned_by","kernstride"},{"created",m.at("created")}};
- if(path=="/v1/models/"+S(name)){reply(x);return;}list.emplace_back(x);
+ if(id==S(name)){reply(x);return;}list.emplace_back(x);
  }
  check(path=="/v1/models","endpoint",404);reply({{"object","list"},{"data",list}});return;
  }
@@ -386,7 +388,7 @@ int serve(){
  Local::acceptor admin(ctx,Local::endpoint(opt.admin.string()));
  signal(SIGTERM,stop);signal(SIGINT,stop);
  std::cerr<<"KernStride http://"<<opt.host<<"/v1\n";
- net::thread_pool pool(8),admin_pool(1);std::counting_semaphore<8> slots(8);
+ net::thread_pool pool(8),admin_pool(1),queries(2);std::counting_semaphore<8> slots(8);
  while(!stopping){
  pollfd p[]={{http.native_handle(),POLLIN,0},{admin.native_handle(),POLLIN,0}};
  runtime.status(true);
@@ -401,10 +403,23 @@ int serve(){
  }
  else net::post(pool,[x=std::move(socket),&slots,&media]()mutable{try{handle(std::move(x),media);}catch(...){}slots.release();});
  }
- if(p[1].revents&POLLIN){auto s=admin.accept();net::post(admin_pool,[x=std::move(s),&media]()mutable{try{manage(std::move(x),media);}catch(...){}});}
+ if(p[1].revents&POLLIN){
+    auto s=admin.accept();
+    net::post(queries,[x=std::move(s),&media,&admin_pool]()mutable{
+        try{
+            timeout(x.native_handle(),30);
+            auto args=j::parse(readline(x));
+            auto op=str(args.at(0));
+            if(op=="ps"||op=="runtime")manage(std::move(x),media,std::move(args));
+            else net::post(admin_pool,[y=std::move(x),&media,a=std::move(args)]()mutable{
+                try{manage(std::move(y),media,std::move(a));}catch(...){}
+            });
+        }catch(...){}
+    });
  }
  }
- fs::remove(opt.admin);pool.join();admin_pool.join();runtime.release();return 0;
+ }
+ fs::remove(opt.admin);pool.join();queries.join();admin_pool.join();runtime.release();return 0;
 }
 }
 

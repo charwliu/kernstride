@@ -517,7 +517,9 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 ### 生命周期与恢复
 
-运行时公开 `loading → warming → ready` 的状态与阶段进度，按需进入 `idle`、`recovering` 或 `failed`。新请求可以触发装载，只有 `ready` 才为生成分配执行资源。状态包含已生效模型身份、能力、实际容量和最近失败阶段。空闲释放先确认无在途命令，再释放可重建计划和空闲状态。
+通过 `sh tests/generation/management.sh build "$QWEN4_OQ4E"` 在隔离目录检查模型登记冲突、编码标签、离线配置、超时诊断、状态查询和按标签卸载。
+
+运行时公开 `loading → warming → ready` 的状态与阶段进度，按需进入 `idle`、`recovering` 或 `failed`。新请求可以触发装载，只有 `ready` 才为生成分配执行资源。状态包含已生效模型身份、能力、实际容量和最近失败阶段。失败槽释放资源后保留模型名、身份、容量和失败阶段，直到槽位再次接纳请求。空闲释放先确认无在途命令，再释放可重建计划和空闲状态。
 
 | 故障 | 处理 |
 | --- | --- |
@@ -643,7 +645,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 | `--tts-model [ID=]PATH` · `qwen3-tts` | `/v1/audio/speech` | 可重复注册 CustomVoice 和 Base 快照。前者用 `voice`，后者用 `reference_audio` 和可选 `reference_text`，语速固定为 1，返回 WAV |
 | `--image-model [ID=]PATH` · `qwen-image-2.1` | `/v1/images/generations`、`/v1/images/edits` | `prompt` 及可选 `size`、`steps`、`guidance`、`seed`。编辑另传 `image`，JSON 数组支持 1–8 张。只生成一张，响应为 `data[0].b64_json` 中的 PNG |
 
-图像和 TTS 参数可重复使用，模型 ID 必须唯一。`kernstride stop ID` 释放空闲模型，`kernstride load ID` 或后续请求重新加载，`ps --json` 的 `media_models` 显示加载与占用状态。媒体端点沿用排队和服务时限。识别发送 `speech.segment`，合成发送 `speech.audio`（Base64 PCM，流式 `response_format=pcm`），终止事件为 `speech.completed`。图像发送 `image.progress`，最终由 `image.completed` 返回 PNG。开始流式响应后的错误发送 `error`，不重放任务。
+图像和 TTS 参数可重复使用，模型 ID 必须唯一。同一登记目录中的服务在运行期间持有媒体 ID 的共享文件锁。语言模型登记以独占锁保护同名标签，冲突时拒绝写入。`kernstride stop ID` 释放空闲模型，`kernstride load ID` 或后续请求重新加载，`ps --json` 的 `media_models` 显示加载与占用状态。媒体端点沿用排队和服务时限。识别发送 `speech.segment`，合成发送 `speech.audio`（Base64 PCM，流式 `response_format=pcm`），终止事件为 `speech.completed`。图像发送 `image.progress`，最终由 `image.completed` 返回 PNG。开始流式响应后的错误发送 `error`，不重放任务。
 
 **已实现。** `kernstride serve` 在本机常驻，CLI、OpenAI SDK 和 Codex 通过同一服务使用 Qwen4。HTTP 层只负责鉴权、协议转换、流控和取消。服务前端、工具协议、模型登记、媒体计划和 Codex 启动器统一使用原生 C++23，运行时不依赖 Python 解释器。原生 worker 持有一个独占 Qwen4 会话和一份提交前缀。模型、分词、Metal 推理与 CLI 共用 C++ 实现。
 
@@ -682,9 +684,9 @@ kernstride stop qwen4:oq4e
 | `serve` | 前台监听 `127.0.0.1:11435`，以便与 Ollama 共存。`KERNSTRIDE_HOST` 统一指定客户端和服务端地址。端口冲突直接报错。 |
 | `create <name:tag> -f Modelfile` | `FROM` 接受本地路径或 `Synomancer/模型名`，`PARAMETER num_ctx 65536` 指定上下文。相对路径以文件目录为基准。校验本地快照或 GGUF 后原子登记引用。未知指令报错。 |
 | `pull <name:tag>`、`rm <name:tag>` | 从配置的模型目录清单解析仓库、修订和校验值，复用本地完整分片，校验通过后发布。移除只解除本地标签绑定，保留外部文件和共享快照。 |
-| `list` / `ls`、`show <model>`、`ps` | 分别列出已登记模型、查看模型能力和量化格式、列出实际驻留模型及内存、上下文容量和空闲卸载时间。 |
+| `list` / `ls`、`show <model>`、`ps` | 保留名称、量化、上下文和路径四列。`show` 追加视觉能力和模型描述。`ps` 按语言槽列出预留与设备字节数及距离空闲卸载的秒数，忙时显示 `busy`（JSON 为 `null`）。只读查询独立于装载和卸载命令。 |
 | `run <model> [prompt]` | 交互终端无提示时进入多轮对话。管道输入与提示合成一次请求，逐块写 stdout，诊断写 stderr。Ctrl-C 取消本轮。 |
-| `stop <model>` | 停止接纳该模型的新请求，排空在途工作后卸载，保留标签和服务进程。 |
+| `stop <model>` | 语言模型按标签暂停接纳，排空该标签的在途工作后卸载，保留标签和服务进程。排队请求保留原时限，其他标签和媒体任务仍可接纳。 |
 | `launch codex [--model <model>] [--config]` | 选择通过工具调用验收的模型。默认启动 Codex，`--config` 只生成配置。 |
 
 标签如 `qwen4:oq4e`、`qwen4:8bit` 分别绑定实际模型产物，不能通过改名改变精度。请求接纳时固定修订和量化身份，重绑标签不改变在途请求。登记、下载、卸载走当前用户专属的本地管理通道，HTTP 请求只能引用已登记模型名。`kernstride bench` 使用固定输入在进程内生成，输出目录、执行轨迹和性能指标只用于该命令。
@@ -695,7 +697,7 @@ kernstride stop qwen4:oq4e
 
 | 接口 | 请求和结果 |
 | --- | --- |
-| [GET /v1/models](https://platform.openai.com/docs/api-reference/models/list)、`GET /v1/models/{id}` | 返回授权可见的已登记模型列表或单个模型对象。ID 与 CLI 标签一致。查询不触发权重装载。 |
+| [GET /v1/models](https://platform.openai.com/docs/api-reference/models/list)、`GET /v1/models/{id}` | 返回授权可见的已登记模型列表或单个模型对象。ID 与 CLI 标签一致。单模型查询在去除查询串后只解码一次百分号编码，允许编码的冒号和仓库名分隔符。查询不触发权重装载。 |
 | [POST /v1/chat/completions](https://platform.openai.com/docs/api-reference/chat/create) | 接受 `model`、`messages`、`max_completion_tokens`、`stream`、`stream_options.include_usage`。返回 `chat.completion` 或 `chat.completion.chunk`。支持单个 choice。 |
 | [POST /v1/responses](https://platform.openai.com/docs/api-reference/responses/create) | 接受 `model`、`instructions`、字符串或有序条目数组 `input`、`max_output_tokens`、`stream`。返回含 `id`、`status`、`output` 和 `usage` 的 Response 或具名 SSE 事件。Codex 使用此接口。 |
 
@@ -796,7 +798,7 @@ supports_websockets = false
 
 **已实现。** 启动器检查本地登记目录、视觉配置、两份处理器和 333 个视觉张量的名称、形状、类型及文件区间，并从管理通道读取当前加载的模型身份、修订号、上下文容量、推测模式、媒体上限和配置摘要。
 
-**已实现。** 启动器向同一服务的 `/v1/responses` 发送本地生成的纯红色 PNG 和颜色问题。确认回复包含独立的英文单词 red，且探测前后配置一致，才在目录中声明图像能力。离线 `--config` 或图像探测未通过时只声明文本。目录名绑定配置摘要。模型身份或版本变化会中止本次启动。Codex 不声明原生视频能力。
+**已实现。** 启动器向同一服务的 `/v1/responses` 发送本地生成的纯红色 PNG 和颜色问题。确认回复包含独立的英文单词 red，且探测前后配置一致，才在目录中声明图像能力。离线 `--config` 或图像探测未通过时只声明文本。离线配置省略 profile 中的上下文窗口、自动压缩阈值和模型目录中的上下文窗口。在线验证后重新生成配置才写入这些值。目录名绑定配置摘要。模型身份或版本变化会中止本次启动。Codex 不声明原生视频能力。
 
 验收使用本机 Codex 附加一张含随机标识的截图，提示中不泄露标识。确认请求确实包含 `input_image`，核对识别结果、工具调用、回填后的流式续答和实际复用位置。替换同尺寸图片再试，答案须随内容改变。另测纯文本目录拒绝图片、超预算与断连，保留脱敏事件及计量。
 

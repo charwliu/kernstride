@@ -1,7 +1,8 @@
 #pragma once
 #include "kernstride/inference_bridge.h"
-#include "native.hpp"
+#include "registry.hpp"
 #include "kernstride/json.hpp"
+#include <atomic>
 #include <thread>
 #include <mutex>
 
@@ -13,7 +14,9 @@ struct MediaEndpoints {
         P path;
         std::mutex mutex;
         ModelPtr model;
+        std::atomic<bool> loaded{false};
     };
+    std::map<S, std::unique_ptr<RegistrationLock>> registrations;
     std::map<S, Entry> registry;
     template <class T>
     static T checked(T result) {
@@ -30,6 +33,9 @@ struct MediaEndpoints {
             auto& item = registry[name];
             item.architecture = spec.first;
             item.path = spec.second;
+        }
+        for (const auto& [name, item] : registry) {
+            registrations.emplace(name, std::make_unique<RegistrationLock>(name, true));
         }
         auto text = models();
         for (auto& [name, item] : registry) {
@@ -50,6 +56,7 @@ struct MediaEndpoints {
                       "media architecture");
             }
             e.model = std::move(m);
+            e.loaded = true;
         }
         return e.model;
     }
@@ -58,11 +65,16 @@ struct MediaEndpoints {
         std::lock_guard guard(e.mutex);
         check(e.model.use_count() <= 1, "model busy", 409);
         e.model.reset();
+        e.loaded = false;
     }
     O status() {
         O result;
         for (auto& [name, e] : registry) {
-            std::lock_guard guard(e.mutex);
+            std::unique_lock guard(e.mutex, std::try_to_lock);
+            if (!guard) {
+                result[name] = O{{"architecture", e.architecture}, {"loaded", e.loaded.load()}, {"busy", true}};
+                continue;
+            }
             result[name] =
                 O{{"architecture", e.architecture}, {"loaded", bool(e.model)}, {"busy", e.model.use_count() > 1}};
         }

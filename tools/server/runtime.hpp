@@ -14,11 +14,20 @@ struct Resident {
     std::atomic<const char*> retryStage{""};
     std::atomic<const char*> retryReason{""};
     S failure, target;
+    // Keep only scalar diagnostics after closing a failed worker.
+    S identity, label;
+    uint64_t capacity = 0;
     uint64_t committed = 0, pinned_position = 0, pinned_bytes = 0;
     S pinned_source;
     double queue_ms = 0, memory_ms = 0, execution_ms = 0;
     uint64_t generation = 0;
     std::chrono::steady_clock::time_point last{};
+    static constexpr auto idleTimeout = std::chrono::minutes(5);
+    V idle_seconds() const {
+        if (busy || !model) return nullptr;
+        return std::max<int64_t>(0, std::chrono::ceil<std::chrono::seconds>(
+            last + idleTimeout - std::chrono::steady_clock::now()).count());
+    }
     void close() {
         child.close();
         if (shared_memory.data) {
@@ -407,7 +416,10 @@ struct Runtime {
 
         std::unique_lock lock(mutex);
         const auto expiry = start + wait;
-        const auto id = queue.push(model->digest, target, expiry);
+        auto label = field(model->entry, "id");
+        auto identity = model->digest;
+        const auto capacity = model->entry.at("context").to_number<uint64_t>();
+        const auto id = queue.push(model->digest, target, expiry, label);
         bool queued = true;
         Clock::duration memory_wait{};
         auto busy = [&](const S& digest, const S& session) { return unavailable(digest, session); };
@@ -516,6 +528,10 @@ struct Runtime {
                             }
                             w.host += temporary;
                         }
+                        selected->failure.clear();
+                        selected->label = std::move(label);
+                        selected->identity = std::move(identity);
+                        selected->capacity = capacity;
                         selected->model = std::move(model);
                         selected->target = std::move(target);
                         selected->retries = 0;
@@ -560,12 +576,18 @@ struct Runtime {
     }
     void release(S name = {}, bool clear = false) {
         std::unique_lock lock(mutex);
-        draining = true;
-        changed.wait(lock, [&] { return std::ranges::none_of(slots, [](auto& s) { return s.busy; }); });
+        auto matches = [&](const Resident& s) { return s.model && (name.empty() || s.label == name); };
+        draining = name.empty();
+        queue.drain(name);
+        changed.notify_all();
+        changed.wait(lock, [&] {
+            return std::ranges::none_of(slots, [&](const auto& s) { return s.busy && matches(s); });
+        });
         draining = false;
+        queue.drain({});
         changed.notify_all();
         for (auto& s : slots) {
-            if (s.model && (name.empty() || field(s.model->entry, "id") == name)) {
+            if (matches(s)) {
                 s.close();
             }
         }
@@ -635,9 +657,10 @@ struct Runtime {
                                     {"device_bytes", w.current},
                                     {"device_peak_bytes", w.peak},
                                     {"denied_bytes", s.denied},
-                                    {"identity", s.model ? s.model->digest : S{}},
-                                    {"model", s.model ? field(s.model->entry, "id") : S{}},
-                                    {"capacity", s.model ? s.model->entry.at("context") : V{}}});
+                                    {"identity", s.identity},
+                                    {"model", s.label},
+                                    {"capacity", s.capacity},
+                                    {"idle_unload_seconds", s.idle_seconds()}});
         }
         O media;
         for (size_t i : {8, 9}) {
@@ -671,12 +694,16 @@ struct Runtime {
         O result;
         for (auto& s : slots) {
             if (s.model) {
-                if (expire && !s.busy && Clock::now() - s.last > std::chrono::minutes(5)) {
+                if (expire && !s.busy && Clock::now() - s.last >= Resident::idleTimeout) {
                     s.close();
                 } else if (!expire && (!s.busy || std::string_view(s.phase.load()) == "ready")) {
                     auto& m = s.model->entry;
-                    result[field(m, "id")] =
-                        O{{"path", m.at("path")}, {"context", m.at("context")}, {"bits", m.at("bits")}};
+                    SharedMemory::Lease ledger(shared_memory, 0);
+                    auto& w = shared_memory.data->workers[s.index];
+                    result[std::to_string(s.index)] =
+                        O{{"id", s.label}, {"path", m.at("path")}, {"context", m.at("context")},
+                          {"bits", m.at("bits")}, {"reserved_bytes", w.charge()}, {"device_bytes", w.current},
+                          {"idle_unload_seconds", s.idle_seconds()}};
                 }
             }
         }

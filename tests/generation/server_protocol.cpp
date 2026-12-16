@@ -95,6 +95,14 @@ static void tool_probe_test() {
 }
 
 static void admission_test() {
+    check(decode_model_id("test%3av1") == "test:v1" &&
+          decode_model_id("org%2Fmodel") == "org/model" &&
+          decode_model_id("test%253Av1") == "test%3Av1", "decode model ID exactly once");
+    for (auto bad : {"x%", "x%0", "%XX", "%00", "%0A"}) {
+        bool rejected = false;
+        try { decode_model_id(bad); } catch (const Error& e) { rejected = e.status == 400; }
+        check(rejected, "invalid encoded model ID");
+    }
     AdmissionQueue q;
     auto now = AdmissionClock::now(), end = now + std::chrono::seconds(1);
     auto expired = q.push("m", "x", now);
@@ -105,6 +113,16 @@ static void admission_test() {
     auto other = q.push("other", "a", end);
     auto busy = [](const S& m, const S& s) { return m == "m" && s == "a"; };
     auto idle = [](const S&, const S&) { return false; };
+    AdmissionQueue paused;
+    auto stopped = paused.push("artifact", "a", end, "one");
+    auto alias = paused.push("artifact", "b", end, "two");
+    auto media = paused.push("@speech", "@speech", end);
+    paused.drain("one");
+    check(!paused.eligible(stopped, now, idle) && paused.eligible(alias, now, idle), "stop by label");
+    paused.grant(alias);
+    check(paused.eligible(media, now, idle), "stop does not drain media");
+    paused.drain({});
+    check(paused.eligible(stopped, now, idle), "resume original queue position");
     check(q.eligible(a, now, idle) && !q.eligible(a2, now, idle), "FIFO within a session");
     check(q.eligible(b, now, busy), "blocked session cannot block unrelated requests");
     q.cancel(expired);

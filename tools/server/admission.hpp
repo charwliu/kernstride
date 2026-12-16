@@ -18,18 +18,21 @@ inline std::chrono::milliseconds request_limit(std::string_view field, unsigned 
 // FIFO within each session. Anonymous requests each have their own turn.
 class AdmissionQueue {
     struct Entry {
-        S model, session;
+        S model, session, label;
         AdmissionClock::time_point expiry;
         AdmissionClock::time_point retry{};
         unsigned bypasses = 0;
     };
     std::list<Entry> pending;
-    S lastModel, lastSession;
+    S lastModel, lastSession, drainingLabel;
 
 public:
     using Ticket = std::list<Entry>::iterator;
-    Ticket push(const S& model, const S& session, AdmissionClock::time_point expiry) {
-        return pending.emplace(pending.end(), Entry{model, session, expiry});
+    // Named stops are serialized on the management thread. Preserve queued
+    // requests and their deadlines while allowing unrelated groups to run.
+    void drain(S label) { drainingLabel = std::move(label); }
+    Ticket push(const S& model, const S& session, AdmissionClock::time_point expiry, S label = {}) {
+        return pending.emplace(pending.end(), Entry{model, session, std::move(label), expiry});
     }
     size_t size() const {
         return pending.size();
@@ -51,7 +54,7 @@ public:
         auto repeat = pending.end();
         auto first = pending.end();
         for (auto it = pending.begin(); it != pending.end(); ++it) {
-            if (it->expiry <= now || busy(it->model, it->session)) {
+            if ((!drainingLabel.empty() && it->label == drainingLabel) || it->expiry <= now || busy(it->model, it->session)) {
                 continue;
             }
             if (!it->session.empty() && std::any_of(pending.begin(), it, [&](const Entry& prior) {

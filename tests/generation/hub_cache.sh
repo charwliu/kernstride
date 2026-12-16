@@ -30,6 +30,9 @@ done
 "$exe" launch codex --model "$id" --config >"$work/profile"
 catalog=$(sed -n 's/^model_catalog_json = "\(.*\)"/\1/p' "$CODEX_HOME/kernstride.config.toml")
 test "$(plutil -extract models.0.slug raw "$catalog")" = "$id"
+test "$(plutil -extract models.0.context_window raw "$catalog")" = 65536
+grep -qx 'model_context_window = 65536' "$CODEX_HOME/kernstride.config.toml"
+grep -qx 'model_auto_compact_token_limit = 52428' "$CODEX_HOME/kernstride.config.toml"
 test "$(plutil -extract models.0.input_modalities.1 raw "$catalog")" = image
 snapshot=$("$exe" show "$id" | cut -f4)
 test -d "$snapshot"

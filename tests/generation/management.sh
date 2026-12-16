@@ -1,0 +1,78 @@
+#!/bin/sh
+# Use an isolated registry, profile and loopback endpoint.
+set -eu
+umask 077
+exe=$(cd "$1" && pwd)/kernstride
+model=$(cd "$2" && pwd)
+work=$(mktemp -d "${TMPDIR:?}/ks-management.XXXXXX")
+export KERNSTRIDE_HOME=$work CODEX_HOME=$work/codex KERNSTRIDE_HOST=127.0.0.1:${KS_TEST_PORT:-31976}
+unset KERNSTRIDE_API_KEY KS_VISION_AUDIT KS_VISION_AUDIT_DIR
+server=
+trap 'status=$?; if [ -n "$server" ]; then kill "$server" 2>/dev/null || :; wait "$server" || :; fi; if [ "$status" != 0 ]; then tail -25 "$work/log"; fi; rm -rf "$work"' EXIT
+printf 'FROM "%s"\nPARAMETER num_ctx 65536\n' "$model" >"$work/Modelfile"
+"$exe" create test:v1 -f "$work/Modelfile"
+"$exe" launch codex --model test:v1 --config
+"$exe" show test:v1 | grep -q 'visual=.*descriptor=.*"mtp"'
+"$exe" serve --speech --sessions 1 --cache-ram-mib 0 >"$work/log" 2>&1 &
+server=$!
+until grep -q 'KernStride http' "$work/log"; do kill -0 "$server"; sleep .2; done
+python3 - "$exe" <<'PY'
+import concurrent.futures, http.client, json, os, pathlib, subprocess, sys, time
+exe = sys.argv[1]
+home = pathlib.Path(os.environ['KERNSTRIDE_HOME'])
+profile = home / 'codex'
+config = (profile / 'kernstride.config.toml').read_text()
+assert 'model_context_window' not in config and 'model_auto_compact_token_limit' not in config
+entry = json.loads(next(profile.glob('kernstride-models-*.json')).read_text())['models'][0]
+assert entry['input_modalities'] == ['text'] and 'context_window' not in entry
+
+def request(path, status, body=None, headers=None):
+    conn = http.client.HTTPConnection(os.environ['KERNSTRIDE_HOST'], timeout=180)
+    conn.request('POST' if body else 'GET', '/v1/' + path, json.dumps(body) if body else None, headers or {})
+    response = conn.getresponse()
+    data = response.read()
+    conn.close()
+    assert response.status == status, (response.status, data[:300])
+    return json.loads(data)
+
+def sessions():
+    return json.loads(subprocess.check_output([exe, 'ps', '--json'], timeout=3))['sessions']
+
+bad = subprocess.run([exe, 'create', 'apple-speech', '-f', home / 'Modelfile'], capture_output=True)
+assert bad.returncode and b'model id in use' in bad.stderr, bad
+assert len(request('models', 200)['data']) == 2
+assert request('models/test%3Av1', 200) == request('models/test:v1', 200)
+request('models/test%XZ', 400)
+body = dict(model='test:v1', input='Count from 1 to 500', max_output_tokens=128)
+assert request('responses', 504, body, {'X-KernStride-Service-Ms':'1'})['error']['code'] == 'service_timeout'
+failed, = sessions()
+assert failed['failure'] and failed['model'] == 'test:v1' and failed['capacity'] == 65536
+assert failed['identity'] and not failed['reserved_bytes'] and not failed['device_bytes']
+with concurrent.futures.ThreadPoolExecutor() as pool:
+    future = pool.submit(request, 'responses', 200, body)
+    deadline = time.monotonic() + 120
+    while not any(s['busy'] for s in sessions()):
+        assert not future.done() and time.monotonic() < deadline
+        time.sleep(.05)
+    subprocess.run([exe, 'stop', 'unrelated'], timeout=3, check=True)
+    assert not future.done()
+    future.result()
+    ps = subprocess.check_output([exe, 'ps'], text=True)
+    assert all(key in ps for key in ('test:v1', 'reserved_bytes=', 'device_bytes=', 'idle_unload_seconds='))
+    assert subprocess.run([exe, 'stop', ''], capture_output=True).returncode
+    idle, = sessions()
+    assert 0 < idle['idle_unload_seconds'] <= 300 and not idle['failure']
+    future = pool.submit(request, 'responses', 200, dict(body, input='Write 500 lines of Python', max_output_tokens=512))
+    deadline = time.monotonic() + 20
+    while not any(s['busy'] for s in sessions()):
+        assert not future.done() and time.monotonic() < deadline
+        time.sleep(.05)
+    with subprocess.Popen([exe, 'stop', 'test:v1']) as stop:
+        time.sleep(.15)
+        assert sessions()[0]['busy'] and stop.poll() is None
+        request('audio/speech', 504, dict(model='apple-speech', input='hello'),
+                {'X-KernStride-Queue-Ms':'100', 'X-KernStride-Service-Ms':'1'})
+        future.result()
+        assert stop.wait(timeout=5) == 0 and not sessions()
+print('management checks passed')
+PY
