@@ -232,6 +232,8 @@ build/kernstride launch codex --model qwen4:oq4e -- exec --image a.png "读出�
 
 Responses 用 `input_image.image_url`，Chat 用 `image_url.url`，只接受 PNG、JPEG、WebP 的内联 Base64 data URL。原生 MP4 和 MOV 走 `POST /kernstride/v1/responses` 的 `input_video.video_data`，可附带整数微秒区间 `[start_us,end_us)`。服务按时间采样至多 16 帧。原生视频的 `temporal_mode` 默认 `auto`，对短小、低帧率片段可采用重叠时间组，保留中间帧细节。重叠分组超出预算时，服务先尝试标准配对，再决定是否拒绝请求。指定 `paired` 使用上游非重叠双帧分组，奇数末帧复制。最多 16 个媒体项、4096 个视觉词元。Codex 只声明图像和文本输入。
 
+启用 SSD 缓存后，`--cache-global-mib` 限制缓存总占用（默认 32768 MiB），`--cache-write-mib` 限制每个请求累计写入的字节数（默认 8192 MiB）。语言快照和视觉特征共用写入预算，包含文件头和失败前已写入的数据。设为 0 可停止写入新条目，仍可读取已有缓存。
+
 视觉特征缓存独立设置 `--feature-ram-mib` 和 `--feature-ssd-mib`，默认 128 和 1024 MiB。启用 SSD 前缀缓存后才写入磁盘，媒体特征也未加密。只在相同模型和执行配置下比较缓存恢复的逐位一致性。跨解码模式的逐位一致性尚未全面验证。小字图片可能误读，标准配对模式在相邻画面文字不同的视频上可能漏读第二个时间槽。
 
 ```sh

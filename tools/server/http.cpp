@@ -16,6 +16,7 @@
 #include "../../src/runtime/worker_memory.hpp"
 
 #include "admission.hpp"
+#include "cache_name.hpp"
 #include "kernstride/json.hpp"
 #include "media_endpoints.hpp"
 #include "model.hpp"
@@ -237,9 +238,10 @@ namespace {
     }
     void clean(bool all) {
         Lock l(cache());
-        std::regex match(all ? R"(\.writing-\d+|[a-f0-9]{64}-[a-f0-9]{64}\.ks[pv])" : R"(\.writing-\d+)");
+        std::regex match(R"(\.writing-\d+)");
         for (auto& f : fs::directory_iterator(cache())) {
-            if (std::regex_match(f.path().filename().string(), match)) {
+            const auto name = f.path().filename().string();
+            if (std::regex_match(name, match) || (all && engine::cli::cache_filename(name))) {
                 fs::remove(f);
             }
         }

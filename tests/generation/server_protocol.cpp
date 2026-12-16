@@ -431,6 +431,8 @@ struct PrefixCacheTest {
                       next->published == 1 && next->skipped == 1 && next->failed == 1 &&
                       disk.feature("visual", features.size()) == features,
                   "visual features share request write counters without duplicate bytes");
+            check(disk.metrics.feature_read_bytes == feature_bytes && !disk.metrics.read_bytes,
+                  "visual SSD bytes are separate from language reads");
             auto invalid = disk.pin(prompt, 0);
             check(invalid.source == "ssd" && invalid.position == 2 && disk.metrics.read_bytes > e.bytes,
                   "SSD manifest and payload charged");
@@ -446,7 +448,81 @@ struct PrefixCacheTest {
             check(newer.position == 2 && newer.image->blocks.front().data.front() == std::byte{17},
                   "stale eviction preserves replacement");
             disk.begin_media();
-            check(!disk.metrics.read_bytes && !disk.metrics.pin_ms, "per-request cache metrics");
+            check(!disk.metrics.read_bytes && !disk.metrics.pin_ms && !disk.metrics.feature_read_bytes &&
+                      !disk.metrics.feature_read_ms && !disk.metrics.feature_verify_ms,
+                  "per-request cache metrics");
+        }
+        {
+            Temp dir;
+            setenv("KS_WORKER_CACHE", dir.path.c_str(), 1);
+            const auto foreign = dir.path / (S(64, 'z') + "-" + S(64, 'w') + ".ksv");
+            atomic(foreign, S(800000, 'x'));
+            chmod(foreign.c_str(), 0600);
+            PrefixCache disk;
+            const std::vector<float> rows(200000, 1);
+            auto writes = disk.track_writes("replacement");
+            disk.save_feature("old", rows, writes);
+            check(fs::exists(foreign) && disk.files(true).size() == 1, "ignore non-hex cache lookalikes");
+            auto blocked = dir.path / (".writing-" + std::to_string(getpid()));
+            fs::create_directory(blocked);
+            disk.save_feature("replacement", rows, writes);
+            fs::remove(blocked);
+            check(writes->failed == 1 && disk.feature("old", rows.size()) == rows, "failed write preserves victim");
+
+            fs::last_write_time(disk.files(true).front().path, fs::file_time_type::clock::now() - std::chrono::hours(1));
+            setenv("KS_WORKER_GLOBAL", "2", 1);
+            setenv("KS_WORKER_ID", S(64, 'b').c_str(), 1);
+            PrefixCache other;
+            auto log = other.track_writes("local-first");
+            other.save_feature("first", rows, log);
+            other.save_feature("last", rows, log);
+            check(other.files(true).size() == 2 && disk.feature("old", rows.size()) == rows &&
+                      other.feature("first", rows.size()).empty() && other.feature("last", rows.size()) == rows,
+                  "local eviction satisfies global pressure without removing unrelated entries");
+            setenv("KS_WORKER_ID", S(64, 'a').c_str(), 1);
+        }
+        {
+            Temp dir;
+            setenv("KS_WORKER_CACHE", dir.path.c_str(), 1);
+            setenv("KS_WORKER_FEATURE_DISK", "2", 1);
+            PrefixCache disk;
+            const std::vector<float> rows(300000, 1);
+            disk.save_feature("large", rows, disk.track_writes("large"));
+            check(disk.feature("large", rows.size()) == rows && disk.metrics.feature_verify_ms > 0 &&
+                      disk.metrics.feature_read_ms > 0, "visual read and verification timed");
+            setenv("KS_WORKER_FEATURE_DISK", "1", 1);
+            PrefixCache local;
+            check(local.feature("large", rows.size()).empty() && !local.metrics.feature_read_bytes,
+                  "lowered feature quota rejects before read");
+            setenv("KS_WORKER_FEATURE_DISK", "2", 1);
+            setenv("KS_WORKER_GLOBAL", "1", 1);
+            PrefixCache global;
+            check(global.feature("large", rows.size()).empty() && !global.metrics.feature_read_bytes,
+                  "lowered global quota rejects before read");
+        }
+        {
+            Temp dir;
+            setenv("KS_WORKER_CACHE", dir.path.c_str(), 1);
+            setenv("KS_WORKER_WRITE_MIB", "1", 1);
+            PrefixCache disk;
+            auto log = disk.track_writes("bounded");
+            const std::vector<float> rows(150000, 1);
+            disk.save_feature("one", rows, log);
+            disk.save_feature("two", rows, log);
+            auto large = text_entry({9});
+            large.blocks.front().data.resize(500001);
+            large.bytes += 500000;
+            disk.publish(large, *log);
+            check(log->published == 1 && log->skipped == 2 && log->bytes < PrefixCache::MiB &&
+                      disk.feature("one", rows.size()) == rows, "request write limit shared across cache types");
+            disk.save_feature("two", rows, disk.track_writes("fresh"));
+            setenv("KS_WORKER_WRITE_MIB", "0", 1);
+            PrefixCache readonly;
+            auto disabled = readonly.track_writes("read-only");
+            readonly.publish(e, *disabled);
+            check(!disabled->bytes && disabled->skipped == 1 && readonly.feature("two", rows.size()) == rows,
+                  "fresh budget per request and read-only SSD mode");
+            unsetenv("KS_WORKER_WRITE_MIB");
         }
         unsetenv("KS_WORKER_CACHE");
         unsetenv("KS_WORKER_DISK");
@@ -642,9 +718,9 @@ int main(int argc, char** argv) {
                 atomic(S(argv[3]) + ".patches." + std::to_string(i), S(14 * 6 * 4 * 1536 * 2, char(i)));
             }
         }
-        std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[]]"
-                                             : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[]]")
-                  << std::endl;
+        std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[],0,"
+                                             : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[],0,")
+                  << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << "]" << std::endl;
         return 0;
     }
     engine::cli::PrefixCacheTest::run();
@@ -770,6 +846,21 @@ int main(int argc, char** argv) {
     patch.front() ^= 1;
     pinned.verify("a");
     check(expected.size() == 2, "paired digests");
+    {
+        Media shorter;
+        A parts;
+        auto interval = video_part;
+        interval["start_us"] = 0;
+        interval["end_us"] = 2900000;
+        shorter.append(parts, interval, false, true);
+        auto& job = shorter.jobs.front();
+        check(shorter.resolve("a") == expected && !job.decoded &&
+                  parts.at(3).at(1).at(7) != standard.at(3).at(1).at(7),
+              "same frames reuse patch mapping while language prefix retains bounds");
+        job.plan.at(4).as_array().at(2) = 3;
+        job.patches.clear();
+        check(shorter.pin("a").keys != pinned.keys && job.patches.empty(), "different source frames cannot alias");
+    }
     const A start{true, "<|vision_start|>"}, end{true, "<|vision_end|>"};
     check(automatic.rows == 252 && paired.rows == 168 && automatic.bytes == 3 * 448 * 192 * 8, "temporal budget");
     for (const auto* seq : {&expanded, &standard}) {

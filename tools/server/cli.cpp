@@ -873,6 +873,7 @@ int main_cli(int argc, char** argv) {
                                  {"--feature-ram-mib", &opt.features},
                                  {"--feature-ssd-mib", &opt.visual_disk},
                                  {"--cache-global-mib", &opt.global},
+                                 {"--cache-write-mib", &opt.write_mib},
                                  {"--verify-rows", &opt.rows}};
         bool rows = false;
         while (!args.empty()) {
@@ -944,7 +945,8 @@ int main_cli(int argc, char** argv) {
             check(opt.expert_mib >= 14 && opt.expert_mib <= 32640, "expert cache");
         }
         check(opt.sessions >= 1 && opt.sessions <= 8 && opt.ram <= 65536 && opt.disk <= opt.global &&
-                  opt.global <= 1048576 && opt.features <= 4096 && opt.visual_disk <= 1048576,
+                  opt.global <= 1048576 && opt.write_mib <= 1048576 &&
+                  opt.features <= 4096 && opt.visual_disk <= 1048576,
               "budget");
         check(!rows || (opt.mode == "dflash2" && (opt.rows == 4 || opt.rows == 8 || opt.rows == 16)), "verify rows");
         check(opt.capture.empty() || opt.kv == "bf16", "verification capture requires BF16 KV");

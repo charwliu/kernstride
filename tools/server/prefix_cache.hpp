@@ -1,16 +1,19 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <future>
+#include <optional>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "../../src/runtime/worker_memory.hpp"
+#include "cache_name.hpp"
 #include "kernstride/comparison_fixture.hpp"
 #include "kernstride/json.hpp"
 #include "kernstride/qwen4_model.hpp"
@@ -65,6 +68,7 @@ class PrefixCache {
     const uint64_t global = std::stoull(env("KS_WORKER_GLOBAL", "0")) * MiB;
     const uint64_t feature_memory = std::stoull(env("KS_WORKER_FEATURE_RAM", "128")) * MiB;
     const uint64_t feature_quota = std::stoull(env("KS_WORKER_FEATURE_DISK", "0")) * MiB;
+    const uint64_t write_budget = std::stoull(env("KS_WORKER_WRITE_MIB", "8192")) * MiB;
     std::future<void> writer;
 
 public:
@@ -355,8 +359,7 @@ private:
         std::vector<File> result;
         for (const auto& f : std::filesystem::directory_iterator(root)) {
             const auto name = f.path().filename().string();
-            if (name.size() != 133 || (!name.ends_with(".ksp") && !(all && name.ends_with(".ksv"))) ||
-                name[64] != '-' || (!all && !name.starts_with(identity))) {
+            if (!cache_filename(name) || (!all && (!name.ends_with(".ksp") || !name.starts_with(identity)))) {
                 continue;
             }
             struct stat s{};
@@ -369,36 +372,78 @@ private:
         return result;
     }
 
-    bool reserve(uint64_t bytes, bool vision = false) const {
+    // Both writers hold the directory lock through planning, publication and eviction.
+    // The request counter includes partial writes even when publication failed.
+    std::optional<std::vector<Path>> reserve(uint64_t bytes, bool vision, const Writes& log) const {
         const auto limit = vision ? feature_quota : quota;
-        const auto own_file = [&](const File& f) {
-            return f.path.filename().string().starts_with(identity) && (f.path.extension() == ".ksv") == vision;
-        };
-        if (bytes > limit || bytes > global) {
-            return false;
+        if (bytes > limit || bytes > global || bytes > write_budget || log.bytes.load() > write_budget - bytes ||
+            std::filesystem::space(root).available < bytes + free_floor) {
+            return std::nullopt;
         }
         auto entries = files(true);
         std::ranges::sort(entries, {}, &File::time);
-        uint64_t total = 0, local = 0;
+        const auto own = [&](const File& f) {
+            return f.path.filename().string().starts_with(identity) && (f.path.extension() == ".ksv") == vision;
+        };
+        uint64_t total = bytes, local = bytes;
         for (const auto& file : entries) {
             total += file.bytes;
-            if (own_file(file)) {
+            if (own(file)) {
                 local += file.bytes;
             }
         }
-        for (const auto& file : entries) {
-            const bool own = own_file(file);
-            if ((own && local + bytes > limit) || total + bytes > global) {
-                if (!std::filesystem::remove(file.path)) {
-                    return false;
-                }
+        std::vector<Path> victims;
+        for (auto& file : entries) {
+            if (local <= limit) {
+                break;
+            }
+            if (own(file)) {
+                local -= file.bytes;
                 total -= file.bytes;
-                if (own) {
-                    local -= file.bytes;
-                }
+                victims.push_back(std::move(file.path));
+                file.bytes = 0;
             }
         }
-        return std::filesystem::space(root).available >= bytes + free_floor;
+        for (auto& file : entries) {
+            if (total <= global) {
+                break;
+            }
+            if (file.bytes) {
+                total -= file.bytes;
+                victims.push_back(std::move(file.path));
+            }
+        }
+        return victims;
+    }
+
+    template <class Write>
+    void store(const Path& target, uint64_t bytes, bool vision, WriteAttempt& attempt, Write write) const {
+        Lock lock(root);
+        if (lock.fd < 0) {
+            return;
+        }
+        auto victims = std::filesystem::exists(target) ? std::nullopt : reserve(bytes, vision, attempt.log);
+        if (!victims) {
+            attempt.outcome = &attempt.log.skipped;
+            return;
+        }
+        const auto tmp = root / (".writing-" + std::to_string(getpid()));
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            return;
+        }
+        const bool ok = write(fd) && ::fsync(fd) == 0;
+        if (::close(fd) || !ok || ::rename(tmp.c_str(), target.c_str())) {
+            ::unlink(tmp.c_str());
+            return;
+        }
+        for (const auto& path : *victims) {
+            if (::unlink(path.c_str()) && errno != ENOENT) {
+                ::unlink(target.c_str());
+                return;
+            }
+        }
+        attempt.outcome = &attempt.log.published;
     }
 
     // The manifest hashes each block independently. Its own SHA covers labels,
@@ -422,30 +467,17 @@ private:
         const uint64_t length = header.size();
         const auto bytes = entry.bytes + 8 + 64 + length;
         const auto target = root / (identity + "-" + key + ".ksp");
-        Lock lock(root);
-        if (lock.fd < 0) {
+        store(target, bytes, false, attempt, [&](int fd) {
+            bool ok = attempt.put(fd, &length, sizeof(length)) && attempt.put(fd, checksum.data(), 64) &&
+                      attempt.put(fd, header.data(), length) && attempt.put(fd, ids.data(), ids.size());
+            for (const auto& block : entry.blocks) {
+                ok = ok && attempt.put(fd, block.data.data(), block.data.size());
+            }
+            return ok;
+        });
+        if (attempt.outcome != &log.published) {
             return;
         }
-        if (std::filesystem::exists(target) || !reserve(bytes)) {
-            attempt.outcome = &log.skipped;
-            return;
-        }
-        const auto tmp = root / (".writing-" + std::to_string(getpid()));
-        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-        if (fd < 0) {
-            return;
-        }
-        bool ok = attempt.put(fd, &length, sizeof(length)) && attempt.put(fd, checksum.data(), 64) &&
-                  attempt.put(fd, header.data(), length) && attempt.put(fd, ids.data(), ids.size());
-        for (const auto& block : entry.blocks) {
-            ok = ok && attempt.put(fd, block.data.data(), block.data.size());
-        }
-        ok = ok && ::fsync(fd) == 0;
-        if (::close(fd) || !ok || ::rename(tmp.c_str(), target.c_str())) {
-            ::unlink(tmp.c_str());
-            return;
-        }
-        attempt.outcome = &log.published;
         std::fprintf(stderr,
                      "prefix published tokens=%zu bytes=%llu ms=%.2f request_id=%s\n",
                      entry.ids.size(),
@@ -475,19 +507,20 @@ private:
             total += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         }
     };
-    void read_ssd(std::ifstream& in, char* data, size_t bytes) {
-        Timer timer{metrics.read_ms};
+    void read_ssd(std::ifstream& in, char* data, size_t bytes, bool vision = false) {
+        Timer timer{vision ? metrics.feature_read_ms : metrics.read_ms};
+        auto& count = vision ? metrics.feature_read_bytes : metrics.read_bytes;
         try {
             in.read(data, bytes);
         }
         catch (...) {
-            metrics.read_bytes += in.gcount();
+            count += in.gcount();
             throw;
         }
-        metrics.read_bytes += in.gcount();
+        count += in.gcount();
     }
-    std::string verify_digest(std::span<const std::byte> data) {
-        Timer timer{metrics.verify_ms};
+    std::string verify_digest(std::span<const std::byte> data, bool vision = false) {
+        Timer timer{vision ? metrics.feature_verify_ms : metrics.verify_ms};
         return digest(data);
     }
 
@@ -553,13 +586,14 @@ private:
 public:
     struct Metrics {
         double pin_ms = 0, read_ms = 0, verify_ms = 0, upload_ms = 0;
-        uint64_t read_bytes = 0;
+        double feature_read_ms = 0, feature_verify_ms = 0;
+        uint64_t read_bytes = 0, feature_read_bytes = 0;
     } metrics;
     uint64_t feature_budget() const {
         return feature_memory;
     }
     // Content address includes both the worker identity and the canonical raster descriptor.
-    std::vector<float> feature(const std::string& key, size_t values) const {
+    std::vector<float> feature(const std::string& key, size_t values) {
         if (!enabled() || !feature_quota || values > 2048 * 1024) {
             return {};
         }
@@ -572,14 +606,22 @@ public:
                 (st.st_mode & 077) || st.st_nlink != 1) {
                 return {};
             }
-            std::ifstream in(path, std::ios::binary);
+            const auto bytes = uint64_t(st.st_size);
+            if (bytes > feature_quota || bytes > global) {
+                return {};
+            }
             std::string header(tag.size() + 64, 0);
-            std::vector<float> data(values);
-            if (uint64_t(st.st_size) == header.size() + values * 4 && in.read(header.data(), header.size()) &&
-                in.read(reinterpret_cast<char*>(data.data()), values * 4) &&
-                header == tag + digest(std::as_bytes(std::span(data)))) {
-                remember_time(path);
-                return data;
+            if (bytes == header.size() + values * sizeof(float)) {
+                std::ifstream in(path, std::ios::binary);
+                std::vector<float> data(values);
+                read_ssd(in, header.data(), header.size(), true);
+                if (in) {
+                    read_ssd(in, reinterpret_cast<char*>(data.data()), values * sizeof(float), true);
+                }
+                if (in && header == tag + verify_digest(std::as_bytes(std::span(data)), true)) {
+                    remember_time(path);
+                    return data;
+                }
             }
             std::filesystem::remove(path);
         }
@@ -591,31 +633,18 @@ public:
         if (!log || !feature_quota) {
             return;
         }
+        if (data.size_bytes() > write_budget || log->bytes > write_budget - data.size_bytes()) {
+            ++log->skipped;
+            return;
+        }
         WriteAttempt attempt{*log};
         try {
             const auto tag = identity + "-" + digest(std::as_bytes(std::span(key)));
             const auto header = tag + digest(std::as_bytes(data));
             const auto path = root / (tag + ".ksv");
-            Lock lock(root);
-            if (lock.fd < 0) {
-                return;
-            }
-            if (std::filesystem::exists(path) || !reserve(header.size() + data.size_bytes(), true)) {
-                attempt.outcome = &log->skipped;
-                return;
-            }
-            auto tmp = root / (".writing-" + std::to_string(getpid()));
-            int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-            if (fd < 0) {
-                return;
-            }
-            bool ok = attempt.put(fd, header.data(), header.size()) &&
-                      attempt.put(fd, data.data(), data.size_bytes()) && ::fsync(fd) == 0;
-            if (::close(fd) || !ok || ::rename(tmp.c_str(), path.c_str())) {
-                ::unlink(tmp.c_str());
-            } else {
-                attempt.outcome = &log->published;
-            }
+            store(path, header.size() + data.size_bytes(), true, attempt, [&](int fd) {
+                return attempt.put(fd, header.data(), header.size()) && attempt.put(fd, data.data(), data.size_bytes());
+            });
         }
         catch (...) {
         }
@@ -667,7 +696,8 @@ public:
             if (final && log && writer.valid()) {
                 writer.wait();
             }
-            write = log && (!writer.valid() || writer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+            write = log && log->bytes < write_budget &&
+                    (!writer.valid() || writer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
             if (log && !write) {
                 ++log->skipped;
             }

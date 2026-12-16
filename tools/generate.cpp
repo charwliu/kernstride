@@ -119,7 +119,8 @@ int main(int argc, char** argv) {
     constexpr std::string_view serve_usage =
         "kernstride serve [--mtp | --dflash2 [--verify-rows 4|8|16]] [--kv-format bf16|int8]\n"
         "                [--sessions 1..8] [--memory-mib N] [--device-memory-mib N] [--prefill-rows N]\n"
-        "                [--cache-ram-mib N] [--cache-ssd-mib N] [--cache-global-mib N] [--cache-scope NAME]\n"
+        "                [--cache-ram-mib N] [--cache-ssd-mib N] [--cache-global-mib N]\n"
+        "                [--cache-write-mib N] [--cache-scope NAME]\n"
         "                [--feature-ram-mib N] [--feature-ssd-mib N] [--video] [--speech]\n"
         "                [--image-model [ID=]PATH] [--tts-model [ID=]PATH]\n"
         "                [--expert-cache-mib N [--overlap] [--expert-pipeline] [--expert-pack-dir DIR]]\n"

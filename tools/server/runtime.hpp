@@ -196,6 +196,7 @@ struct Resident {
             vars["CACHE"] = cache();
             vars["DISK"] = std::to_string(opt.disk);
             vars["GLOBAL"] = std::to_string(opt.global);
+            vars["WRITE_MIB"] = std::to_string(opt.write_mib);
             vars["FEATURE_DISK"] = std::to_string(opt.visual_disk);
         }
         check(hash_file(opt.exe) == engine_identity(), "executable changed", 503);

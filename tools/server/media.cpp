@@ -475,7 +475,14 @@ void Media::clear() {
 }
 namespace {
     S mapping_key(const Media::Job& job, const S& scope) {
-        const S version = job.args[3] == "video" ? "patch-v2" : image_grid::version;
+        const bool video = job.args[3] == "video";
+        const S version = video ? "patch-v3" : image_grid::version;
+        auto raster = job.plan;
+        // Keep actual sample times, frame indices, track and transform. Only the
+        // requested interval is redundant once the video worker selected frames.
+        if (video && raster.size() == 9) {
+            raster.resize(7);
+        }
         return sha(serialize(A{version,
                                decoder_identity(),
                                scope,
@@ -483,7 +490,7 @@ namespace {
                                sha(opt.key),
                                job.digest,
                                job.args[3],
-                               job.plan,
+                               std::move(raster),
                                job.w,
                                job.h}));
     }
