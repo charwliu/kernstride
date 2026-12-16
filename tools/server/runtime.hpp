@@ -730,7 +730,7 @@ struct Runtime {
                                     {"reserved_bytes", charge},
                                     {"device_bytes", w.current},
                                     {"device_peak_bytes", w.peak},
-                                    {"denied_bytes", s.denied},
+                                    {"denied_bytes", s.model ? w.denied : s.denied},
                                     {"identity", s.identity},
                                     {"model", s.label},
                                     {"capacity", s.capacity},

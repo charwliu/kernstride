@@ -124,15 +124,37 @@ with tempfile.TemporaryDirectory() as directory:
             ps({"0": dict(slot, id="org/fixture", idle_unload_seconds=300)},
                busy.replace(b"alpha", b"org/fixture").replace(b"busy", b"300"))
             admin.expected = ("runtime", "")
-            admin.reply = dict(sessions=[], media={}, media_models={
+            resources = dict(queue_ms=0.1, memory_wait_ms=0, reserved_bytes=123, device_bytes=1,
+                             device_peak_bytes=4, denied_bytes=0)
+            media = dict(image=resources, speech=resources)
+            session = dict(resources, slot=0, model="alpha", capacity=4096, busy=False, failure="",
+                           idle_unload_seconds=300, execution_ms=1.5)
+            report = dict(sessions=[session], media=media, media_models={})
+            admin.reply = dict(report, sessions=[
+                session, dict(session, slot=1, busy=True, idle_unload_seconds=None),
+                dict(session, slot=7, model="org/fixture", failure="warming", idle_unload_seconds=None),
+            ], media_models={
                 f"model-{i}": dict(architecture="fixture", loaded=False, busy=False) for i in range(1200)
             })
             large = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
             assert large.returncode == 0 and json.loads(large.stdout) == admin.reply, large.stderr
-            for malformed in (None, {}, dict(sessions=[{}] * 9, media={}, media_models={}),
-                              dict(sessions=[], media=None, media_models={}),
-                              dict(sessions=[], media={}, media_models={"error": dict(loaded, loaded=1)}),
-                              dict(sessions=[], media={}, media_models={"bad": dict(loaded, architecture="")})):
+            invalid_sessions = [
+                None, {}, dict(session, slot=8), dict(session, slot=-1), dict(session, slot=0.5),
+                dict(session, model=""), dict(session, capacity=0), dict(session, busy=1),
+                dict(session, busy=True), dict(session, failure="warming"), dict(session, failure=False),
+                dict(session, idle_unload_seconds=None), dict(session, idle_unload_seconds=301),
+                dict(session, execution_ms=-1), dict(session, reserved_bytes=-1),
+                dict(session, device_bytes=True), dict(session, device_peak_bytes=1.5),
+                {k: v for k, v in session.items() if k != "denied_bytes"},
+            ]
+            for malformed in (None, {}, dict(report, sessions=[session, session]),
+                              dict(report, sessions=[session] * 9),
+                              *(dict(report, sessions=[item]) for item in invalid_sessions),
+                              dict(report, media=None), dict(report, media=dict(image=resources)),
+                              dict(report, media=dict(media, image=dict(resources, queue_ms="0"))),
+                              dict(report, media=dict(media, speech=dict(resources, denied_bytes=-1))),
+                              dict(report, media_models={"error": dict(loaded, loaded=1)}),
+                              dict(report, media_models={"bad": dict(loaded, architecture="")})):
                 admin.reply = malformed
                 bad = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
                 assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == b"invalid model status", bad

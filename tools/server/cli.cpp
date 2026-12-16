@@ -1,6 +1,8 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <boost/beast/core/string.hpp>
+#include <array>
 #include <cerrno>
+#include <cmath>
 #include <charconv>
 #include <csignal>
 #include <cstdio>
@@ -246,21 +248,66 @@ namespace {
         checked_context(get(entry, "context"), error);
     }
 
+    bool valid_count(const V* value) {
+        return value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0));
+    }
+
+    void validate_session(const O& entry, const char* id_key) {
+        const S error = "invalid model status";
+        const auto id = entry.if_contains(id_key);
+        check(id && id->is_string() && (valid_alias(str(*id)) || engine::is_hub_model_id(str(*id))), error);
+        check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")), error);
+        const auto idle = entry.if_contains("idle_unload_seconds");
+        constexpr auto max_idle = uint64_t(language_idle_timeout.count());
+        check(idle && (idle->is_null() || (valid_count(idle) && idle->to_number<uint64_t>() <= max_idle)), error);
+    }
+
     void validate_slot(std::string_view key, const O& entry) {
         const S error = "invalid model status";
         unsigned index = 0;
         const auto end = key.data() + key.size();
         auto [ptr, ec] = std::from_chars(key.data(), end, index);
         check(ec == std::errc{} && ptr == end && index < max_language_sessions && key == std::to_string(index), error);
-        const auto id = entry.if_contains("id");
-        check(id && id->is_string() && (valid_alias(str(*id)) || engine::is_hub_model_id(str(*id))), error);
-        auto count = [](const V* value) {
-            return value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0));
+        validate_session(entry, "id");
+    }
+
+    bool valid_duration(const V* value) {
+        return value && value->is_number() && std::isfinite(value->to_number<double>()) && value->to_number<double>() >= 0;
+    }
+
+    void validate_runtime(const O& report) {
+        const S error = "invalid model status";
+        auto validate_resources = [&](const O& entry) {
+            check(valid_count(entry.if_contains("device_peak_bytes")) && valid_count(entry.if_contains("denied_bytes")) &&
+                      valid_duration(entry.if_contains("queue_ms")) && valid_duration(entry.if_contains("memory_wait_ms")),
+                  error);
         };
-        check(count(entry.if_contains("reserved_bytes")) && count(entry.if_contains("device_bytes")), error);
-        const auto idle = entry.if_contains("idle_unload_seconds");
-        constexpr auto max_idle = uint64_t(language_idle_timeout.count());
-        check(idle && (idle->is_null() || (count(idle) && idle->to_number<uint64_t>() <= max_idle)), error);
+        std::array<bool, max_language_sessions> seen{};
+        for (const auto& value : report.at("sessions").as_array()) {
+            check(value.is_object(), error);
+            const auto& entry = value.as_object();
+            const auto slot = entry.if_contains("slot");
+            check(valid_count(slot) && slot->to_number<uint64_t>() < seen.size(), error);
+            const auto index = slot->to_number<uint64_t>();
+            check(!seen[index], error);
+            seen[index] = true;
+            validate_session(entry, "model");
+            validate_resources(entry);
+            checked_context(get(entry, "capacity"), error);
+            const auto busy = entry.if_contains("busy");
+            const auto failure = entry.if_contains("failure");
+            check(busy && busy->is_bool() && failure && failure->is_string() &&
+                      valid_duration(entry.if_contains("execution_ms")), error);
+            check(entry.at("idle_unload_seconds").is_null() == (busy->as_bool() || !failure->as_string().empty()), error);
+        }
+        const auto& media = report.at("media").as_object();
+        for (auto key : {"image", "speech"}) {
+            const auto worker = media.if_contains(key);
+            check(worker && worker->is_object(), error);
+            const auto& entry = worker->as_object();
+            check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")), error);
+            validate_resources(entry);
+        }
     }
 
     S display_path(const V& path) {
@@ -1328,7 +1375,9 @@ int main_cli(int argc, char** argv) {
         check(args.size() == 1 && args.front() == "--json", "argument");
     }
     if (cmd == "ps" && args == std::vector<S>{"--json"}) {
-        std::cout << serialize(control("runtime")) << "\n";
+        const auto report = control("runtime");
+        validate_runtime(report.as_object());
+        std::cout << serialize(report) << "\n";
         return 0;
     }
     if (cmd == "launch") {

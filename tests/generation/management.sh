@@ -96,13 +96,15 @@ body = dict(model='test:v1', input='Count from 1 to 500', max_output_tokens=128)
 assert request('responses', 504, body, {'X-KernStride-Service-Ms':'1'})['error']['code'] == 'service_timeout'
 failed, = sessions()
 assert failed['failure'] and failed['model'] == 'test:v1' and failed['capacity'] == 65536
+assert failed['idle_unload_seconds'] is None and not failed['denied_bytes']
 assert failed['identity'] and not failed['reserved_bytes'] and not failed['device_bytes']
 with concurrent.futures.ThreadPoolExecutor() as pool:
     future = pool.submit(request, 'responses', 200, body)
     deadline = time.monotonic() + 120
-    while not any(s['busy'] for s in sessions()):
+    while not (active := [s for s in sessions() if s['busy']]):
         assert not future.done() and time.monotonic() < deadline
         time.sleep(.05)
+    assert all(s['idle_unload_seconds'] is None and not s['denied_bytes'] for s in active)
     assert 'idle_unload_seconds=busy' in subprocess.check_output([exe, 'ps'], text=True, timeout=3)
     subprocess.run([exe, 'stop', 'unrelated'], timeout=3, check=True)
     assert not future.done()
