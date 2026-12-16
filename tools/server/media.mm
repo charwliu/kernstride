@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include "video_plan.hpp"
 #include "vision.hpp"
+#include "image_grid.hpp"
 
 #include <vector>
 namespace engine::cli {
@@ -113,7 +114,7 @@ namespace {
         ensure(std::max(width, height) <= 64 * std::min(width, height), "Unsupported media aspect ratio");
     }
     int media(bool decode, NSString* path, bool video, int64_t start, int64_t end, bool paired, unsigned gw,
-              unsigned gh, bool analyze) {
+              unsigned gh, bool analyze, gpu::VisionInput* local = nullptr) {
         auto url = [NSURL fileURLWithPath:path];
         auto file = [path stringByAppendingString:@".patches"];
         if (!video) {
@@ -148,6 +149,12 @@ namespace {
                     return 0;
                 }
                 auto frame = converter.raster(img.get(), w, h);
+                if (local) {
+                    auto [cols, rows] = ks::image_grid::fit(w, h, {4, 1024});
+                    *local = {file.fileSystemRepresentation, unsigned(rows * 2), unsigned(cols * 2)};
+                    converter.write(file, local->w, local->h, *frame, *frame);
+                    return 0;
+                }
                 converter.write(file, gw, gh, *frame, *frame);
             }
             printf("[%u,%u,[0],%d]\n", w, h, orientation);
@@ -227,6 +234,18 @@ namespace {
         return 0;
     }
 } // namespace
+gpu::VisionInput prepare_local_image(const std::string& path) {
+    @autoreleasepool {
+        gpu::VisionInput input;
+        try {
+            media(true, [NSString stringWithUTF8String:path.c_str()], false, 0, 0, false, 0, 0, false, &input);
+        } catch (const MediaLimit&) {
+            throw std::runtime_error("Image exceeds decoder limits");
+        }
+        return input;
+    }
+}
+
 int media_command(int argc, char** argv) {
     if (argc < 7 || strcmp(argv[1], "--media-worker"))
         return -1;

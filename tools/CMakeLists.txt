@@ -77,3 +77,22 @@ endif()
 add_executable(ks_pack_image21 pack_image21.cpp)
 target_link_libraries(ks_pack_image21 PRIVATE ks_core)
 target_compile_options(ks_pack_image21 PRIVATE ${ENGINE_CXX_COMPILE_OPTIONS})
+
+# Single-process text and vision API. Keep the LLVM C++ runtime private to
+# this library so that a Swift host can continue using Apple's system libc++.
+if(ENGINE_ENABLE_METAL_MATVEC)
+    add_library(ks_chat SHARED local_chat.cpp server/media.mm)
+    target_include_directories(ks_chat PRIVATE "${PROJECT_SOURCE_DIR}/src/metal/qwen")
+    target_link_libraries(ks_chat PRIVATE ks_generation_cli
+        "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation"
+        "-framework CoreMedia" "-framework CoreVideo" "-framework Metal")
+    target_link_options(ks_chat PRIVATE
+        "LINKER:SHELL:-sectcreate __TEXT __muser_metal \"${_cli_metallib}\""
+        "LINKER:-sectalign,__TEXT,__muser_metal,10"
+        "LINKER:-exported_symbol,_ks_chat_*"
+        "LINKER:-dead_strip_dylibs")
+    target_link_libraries(ks_chat PRIVATE "${KS_LLVM_ROOT}/lib/c++/libc++.a"
+        "${KS_LLVM_ROOT}/lib/c++/libc++abi.a" "${KS_LLVM_ROOT}/lib/unwind/libunwind.a")
+    set_target_properties(ks_chat PROPERTIES SKIP_BUILD_RPATH YES LINK_DEPENDS "${_cli_metallib}")
+    add_dependencies(ks_chat ks_metal_shaders)
+endif()
