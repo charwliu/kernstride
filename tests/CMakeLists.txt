@@ -539,6 +539,8 @@ target_compile_options(ks_qwen_projection_head PRIVATE ${ENGINE_CXX_COMPILE_OPTI
 add_executable(ks_server_protocol generation/server_protocol.cpp)
 target_link_libraries(ks_server_protocol PRIVATE ks_frontend)
 add_test(NAME server-protocol-unit COMMAND ks_server_protocol)
+add_executable(ks_runtime_release EXCLUDE_FROM_ALL generation/runtime_release.cpp)
+target_link_libraries(ks_runtime_release PRIVATE ks_frontend)
 add_executable(ks_server_audit EXCLUDE_FROM_ALL generation/server_audit.cpp)
 target_link_libraries(ks_server_audit PRIVATE ks_frontend)
 

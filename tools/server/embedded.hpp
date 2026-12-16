@@ -764,7 +764,7 @@ int ks_reset(const KSModel* m, const char* session) {
             if (resident.busy) {
                 resident.discard_on_release = true;
             } else {
-                resident.close();
+                runtime.close_idle(resident);
             }
         }
         runtime.changed.notify_all();

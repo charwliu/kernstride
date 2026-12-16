@@ -307,12 +307,21 @@ struct Runtime {
         }
     }
     // Called with the admission mutex held and without a ledger lease.
+    void close_idle(Resident& slot) {
+        const bool resident = bool(slot.model);
+        slot.close();
+        if (resident) {
+            // A notification alone leaves reservations in their 100 ms backoff.
+            queue.released();
+            changed.notify_all();
+        }
+    }
     bool evict_language() {
         auto idle = std::ranges::find_if(slots, [](const auto& s) { return s.model && !s.busy; });
         if (idle == slots.end()) {
             return false;
         }
-        idle->close();
+        close_idle(*idle);
         return true;
     }
     struct Permit {
@@ -516,7 +525,7 @@ struct Runtime {
                     }
                     auto requested = selected && selected->model == model ? charge[selected->index] : model->bytes;
                     if (selected && selected->model == model && requested > maximum - temporary) {
-                        selected->close();
+                        close_idle(*selected);
                         requested = model->bytes;
                     }
                     requested += temporary;
@@ -525,13 +534,13 @@ struct Runtime {
                     }
                     if (selected && live <= maximum && requested <= maximum - live) {
                         if (selected->model != model) {
-                            selected->close();
+                            close_idle(*selected);
                         }
                         auto available = maximum - live - requested;
                         for (auto& s : slots) {
                             if (&s != selected && !s.busy && s.model) {
                                 if (charge[s.index] > available) {
-                                    s.close();
+                                    close_idle(s);
                                 } else {
                                     available -= charge[s.index];
                                 }
@@ -654,7 +663,7 @@ struct Runtime {
         changed.notify_all();
         for (auto& s : slots) {
             if (matches(s)) {
-                s.close();
+                close_idle(s);
             }
         }
         if (clear) {
@@ -770,7 +779,7 @@ struct Runtime {
         for (auto& s : slots) {
             if (s.model) {
                 if (expire && !s.busy && Clock::now() - s.last >= language_idle_timeout) {
-                    s.close();
+                    close_idle(s);
                 } else if (!expire) {
                     auto& m = s.model->entry;
                     SharedMemory::Lease ledger(shared_memory, 0);
