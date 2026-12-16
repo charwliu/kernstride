@@ -68,7 +68,31 @@ refuse(local-invalid-model 1 "Expected little-endian GGUF magic" run "${root}/mo
 # A registered alias may itself end in .gguf. Only an existing file takes precedence.
 set(ENV{KERNSTRIDE_HOME} "${root}")
 file(WRITE "${root}/model-registered.gguf.json" "{\"id\":\"registered.gguf\",\"path\":\"${root}/model.gguf\"}")
-refuse(local-registered-alias 1 "Expected little-endian GGUF magic" run registered.gguf --backend cpu)
+refuse(local-registered-alias 1 "missing artifact identity" run registered.gguf --backend cpu)
+file(WRITE "${root}/model-stale.json"
+    "{\"id\":\"stale\",\"path\":\"${root}/model.gguf\",\"manifest\":{\"files\":[],\"draft\":[]}}")
+refuse(empty-alias-manifest 1 "invalid artifact identity" run stale --backend cpu)
+set(repo "org/synthetic")
+set(revision "1111111111111111111111111111111111111111")
+string(SHA256 snapshot "${repo}${revision}")
+set(dest "${root}/snapshots/${snapshot}")
+file(MAKE_DIRECTORY "${dest}" "${root}/sub" "${root}/org/synthetic")
+file(WRITE "${dest}/config.json" "{}")
+file(SHA256 "${dest}/config.json" digest)
+file(WRITE "${dest}/extra.safetensors" "unexpected")
+file(WRITE "${root}/sources.json"
+    "{\"empty\":{\"repo\":\"${repo}\",\"revision\":\"${revision}\",\"files\":{}},"
+    "\"partial\":{\"repo\":\"${repo}\",\"revision\":\"${revision}\",\"files\":{\"config.json\":\"${digest}\"}}}")
+refuse(empty-source 1 "empty source manifest" pull empty)
+refuse(partial-source 1 "unlisted artifact: extra.safetensors" pull partial)
+file(WRITE "${root}/sub/Modelfile" "FROM org/synthetic\n")
+set(ENV{HF_HUB_CACHE} "${root}/hub")
+execute_process(COMMAND "${CLI}" create shadow -f sub/Modelfile WORKING_DIRECTORY "${root}"
+                RESULT_VARIABLE rc ERROR_VARIABLE err)
+if(NOT rc STREQUAL "1" OR NOT err MATCHES "Local Hub model has no refs/main" OR
+   EXISTS "${root}/model-shadow.json" OR EXISTS "${root}/model-empty.json" OR EXISTS "${root}/model-partial.json")
+    message(FATAL_ERROR "Unexpected registry publication or working-directory lookup: ${rc}, ${err}")
+endif()
 refuse(local-one-shot-output 2 "Option applies only to one-shot generation"
        run "${root}/missing-model" --output "${root}/new")
 foreach(retired IN ITEMS metal-graph metal-graph-moe metal-graph-joint metal-graph-pipeline

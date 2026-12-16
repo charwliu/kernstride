@@ -158,8 +158,17 @@ struct Media {
     };
     uint64_t reservation() const;
     Lease pin(const S& scope);
-    void append(A&, const O&, bool, bool, image_grid::VisionProfile = {}, const S& path = "content",
-                const MediaControl& = {});
+    struct Source {
+        S path, source, raw, mime, detail, temporal;
+        bool video;
+        int64_t start, end;
+    };
+    static Source parse(const O&, bool chat, bool native, const S& path, size_t index);
+    void append(A&, const Source&, image_grid::VisionProfile, const MediaControl&);
+    void append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile = {},
+                const S& path = "content", const MediaControl& control = {}) {
+        append(segments, parse(o, chat, native, path, jobs.size()), profile, control);
+    }
     bool compact(A&);
     A resolve(const S& scope, const A* missing = nullptr, const MediaControl& = {});
     static void clear();
@@ -178,7 +187,8 @@ struct Request {
     S limit_field;
     int limit;
     double temperature, top;
-    Request(const O&, bool, bool, image_grid::VisionProfile = {}, const MediaControl& = {});
+    using ResolveProfile = std::function<image_grid::VisionProfile(const S&)>;
+    Request(const O&, bool, bool, image_grid::VisionProfile = {}, const MediaControl& = {}, const ResolveProfile& = {});
     A calls(S) const;
 };
 struct Output {

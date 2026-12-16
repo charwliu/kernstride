@@ -279,7 +279,10 @@ void handle(Socket s, MediaEndpoints& media){
      if(req[http::field::expect]=="100-continue")write("HTTP/1.1 100 Continue\r\n\r\n");
      http::read(s,buffer,parser);
      auto input=MediaEndpoints::parse(S(req[http::field::content_type]),req.body());
-     media_stream=get(input,"stream",false).as_bool();
+     if(auto stream=input.if_contains("stream")){
+         check(stream->is_bool(),"stream");
+         media_stream=stream->as_bool();
+     }
      auto emit=[&](const O& item){
          if(!streaming){
              write("HTTP/1.1 200 OK\r\n"+request_header+"Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
@@ -309,17 +312,21 @@ void handle(Socket s, MediaEndpoints& media){
  http::read(s,buffer,parser);check(bool(engine::json::parse(req.body())),"JSON");
  auto body=j::parse(req.body(),ec);
  check(!ec&&body.is_object(),"body");
- check(get(body.as_object(),"model").is_string(),"model");
- auto model=field(body.as_object(),"model");auto registry=models();
- if(!registry.contains(model))throw Error("model",404,"model_not_found");
- auto&m=registry.at(model).as_object();
+ S target(req["X-KernStride-Session"]);check(target.size()<=128,"session");
+ O m;
+ auto resolve=[&](const S& name){
+     auto registry=models();
+     if(!registry.contains(name))throw Error("model",404,"model_not_found");
+     m=std::move(registry.at(name).as_object());
+     return vision_profile(m);
+ };
  auto connected=[&]{check(!stopping||std::chrono::steady_clock::now()<shutdown_deadline(),"shutdown",503);pollfd p{s.native_handle(),POLLIN,0};if(poll(&p,1,0)>0){char c;check(recv(p.fd,&c,1,MSG_PEEK|MSG_DONTWAIT)>0,"disconnected",499);}};
  MediaControl probe;
  probe.cancelled=[&]{ connected();return false; };
- auto& r=request.emplace(body.as_object(),chat,video,vision_profile(m),probe);
+ auto& r=request.emplace(body.as_object(),chat,video,image_grid::VisionProfile{},probe,resolve);
+ const auto& model=r.model;
  if(!r.media.jobs.empty())check(visual(m),r.media.jobs.front().path+".type");
  auto descriptor=Model::resolve(m);const auto prepared=descriptor->prepare(r);
- S target(req["X-KernStride-Session"]);check(target.size()<=128,"session");
  auto deadline=AdmissionClock::time_point::max();
  for(unsigned attempt=0;;++attempt) {
  bool replayable=false;

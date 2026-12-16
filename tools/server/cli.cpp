@@ -1,4 +1,5 @@
 #include "registry.hpp"
+#include "kernstride/json.hpp"
 #include "../generation_request.hpp"
 #include "../chat_interrupt.hpp"
 #include "model.hpp"
@@ -23,16 +24,25 @@ P tag(S name){
  check(std::regex_match(name,std::regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")),"model");
  return opt.home/("model-"+name+".json");
 }
-void reg(S name,P source,int cap){
+void reg(S name,P source,int cap,const O* checksums=nullptr){
  check(cap>0&&cap<=131072&&!source.empty(),"model context");
  auto record=tag(name);
  RegistrationLock lock(name,false);
  auto path=checkpoint_path(source);
  auto files=inventory(path);
+ if(checksums){
+    check(path==fs::canonical(source),"unexpected snapshot redirect");
+    for(const auto& [file,_]:files)check(checksums->contains(file),"unlisted artifact: "+file);
+    check(bool(engine::QwenTokenizer::load(path)),"invalid tokenizer");
+ }
  auto descriptor=describe(path);
  check(uint64_t(cap)<=descriptor.at("context").to_number<uint64_t>(),"capacity");
  V bits=fs::is_directory(path)?descriptor.at("bits"):V("GGUF");
  auto manifest=seal(path,files);
+ if(checksums){
+    for(auto group:{"files","draft"})for(const auto& file:manifest.at(group).as_array())
+       check(checksums->at(str(file.at(0)))==file.at(2),"checksum");
+ }
  atomic(record,serialize(O{{"descriptor",descriptor},{"manifest",manifest},{"id",name},{"path",path.string()},{"context",cap},{"bits",bits},{"created",time(nullptr)},{"revision",uid("rev_")}}));
 }
 // Only local CLI actions can register cached repos. HTTP clients see the registry alone.
@@ -84,11 +94,21 @@ struct Curl{
  void go(S url){curl_easy_setopt(p,CURLOPT_URL,url.c_str());auto rc=curl_easy_perform(p);long status=0;curl_easy_getinfo(p,CURLINFO_RESPONSE_CODE,&status);if(status&&status!=200)throw Error("HTTP "+std::to_string(status));check(rc==CURLE_OK,curl_easy_strerror(rc));check(status==200,"missing HTTP response");}
 };
 void pull(S name){
- tag(name);auto entry=object(opt.home/"sources.json").at(name).as_object();S repo=field(entry,"repo"),rev=field(entry,"revision");
+ tag(name);
+ auto sources=read(opt.home/"sources.json");
+ check(bool(engine::json::parse(sources)),"invalid source manifest");
+ auto entry=j::parse(sources).at(name).as_object();
+ S repo=field(entry,"repo"),rev=field(entry,"revision");
  check(std::regex_match(repo,std::regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"))&&std::regex_match(rev,std::regex("[a-f0-9]{40}")),"source");
+ check(entry.contains("files")&&entry.at("files").is_object()&&!entry.at("files").as_object().empty(),"empty source manifest");
+ const auto& checksums=entry.at("files").as_object();
+ for(const auto&[k,v]:checksums){
+    check(k!="."&&k!=".."&&std::regex_match(S(k),std::regex("[A-Za-z0-9_.-]+")),"file");
+    check(v.is_string()&&std::regex_match(str(v),std::regex("[a-f0-9]{64}")),"checksum");
+ }
  auto dest=opt.home/"snapshots"/sha(repo+rev);fs::create_directories(dest);
- for(auto&[k,v]:entry.at("files").as_object()){
- S file(k);check(file!="."&&file!=".."&&std::regex_match(file,std::regex("[A-Za-z0-9_.-]+")),"file");
+ for(const auto&[k,v]:checksums){
+ S file(k);
  auto path=dest/file;if(fs::is_regular_file(path)&&hash_file(path)==str(v))continue;
  auto tmp=dest/uid(".download-");try{
  std::unique_ptr<FILE,decltype(&fclose)> f(fopen(tmp.c_str(),"wbx"),fclose);check(bool(f),"download");
@@ -98,7 +118,7 @@ void pull(S name){
  check(hash_file(tmp)==str(v),"checksum");fs::rename(tmp,path);
  }catch(...){fs::remove(tmp);throw;}
  }
- reg(name,dest,get(entry,"context",65536).to_number<int>());
+ reg(name,dest,get(entry,"context",65536).to_number<int>(),&checksums);
 }
 V probe_response(const O& request);
 // A local Responses probe ties the catalog to a live image path. No user media
@@ -210,6 +230,8 @@ struct Stream {
         const auto& choice = choices[0].as_object();
         check(get(choice, "index") == 0, "invalid chat choice index");
         const auto& delta = choice.at("delta").as_object();
+        check(get(delta,"tool_calls").is_null() && get(delta,"function_call").is_null(),
+              "unexpected tool call in text stream");
         if (!role) {
             check(get(delta, "role") == "assistant", "missing assistant role");
             role = true;
@@ -462,7 +484,16 @@ bool run_on_server(engine::cli::GenerationRequest& request){
         auto entry=object(record);
         check(field(entry,"id")==name,"invalid model registration");
         request.model=field(entry,"path");
-        check(fs::exists(request.model),"registered checkpoint unavailable");
+        check(request.model.is_absolute()&&fs::exists(request.model),"registered checkpoint unavailable");
+        check(entry.contains("manifest")&&entry.at("manifest").is_object(),"missing artifact identity, re-register model");
+        const auto& manifest=entry.at("manifest").as_object();
+        check(manifest.contains("files")&&manifest.at("files").is_array()&&!manifest.at("files").as_array().empty()&&
+              manifest.contains("draft")&&manifest.at("draft").is_array(),"invalid artifact identity");
+        check(checkpoint_path(request.model)==request.model,"registered checkpoint changed");
+        auto files=inventory(request.model);
+        check(seal(request.model,files,&manifest)==manifest,"artifact identity");
+        check(entry.contains("descriptor")&&entry.at("descriptor")==describe(request.model)&&
+              files==inventory(request.model),"model descriptor");
     }else check(hub,"unknown model");
  }
  return false;
@@ -548,8 +579,12 @@ int main_cli(int argc,char**argv){
  check(bool(row)&&(!(row>>extra)||extra.starts_with("#")),"Modelfile");
  }
  check(!source.empty(),"FROM");if(source.starts_with("~/"))source=env("HOME")+source.substr(1);
- auto candidate=file.parent_path()/source;
- if(engine::is_hub_model_id(source)&&!fs::exists(candidate)&&!fs::is_symlink(candidate))candidate=source;
+ auto candidate=fs::absolute(file).parent_path()/source;
+ if(engine::is_hub_model_id(source)&&!fs::exists(candidate)&&!fs::is_symlink(candidate)){
+    auto snapshot=engine::resolve_cached_repository(source);
+    if(!snapshot)throw Error(snapshot.error().message);
+    candidate=*snapshot;
+ }
  reg(name,candidate,context);
  }else if(cmd=="pull")pull(next());
  else if(cmd=="rm")check(fs::remove(tag(next())),"model");

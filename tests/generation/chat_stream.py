@@ -90,6 +90,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             event(dict(id=name, choices=[dict(index=index, delta=delta, finish_reason=reason)]))
 
         chunk(dict(role="assistant"))
+        if text in ("tool_calls", "function_call"):
+            chunk({text: [{"index": 0}] if text == "tool_calls" else {"name": "read"}, "content": "foreign"})
+            chunk({}, "stop")
+            self.wfile.write(done)
+            return
         foreign = text in ("changed_id", "changed_choice")
         chunk(dict(content="foreign" if foreign else "visible"),
               name="b" if text == "changed_id" else "a", index=int(text == "changed_choice"))
@@ -129,7 +134,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"service_timeout" in result.stderr and b"HTTP 200" not in result.stderr, result
         assert result.stdout == (b"visible" if args == ["hi"] else b"")
-    for text in ("changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
+    for text in ("tool_calls", "function_call", "changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
         result = subprocess.run(cli + [text], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"foreign" not in result.stdout and b"late" not in result.stdout, (text, result)
         if text == "budget":

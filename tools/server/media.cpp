@@ -248,9 +248,8 @@ static bool video_signature(std::string_view raw, const S& mime) {
         if (mp4(raw.substr(i, 4))) return true;
     return false;
 }
-void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile,
-                   const S& path, const MediaControl& control) {
-    check(jobs.size() < MediaLimits::items, path, 413);
+Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, size_t index) {
+    check(index < MediaLimits::items, path, 413);
     bool video = native && get(o, "type") == "input_video";
     S url, detail = "auto", temporal = "auto";
     const auto source = path + (video ? ".video_data" : chat ? ".image_url.url" : ".image_url");
@@ -302,6 +301,11 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
                    (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
                    (mime == "image/webp" && raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP")),
           source);
+    return {path, source, std::move(raw), std::move(mime), std::move(detail), std::move(temporal), video, start, end};
+}
+
+void Media::append(A& segments, const Source& input, image_grid::VisionProfile profile, const MediaControl& control) {
+    const auto& [path, source, raw, mime, detail, temporal, video, start, end] = input;
     S file = root.path / (std::to_string(jobs.size()) + (video ? (mime == "video/quicktime" ? ".mov" : ".mp4") : ".img"));
     atomic(file, raw);
     std::vector<S> args{

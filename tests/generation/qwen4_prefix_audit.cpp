@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "kernstride/qwen4_model.hpp"
+#include "kernstride/qwen_tokenizer.hpp"
 #include "kernstride/text_decoder.hpp"
 #include "qwen/qwen4_graph.hpp"
 #include "../../src/runtime/verification_trace.hpp"
@@ -362,14 +363,58 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         std::println("MTP stop and resume bitwise OK");
     }
 }
+
+void trace_lifetime(const std::filesystem::path& model, const std::string& prompt) {
+    const auto ids = take(take(QwenTokenizer::load(model)).encode(prompt));
+    auto session = take(Qwen4Session::create(model, 256, {}, true,
+        gpu::detail::create_qwen4_graph({}, Qwen4KvFormat::bf16, true)));
+    const Qwen4TraceSink sink = [](auto, auto) {};
+    for (bool reset : {false, true}) {
+        take(session.reset());
+        auto history = ids;
+        uint32_t token = 0;
+        for (auto id : ids) token = take(session.consume_selected(id, true)).token;
+        bool checked = false;
+        for (int i = 0; i < 16; ++i) {
+            auto pair = take(session.verify_next(token, {}, true));
+            history.push_back(token);
+            token = pair.first.selected;
+            if (!pair.second) continue;
+            history.push_back(token);
+            const auto anchor = history.size() - 1;
+            take(session.trace_state(anchor, sink));
+            auto blocks = take(session.checkpoint());
+            blocks.front().name += ".bad";
+            require(!session.restore(history, blocks), ErrorCode::numerical, "Malformed snapshot accepted");
+            take(session.trace_state(anchor, sink));
+            if (reset) {
+                take(session.reset());
+                for (auto id : history) take(session.consume_selected(id, true));
+            } else {
+                blocks.front().name.resize(blocks.front().name.size() - 4);
+                take(session.restore(history, blocks));
+            }
+            take(session.trace_state(history.size(), sink));
+            require(!session.trace_state(anchor, sink), ErrorCode::numerical, "Stale trace anchor");
+            checked = true;
+            break;
+        }
+        require(checked, ErrorCode::numerical, "Trace needs an accepted pair");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
+        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --trace-lifetime PROMPT | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
         return 2;
     }
     try {
+        if (std::string_view(argv[2]) == "--trace-lifetime") {
+            trace_lifetime(argv[1], argv[3]);
+            std::println("Trace lifetime after rejected restore, restore and reset OK");
+            return 0;
+        }
         if (std::string_view(argv[2]) == "--mtp-parity") {
             const std::string_view coverage = argc == 5 ? argv[4] : "";
             require(argc == 4 || coverage == "--require-sibling" || coverage == "--require-lookup",

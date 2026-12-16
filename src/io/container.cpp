@@ -342,11 +342,11 @@ bool is_hub_model_id(std::string_view name) {
     return slash != name.npos && valid(name.substr(0, slash)) && valid(name.substr(slash + 1));
 }
 
-Result<std::filesystem::path> resolve_model_directory(const std::filesystem::path& input) {
+static Result<std::filesystem::path> resolve_directory(const std::filesystem::path& input, bool cache_only) {
     return attempt([&] {
         namespace fs = std::filesystem;
         auto directory = input;
-        if (is_hub_model_id(input.native()) && !fs::exists(input) && !fs::is_symlink(input)) {
+        if (cache_only || (is_hub_model_id(input.native()) && !fs::exists(input) && !fs::is_symlink(input))) {
             auto env = [](const char* key) {
                 const auto* value = std::getenv(key);
                 return fs::path(value ? value : "");
@@ -383,6 +383,15 @@ Result<std::filesystem::path> resolve_model_directory(const std::filesystem::pat
         require(fs::is_directory(snapshot), ErrorCode::io, "Missing local Hub snapshot: " + snapshot.string());
         return snapshot;
     });
+}
+
+Result<std::filesystem::path> resolve_model_directory(const std::filesystem::path& input) {
+    return resolve_directory(input, false);
+}
+
+Result<std::filesystem::path> resolve_cached_repository(const std::filesystem::path& id) {
+    if (!is_hub_model_id(id.native())) return unexpected_error(ErrorCode::invalid_argument, "Invalid Hub model ID");
+    return resolve_directory(id, true);
 }
 
 Result<Container> read_safetensors_index(const std::filesystem::path& directory, std::string_view index_name) {

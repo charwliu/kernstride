@@ -177,7 +177,9 @@ struct MediaEndpoints {
                 result[key] = base64(std::move(value), false);
             } else if (key == "steps" || key == "seed" || key == "n" || key == "guidance" || key == "speed" ||
                        key == "stream") {
-                result[key] = j::parse(value);
+                boost::system::error_code ec;
+                result[key] = j::parse(value, ec);
+                check(!ec, key);
             } else {
                 result[key] = value;
             }
@@ -235,14 +237,24 @@ struct MediaEndpoints {
     std::pair<S, S> handle(const S& path, const O& body, const Transfer& connected) {
         Temp temp;
         auto save = [&](S encoded, S name) {
-            auto data = base64(std::move(encoded), true);
-            check(!data.empty(), "empty upload");
+            const S key = name == "reference" ? "reference_audio" : name == "audio" ? "file" : "image";
+            S data;
+            try { data = base64(std::move(encoded), true); }
+            catch (const Error& e) { throw Error(key, e.status, e.code); }
+            check(!data.empty(), key);
             P file = temp.path / name;
             atomic(file, data);
             return file;
         };
+        for (auto key : {"model", "language", "response_format", "input", "voice", "file", "reference_audio", "reference_text"}) {
+            if (auto value = body.if_contains(key))
+                check(value->is_string() && value->as_string().find('\0') == S::npos, key);
+        }
         auto id = field(body, "model");
-        check(!id.empty() && enabled(path, id), "media model", 404);
+        check(!id.empty(), "model");
+        auto resolve = [&] {
+            if (!enabled(path, id)) throw Error("model", 404, "model_not_found");
+        };
         auto locale = field(body, "language", "zh-CN");
         check(!locale.empty() && locale.size() <= 64 && locale.find('\0') == S::npos, "language");
         if (path == "/v1/audio/transcriptions") {
@@ -250,6 +262,7 @@ struct MediaEndpoints {
 
             check(field(body, "response_format", "json") == "json", "response_format");
             auto input = save(field(body, "file"), "audio");
+            resolve();
             auto selected = load(id);
             auto result =
                 run(ks_prepare_speech(
@@ -263,29 +276,29 @@ struct MediaEndpoints {
             check(field(body, "response_format", format) == format, "response_format");
             auto text = field(body, "input"), voice = field(body, "voice");
             auto output = temp.path / "speech.wav";
-            auto rate = get(body, "speed", 1);
+            auto rate = body.contains("speed") ? body.at("speed") : V(1);
             check(rate.is_number(), "speed");
             auto speed = rate.to_number<double>();
-            const bool system = registry.at(id).architecture == "system";
-            check(system ? speed >= 0.5 && speed <= 2 : speed == 1, "speed");
+            check(speed >= 0.5 && speed <= 2, "speed");
             check(!trim(text).empty() && text.size() <= 8192, "input");
             check(voice.size() <= 256, "voice");
-            check(text.find('\0') == S::npos && voice.find('\0') == S::npos && locale.find('\0') == S::npos,
-                  "speech text");
+            if (body.contains("reference_text")) check(body.contains("reference_audio"), "reference_audio");
+            auto transcript = field(body, "reference_text");
+            check(transcript.size() <= 8192 && (transcript.empty() || !trim(transcript).empty()), "reference_text");
+            resolve();
+            const bool system = registry.at(id).architecture == "system";
+            check(system || speed == 1, "speed");
             const auto* destination = connected.stream ? nullptr : output.c_str();
             O terminal;
             if (body.contains("reference_audio")) {
-                check(!system && voice.empty() && speed == 1, "clone options");
+                check(!system, "reference_audio");
+                check(voice.empty(), "voice");
                 auto reference = save(field(body, "reference_audio"), "reference");
-                auto transcript = field(body, "reference_text");
-                check(transcript.size() <= 8192 && (transcript.empty() || !trim(transcript).empty()) &&
-                      transcript.find('\0') == S::npos, "reference text");
                 auto selected = load(id);
                 terminal = run(ks_prepare_voice_clone(
                                    selected.get(), text.c_str(), locale.c_str(), reference.c_str(), transcript.c_str(), destination),
                                connected);
             } else {
-                check(!body.contains("reference_text"), "reference_audio");
                 auto selected = load(id);
                 terminal =
                     run(ks_prepare_speech(
@@ -339,6 +352,7 @@ struct MediaEndpoints {
             r.images = filenames.data();
             r.image_count = filenames.size();
         }
+        resolve();
         auto selected = load(id);
         auto result = run(ks_prepare(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, nullptr, &r), connected);
         return {"application/json",

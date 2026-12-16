@@ -49,7 +49,7 @@ Qwen4Session open_qwen4_session(const GenerationRequest& request) {
             const auto config = take(read_json_file(request.model / "config.json"));
             if (config.find("quantization") || config.find("quantization_config")) {
                 return take(Qwen4Session::create(request.model, request.capacity, {}, request.mtp,
-                    gpu::detail::create_qwen4_graph(request.draft_model, request.kv_format.value_or(Qwen4KvFormat::bf16))));
+                    gpu::detail::create_qwen4_graph(request.draft_model, request.kv_format.value_or(Qwen4KvFormat::bf16), request.trace)));
             }
         }
         require(request.draft_model.empty(), ErrorCode::unsupported, "DFlash2 requires Qwen4 MLX affine Safetensors");
@@ -149,16 +149,38 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
             emit(take(display.push(piece)));
         }
     };
-    const auto write_logits = [&](uint64_t index, std::span<const float> logits) {
+    const auto write_trace = [&](uint64_t index, std::span<const float> logits) {
         const auto dir = request.output / std::format("step-{}", index);
         require(std::filesystem::create_directory(dir), ErrorCode::io, "Qwen4 trace directory failed");
         cli_output::write_trace_bytes(dir / "logits.f32", std::as_bytes(logits));
+        using V = json::Value;
+        auto state = cli_output::new_file(dir / "state.bin");
+        V::Array arrays;
+        uint64_t offset = 0;
+        const bool graph = session.uses_metal_graph();
+        auto result = session.trace_state(consumed, [&](std::string_view name, std::span<const std::byte> bytes) {
+            std::string type = "f32";
+            if (graph) {
+                if (name.ends_with("bank")) type = "u32";
+                if (name.ends_with("QSA index keys") || name.ends_with("QSA index cache")) type = "bf16";
+                if (name.ends_with("QSA key cache") || name.ends_with("QSA value cache"))
+                    type = request.kv_format == Qwen4KvFormat::int8 ? "i8" : "bf16";
+            }
+            arrays.emplace_back(V::Object{{"name", V(std::string(name))}, {"dtype", V(type)},
+                                          {"offset", json::number(offset)}, {"bytes", json::number(uint64_t(bytes.size()))}});
+            state.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            offset += bytes.size();
+        });
+        if (!result) fail_owned(std::move(result).error());
+        state.close();
+        const auto metadata = json::dump(V(V::Object{{"position", json::number(consumed)}, {"arrays", V(std::move(arrays))}}));
+        cli_output::write_trace_bytes(dir / "state.json", std::as_bytes(std::span(metadata)));
     };
     const auto select_id = [&](uint32_t id, bool select) {
         return attempt([&] {
             const auto step = take(feed(id, select));
             if (request.trace && select) {
-                write_logits(selections - 1, step.logits);
+                write_trace(selections - 1, step.logits);
                 return SelectedGenerationStep{take(greedy_token(step.logits)), consumed};
             }
             return SelectedGenerationStep{step.selected, consumed};
@@ -177,7 +199,7 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
                     return attempt([&] {
                         const auto step = take(session.consume_prefill_tail(tokens, request.trace));
                         consumed += tokens.size();
-                        if (request.trace) write_logits(selections, step.logits);
+                        if (request.trace) write_trace(selections, step.logits);
                         ++selections;
                         return SelectedGenerationStep{step.selected, consumed};
                     });
@@ -200,7 +222,7 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
                                   },
                                   [&](const GenerationSelection& step) {
                                       if (request.trace) {
-                                          write_logits(step.index, step.logits);
+                                          write_trace(step.index, step.logits);
                                       }
                                       observe(step);
                                   },
@@ -239,6 +261,17 @@ int run_qwen4(const GenerationRequest& request, GenerationMetrics* metrics) {
                        {"tensor_graph_execution", V(graph)},
                        {"reference_numerical_acceptance", V(false)},
                        {"unified_entrypoint", V(std::string("engine-generate-v1"))}};
+    std::string math = metal ? "metal-projection-arm_matrix_fma64"
+                             : session.uses_affine_weights() ? "cpu-affine-sequential-fma-f32" : "cpu-arm_matrix_fma64";
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    if (graph) math = gpu::detail::qwen4_graph_math;
+#endif
+    manifest.emplace("math_profile", V(std::move(math)));
+    manifest.emplace("gdn_state_dtype", V(std::string("f32")));
+    if (!graph) {
+        manifest.emplace("f16_projection_reduction", V(std::string("sequential_f32")));
+        manifest.emplace("attention_dot_reduction", V(std::string("arm_fma16")));
+    }
     if (graph) {
         manifest.emplace("kv_format", V(std::string(qwen4_kv_format_name(request.kv_format.value_or(Qwen4KvFormat::bf16)))));
         manifest.emplace("prefill_span_limit", json::number(uint64_t(session.prefix_span_limit())));

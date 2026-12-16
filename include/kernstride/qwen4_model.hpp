@@ -5,6 +5,7 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include "kernstride/generation_selected.hpp"
 #include "kernstride/projection.hpp"
@@ -109,6 +110,8 @@ struct Qwen4StateBlock {
     std::vector<std::byte> data;
 };
 using Qwen4State = std::vector<Qwen4StateBlock>;
+/** @brief The byte span is borrowed only for the synchronous diagnostic callback. */
+using Qwen4TraceSink = std::function<void(std::string_view, std::span<const std::byte>)>;
 
 /** @brief Device-side text forward. The host supplies the two sparse lookup results. */
 class Qwen4GraphBackend {
@@ -179,6 +182,9 @@ public:
                                                           std::span<const uint32_t>) {
         return unexpected_error(ErrorCode::unsupported, "Qwen4 graph verification window");
     }
+    virtual Result<void> trace_state(uint32_t, bool, const Qwen4TraceSink&) {
+        return unexpected_error(ErrorCode::unsupported, "Qwen4 trace backend");
+    }
     virtual Result<Qwen4State> checkpoint(uint32_t, uint64_t) {
         return unexpected_error(ErrorCode::unsupported, "Qwen4 checkpoint backend");
     }
@@ -214,6 +220,8 @@ public:
     Result<Qwen4GraphStep> consume_prefill_tail(std::span<const uint32_t> tokens, bool capture);
     bool supports_prefill_tail(size_t rows) const;
     uint64_t prefill_position() const noexcept;
+    /** @brief Export the current selection or the first row of the just accepted trace pair. */
+    Result<void> trace_state(uint64_t cursor, const Qwen4TraceSink& sink);
 
     [[nodiscard]]
     [[nodiscard]]

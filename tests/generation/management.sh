@@ -49,6 +49,14 @@ assert bad.returncode and b'model id in use' in bad.stderr, bad
 assert len(request('models', 200)['data']) == 2
 assert request('models/test%3Av1', 200) == request('models/test:v1', 200)
 request('models/test%XZ', 400)
+for invalid, param in [(dict(model='', input='hi'), 'model'),
+                       (dict(model='missing', input=42), 'input'),
+                       (dict(model='missing', input='hi', temperature='abc'), 'temperature'),
+                       (dict(model='missing', input=[dict(role='user', content=[dict(type='input_image', detail='bad')])]),
+                        'input[0].content[0].detail')]:
+    assert request('responses', 400, invalid)['error']['param'] == param
+assert request('responses', 404, dict(model='missing', input='hi'))['error']['code'] == 'model_not_found'
+assert request('chat/completions', 400, dict(model='missing', messages=False))['error']['param'] == 'messages'
 
 # A valid, compressible grayscale raster over the worker's 16 Mi-pixel limit.
 def chunk(tag, value):
@@ -62,8 +70,11 @@ error = request('responses', 413, dict(model='test:v1', stream=True, input=[dict
 assert error['error']['param'] == 'input[0].content[0].image_url' and not sessions()
 
 subprocess.run([exe, 'stop', 'apple-speech'], check=True)
-for bad in (dict(invalid=1), dict(speed=3), dict(response_format='mp3'), dict(language='')):
-    request('audio/speech', 400, dict(model='apple-speech', input='hello', **bad))
+for bad in (dict(invalid=1), dict(speed=3), dict(response_format='mp3'), dict(language=''),
+            dict(voice=42), dict(stream='yes'), dict(language=False), dict(reference_audio=[]),
+            dict(reference_text=3), dict(speed=None), dict(voice='a\x00b')):
+    error = request('audio/speech', 400, dict(model='apple-speech', input='hello', **bad))
+    assert error['error']['param'] == next(iter(bad)), error
     assert not json.loads(subprocess.check_output([exe, 'ps', '--json']))['media_models']['apple-speech']['loaded']
 
 body = dict(model='test:v1', input='Count from 1 to 500', max_output_tokens=128)

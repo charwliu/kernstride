@@ -115,6 +115,9 @@ Result<Container> read_safetensors(const std::filesystem::path& path);
 /** @brief 判断是否为两段式 Hugging Face 仓库名，不接受路径穿越或版本后缀。 */
 bool is_hub_model_id(std::string_view name);
 
+/** @brief 只从本地 Hub 缓存解析仓库，不搜索当前工作目录。 */
+Result<std::filesystem::path> resolve_cached_repository(const std::filesystem::path& id);
+
 /** @brief 优先使用本地路径，离线解析组织名/模型名或缓存目录的 refs/main 快照。 */
 Result<std::filesystem::path> resolve_model_directory(const std::filesystem::path& directory);
 

@@ -277,7 +277,7 @@ S content(const V& v,const S& path){
  return s;
 }
 }
-Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile,const MediaControl& control):chat(c){
+Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile,const MediaControl& control,const ResolveProfile& resolve):chat(c){
  keys(b,"model stream temperature top_p tools tool_choice parallel_tool_calls store metadata prompt_cache_key user stream_options "s+
  (chat?"messages max_tokens max_completion_tokens n reasoning_effort":"input instructions max_output_tokens include text client_metadata truncation background reasoning previous_response_id"));
  check(get(b,"model").is_string(),"model");
@@ -503,6 +503,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  }
  if(!pending.empty())throw Error(pending.begin()->second.path);
  if(!sys.empty())turns.insert(turns.begin(),Turn{"system",V(join(sys,"\n\n")),{}});
+ std::vector<std::pair<size_t,Media::Source>> sources;
  auto part=[&](bool special,const S&t){segments.emplace_back(A{special,t});};
  for(auto&t:turns){
  part(true,"<|im_start|>"+t.role+"\n"+(t.role=="assistant"?"<think></think>":""));
@@ -513,7 +514,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  const auto path=t.path+"["+std::to_string(partIndex++)+"]";
  check(x.is_object(),path);
  if(contains(A{"input_text","text"},get(x.as_object(),"type")))buf+=text_part(x.as_object(),path);
- else{if(!buf.empty())part(false,buf);buf.clear();media.append(segments,x.as_object(),chat,native,profile,path,control);}
+ else{if(!buf.empty())part(false,buf);buf.clear();sources.emplace_back(segments.size(),Media::parse(x.as_object(),chat,native,path,sources.size()));}
  }
  if(!buf.empty())part(false,buf);
  }else part(false,str(t.value));
@@ -521,6 +522,18 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  part(true,(t.role=="tool"?"\n"s:""s)+"<|im_end|>\n");
  }
  part(true,reasoning?"<|im_start|>assistant\n<think>":"<|im_start|>assistant\n<think></think>");
+ // Validate every part before registry access. Probing and grid selection require the resolved model.
+ if(resolve)profile=resolve(model);
+ if(!sources.empty()){
+    A text=std::move(segments);
+    segments.clear();
+    size_t cursor=0;
+    for(auto& [offset,input]:sources){
+       while(cursor<offset)segments.push_back(std::move(text[cursor++]));
+       media.append(segments,input,profile,control);
+    }
+    while(cursor<text.size())segments.push_back(std::move(text[cursor++]));
+ }
 }
 
 

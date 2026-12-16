@@ -53,6 +53,9 @@ namespace {
         std::map<std::string, Id, std::less<>> named_state_;
         std::vector<std::pair<Id, Id>> checkpoints_;
         bool checkpoint_ = false;
+        // Only a traced pair needs a separately readable first committed position.
+        std::map<Id, Id> trace_anchor_;
+        std::optional<uint32_t> anchor_cursor_;
         uint64_t status_bytes_ = 0;
         std::optional<MetalGraph> prefix_, decode_, reset_;
         std::optional<Id> decode_token_, decode_history_;
@@ -2320,7 +2323,7 @@ namespace {
             prefill.graph.emplace(tensor_.compile(device_, desc, budget));
         }
 
-        void verification_plans(graph::Description resources) {
+        void verification_plans(graph::Description resources, bool trace) {
             tensor_.description = std::move(resources);
             tensor_.description.key.output = graph::OutputMode::selected;
             begin_variant("qwen4-mtp-draft");
@@ -2396,6 +2399,30 @@ namespace {
                    {tensor_.read(verified_selected_[0]), tensor_.read(proposal_), tensor_.read(allow_bonus_),
                     tensor_.write(accepted_)}, {}, 32);
             tensor_.description.observables.push_back(accepted_);
+            if (trace) {
+                // Indexed KV writes can be sliced by cursor. Preserve the first row of
+                // mutable state before the normal two-row commit overwrites it.
+                auto shadow = [&](Id live, Id source) {
+                    const auto bytes = tensor_.description.resources[live].bytes;
+                    const auto copy = tensor_.resource("Trace anchor state", bytes, Kind::state);
+                    tensor_.copy(source, copy, bytes);
+                    trace_anchor_.emplace(live, copy);
+                    return copy;
+                };
+                for (const auto [live, saved] : checkpoints_) shadow(live, saved);
+                shadow(*previous_hidden_, residuals[0]);
+                if (!pending_gdn_.empty()) {
+                    const auto reject = tensor_.resource("Trace anchor only", sizeof(uint32_t));
+                    tensor_.zero(reject);
+                    for (auto gdn : pending_gdn_) {
+                        auto& state = gdn.state;
+                        state.convolution = shadow(state.convolution, state.convolution);
+                        state.recurrent = shadow(state.recurrent, state.recurrent);
+                        state.active_bank = shadow(state.active_bank, state.active_bank);
+                        tensor_.gdn_commit_f32(gdn, reject, 1, numerical_status());
+                    }
+                }
+            }
             // Rejected indexed writes remain beyond the committed cursor. The next append
             // overwrites them before selection can read them. Recurrent and ring state require rollback.
             for (const auto [live, saved] : checkpoints_) {
@@ -2571,7 +2598,7 @@ namespace {
             start_dflash_capture(width);
             auto& desc = tensor_.description;
             desc.key.output = graph::OutputMode::selected;
-            desc.key.math_profile = "qwen4-affine-bf16-v1";
+            desc.key.math_profile = qwen4_graph_math;
             auto& inputs = window.inputs;
             inputs.dense_verification = dense_history;
             window.selected = tensor_.resource("Verified token IDs", width * sizeof(uint32_t), Kind::output);
@@ -2873,7 +2900,7 @@ namespace {
 
     public:
         Qwen4GraphPlan(const Model& model, uint32_t capacity, bool mtp, const std::filesystem::path& dflash2,
-                       Qwen4KvFormat kv_format) :
+                       Qwen4KvFormat kv_format, bool trace) :
             model_(model), capacity_(capacity), mtp_(mtp), bf16_embedding_( [&] {
                 const auto& affine = model.qwen_text_views.at("token_embd.weight").affine;
                 return affine && affine->scales.dtype == DType::bf16 && affine->biases.dtype == DType::bf16;
@@ -2883,7 +2910,7 @@ namespace {
             tensor_.stage_affine_repack_sources(gate != model.qwen_text_views.end() &&
                                                 gate->second.affine && gate->second.affine->bits == 8);
             tensor_.description.key = {std::format("Qwen4 model {:p}", static_cast<const void*>(&model_)),
-                                       "qwen4-affine-bf16-v1",
+                                       qwen4_graph_math,
                                        graph_profile("qwen4-tensor"),
                                        device_.graph_device_generation(),
                                        1,
@@ -2989,7 +3016,7 @@ namespace {
             reset_.emplace(tensor_.compile(device_, std::move(reset), arena_budget));
 
             if (mtp_ && capacity_ > 1) {
-                verification_plans(std::move(tensor_.description));
+                verification_plans(std::move(tensor_.description), trace);
             }
         }
 
@@ -3416,6 +3443,7 @@ namespace {
                 }
                 return result;
             };
+            if (!trace_anchor_.empty()) anchor_cursor_ = accepted ? std::optional(position + 1) : std::nullopt;
             return {step(0), accepted ? std::optional(step(1)) : std::nullopt, 0};
         }
 
@@ -3506,12 +3534,13 @@ namespace {
             text_until(capacity_);
         }
 
-        auto state_views(uint32_t cursor) {
+        auto state_views(uint32_t cursor, bool anchor = false) {
             settle_draft();
             require(cursor && cursor <= capacity_, ErrorCode::bounds, "Qwen4 snapshot cursor");
             std::vector<std::pair<std::string, std::span<std::byte>>> views;
             for (const auto& [name, id] : persistent_) {
-                auto bytes = tensor_.idle_state(device_, id);
+                const auto source = anchor && trace_anchor_.contains(id) ? trace_anchor_.at(id) : id;
+                auto bytes = tensor_.idle_state(device_, source);
                 size_t length = bytes.size();
                 if (name.ends_with("QSA index keys")) length = size_t(cursor) * 128 * 2;
                 else if (name.ends_with("QSA index cache")) length = size_t((cursor + 3) / 4) * 128 * 2;
@@ -3522,6 +3551,35 @@ namespace {
                 views.emplace_back(name, bytes.first(length));
             }
             return views;
+        }
+
+        void trace_state(uint32_t cursor, bool anchor, const Qwen4TraceSink& sink) {
+            require(!anchor || anchor_cursor_ == cursor, ErrorCode::invalid_argument, "No trace anchor");
+            std::vector<std::byte> active;
+            for (const auto& [name, bytes] : state_views(cursor, anchor)) {
+                // Only complete groups have a pooled key. Unused rows may already belong to the bonus.
+                if (name.ends_with("QSA index cache")) {
+                    if (cursor >= 4) sink(name, bytes.first(size_t(cursor / 4) * 128 * 2));
+                } else if (name.ends_with("GDN recurrent state") && bytes.size() == 2 * gdn_width * gdn_dim * sizeof(float)) {
+                    // The inactive bank can contain a rejected proposal. Export only
+                    // the live FP32 heads in the same order as single-bank decode.
+                    const auto prefix = name.substr(0, name.size() - std::string_view("GDN recurrent state").size());
+                    const auto bank = named_state_.at(prefix + "GDN active bank");
+                    auto flags = tensor_.idle_state(device_, anchor && trace_anchor_.contains(bank) ? trace_anchor_.at(bank) : bank);
+                    constexpr size_t head_bytes = gdn_dim * gdn_dim * sizeof(float);
+                    active.resize(bytes.size() / 2);
+                    for (size_t head = 0; head < gdn_width / gdn_dim; ++head) {
+                        uint32_t index;
+                        std::memcpy(&index, flags.data() + head * sizeof(index), sizeof(index));
+                        require(index < 2, ErrorCode::numerical, "Invalid GDN bank");
+                        std::memcpy(active.data() + head * head_bytes,
+                                    bytes.data() + index * active.size() + head * head_bytes, head_bytes);
+                    }
+                    sink(name, active);
+                } else if (!name.ends_with("GDN tree tape") && name != "GDN accepted tree mask and tape bank") {
+                    sink(name, bytes);
+                }
+            }
         }
 
         Qwen4State checkpoint(uint32_t cursor, uint64_t budget) {
@@ -3542,11 +3600,15 @@ namespace {
             for (size_t i = 0; i < views.size(); ++i)
                 require(views[i].first == blocks[i].name && views[i].second.size() == blocks[i].data.size(),
                         ErrorCode::invalid_format, "Qwen4 checkpoint layout");
+            // A restored sequence can reach the same cursor as an earlier trace pair.
+            // Invalidate only after the layout checks so a rejected restore preserves live state.
+            anchor_cursor_.reset();
             for (size_t i = 0; i < views.size(); ++i)
                 std::memcpy(views[i].second.data(), blocks[i].data.data(), blocks[i].data.size());
         }
 
         void reset() {
+            anchor_cursor_.reset();
             settle_draft();
             tensor_graph_take(reset_->execute(reset_->plan().key(), {}, {}));
         }
@@ -3563,10 +3625,11 @@ namespace {
         std::unique_ptr<Qwen4GraphPlan> plan_;
         std::filesystem::path dflash2_;
         Qwen4KvFormat kv_format_;
+        bool trace_;
 
     public:
-        MetalQwen4Graph(std::filesystem::path draft, Qwen4KvFormat kv_format) :
-            dflash2_(std::move(draft)), kv_format_(kv_format) {}
+        MetalQwen4Graph(std::filesystem::path draft, Qwen4KvFormat kv_format, bool trace) :
+            dflash2_(std::move(draft)), kv_format_(kv_format), trace_(trace) {}
 
         static void require_affine_weights(const Model& model) {
             const auto matches = [&](const std::string& name, uint32_t bits, uint32_t group) {
@@ -3602,7 +3665,7 @@ namespace {
                        capacity_ = static_cast<uint32_t>(capacity);
                        model_ = &model;
                        mtp_ = mtp;
-                       plan_ = std::make_unique<Qwen4GraphPlan>(model, capacity_, mtp, dflash2_, kv_format_);
+                       plan_ = std::make_unique<Qwen4GraphPlan>(model, capacity_, mtp, dflash2_, kv_format_, trace_);
                        return true;
                    })
                 .transform([](bool) {});
@@ -3708,6 +3771,9 @@ namespace {
                    })
                 .transform([](bool) {});
         }
+        Result<void> trace_state(uint32_t cursor, bool anchor, const Qwen4TraceSink& sink) override {
+            return attempt([&] { plan_->trace_state(cursor, anchor, sink); return true; }).transform([](bool) {});
+        }
         Result<Qwen4State> checkpoint(uint32_t cursor, uint64_t budget) override {
             return attempt([&] { return plan_->checkpoint(cursor, budget); });
         }
@@ -3721,7 +3787,7 @@ namespace {
                            plan_->reset();
                        } else {
                            plan_.reset();
-                           plan_ = std::make_unique<Qwen4GraphPlan>(*model_, capacity_, mtp_, dflash2_, kv_format_);
+                           plan_ = std::make_unique<Qwen4GraphPlan>(*model_, capacity_, mtp_, dflash2_, kv_format_, trace_);
                        }
                        return true;
                    })
@@ -3730,7 +3796,7 @@ namespace {
     };
 } // namespace
 
-std::unique_ptr<Qwen4GraphBackend> create_qwen4_graph(std::filesystem::path draft, Qwen4KvFormat kv_format) {
-    return std::make_unique<MetalQwen4Graph>(std::move(draft), kv_format);
+std::unique_ptr<Qwen4GraphBackend> create_qwen4_graph(std::filesystem::path draft, Qwen4KvFormat kv_format, bool trace) {
+    return std::make_unique<MetalQwen4Graph>(std::move(draft), kv_format, trace);
 }
 } // namespace engine::gpu::detail

@@ -1599,6 +1599,34 @@ Result<void> Qwen4Session::set_visual_inputs(std::vector<Qwen4VisualSpan> spans)
     return {};
 }
 
+Result<void> Qwen4Session::trace_state(uint64_t cursor, const Qwen4TraceSink& sink) {
+    if (!impl_ || impl_->failed || !sink || !cursor || cursor > impl_->position || impl_->position - cursor > 1)
+        return unexpected_error(ErrorCode::invalid_argument, "Qwen4 trace cursor");
+    if (impl_->graph) return impl_->graph->trace_state(uint32_t(cursor), cursor != impl_->position, sink);
+    if (cursor != impl_->position) return unexpected_error(ErrorCode::invalid_argument, "Qwen4 CPU trace cursor");
+    return attempt([&] {
+        auto emit = [&](const std::string& name, const auto& data) {
+            if (!data.empty()) sink(name, std::as_bytes(std::span(data)));
+        };
+        auto layer = [&](const std::string& prefix, const Impl::LayerState& state) {
+            emit(prefix + "GDN convolution history", state.conv);
+            emit(prefix + "GDN recurrent state", state.recurrent);
+            emit(prefix + "QSA key cache", state.keys);
+            emit(prefix + "QSA value cache", state.values);
+            if (!state.keys.empty()) emit(prefix + "QSA index sum", state.index_sum);
+            emit(prefix + "QSA index cache", state.index_blocks);
+        };
+        emit("blk.1.PLE ring", impl_->ple_conv);
+        for (size_t i = 0; i < impl_->state.size(); ++i)
+            layer("blk." + std::to_string(i) + ".", impl_->state[i]);
+        if (impl_->mtp) {
+            layer("mtp.", impl_->draft_state);
+            emit("MTP previous residual", impl_->previous_hidden);
+        }
+        return true;
+    }).transform([](bool) {});
+}
+
 Result<Qwen4State> Qwen4Session::checkpoint(uint64_t byte_limit) {
     if (!impl_ || !impl_->graph || impl_->failed || !impl_->position)
         return unexpected_error(ErrorCode::invalid_argument, "No committed Qwen4 graph state");
