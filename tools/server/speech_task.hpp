@@ -5,7 +5,7 @@ namespace embedded {
 using namespace ks;
 inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr) {
     O event = j::parse(child.line(120000, cancelled)).as_object();
-    if (field(event, "type") == "speech.error") {
+    if (get(event, "type") == "speech.error") {
         child.check_device_denial();
         const auto param = field(event, "param");
         if (param == "voice" || param == "language" || param == "file" || param == "reference_audio") {
@@ -95,7 +95,7 @@ struct SpeechPlan {
                   "speech text, voice or speed");
             if (!destination.empty()) {
                 output = fs::absolute(destination);
-                check(fs::is_directory(output.parent_path()) && !fs::exists(output), "expected new WAV file");
+                check(fs::is_directory(output.parent_path()) && fs::symlink_status(output).type() == fs::file_type::not_found, "expected new WAV file");
             }
             request["task"] = "synthesize";
             request["text"] = input;
@@ -154,7 +154,8 @@ struct WaveFile {
         }
         check(fwrite(samples.data(), 1, samples.size(), file) == samples.size(), "write WAV");
     }
-    void publish(const P& output, uint32_t frames, uint32_t rate, const std::atomic<bool>& cancelled) {
+    void publish(const P& output, uint32_t frames, uint32_t rate, const std::atomic<bool>& cancelled,
+                 AdmissionClock::time_point service_end) {
         // RIFF PCM, mono s16le. Apple Silicon is little endian.
         uint32_t header[] = {0x46464952,
                              36 + frames * 2,
@@ -170,6 +171,7 @@ struct WaveFile {
         check(file && !fseek(file, 0, SEEK_SET) && fwrite(header, 1, 44, file) == 44 && !fflush(file), "finish WAV");
         check(!fclose(std::exchange(file, nullptr)), "close WAV");
         check(!cancelled, "cancelled", 499);
+        check_media_deadline(service_end);
         check(!renamex_np(temporary.c_str(), output.c_str(), RENAME_EXCL), "publish WAV", 409);
         temporary.clear();
     }
@@ -189,22 +191,57 @@ inline uint32_t pcm_integer(const O& obj, const char* key) {
     return value->to_number<uint32_t>();
 }
 
+struct Transcript {
+    S text;
+    uint64_t last_start = 0;
+
+    static void require(bool valid) {
+        if (!valid) {
+            throw Error("invalid speech transcript", 503, "invalid_speech_transcript");
+        }
+    }
+    void accept(const O& event) {
+        const auto* part = event.if_contains("text");
+        require(part && part->is_string());
+        if (get(event, "type") == "speech.completed") {
+            require(part->as_string() == text);
+            return;
+        }
+        require(get(event, "type") == "speech.segment");
+        auto timestamp = [&](const char* key) {
+            auto* value = event.if_contains(key);
+            require(value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0)));
+            return value->to_number<uint64_t>();
+        };
+        const auto start = timestamp("start_us"), end = timestamp("end_us");
+        require(start >= last_start && start <= end && end <= 600000000);
+        last_start = start;
+        text += str(*part);
+    }
+};
+
 struct SpeechTask {
     std::shared_ptr<const SpeechPlan> plan;
-    std::chrono::steady_clock::time_point expiry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    AdmissionClock::time_point service_end = AdmissionClock::time_point::max();
     std::atomic<bool> cancelled{false};
     std::mutex advance;
     Child child;
     Child* output = nullptr;
     std::unique_ptr<WaveFile> wave;
     S event;
+    Transcript transcript;
     uint32_t frames = 0, rate = 0;
     bool done = false;
-    SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate) :
+    template <class Verify>
+    SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate,
+               const Verify& verify_model) :
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         check(!runtime.media_busy[1], "speech busy", 429);
         for (;;) {
+            if (plan->qwen) {
+                verify_model([&] { plan->qwen->verify(); });
+            }
             const bool replace = QwenSpeech::resident && QwenSpeech::resident != plan->qwen.get();
             {
                 SharedMemory::Lease lock(shared_memory, 0);
@@ -336,8 +373,11 @@ struct SpeechTask {
             }
             for (;;) {
                 auto obj = speech_event(*output, &cancelled);
-                auto type = field(obj, "type");
                 check(!cancelled, "cancelled", 499);
+                if (plan->recognize) {
+                    transcript.accept(obj);
+                }
+                auto type = field(obj, "type");
                 if (type == "speech.completed") {
                     if (plan->qwen) {
                         plan->qwen->verify();
@@ -355,14 +395,12 @@ struct SpeechTask {
                     }
                     event = serialize(obj);
                     if (wave) {
-                        wave->publish(plan->output, frames, rate, cancelled);
+                        wave->publish(plan->output, frames, rate, cancelled, service_end);
                     }
                     finish(true);
                     return event.c_str();
                 }
-                if (plan->recognize) {
-                    check(type == "speech.segment", "speech segment");
-                } else {
+                if (!plan->recognize) {
                     const auto hz = pcm_integer(obj, "sample_rate");
                     const auto count = pcm_integer(obj, "frames");
                     const auto* audio = obj.if_contains("audio");

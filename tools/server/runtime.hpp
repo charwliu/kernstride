@@ -233,14 +233,14 @@ struct Runtime {
     AdmissionQueue queue;
     bool draining = false;
     bool media_busy[2]{};
-    bool verifying_image = false;
+    bool verifying_media[2]{};
     double media_queue_ms[2]{}, media_memory_ms[2]{};
     bool unavailable(const S& digest, const S& target) const {
         if (digest == "@speech") {
-            return media_busy[1];
+            return media_busy[1] || verifying_media[1];
         }
         if (digest == "@image") {
-            return media_busy[0] || verifying_image;
+            return media_busy[0] || verifying_media[0];
         }
         auto active = std::span(slots).first(opt.sessions);
         return std::ranges::all_of(active, [](const auto& s) { return s.busy; }) ||
@@ -262,9 +262,9 @@ struct Runtime {
             AdmissionDeadline{end, Clock::time_point::max()}.check_at(Clock::now());
         };
         struct RetryAfterDrain {};
-        const auto verify_image = [&](const std::function<void()>& verify) {
-            // Keep the image turn while unrelated queues use the admission mutex.
-            verifying_image = true;
+        const auto verify_model = [&](const std::function<void()>& verify) {
+            // Keep this modality’s turn while unrelated queues use the admission mutex.
+            verifying_media[speech] = true;
             changed.notify_all();
             lock.unlock();
             std::exception_ptr failure;
@@ -274,7 +274,7 @@ struct Runtime {
                 failure = std::current_exception();
             }
             lock.lock();
-            verifying_image = false;
+            verifying_media[speech] = false;
             validate();
             if (failure) {
                 std::rethrow_exception(failure);
@@ -293,7 +293,7 @@ struct Runtime {
                     queue.eligible(id, now, [&](auto& model, auto& target) { return unavailable(model, target); })) {
                     try {
                         // Evicting idle workers can block. Validate again at the ledger commit.
-                        reserve(validate, verify_image);
+                        reserve(validate, verify_model);
                         media_busy[speech] = true;
                         media_memory_ms[speech] = std::chrono::duration<double, std::milli>(memory).count();
                         media_queue_ms[speech] =

@@ -163,14 +163,11 @@ struct KSPermit {
         image.reset();
 #endif
     }
-    void arm(uint32_t ms, KSPrepared& request) {
-        auto expiry = speech ? speech->expiry :
-#ifdef ENGINE_HAS_METAL_PROJECTION
-                      image ? image->expiry
-                            :
-#endif
-                            lease->permit->expiry;
-        expiry = std::min(expiry, std::chrono::steady_clock::now() + std::chrono::milliseconds(ms));
+    void arm(uint32_t ms, KSPrepared& request, ks::AdmissionClock::time_point start) {
+        auto expiry = start + std::chrono::milliseconds(ms);
+        if (lease) {
+            expiry = std::min(expiry, lease->permit->expiry);
+        }
         limit = expiry;
         timer = std::jthread([this, expiry] {
             std::unique_lock lock(mutex);
@@ -198,22 +195,33 @@ struct KSGeneration {
 #endif
     std::unique_ptr<embedded::SpeechTask> speech{};
 };
-static KSPermit*
-media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const std::function<void()>& probe) {
+static std::pair<KSPermit*, ks::AdmissionClock::time_point>
+media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const std::function<void()>& probe,
+             std::chrono::milliseconds service = {}) {
     auto ticket = std::make_unique<KSPermit>();
-    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate, [[maybe_unused]] const auto& verify_image) {
+    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate, const auto& verify_model) {
         if (p->speech) {
-            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate);
+            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate, verify_model);
         }
 #ifdef ENGINE_HAS_METAL_PROJECTION
         else if (p->image)
-            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate, verify_image);
+            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate, verify_model);
 #endif
         else
             throw ks::Error("media plan");
     });
-    ticket->arm(ms, *p);
-    return ticket.release();
+    const auto start = ks::AdmissionClock::now();
+    const auto end = service.count() ? start + service : ks::AdmissionClock::time_point::max();
+    if (ticket->speech) {
+        ticket->speech->service_end = end;
+    }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    if (ticket->image) {
+        ticket->image->service_end = end;
+    }
+#endif
+    ticket->arm(ms, *p, start);
+    return {ticket.release(), end};
 }
 
 ks::Error ks::MediaEndpoints::last_error() {
@@ -221,8 +229,8 @@ ks::Error ks::MediaEndpoints::last_error() {
                  embedded::error_name.empty() ? "invalid_request" : embedded::error_name);
 }
 
-KSPermit* ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
-    return media_permit(p, 60000, transfer.wait, transfer.connected);
+std::pair<KSPermit*, ks::AdmissionClock::time_point> ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
+    return media_permit(p, 60000, transfer.wait, transfer.connected, transfer.service);
 }
 
 extern "C" {
@@ -557,7 +565,7 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
         probe();
         if (!p->input) {
             check(!session, "media requires a one-shot target");
-            return media_permit(p, ms, std::chrono::milliseconds(0), probe);
+            return media_permit(p, ms, std::chrono::milliseconds(0), probe).first;
         }
         auto ticket = std::make_unique<KSPermit>();
         auto& input = *p->input;
@@ -595,7 +603,7 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
         slot->active = lease;
         ticket->slot = slot;
         ticket->lease = lease;
-        ticket->arm(ms, *p);
+        ticket->arm(ms, *p, AdmissionClock::now());
         return ticket.release();
     });
 }
@@ -603,29 +611,41 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
     using namespace ks;
     return embedded::boundary<KSGeneration*>([&] {
         check(input && ticket, "permit", 409);
-        std::lock_guard consume(ticket->mutex);
+        std::unique_lock consume(ticket->mutex);
         check(!ticket->closed && std::chrono::steady_clock::now() < ticket->limit, "expired or consumed permit", 409);
         check(!*input->cancelled, "cancelled", 499);
+        // Consume a matching permit before rechecking the snapshot. Cancellation
+        // can then complete without waiting for filesystem I/O under the ticket lock.
+        auto activate = [&](auto verify) {
+            consume.unlock();
+            try {
+                verify();
+            } catch (...) {
+                check(!*input->cancelled, "cancelled", 499);
+                throw;
+            }
+            check(!*input->cancelled, "cancelled", 499);
+        };
         if (ticket->speech) {
-            check(input->speech == ticket->speech->plan && std::chrono::steady_clock::now() < ticket->speech->expiry,
-                  "speech permit mismatch or expired",
-                  409);
+            check(input->speech == ticket->speech->plan, "speech permit mismatch", 409);
             auto g = std::make_unique<KSGeneration>();
             ticket->disarm();
             g->speech = std::move(ticket->speech);
+            activate([&] {
+                if (input->speech->qwen) {
+                    input->speech->qwen->verify();
+                }
+            });
             return g.release();
         }
 #ifdef ENGINE_HAS_METAL_PROJECTION
-        if (input && ticket && ticket->image) {
-            check(input->image == ticket->image->plan && std::chrono::steady_clock::now() < ticket->image->expiry,
-                  "image permit mismatch or expired",
-                  409);
-            // Only a matching request consumes the ticket. The local owner
-            // releases its reservation even if verification or allocation fails.
+        if (ticket->image) {
+            check(input->image == ticket->image->plan, "image permit mismatch", 409);
+            auto g = std::make_unique<KSGeneration>();
             ticket->disarm();
-            auto task = std::move(ticket->image);
-            input->image->verify();
-            return new KSGeneration{nullptr, nullptr, std::move(task)};
+            g->image = std::move(ticket->image);
+            activate(input->image->verify);
+            return g.release();
         }
 #endif
         check(input && ticket && ticket->lease, "permit", 409);

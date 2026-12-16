@@ -40,7 +40,7 @@ inline engine::image::Plan prepare_image(const engine::image::Model& model, KSTa
 struct ImageTask {
 
     std::shared_ptr<const engine::image::Plan> plan;
-    std::chrono::steady_clock::time_point expiry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    AdmissionClock::time_point service_end = AdmissionClock::time_point::max();
     enum class State { running, cancelled, publishing };
     std::atomic<State> state{State::running};
     bool cancelled() const {
@@ -54,13 +54,13 @@ struct ImageTask {
     std::jthread worker;
     template <class Verify>
     ImageTask(std::shared_ptr<const engine::image::Plan> p, const std::function<void()>& validate,
-              const Verify& verify_image) :
+              const Verify& verify_model) :
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         for (;;) {
             // Waiting for a slot or evicting a worker can invalidate the snapshot.
             // Check its inventory outside the ledger lock, before charging this task.
-            verify_image(plan->verify);
+            verify_model(plan->verify);
             {
                 SharedMemory::Lease lock(shared_memory, 0);
                 auto& h = *shared_memory.data;
@@ -133,6 +133,7 @@ struct ImageTask {
                                    check(!cancelled(), "cancelled", 499);
                                },
                                [this] {
+                                   check_media_deadline(service_end);
                                    // Once publication wins this race, cancellation only waits for it.
                                    auto expected = State::running;
                                    check(state.compare_exchange_strong(expected, State::publishing) &&

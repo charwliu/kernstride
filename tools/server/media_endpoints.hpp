@@ -7,6 +7,7 @@
 #include <thread>
 #include "kernstride/inference_bridge.h"
 #include "kernstride/json.hpp"
+#include "admission.hpp"
 #include "registry.hpp"
 
 namespace ks {
@@ -270,16 +271,13 @@ struct MediaEndpoints {
         std::chrono::milliseconds wait, service;
         bool stream;
     };
-    static KSPermit* admit(KSPrepared*, const Transfer&);
+    static std::pair<KSPermit*, AdmissionClock::time_point> admit(KSPrepared*, const Transfer&);
     static O run(KSPrepared* raw, const Transfer& transfer) {
         std::unique_ptr<KSPrepared, decltype(&ks_prepared_close)> p(checked(raw), ks_prepared_close);
-        using Clock = std::chrono::steady_clock;
-        std::unique_ptr<KSPermit, decltype(&ks_permit_close)> ticket(admit(p.get(), transfer), ks_permit_close);
-        auto end = transfer.service.count() ? Clock::now() + transfer.service : Clock::time_point::max();
+        auto [permit, end] = admit(p.get(), transfer);
+        std::unique_ptr<KSPermit, decltype(&ks_permit_close)> ticket(permit, ks_permit_close);
         auto connected = [&] {
-            if (Clock::now() >= end) {
-                throw Error("media service timeout", 504, "service_timeout");
-            }
+            check_media_deadline(end);
             transfer.connected();
         };
         connected();

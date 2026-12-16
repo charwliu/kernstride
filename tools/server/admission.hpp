@@ -6,6 +6,12 @@
 namespace ks {
 using AdmissionClock = std::chrono::steady_clock;
 
+inline void check_media_deadline(AdmissionClock::time_point end) {
+    if (AdmissionClock::now() >= end) {
+        throw Error("media service timeout", 504, "service_timeout");
+    }
+}
+
 // A replay can exhaust either its own queue budget or the original service budget.
 struct AdmissionDeadline {
     AdmissionClock::time_point queue, service;

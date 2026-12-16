@@ -55,7 +55,7 @@ static void image_failures(const KSModel& model) {
     const MediaEndpoints::Transfer transfer{[] {}, {}, 1s, 0ms, false};
     auto& image = shared_memory.data->workers[8];
     auto released = [&] {
-        check(!runtime.media_busy[0] && !runtime.verifying_image && !image.charge() && !image.denied && !runtime.queue.size(),
+        check(!runtime.media_busy[0] && !runtime.verifying_media[0] && !image.charge() && !image.denied && !runtime.queue.size(),
               "image reservation leaked");
     };
     shared_memory.slot = 8;
@@ -140,6 +140,51 @@ static void image_failures(const KSModel& model) {
     speech.join();
     released();
 
+    // A slow inventory check must not shorten the permit lifetime. Revocation
+    // during activation must win even when verification itself also fails.
+    for (bool fail : {false, true}) {
+        KSPrepared request;
+        request.image = plan;
+        AdmissionClock::time_point verified;
+        plan->verify = [&] {
+            std::this_thread::sleep_for(10ms);
+            verified = AdmissionClock::now();
+        };
+        auto ticket = ks_admit(&request, nullptr);
+        check(ticket && ticket->limit >= verified + 60s, "image lifetime started before admission");
+        plan->verify = [&] {
+            ks_cancel_prepared(&request);
+            if (fail) {
+                throw Error("changed", 409, "model_changed");
+            }
+        };
+        check(!ks_begin(&request, ticket) && ks_error_code() == 499, "activation ignored cancellation");
+        released();
+        ks_permit_close(ticket);
+    }
+
+    // Run without the HTTP monitor so polling cannot hide a missed deadline.
+    {
+        KSPrepared request;
+        request.image = plan;
+        plan->verify = [] {};
+        bool published = false;
+        plan->execute = [&](engine::image::Callbacks callbacks) -> engine::image::Result {
+            callbacks.begin_publish();
+            published = true;
+            return {};
+        };
+        auto [ticket, end] = MediaEndpoints::admit(&request, {[] {}, {}, 1s, 3ms, false});
+        auto g = ks_begin(&request, ticket);
+        check(g && g->image->service_end == end, "image service deadline");
+        std::this_thread::sleep_until(end);
+        expect_error(504, "service_timeout", [&] { MediaEndpoints::checked(ks_next(g)); });
+        check(!published, "late image publication");
+        ks_generation_close(g);
+        ks_permit_close(ticket);
+        released();
+    }
+
     // Hold the worker at the final identity check until cancellation wins.
     std::binary_semaphore verifying{0};
     bool published = false;
@@ -155,8 +200,8 @@ static void image_failures(const KSModel& model) {
         return {};
     };
     KSGeneration generation{};
-    runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate, const auto& verify_image) {
-        generation.image = std::make_unique<embedded::ImageTask>(plan, validate, verify_image);
+    runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate, const auto& verify_model) {
+        generation.image = std::make_unique<embedded::ImageTask>(plan, validate, verify_model);
     });
     std::jthread cancel([&] {
         if (verifying.try_acquire_for(2s)) {
@@ -171,15 +216,15 @@ static void image_failures(const KSModel& model) {
 #endif
 
 // Reserve real CustomVoice plans, simulating completion without launching a GPU worker.
-static void speech_release(const ks::P& root) {
+static void speech_release(const ks::P& root, const KSModel& model) {
     using namespace ks;
     using namespace std::chrono_literals;
     auto speech = std::make_shared<embedded::QwenSpeech>(root, object(root / "config.json"), "");
     auto plan = std::make_shared<embedded::SpeechPlan>("", KS_SPEECH_SYNTHESIZE, "test", "en", "", 1, "", speech);
     auto reserve = [&] {
         std::unique_ptr<embedded::SpeechTask> task;
-        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto&) {
-            task = std::make_unique<embedded::SpeechTask>(plan, validate);
+        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify_model) {
+            task = std::make_unique<embedded::SpeechTask>(plan, validate, verify_model);
         });
         {
             std::lock_guard lock(runtime.mutex);
@@ -187,6 +232,47 @@ static void speech_release(const ks::P& root) {
         }
         return task;
     };
+    Temp tmp;
+    auto wav = tmp.path / "output.wav";
+    fs::create_symlink(tmp.path / "missing", wav);
+    expect_error(400, "invalid_request", [&] {
+        embedded::SpeechPlan bad("", KS_SPEECH_SYNTHESIZE, "test", "en", "", 1, wav.string(), speech);
+    });
+    check(fs::is_symlink(wav), "dangling output replaced");
+    {
+        embedded::WaveFile file;
+        auto output = tmp.path / "late.wav";
+        file.append(output, S(2, 0));
+        std::atomic<bool> cancelled{false};
+        expect_error(504, "service_timeout", [&] {
+            file.publish(output, 1, 24000, cancelled, AdmissionClock::now());
+        });
+        check(!fs::exists(output), "late WAV publication");
+    }
+    {
+        KSPrepared request;
+        request.speech = plan;
+        auto files = speech->mainFiles;
+        auto& h = *shared_memory.data;
+        auto& slot = runtime.slots[0];
+        slot.model = model.model;
+        h.workers[0].planned = h.device_limit - 1024;
+        speech->mainFiles.clear();
+        check(!ks_admit(&request, nullptr) && ks_error_code() == 409, "admitted stale TTS");
+        check(!runtime.verifying_media[1] && !runtime.media_busy[1], "stale TTS blocked admission");
+        check(slot.model == model.model && h.workers[0].planned == h.device_limit - 1024,
+              "stale TTS evicted language worker");
+        slot.model.reset();
+        h.workers[0] = {};
+        speech->mainFiles = files;
+        auto ticket = ks_admit(&request, nullptr);
+        check(ticket, "speech permit");
+        speech->mainFiles.clear();
+        check(!ks_begin(&request, ticket) && ks_error_code() == 409, "activated stale TTS");
+        check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "stale TTS leaked slot");
+        ks_permit_close(ticket);
+        speech->mainFiles = files;
+    }
     const O pcm{{"type", "speech.audio"}, {"format", "pcm_s16le"}, {"channels", 1},
                 {"sample_rate", 24000}, {"start_frame", 0}, {"frames", 1}, {"audio", "AAA="}};
     for (const auto& [key, value] : O{{"channels", 2}, {"sample_rate", 0}, {"format", "float32"},
@@ -201,6 +287,32 @@ static void speech_release(const ks::P& root) {
         expect_error(503, "invalid_speech_audio", [&] { MediaEndpoints::checked(ks_next(&generation)); });
         check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "invalid audio leaked reservation");
     }
+    // Supply worker events directly, without depending on installed ASR assets.
+    plan->qwen.reset();
+    plan->recognize = true;
+    const O segment{{"type", "speech.segment"}, {"text", "a"}, {"start_us", 10}, {"end_us", 20}};
+    for (auto bad : {O{{"type", "speech.segment"}, {"text", "b"}, {"start_us", -1}, {"end_us", 20}},
+                     O{{"type", "speech.segment"}, {"start_us", 21}, {"end_us", 22}},
+                     O{{"type", "speech.segment"}, {"text", "b"}, {"start_us", 22}, {"end_us", 21}},
+                     O{{"type", "speech.segment"}, {"text", "b"}, {"start_us", 9}, {"end_us", 30}},
+                     O{{"type", "speech.completed"}}, O{{"type", "speech.completed"}, {"text", "wrong"}}}) {
+        Child worker;
+        worker.pending = serialize(segment) + "\n" + serialize(bad) + "\n";
+        auto task = reserve();
+        task->output = &worker;
+        check(j::parse(task->next()) == segment, "valid speech segment");
+        expect_error(503, "invalid_speech_transcript", [&] { task->next(); });
+        check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "invalid transcript leaked slot");
+    }
+    embedded::Transcript empty;
+    empty.accept(O{{"type", "speech.completed"}, {"text", ""}});
+    embedded::Transcript valid;
+    valid.accept(segment);
+    valid.accept(O{{"type", "speech.segment"}, {"text", " b"}, {"start_us", 20}, {"end_us", 30}});
+    valid.accept(O{{"type", "speech.completed"}, {"text", "a b"}});
+    plan->recognize = false;
+    plan->qwen = speech;
+
     auto complete = [&] {
         Child worker;
         worker.pending = serialize(pcm) + "\n" +
@@ -224,8 +336,8 @@ static void speech_release(const ks::P& root) {
             const auto charge = worker.charge();
             limit = 1;
             expect_error(503, "device_memory_limit", [&] {
-                runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto&) {
-                    embedded::SpeechTask task(replacement, validate);
+                runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify_model) {
+                    embedded::SpeechTask task(replacement, validate, verify_model);
                 });
             });
             limit = previous;
@@ -334,7 +446,7 @@ int main(int argc, char** argv) try {
     check(failed.at("failure_code") == "worker_recovery_exhausted" && failed.at("recovery_attempts") == 2 &&
               failed.at("recovery_reason") == "worker_exit", "recovery diagnostics");
     if (argc == 3) {
-        speech_release(argv[2]);
+        speech_release(argv[2], model);
     }
     return 0;
 } catch (const std::exception& e) {
