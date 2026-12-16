@@ -87,6 +87,11 @@ for bad in (dict(invalid=1), dict(speed=3), dict(response_format='mp3'), dict(la
     assert error['error']['param'] == next(iter(bad)), error
     assert not json.loads(subprocess.check_output([exe, 'ps', '--json']))['media_models']['apple-speech']['loaded']
 
+subprocess.run([exe, 'load', 'apple-speech'], check=True, timeout=15)
+speech = json.loads(subprocess.check_output([exe, 'ps', '--json']))['media_models']['apple-speech']
+assert speech == dict(architecture='system', loaded=True, busy=False), speech
+subprocess.run([exe, 'stop', 'apple-speech'], check=True, timeout=15)
+
 body = dict(model='test:v1', input='Count from 1 to 500', max_output_tokens=128)
 assert request('responses', 504, body, {'X-KernStride-Service-Ms':'1'})['error']['code'] == 'service_timeout'
 failed, = sessions()
@@ -105,6 +110,7 @@ with concurrent.futures.ThreadPoolExecutor() as pool:
     ps = subprocess.check_output([exe, 'ps'], text=True)
     assert all(key in ps for key in ('test:v1', 'reserved_bytes=', 'device_bytes=', 'idle_unload_seconds='))
     assert subprocess.run([exe, 'stop', ''], capture_output=True).returncode
+    subprocess.run([exe, 'load', 'test:v1'], check=True, timeout=30)
     idle, = sessions()
     assert 0 < idle['idle_unload_seconds'] <= 300 and not idle['failure']
     future = pool.submit(request, 'responses', 200, dict(body, input='Write 500 lines of Python', max_output_tokens=512))

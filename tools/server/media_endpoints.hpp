@@ -62,12 +62,16 @@ struct MediaEndpoints {
         }
         return e.model;
     }
-    void stop(const S& name) {
+    static O locked_status(const Entry& e) {
+        return O{{"architecture", e.architecture}, {"loaded", bool(e.model)}, {"busy", e.model.use_count() > 1}};
+    }
+    O stop(const S& name) {
         auto& e = registry.at(name);
         std::lock_guard guard(e.mutex);
         check(e.model.use_count() <= 1, "model busy", 409);
         e.model.reset();
         e.loaded = false;
+        return locked_status(e);
     }
     O status() {
         O result;
@@ -77,8 +81,7 @@ struct MediaEndpoints {
                 result[name] = O{{"architecture", e.architecture}, {"loaded", e.loaded.load()}, {"busy", true}};
                 continue;
             }
-            result[name] =
-                O{{"architecture", e.architecture}, {"loaded", bool(e.model)}, {"busy", e.model.use_count() > 1}};
+            result[name] = locked_status(e);
         }
         return result;
     }

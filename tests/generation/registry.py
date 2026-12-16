@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as directory:
     class Status(socketserver.StreamRequestHandler):
         def handle(self):
             op, name = json.loads(self.rfile.readline())
-            assert not name and op in ("ps", "runtime")
+            assert (op, name) == self.server.expected
             if self.server.withdraw:
                 control.rename(saved)
             reply = self.server.reply
@@ -76,6 +76,7 @@ with tempfile.TemporaryDirectory() as directory:
     saved = home / "saved.sock"
     with socketserver.UnixStreamServer(str(control), Status) as admin:
         admin.withdraw = False
+        admin.expected = ("ps", "")
 
         def ps(reply, expected=None):
             admin.reply = reply
@@ -89,6 +90,32 @@ with tempfile.TemporaryDirectory() as directory:
         thread = threading.Thread(target=admin.serve_forever, daemon=True)
         thread.start()
         try:
+            def command(op, name, reply, error=None):
+                admin.expected = (op, name)
+                admin.reply = reply
+                args = ["clear-cache"] if op == "clear" else [op, name]
+                result = subprocess.run([exe, *args], env=env, capture_output=True, timeout=5)
+                assert not result.stdout and result.returncode == int(error is not None), (args, reply, result)
+                assert result.stderr.strip() == (error or b""), (args, reply, result)
+
+            loaded = dict(architecture="Qwen3-TTS", loaded=True, busy=False)
+            stopped = dict(loaded, loaded=False)
+            command("load", "error", {"error": loaded})
+            command("stop", "error", {"error": stopped})
+            command("load", "id", {"error": stopped, "id": loaded})
+            command("load", "alpha", dict(entry, manifest={}, revision="r1"))
+            command("stop", "alpha", None)
+            command("clear", "", None)
+            for op, name, reply in [
+                ("load", "alpha", None), ("load", "alpha", {}), ("load", "alpha", dict(entry, id="other")),
+                ("load", "alpha", {"other": loaded}), ("load", "alpha", {"alpha": stopped}),
+                ("load", "alpha", {"alpha": dict(loaded, busy=0)}), ("stop", "alpha", {"alpha": loaded}),
+                ("stop", "alpha", []), ("clear", "", True),
+            ]:
+                command(op, name, reply, b"invalid management response")
+            command("load", "error", {"error": "model not available"}, b"management")
+
+            admin.expected = ("ps", "")
             slot = dict(entry, reserved_bytes=123, device_bytes=0, idle_unload_seconds=None)
             busy = row + b"\tslot=0\treserved_bytes=123\tdevice_bytes=0\tidle_unload_seconds=busy\n"
             ps({}, b"")
@@ -96,16 +123,20 @@ with tempfile.TemporaryDirectory() as directory:
                busy + busy.replace(b"slot=0", b"slot=7").replace(b"busy", b"0"))
             ps({"0": dict(slot, id="org/fixture", idle_unload_seconds=300)},
                busy.replace(b"alpha", b"org/fixture").replace(b"busy", b"300"))
+            admin.expected = ("runtime", "")
             admin.reply = dict(sessions=[], media={}, media_models={
                 f"model-{i}": dict(architecture="fixture", loaded=False, busy=False) for i in range(1200)
             })
             large = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
             assert large.returncode == 0 and json.loads(large.stdout) == admin.reply, large.stderr
             for malformed in (None, {}, dict(sessions=[{}] * 9, media={}, media_models={}),
-                              dict(sessions=[], media=None, media_models={})):
+                              dict(sessions=[], media=None, media_models={}),
+                              dict(sessions=[], media={}, media_models={"error": dict(loaded, loaded=1)}),
+                              dict(sessions=[], media={}, media_models={"bad": dict(loaded, architecture="")})):
                 admin.reply = malformed
                 bad = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
                 assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == b"invalid model status", bad
+            admin.expected = ("ps", "")
             ps(b'{"0":null,"0":' + json.dumps(slot).encode() + b'}')
             ps(b'{"0":')
             ps([])

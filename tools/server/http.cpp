@@ -338,10 +338,13 @@ namespace {
                 auto id = str(a.at(1));
                 if (op == "load") {
                     media.load(id);
+                    result = media.status();
                 } else {
-                    media.stop(id);
+                    // Capture the acknowledgement under the model lock. A new request may reload it immediately.
+                    auto stopped = media.stop(id);
+                    result = media.status();
+                    result.at(id) = std::move(stopped);
                 }
-                result = media.status();
             } else if (op == "load" || op == "capabilities") {
                 auto model = Model::resolve(registered_model(str(a.at(1))));
                 auto permit = runtime.admit(model);
@@ -711,6 +714,43 @@ A media_plan(const std::vector<S>& args, const MediaControl& control) {
     }
     return std::move(plan.as_array());
 }
+namespace {
+    bool valid_media_status(const O& models) {
+        for (const auto& [id, value] : models) {
+            const auto* entry = value.if_object();
+            if (id.empty() || !entry) {
+                return false;
+            }
+            const auto* architecture = entry->if_contains("architecture");
+            const auto* loaded = entry->if_contains("loaded");
+            const auto* busy = entry->if_contains("busy");
+            if (!architecture || !architecture->is_string() || architecture->as_string().empty() ||
+                !loaded || !loaded->is_bool() || !busy || !busy->is_bool()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool valid_model_reply(const V& reply, const S& name, bool load) {
+        if (reply.is_null()) {
+            return !load; // Language stop has no payload.
+        }
+        const auto* object = reply.if_object();
+        if (!object) {
+            return false;
+        }
+        const auto* id = object->if_contains("id");
+        if (id && id->is_string()) {
+            // Language load returns the registration. A media model named "id" maps to an object.
+            const auto* manifest = object->if_contains("manifest");
+            return load && *id == V(name) && manifest && manifest->is_object() && !object->contains("error");
+        }
+        const auto* target = object->if_contains(name);
+        return target && valid_media_status(*object) && target->at("loaded").as_bool() == load;
+    }
+} // namespace
+
 V control(S op, S name) {
     net::io_context ctx;
     Local::socket s(ctx);
@@ -727,15 +767,25 @@ V control(S op, S name) {
     boost::system::error_code ec;
     auto v = j::parse(line, ec);
     check(!ec, error);
-    check(!v.is_object() || !v.as_object().contains("error"), "management");
-    if (op == "runtime") {
+    const auto* failure = v.is_object() ? v.as_object().if_contains("error") : nullptr;
+    if (op == "load" || op == "stop") {
+        // The media status map may contain a model literally named "error".
+        check(!failure || failure->is_object(), "management");
+        check(valid_model_reply(v, name, op == "load"), error);
+        return v;
+    }
+    check(!failure, "management");
+    if (op == "clear") {
+        check(v.is_null(), error);
+    } else if (op == "runtime") {
         check(v.is_object(), error);
         const auto& report = v.as_object();
         const auto sessions = report.if_contains("sessions");
         const auto media = report.if_contains("media");
         const auto models = report.if_contains("media_models");
         check(sessions && sessions->is_array() && sessions->as_array().size() <= max_language_sessions &&
-                  media && media->is_object() && models && models->is_object(), error);
+                  media && media->is_object() && models && models->is_object() && valid_media_status(models->as_object()),
+              error);
     }
     return v;
 }
