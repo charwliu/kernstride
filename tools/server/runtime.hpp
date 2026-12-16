@@ -722,7 +722,7 @@ struct Runtime {
             if (s.model) {
                 if (expire && !s.busy && Clock::now() - s.last >= Resident::idleTimeout) {
                     s.close();
-                } else if (!expire && (!s.busy || std::string_view(s.phase.load()) == "ready")) {
+                } else if (!expire) {
                     auto& m = s.model->entry;
                     SharedMemory::Lease ledger(shared_memory, 0);
                     auto& w = shared_memory.data->workers[s.index];

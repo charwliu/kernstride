@@ -54,7 +54,16 @@ bool equivalent(const V& a, const V& b) {
     }
     return a == b;
 }
-void spec(O& o,int strict,const S& path){
+bool parameter_name(std::string_view name) {
+    return !name.empty() && std::ranges::none_of(name, [](unsigned char c) {
+        return c == '<' || c == '>' || c < 32 || c == 127;
+    });
+}
+bool function_name(const S& name) {
+    static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
+    return std::regex_match(name, pattern);
+}
+void spec(O& o,int strict,const S& path,bool parameters=true){
  const auto prefix=path+".";
  for(const auto& [name,value]:o)if(value.is_null())check(name=="const"||name=="default",prefix+S(name));
  keys(o,"type properties description required enum items additionalProperties title default minimum maximum minItems maxItems anyOf const examples",prefix);
@@ -71,14 +80,18 @@ void spec(O& o,int strict,const S& path){
  check(!o.contains("type")||!kinds.as_array().empty(),prefix+"type");
  std::set<S> types;
  for(auto& k:kinds.as_array())check(contains(A{"null","integer","boolean","number","object","array","string"},k)&&types.insert(str(k)).second,prefix+"type");
- auto nested=[&](V& child,const S& key){
+ auto nested=[&](V& child,const S& key,bool top=false){
     check(child.is_object(),prefix+key);
-    spec(child.as_object(),strict,prefix+key);
+    spec(child.as_object(),strict,prefix+key,top);
  };
  A names;
  if(auto props=o.if_contains("properties")){
     check(props->is_object(),prefix+"properties");
-    for(auto& [k,v]:props->as_object()){names.emplace_back(k);nested(v,"properties."+S(k));}
+    for(auto& [k,v]:props->as_object()){
+       if(parameters)check(parameter_name(k),prefix+"properties."+S(k));
+       names.emplace_back(k);
+       nested(v,"properties."+S(k));
+    }
  }
  auto req=get(o,"required",A{});
  check(req.is_array(),prefix+"required");
@@ -115,7 +128,11 @@ void spec(O& o,int strict,const S& path){
  }
  if(auto a=o.if_contains("anyOf")){
     size_t branch=0;
-    for(auto& v:a->as_array())nested(v,"anyOf["+std::to_string(branch++)+"]");
+    for(auto& v:a->as_array()){
+       auto key="anyOf["+std::to_string(branch++)+"]";
+       check(v.is_object()&&!v.as_object().empty(),prefix+key);
+       nested(v,key,parameters);
+    }
  }
  if(auto a=o.if_contains("items"))nested(*a,"items");
 }
@@ -185,10 +202,65 @@ bool convert_arguments(const O& raw,const O& schema,O& result,const O& root){
  }
  return false;
 }
+// History metadata is validated but never included in the prompt.
+template<class F>
+void history_array(const O& part, const S& key, const S& path, F validate) {
+    auto values = part.if_contains(key);
+    if (!values) return;
+    const auto base = path + "." + key;
+    check(values->is_array(), base);
+    size_t i = 0;
+    for (auto& value : values->as_array()) {
+        const auto item = base + "[" + std::to_string(i++) + "]";
+        check(value.is_object(), item);
+        validate(value.as_object(), item);
+    }
+}
+bool nonnegative_integer(const V& value) {
+    return value.is_uint64() || (value.is_int64() && value.as_int64() >= 0);
+}
+void annotation(const O& item, const S& path) {
+    auto type = get(item, "type");
+    auto fields = [&](const S& strings, const S& indices) {
+        keys(item, "type " + strings + " " + indices, path + ".");
+        std::istringstream names(strings), numbers(indices);
+        S key;
+        while (names >> key) check(get(item, key).is_string(), path + "." + key);
+        while (numbers >> key) check(nonnegative_integer(get(item, key)), path + "." + key);
+    };
+    if (type == "file_citation") fields("file_id filename", "index");
+    else if (type == "file_path") fields("file_id", "index");
+    else {
+        if (type == "url_citation") fields("url title", "start_index end_index");
+        else if (type == "container_file_citation") fields("container_id file_id filename", "start_index end_index");
+        else throw Error(path + ".type");
+        check(numeric_order(item.at("start_index"), item.at("end_index")) <= 0, path + ".end_index");
+    }
+}
+void token_probability(const O& item, const S& path, bool top) {
+    keys(item, top ? "token logprob bytes" : "token logprob bytes top_logprobs", path + ".");
+    check(get(item, "token").is_string(), path + ".token");
+    auto score = get(item, "logprob");
+    check(score.is_number() && std::isfinite(score.to_number<double>()) && score.to_number<double>() <= 0,
+          path + ".logprob");
+    if (auto bytes = item.if_contains("bytes"); bytes && !bytes->is_null()) {
+        check(bytes->is_array(), path + ".bytes");
+        size_t i = 0;
+        for (auto& byte : bytes->as_array()) {
+            check(nonnegative_integer(byte) && byte.to_number<uint64_t>() <= 255,
+                  path + ".bytes[" + std::to_string(i++) + "]");
+        }
+    }
+    if (!top) history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
+}
 S text_part(const O& part,const S& path){
  auto type=get(part,"type");
  check(contains(A{"input_text","text","output_text"},type),path+".type");
  keys(part,type=="output_text"?"type text annotations logprobs":"type text",path+".");
+ if(type=="output_text"){
+    history_array(part,"annotations",path,annotation);
+    history_array(part,"logprobs",path,[](const O& v,const S& p){token_probability(v,p,false);});
+ }
  check(get(part,"text").is_string(),path+".text");
  return str(part.at("text"));
 }
@@ -280,7 +352,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  check(get(f,"name").is_string()&&!field(f,"name").empty(),path+".name");
  check(get(f,"description","").is_string(),path+".description");
  check(!f.contains("strict")||f.at("strict").is_bool(),path+".strict");
- auto name=ns+field(f,"name");check(std::regex_match(name,std::regex("[A-Za-z0-9_.-]{1,128}"))&&!tools.contains(name),path+".name");
+ auto name=ns+field(f,"name");check(function_name(name)&&!tools.contains(name),path+".name");
  auto schema=get(f,"parameters",O{{"type","object"},{"properties",O{}}});
  check(schema.is_object()&&get(schema.as_object(),"type")=="object",path+".parameters");
  spec(schema.as_object(),f.contains("strict")?f.at("strict").as_bool():chat?0:-1,path+".parameters");
@@ -346,6 +418,8 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
     auto kind=field(o,"type","message"),role=field(o,"role");
     if(!chat && (kind=="function_call" || kind=="function_call_output") && o.contains("status"))
        check(o.at("status")=="completed",path+".status");
+    if(!chat&&o.contains("id"))check(o.at("id").is_string()&&!field(o,"id").empty(),path+".id");
+    if(chat&&o.contains("name"))check(o.at("name").is_string()&&!field(o,"name").empty(),path+".name");
     A calls;
     if((chat&&role=="tool")||(!chat&&kind=="function_call_output")){
        keys(o,chat?"role tool_call_id content":"type id status call_id output",path+".");
@@ -371,6 +445,12 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
        check(contains(A{"user","system","assistant","developer"},V(role)),path+".role");
        keys(o,chat?(role=="assistant"?"role name content tool_calls":"role name content"):
                    "type role content id status phase",path+".");
+       if(!chat){
+          if(auto status=o.if_contains("status"))
+             check(*status=="completed"||*status=="incomplete",path+".status");
+          if(auto phase=o.if_contains("phase");phase&&!phase->is_null())
+             check(role=="assistant"&&(*phase=="commentary"||*phase=="final_answer"),path+".phase");
+       }
        auto value=get(o,"content");
        if(chat&&role=="assistant"&&value.is_null()&&(o.contains("tool_calls")||o.contains("content")))value="";
        if(role=="developer")role="system";
@@ -403,9 +483,10 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
        check(get(f,"name").is_string()&&!field(f,"name").empty(),base+".name");
        S name=field(f,"name");
        if(!get(f,"namespace").is_null()){
-          check(f.at("namespace").is_string(),base+".namespace");
+          check(f.at("namespace").is_string()&&std::regex_match(field(f,"namespace"),std::regex("[A-Za-z0-9_-]+")),base+".namespace");
           name=field(f,"namespace")+"."+name;
        }
+       check(function_name(name),base+".name");
        check(get(f,"arguments").is_string(),base+".arguments");
        auto encoded=field(f,"arguments");
        check(bool(engine::json::parse(encoded)),base+".arguments");
@@ -413,7 +494,10 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
        auto args=j::parse(encoded,ec);
        check(!ec&&args.is_object(),base+".arguments");
        S body="<function="+name+">\n";
-       for(auto&[k,x]:args.as_object())body+="<parameter="+S(k)+">\n"+(x.is_string()?str(x):serialize(x))+"\n</parameter>\n";
+       for(auto&[k,x]:args.as_object()){
+          check(parameter_name(k),base+".arguments");
+          body+="<parameter="+S(k)+">\n"+(x.is_string()?str(x):serialize(x))+"\n</parameter>\n";
+       }
        turns.back().calls.push_back(body+"</function>\n");
     }
  }
@@ -467,7 +551,7 @@ A Request::calls(S raw)const{
  auto&schema=tools.at(name).at("parameters").as_object();
  O rawArgs,args;ws();
  while(rest.starts_with("<parameter=")){
- consume("<parameter=");auto k=take(">");check(!rawArgs.contains(k),"arguments");
+ consume("<parameter=");auto k=take(">");check(parameter_name(k)&&!rawArgs.contains(k),"arguments");
  auto value=take("</parameter>");if(value.starts_with('\n'))value.erase(0,1);if(value.ends_with('\n'))value.pop_back();
  rawArgs[k]=std::move(value);ws();
  }

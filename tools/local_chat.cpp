@@ -11,6 +11,8 @@
 #include "output_parser.hpp"
 #include "server/sampling.hpp"
 #include "vision.hpp"
+#include "artifact_inventory.hpp"
+#include "kernstride/container.hpp"
 
 namespace engine::cli {
 gpu::VisionInput prepare_local_image(const std::string&, const std::string&);
@@ -47,6 +49,7 @@ const std::string& path_field(const json::Value& value) {
 }
 
 struct Chat {
+    ArtifactFiles files;
     GenerationRequest request;
     QwenTokenizer tokenizer;
     QwenPieceDecoder decoder;
@@ -99,11 +102,14 @@ extern "C" int ks_chat_run_v1(void** handle, const char* input, void* context, E
         }
 
         auto* previous = static_cast<Chat*>(*handle);
-        const bool replace = !previous || previous->request.model != r.model || previous->request.mtp != r.mtp;
+        r.model = std::filesystem::canonical(unwrap(resolve_model_directory(r.model)));
+        auto files = artifact_inventory(r.model);
+        const bool replace = !previous || previous->request.model != r.model ||
+                             previous->request.mtp != r.mtp || previous->files != files;
         std::optional<QwenTokenizer> fresh;
         if (replace) fresh.emplace(unwrap(QwenTokenizer::load(r.model)));
         auto& tokenizer = replace ? *fresh : previous->tokenizer;
-        ImageFiles files;
+        ImageFiles image_files;
         std::vector<uint32_t> ids;
         std::vector<Qwen4VisualSpan> spans;
         std::vector<gpu::VisionInput> images;
@@ -116,7 +122,7 @@ extern "C" int ks_chat_run_v1(void** handle, const char* input, void* context, E
             append("<|im_start|>" + role + "\n", true);
             if (role == "assistant") append("<think></think>", true);
             if (auto* image = message.find("image")) {
-                auto& v = images.emplace_back(prepare_local_image(image->string(), files.next(images.size())));
+                auto& v = images.emplace_back(prepare_local_image(image->string(), image_files.next(images.size())));
                 visual_tokens += v.h * v.w / 4;
                 require(visual_tokens <= 4096, ErrorCode::invalid_argument, "Visual token budget");
                 append("<|vision_start|>", true);
@@ -139,11 +145,14 @@ extern "C" int ks_chat_run_v1(void** handle, const char* input, void* context, E
                 vision = std::make_unique<gpu::VisionEncoder>(r.model.string());
                 encoder = vision.get();
             }
+            require(files == artifact_inventory(r.model), ErrorCode::io, "Model changed during vision setup");
             auto features = encoder->encode(images);
             for (size_t i = 0; i < spans.size(); ++i) spans[i].features = std::move(features.at(i));
         }
         if (replace) {
             auto ready = std::make_unique<Chat>(r, std::move(*fresh));
+            require(files == artifact_inventory(r.model), ErrorCode::io, "Model changed during load");
+            ready->files = std::move(files);
             clear();
             *handle = ready.release();
         }

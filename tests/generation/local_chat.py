@@ -57,6 +57,20 @@ def exercise(build, model, mode, image):
         prompt = [dict(role="user", content="hi")]
         picture = dict(role="user", content="What color?", image=image)
         if not mtp:
+            # Keep the directory and request path fixed while replacing a tokenizer file.
+            original = Path(model).resolve()
+            snapshot = Path(image).parent / "snapshot"
+            snapshot.mkdir()
+            for file in original.iterdir():
+                (snapshot / file.name).symlink_to(file)
+            model = str(snapshot)
+            chat(prompt)
+            tokenizer = snapshot / "tokenizer_config.json"
+            tokenizer.unlink()
+            tokenizer.write_text("{")
+            chat(prompt, -1)
+            tokenizer.unlink()
+            tokenizer.symlink_to(original / tokenizer.name)
             chat(prompt)
             tokens = stats[0]
             assert tokens > 0

@@ -125,6 +125,16 @@ PYTHON
     grep -q "^prefix $mode " "$work/log"
     grep -q 'suffix_prefill_ms=.*selection_ms=' "$work/log"
     if [ "$mode" = ssd ]; then
+        python3 - "$work/log" <<'PYTHON'
+import pathlib, re, sys
+log = pathlib.Path(sys.argv[1]).read_text()
+published = re.findall(r'prefix published tokens=\d+ bytes=(\d+) ms=[\d.]+ request_id=(req_\w+)', log)
+assert published
+for size, request in published:
+    rows = re.findall(r'cache ssd_write_bytes=(\d+) ssd_write_ms=([\d.]+) ssd_write_success=(\d+) '
+                      r'ssd_write_failed=0 ssd_write_skipped=\d+ request_id=' + request, log)
+    assert len(rows) == 1 and int(rows[0][0]) >= int(size) and float(rows[0][1]) > 0 and int(rows[0][2]) > 0, rows
+PYTHON
         grep -E 'ssd_read_bytes=[1-9][0-9]* .*ssd_verify_ms=.*upload_ms=' "$work/log"
     fi
     stop

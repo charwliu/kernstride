@@ -524,6 +524,12 @@ int main_cli(int argc,char**argv){
  }
  return serve();
  }
+ // Validate the full command before touching the registry or sending a control request.
+ if(cmd=="rm"||cmd=="show"||cmd=="load"||cmd=="stop"||cmd=="pull")
+     check(args.size()==1&&!args.front().empty(),"argument");
+ if(cmd=="clear-cache"||cmd=="ls"||cmd=="list")check(args.empty(),"argument");
+ if(cmd=="create")check(args.size()==1||(args.size()==3&&args[1]=="-f"),"argument");
+ if(cmd=="ps"&&!args.empty())check(args.size()==1&&args.front()=="--json","argument");
  if(cmd=="ps"&&args==std::vector<S>{"--json"}){std::cout<<serialize(control("runtime"))<<"\n";return 0;}
  if(cmd=="launch"){
  check(next()=="codex","client");S model;bool config=false;

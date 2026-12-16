@@ -657,6 +657,8 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 `--cache-ram-mib` 默认 512，`--cache-ssd-mib` 默认 0，`--cache-global-mib` 默认 32768。单张快照上限 4 GiB，卷上至少保留 1 GiB。RAM 与 SSD 可分别设为 0，活跃会话仍能追加。SSD 目录为 `$KERNSTRIDE_HOME/prefix-v1`，按用户、密钥摘要、`--cache-scope`（默认启动目录）、可执行文件、模型与草稿文件摘要、上下文容量和执行模式隔离。首次建立摘要需要读取全部权重。单个后台写任务忙时跳过新的持久化。快照包含原始 token，使用私有目录权限保护，未加密。`kernstride clear-cache` 关闭当前 worker 并清除该服务目录所有作用域的快照。
 
+开启 SSD 缓存后，worker 按发起写入的 `request_id` 汇总前缀和视觉特征的写入。最后一个异步写任务与该请求都结束后输出统计。`ssd_write_bytes` 累计实际写入字节，包含文件头和失败前已写入的部分。`ssd_write_ms` 累计发布耗时，包括校验摘要、等待文件锁、同步和重命名。`ssd_write_success`、`ssd_write_failed` 和 `ssd_write_skipped` 分别统计成功、失败和跳过次数。条目已存在、后台忙或配额不足时计为跳过。
+
 视觉特征的 `--feature-ram-mib` 默认 128，`--feature-ssd-mib` 默认 1024。只有 `--cache-ssd-mib` 大于 0 时才启用 SSD 目录，单独设置视觉特征磁盘预算不会开启持久化。`clear-cache` 同时清除两类条目。
 
 **已实现。** `clear-cache` 同时清空解码摘要映射。服务重启后首次访问媒体需要重新解码验证，仍可复用 SSD 状态与视觉特征。
@@ -688,7 +690,7 @@ kernstride stop qwen4:oq4e
 | `serve` | 前台监听 `127.0.0.1:11435`，以便与 Ollama 共存。`KERNSTRIDE_HOST` 统一指定客户端和服务端地址。端口冲突直接报错。 |
 | `create <name:tag> -f Modelfile` | `FROM` 接受本地路径或 `Synomancer/模型名`，`PARAMETER num_ctx 65536` 指定上下文。相对路径以文件目录为基准。校验本地快照或 GGUF 后原子登记引用。未知指令报错。 |
 | `pull <name:tag>`、`rm <name:tag>` | 从配置的模型目录清单解析仓库、修订和校验值，复用本地完整分片，校验通过后发布。移除只解除本地标签绑定，保留外部文件和共享快照。 |
-| `list` / `ls`、`show <model>`、`ps` | 保留名称、量化、上下文和路径四列。`show` 追加视觉能力和模型描述。`ps` 按语言槽列出预留与设备字节数及距离空闲卸载的秒数，忙时显示 `busy`（JSON 为 `null`）。只读查询独立于装载和卸载命令。 |
+| `list` / `ls`、`show <model>`、`ps` | 保留名称、量化、上下文和路径四列。`show` 追加视觉能力和模型描述。`ps` 按语言槽列出预留与设备字节数及距离空闲卸载的秒数，装载、编译、预热和执行期间均显示 `busy`（JSON 为 `null`）。只读查询独立于装载和卸载命令。 |
 | `run <model> [prompt]` | 交互终端无提示时进入多轮对话。管道输入与提示合成一次请求，逐块写 stdout，诊断写 stderr。Ctrl-C 取消本轮。 |
 | `stop <model>` | 语言模型按标签暂停接纳，排空该标签的在途工作后卸载，保留标签和服务进程。排队请求保留原时限，其他标签和媒体任务仍可接纳。 |
 | `launch codex [--model <model>] [--config]` | 选择通过工具调用验收的模型。默认启动 Codex，`--config` 只生成配置。 |
@@ -763,7 +765,7 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。拒绝无法兑现的�
 
 - **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。没有工具调用且没有可见正文时，助手消息返回空字符串，也接受旧版返回的显式 `content: null`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
-- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。`integer` 接受没有小数部分的数值，`enum` 和 `const` 对嵌套数组和对象也按数值比较，`1`、`1.0` 和 `1e0` 等价。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项时，若 `anyOf` 各分支均为对象，每个分支要求公共字段和本分支字段同时存在，并拒绝其余字段。公共字段仍受外层类型和取值约束。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
+- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。`integer` 接受没有小数部分的数值，`enum` 和 `const` 对嵌套数组和对象也按数值比较，`1`、`1.0` 和 `1e0` 等价。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项时，若 `anyOf` 各分支均为对象，每个分支要求公共字段和本分支字段同时存在，并拒绝其余字段。公共字段仍受外层类型和取值约束。直接写入 `<parameter=…>` 的参数名不能为空，也不能包含尖括号或控制字符。嵌套 JSON 对象的键不受该标记格式限制。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
 - **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 历史中的 `function_call` 和 `function_call_output` 可省略 `status`，显式提供时只接受 `completed`。续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染。通过调用 ID 找到原调用在该组中的序号，在并行结果前标明该序号（从 1 开始）。单调用保持原正文，随机调用 ID 不写入模型输入。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
 - **执行边界。** 每次 HTTP 生成在交出整组调用后结束。执行、授权、幂等和结果回填由客户端负责。服务不执行命令，也不自动重试外部工具。首个工具项对外发布后禁止透明重放。若客户端已在条目完成时开始执行，随后断连须先核对调用记录，不能依赖重发请求获得相同调用 ID。缓存恢复不恢复工具执行记录。
 - **计量。** 非流式响应由同一事件序列聚合。输入计入模板和命中的前缀，缓存命中数作为输入子集单列。输出按已确认的生成词元计量，包含工具参数，排除拒绝的草稿和重放。两个端点分别映射到 `prompt_tokens/completion_tokens` 和 `input_tokens/output_tokens`。
@@ -822,6 +824,8 @@ Swift App / Agent Harness
 ### 进程内聊天
 
 [ks_chat_run_v1](../tools/local_chat.cpp) 由 `libks_chat` 提供。宿主串行使用同一会话句柄，传入空请求释放句柄。请求包含 `path`、`messages`、`temperature`、`topP`、`limit`、`mtp`、`reuse` 和 `reasoning`。消息使用 `system`、`user` 或 `assistant` 角色和字符串 `content`。每条用户消息可带一张本地图片 `image`，每轮最多 8 张、4096 个视觉词元。此接口不接受工具声明和工具历史。需要工具调用时使用 `ks_inference`。
+
+每轮复用前解析实际模型路径，检查文件清单、设备号、文件号、长度、修改时间与状态变更时间。模型、分词器或模板变化时重新准备会话，加载完成后复核清单再替换句柄。准备失败保留原会话，后续请求仍需通过身份检查。
 
 完整输入加显式输出上限不得超过 65536 个词元。准备失败保留已提交的会话。图片补丁保存在请求私有临时目录，完成、取消或异常时清理。回调只交付确认的正文，隐藏推理段时仍推进词元计数并检查取消。视觉 MTP 使用双位置验证。运行 `python3 tests/generation/local_chat.py BUILD_DIR MODEL_DIR` 比较图片请求的逐词和 MTP 输出、停止状态及每个位置完整 FP32 logits 的摘要。
 

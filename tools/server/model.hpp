@@ -6,9 +6,10 @@
 #include "kernstride/container.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
 #include "native.hpp"
+#include "../artifact_inventory.hpp"
 
 namespace ks {
-using Files = std::map<S, A>;
+using Files = engine::cli::ArtifactFiles;
 
 inline P checkpoint_path(const P& source) {
     auto resolved = engine::resolve_model_directory(source);
@@ -18,41 +19,12 @@ inline P checkpoint_path(const P& source) {
     return fs::canonical(*resolved);
 }
 
-// Use lexical names in the manifest. HF snapshots may symlink into a blob store.
 inline Files inventory(const P& root) {
-    Files files;
-    auto add = [&](const P& p, S name) {
-        struct stat st{};
-        check(!stat(p.c_str(), &st) && S_ISREG(st.st_mode) && st.st_size >= 0, "artifact", 503);
-        files.emplace(name,
-                      A{st.st_size,
-                        st.st_dev,
-                        st.st_ino,
-                        st.st_mtimespec.tv_sec,
-                        st.st_mtimespec.tv_nsec,
-                        st.st_ctimespec.tv_sec,
-                        st.st_ctimespec.tv_nsec});
-    };
-    if (!fs::is_directory(root)) {
-        add(root, root.filename().string());
-    } else {
-        std::vector<S> dirs{"","dflash2","tokenizer-compat"};
-        if(fs::is_regular_file(root/"model_index.json"))dirs={"","processor","text_encoder","transformer","vae","scheduler"};
-        for (const S& dir : dirs) {
-            if (!fs::is_directory(root / dir)) {
-                continue;
-            }
-            for (auto& f : fs::directory_iterator(root / dir)) {
-                auto ext = f.path().extension();
-                if (f.is_regular_file() && (ext == ".json" || ext == ".safetensors" || ext == ".jinja" ||
-                                            ext == ".model" || ext == ".tiktoken" || ext == ".txt" || ext == ".tmpl")) {
-                    add(f.path(), f.path().lexically_relative(root).string());
-                }
-            }
-        }
+    try {
+        return engine::cli::artifact_inventory(root);
+    } catch (const std::runtime_error& e) {
+        throw Error(e.what(), 503);
     }
-    check(!files.empty(), "empty artifact", 503);
-    return files;
 }
 inline O seal(const P& root, const Files& files, const O* expected = nullptr) {
     A main, draft;
@@ -235,7 +207,7 @@ struct Model {
             if (name.starts_with("dflash2/") && opt.mode != "dflash2") {
                 continue;
             }
-            auto size = aligned(s.at(0).to_number<uint64_t>());
+            auto size = aligned(static_cast<uint64_t>(s.at(0)));
             auto discount = std::min(size, savings);
             savings -= discount;
             size -= discount;

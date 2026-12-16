@@ -215,6 +215,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 ErrorCode::invalid_argument, "Invalid prefix lease");
         const auto activation = line;
         const auto request_id = line == "begin" ? std::string("legacy") : line.substr(6);
+        const auto writes = cache.track_writes(request_id);
         using Clock = std::chrono::steady_clock;
         auto elapsed_ms = [](Clock::time_point start) {
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -341,7 +342,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 auto i = destinations[j];
                 const auto& v = media[i];
                 spans[i].features = std::move(encoded[j]);
-                cache.save_feature(v.key, spans[i].features);
+                cache.save_feature(v.key, spans[i].features, writes);
                 std::fprintf(stderr, "vision encoded rows=%u video=%d padded=%d\n", v.h * v.w, v.video, v.padded);
             }
         }
@@ -436,7 +437,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     if (committed.size() == safe && (safe < target || target >= ids.size() || prefix.size() >= 2048) && safe >= 16 &&
                         !prefix.empty()) {
                         runtime::memory.executing(Command::save);
-                        cache.save(session, committed);
+                        cache.save(session, committed, writes);
                     }
                     // At long-prefill boundaries give the transport a cancellation point.
                     if (!prefix.empty()) {
@@ -448,7 +449,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             // Leave the last input outside the snapshot. It must feed the head on every hit.
             if (committed.size() >= 16 && committed.size() > restored_position) {
                 runtime::memory.executing(Command::save);
-                cache.save(session, committed, true);
+                cache.save(session, committed, writes, true);
             }
             suffix_ms = elapsed_ms(suffix_start);
             const auto selection_start = Clock::now();

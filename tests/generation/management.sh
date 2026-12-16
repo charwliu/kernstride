@@ -38,6 +38,12 @@ def request(path, status, body=None, headers=None):
 def sessions():
     return json.loads(subprocess.check_output([exe, 'ps', '--json'], timeout=3))['sessions']
 
+for args in (['rm', 'test:v1', '--dry-run'], ['clear-cache', '--dry-run'], ['ps', '--unknown'],
+             ['stop', 'test:v1', 'extra'], ['load', 'test:v1', 'extra'], ['pull', 'test:v1', 'extra'],
+             ['create', 'new', '-f', home / 'Modelfile', 'extra'], ['list', 'extra'], ['show', 'test:v1', 'extra']):
+    bad = subprocess.run([exe, *args], capture_output=True)
+    assert bad.returncode and b'argument' in bad.stderr, (args, bad)
+subprocess.run([exe, 'show', 'test:v1'], check=True, capture_output=True)
 bad = subprocess.run([exe, 'create', 'apple-speech', '-f', home / 'Modelfile'], capture_output=True)
 assert bad.returncode and b'model id in use' in bad.stderr, bad
 assert len(request('models', 200)['data']) == 2
@@ -71,6 +77,7 @@ with concurrent.futures.ThreadPoolExecutor() as pool:
     while not any(s['busy'] for s in sessions()):
         assert not future.done() and time.monotonic() < deadline
         time.sleep(.05)
+    assert 'idle_unload_seconds=busy' in subprocess.check_output([exe, 'ps'], text=True, timeout=3)
     subprocess.run([exe, 'stop', 'unrelated'], timeout=3, check=True)
     assert not future.done()
     future.result()

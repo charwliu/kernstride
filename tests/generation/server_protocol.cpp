@@ -383,11 +383,33 @@ struct PrefixCacheTest {
         check(!cache.pin(prompt, 0).image, "rejected RAM manifest removed");
         setenv("KS_WORKER_CACHE", root.path.c_str(), 1);
         setenv("KS_WORKER_DISK", "1", 1);
+        setenv("KS_WORKER_FEATURE_DISK", "1", 1);
         setenv("KS_WORKER_GLOBAL", "1", 1);
         {
             PrefixCache disk;
-            disk.publish(text_entry({7}));
-            disk.publish(e);
+            auto writes = disk.track_writes("first");
+            disk.publish(text_entry({7}), *writes);
+            disk.publish(e, *writes);
+            uint64_t bytes = 0;
+            for (auto& file : disk.files(true)) bytes += file.bytes;
+            check(writes->bytes == bytes && bytes > e.bytes && writes->published == 2 && writes->ns > 0,
+                  "SSD bytes include headers and payloads");
+            disk.publish(e, *writes);
+            check(writes->skipped == 1 && writes->bytes == bytes, "duplicate write skipped");
+            auto next = disk.track_writes("second");
+            auto blocked = root.path / (".writing-" + std::to_string(getpid()));
+            std::filesystem::create_directory(blocked);
+            disk.publish(text_entry({9}), *next);
+            std::filesystem::remove(blocked);
+            check(next->failed == 1 && !next->bytes && !writes->failed, "failed write charged to new request");
+            const std::vector<float> features{1, 2};
+            disk.save_feature("visual", features, next);
+            const auto feature_bytes = next->bytes.load();
+            disk.save_feature("visual", features, next);
+            check(feature_bytes > features.size() * sizeof(float) && next->bytes == feature_bytes &&
+                      next->published == 1 && next->skipped == 1 && next->failed == 1 &&
+                      disk.feature("visual", features.size()) == features,
+                  "visual features share request write counters without duplicate bytes");
             auto invalid = disk.pin(prompt, 0);
             check(invalid.source == "ssd" && invalid.position == 2 && disk.metrics.read_bytes > e.bytes,
                   "SSD manifest and payload charged");
@@ -397,7 +419,7 @@ struct PrefixCacheTest {
             check(live.position == 1 && live.source == "live" && !live.image, "retain live cursor on retry");
             auto replacement = e;
             replacement.blocks[0].data[0] = std::byte{17};
-            disk.publish(replacement);
+            disk.publish(replacement, *next);
             disk.discard(invalid);
             auto newer = disk.pin(prompt, 0);
             check(newer.position == 2 && newer.image->blocks.front().data.front() == std::byte{17},
@@ -407,6 +429,7 @@ struct PrefixCacheTest {
         }
         unsetenv("KS_WORKER_CACHE");
         unsetenv("KS_WORKER_DISK");
+        unsetenv("KS_WORKER_FEATURE_DISK");
         unsetenv("KS_WORKER_GLOBAL");
         cache.share(e);
         prompt[1] = 10;
@@ -841,6 +864,29 @@ int main(int argc, char** argv) {
                 invalid_option(serialize(V(invalid)), "input[" + std::to_string(i) + "].status");
             }
         }
+        auto annotated = j::parse(R"({"model":"q","input":[{"role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"abc","annotations":[{"type":"url_citation","url":"https://example.org","title":"a","start_index":0,"end_index":2}],"logprobs":[{"token":"a","bytes":[97],"logprob":-0.2,"top_logprobs":[]}]}]},{"role":"user","content":"ok"}]})");
+        Request annotated_history(annotated.as_object(), false, false);
+        auto& part = annotated.at("input").at(0).at("content").at(0);
+        part.at("logprobs").at(0).at("bytes").at(0) = 256;
+        invalid_option(serialize(annotated), "input[0].content[0].logprobs[0].bytes[0]");
+        part.at("annotations").at(0).at("end_index") = -1;
+        invalid_option(serialize(annotated), "input[0].content[0].annotations[0].end_index");
+        invalid_option(R"({"input":[{"role":"assistant","status":"failed","content":"x"}]})", "input[0].status");
+        invalid_option(R"({"input":[{"role":"assistant","phase":7,"content":"x"}]})", "input[0].phase");
+        invalid_option(R"({"input":[{"role":"assistant","content":[{"type":"output_text","text":"x","annotations":false}]}]})",
+                       "input[0].content[0].annotations");
+        invalid_option(R"({"input":[{"role":"assistant","content":[{"type":"output_text","text":"x","logprobs":"bad"}]}]})",
+                       "input[0].content[0].logprobs");
+        invalid_option(R"({"tools":[{"type":"function","name":"read","strict":false,"parameters":{"type":"object","anyOf":[{},{"type":"object"}]}}]})",
+                       "tools[0].parameters.anyOf[0]");
+        invalid_option(R"({"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"n":{"anyOf":[{"type":"integer"},{}]}}}}]})",
+                       "tools[0].parameters.properties.n.anyOf[1]");
+        invalid_option(R"({"tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"a>b":{"type":"string"}}}}]})",
+                       "tools[0].parameters.properties.a>b");
+        invalid_option(R"({"input":[{"type":"function_call","call_id":"x","name":"read","arguments":"{\"a>b\":1}"}]})",
+                       "input[0].arguments");
+        invalid_option(R"({"input":[{"type":"function_call","call_id":"x","name":"a>b","arguments":"{}"}]})",
+                       "input[0].name");
         invalid_option(R"({"include":["reasoning.encrypted_content"]})", "include");
         invalid_option(R"({"text":{"verbosity":"unsupported"}})", "text.verbosity");
         invalid_option(R"({"text":{"format":{"type":"text","schema":{}}}})", "text.format.schema");

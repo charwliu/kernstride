@@ -63,6 +63,46 @@ class PrefixCache {
     const uint64_t feature_quota = std::stoull(env("KS_WORKER_FEATURE_DISK", "0")) * MiB;
     std::future<void> writer;
 
+public:
+    // The worker and its final asynchronous publication share this request's counters.
+    // The last owner reports them without waiting on the writer at the generation boundary.
+    struct Writes {
+        explicit Writes(std::string id) : request(std::move(id)) {}
+        std::string request;
+        std::atomic<uint64_t> bytes{}, ns{}, published{}, failed{}, skipped{};
+        ~Writes() {
+            std::fprintf(stderr, "cache ssd_write_bytes=%llu ssd_write_ms=%.3f ssd_write_success=%llu "
+                                 "ssd_write_failed=%llu ssd_write_skipped=%llu request_id=%s\n",
+                         bytes.load(), ns.load() / 1e6, published.load(), failed.load(), skipped.load(), request.c_str());
+        }
+    };
+    using WriteLog = std::shared_ptr<Writes>;
+    WriteLog track_writes(const std::string& id) const {
+        return enabled() ? std::make_shared<Writes>(id) : nullptr;
+    }
+
+private:
+    struct WriteAttempt {
+        Writes& log;
+        Clock::time_point start = Clock::now();
+        std::atomic<uint64_t>* outcome = &log.failed;
+        ~WriteAttempt() {
+            ++*outcome;
+            log.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+        }
+        bool put(int fd, const void* data, size_t n) {
+            auto ptr = static_cast<const char*>(data);
+            while (n) {
+                const auto count = ::write(fd, ptr, std::min<size_t>(n, 8 * MiB));
+                if (count <= 0) return false;
+                log.bytes += count;
+                n -= count;
+                ptr += count;
+            }
+            return true;
+        }
+    };
+
     struct Segment {
         size_t start, end;
         std::string descriptor;
@@ -323,8 +363,8 @@ class PrefixCache {
 
     // The manifest hashes each block independently. Its own SHA covers labels,
     // ordered lengths, layout version, model/configuration identity and token digest.
-    void publish(const Entry& entry) const {
-        const auto started = Clock::now();
+    void publish(const Entry& entry, Writes& log) const {
+        WriteAttempt attempt{log};
         const auto ids = std::as_bytes(std::span(entry.ids));
         const auto key = image_key(ids, entry.media);
         V::Array parts;
@@ -341,30 +381,25 @@ class PrefixCache {
         const auto bytes = entry.bytes + 8 + 64 + length;
         const auto target = root / (identity + "-" + key + ".ksp");
         Lock lock(root);
-        if (lock.fd < 0 || std::filesystem::exists(target) || !reserve(bytes)) return;
+        if (lock.fd < 0) return;
+        if (std::filesystem::exists(target) || !reserve(bytes)) {
+            attempt.outcome = &log.skipped;
+            return;
+        }
         const auto tmp = root / (".writing-" + std::to_string(getpid()));
         const int fd = ::open(tmp.c_str(), O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0600);
         if (fd < 0) return;
-        auto put = [fd](const void* data, size_t n) {
-            auto ptr = static_cast<const char*>(data);
-            while (n) {
-                const auto count = ::write(fd, ptr, std::min<size_t>(n, 8 * MiB));
-                if (count <= 0) return false;
-                n -= count;
-                ptr += count;
-            }
-            return true;
-        };
-        bool ok = put(&length, sizeof(length)) && put(checksum.data(), 64) &&
-                  put(header.data(), length) && put(ids.data(), ids.size());
-        for (const auto& block : entry.blocks) ok = ok && put(block.data.data(), block.data.size());
+        bool ok = attempt.put(fd, &length, sizeof(length)) && attempt.put(fd, checksum.data(), 64) &&
+                  attempt.put(fd, header.data(), length) && attempt.put(fd, ids.data(), ids.size());
+        for (const auto& block : entry.blocks) ok = ok && attempt.put(fd, block.data.data(), block.data.size());
         ok = ok && ::fsync(fd) == 0;
         if (::close(fd) || !ok || ::rename(tmp.c_str(), target.c_str())) {
             ::unlink(tmp.c_str());
             return;
         }
-        std::fprintf(stderr, "prefix published tokens=%zu bytes=%llu ms=%.2f\n", entry.ids.size(),
-                     static_cast<unsigned long long>(bytes), std::chrono::duration<double,std::milli>(Clock::now()-started).count());
+        attempt.outcome = &log.published;
+        std::fprintf(stderr, "prefix published tokens=%zu bytes=%llu ms=%.2f request_id=%s\n", entry.ids.size(),
+                     static_cast<unsigned long long>(bytes), std::chrono::duration<double,std::milli>(Clock::now()-attempt.start).count(), log.request.c_str());
     }
 
     struct Candidate {
@@ -492,16 +527,19 @@ public:
         }
         return {};
     }
-    void save_feature(const std::string& key, std::span<const float> data) const noexcept {
-        if (!enabled() || !feature_quota) {
+    void save_feature(const std::string& key, std::span<const float> data, const WriteLog& log) const noexcept {
+        if (!log || !feature_quota) {
             return;
         }
+        WriteAttempt attempt{*log};
         try {
             const auto tag = identity + "-" + digest(std::as_bytes(std::span(key)));
             const auto header = tag + digest(std::as_bytes(data));
             const auto path = root / (tag + ".ksv");
             Lock lock(root);
-            if (lock.fd < 0 || std::filesystem::exists(path) || !reserve(header.size() + data.size_bytes(), true)) {
+            if (lock.fd < 0) return;
+            if (std::filesystem::exists(path) || !reserve(header.size() + data.size_bytes(), true)) {
+                attempt.outcome = &log->skipped;
                 return;
             }
             auto tmp = root / (".writing-" + std::to_string(getpid()));
@@ -509,10 +547,12 @@ public:
             if (fd < 0) {
                 return;
             }
-            bool ok = ::write(fd, header.data(), header.size()) == ssize_t(header.size()) &&
-                      ::write(fd, data.data(), data.size_bytes()) == ssize_t(data.size_bytes()) && ::fsync(fd) == 0;
+            bool ok = attempt.put(fd, header.data(), header.size()) &&
+                      attempt.put(fd, data.data(), data.size_bytes()) && ::fsync(fd) == 0;
             if (::close(fd) || !ok || ::rename(tmp.c_str(), path.c_str())) {
                 ::unlink(tmp.c_str());
+            } else {
+                attempt.outcome = &log->published;
             }
         }
         catch (...) {
@@ -543,23 +583,31 @@ public:
         return row;
     }
     ~PrefixCache() { if (writer.valid()) writer.wait(); }
-    void save(Qwen4Session& session, const std::vector<uint32_t>& ids, bool final = false) noexcept {
-        if (!session.uses_metal_graph() || ids.empty() || (!memory && !enabled()) ||
+    void save(Qwen4Session& session, const std::vector<uint32_t>& ids, const WriteLog& log, bool final = false) noexcept {
+        if (!session.uses_metal_graph() || ids.empty() || (!memory && !log) ||
             session.prefill_position() != ids.size()) return;
+        bool write = bool(log);
         try {
             const auto media = media_id(ids.size());
             if (media == "partial") {
                 return;
             }
             // Bound staging to one image without dropping P-1 behind a periodic export.
-            if (final && enabled() && writer.valid()) writer.wait();
-            const bool write = enabled() && (!writer.valid() ||
+            if (final && log && writer.valid()) writer.wait();
+            write = log && (!writer.valid() ||
                 writer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+            if (log && !write) ++log->skipped;
             if (!write && !memory) return;
             const auto budget = std::min(image_limit, write ? std::max(memory, quota) : memory);
-            if (budget <= ids.size() * sizeof(uint32_t)) return;
+            if (budget <= ids.size() * sizeof(uint32_t)) { if (write) ++log->skipped; return; }
             auto blocks = session.checkpoint(budget - ids.size() * sizeof(uint32_t));
-            if (!blocks) return;
+            if (!blocks) {
+                if (write) {
+                    if (blocks.error().code == ErrorCode::resource_limit) ++log->skipped;
+                    else ++log->failed;
+                }
+                return;
+            }
             auto image = std::make_shared<Entry>();
             image->ids = ids;
             image->media = media;
@@ -568,11 +616,16 @@ public:
             for (const auto& block : image->blocks) image->bytes += block.data.size();
             remember(image);
             if (write && image->bytes <= quota && image->bytes <= image_limit) {
-                writer = std::async(std::launch::async, [this, image] {
-                    try { publish(*image); } catch (...) { /* optional cache */ }
+                writer = std::async(std::launch::async, [this, image, owner = log]() mutable {
+                    auto active = std::move(owner);
+                    try { publish(*image, *active); } catch (...) { /* optional cache */ }
                 });
+            } else if (write) {
+                ++log->skipped;
             }
-        } catch (...) { /* a failed export cannot invalidate committed GPU state */ }
+        } catch (...) {
+            if (write) ++log->failed;
+        }
     }
 
     // A snapshot stops at P-1 at the latest: the last prompt token must still
