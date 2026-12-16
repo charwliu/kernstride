@@ -6,6 +6,7 @@ using namespace ks;
 inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr) {
     O event = j::parse(child.line(120000, cancelled)).as_object();
     if (field(event, "type") == "speech.error") {
+        child.check_device_denial();
         const auto param = field(event, "param");
         if (param == "voice" || param == "language" || param == "file" || param == "reference_audio") {
             throw Error(param);
@@ -174,6 +175,20 @@ struct WaveFile {
     }
 };
 
+// Treat invalid worker output as a protocol failure, not a bad client request.
+inline void check_pcm(bool valid) {
+    if (!valid) {
+        throw Error("invalid speech audio", 503, "invalid_speech_audio");
+    }
+}
+
+inline uint32_t pcm_integer(const O& obj, const char* key) {
+    const auto* value = obj.if_contains(key);
+    check_pcm(value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0)) &&
+              value->to_number<uint64_t>() <= UINT32_MAX);
+    return value->to_number<uint32_t>();
+}
+
 struct SpeechTask {
     std::shared_ptr<const SpeechPlan> plan;
     std::chrono::steady_clock::time_point expiry = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -327,9 +342,8 @@ struct SpeechTask {
                         obj["device_peak_bytes"] = slot.peak;
                     }
                     if (!plan->recognize) {
-                        check(frames && obj.at("frames").to_number<uint32_t>() == frames &&
-                                  obj.at("sample_rate").to_number<uint32_t>() == rate,
-                              "incomplete speech");
+                        check_pcm(frames && pcm_integer(obj, "frames") == frames &&
+                                  pcm_integer(obj, "sample_rate") == rate && pcm_integer(obj, "channels") == 1);
                         if (wave) {
                             obj["wav"] = plan->output.string();
                         }
@@ -344,17 +358,24 @@ struct SpeechTask {
                 if (plan->recognize) {
                     check(type == "speech.segment", "speech segment");
                 } else {
-                    check(type == "speech.audio" && obj.at("start_frame").to_number<uint32_t>() == frames,
-                          "speech frame sequence");
-                    auto hz = obj.at("sample_rate").to_number<uint32_t>();
-                    auto count = obj.at("frames").to_number<uint32_t>();
-                    check((!rate || rate == hz) && count && count <= 4096 && frames <= 500000000 - count,
-                          "speech frame format");
+                    const auto hz = pcm_integer(obj, "sample_rate");
+                    const auto count = pcm_integer(obj, "frames");
+                    const auto* audio = obj.if_contains("audio");
+                    check_pcm(type == "speech.audio" && get(obj, "format") == "pcm_s16le" &&
+                              pcm_integer(obj, "channels") == 1 && pcm_integer(obj, "start_frame") == frames &&
+                              (plan->qwen ? hz == 24000 : (hz >= 8000 && hz <= 96000)) && (!rate || rate == hz) &&
+                              count && count <= 4096 && frames <= 500000000 - count && audio && audio->is_string() &&
+                              audio->as_string().size() == 4 * ((2 * count + 2) / 3));
+                    S samples;
+                    try {
+                        samples = base64(str(*audio), true);
+                    } catch (const Error&) {
+                        throw Error("invalid speech audio", 503, "invalid_speech_audio");
+                    }
+                    check_pcm(samples.size() == 2 * count);
                     rate = hz;
                     frames += count;
                     if (wave) {
-                        auto samples = base64(field(obj, "audio"), true);
-                        check(samples.size() == 2 * count, "speech sample count");
                         wave->append(plan->output, samples);
                         continue;
                     }

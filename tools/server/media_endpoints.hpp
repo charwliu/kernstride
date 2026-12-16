@@ -21,10 +21,12 @@ struct MediaEndpoints {
     };
     std::map<S, std::unique_ptr<RegistrationLock>> registrations;
     std::map<S, Entry> registry;
+    // Keep the structured error inside the server without extending the public C ABI.
+    static Error last_error();
     template <class T>
     static T checked(T result) {
         if (!result) {
-            throw Error(ks_error_message(), ks_error_code() ? ks_error_code() : 500);
+            throw last_error();
         }
         return result;
     }

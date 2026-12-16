@@ -12,15 +12,18 @@
 namespace embedded {
 using namespace ks;
 thread_local int code = 0;
+thread_local S error_name;
 thread_local char message[512]{};
 template <class T, class F>
 T boundary(F fn) noexcept {
     code = 0;
+    error_name.clear();
     message[0] = 0;
     try {
         return fn();
     }
-    catch (const Error& e) {
+    catch (Error& e) {
+        error_name = std::move(e.code);
         code = e.status;
         std::snprintf(message, sizeof message, "%s", e.what());
     }
@@ -216,6 +219,11 @@ media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const s
     });
     ticket->arm(ms, *p);
     return ticket.release();
+}
+
+ks::Error ks::MediaEndpoints::last_error() {
+    return Error(ks_error_message(), ks_error_code() ? ks_error_code() : 500,
+                 embedded::error_name.empty() ? "invalid_request" : embedded::error_name);
 }
 
 KSPermit* ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {

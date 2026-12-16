@@ -69,7 +69,8 @@ struct Resident {
                     throw;
                 }
                 if (retries >= 2) {
-                    throw Error("worker startup failed", 503, "worker_recovery_exhausted");
+                    child.failure_code = "worker_recovery_exhausted";
+                    throw Error("worker startup failed", 503, child.failure_code);
                 }
                 retryStage = phase.load();
                 retryReason = reason == "worker read"      ? "worker_exit"
@@ -217,12 +218,9 @@ struct Resident {
             message = child.receive();
         }
         if (message == false) {
+            child.check_device_denial();
             child.failure_code = "worker_initialization_failed";
-            SharedMemory::Lease ledger(shared_memory, 0);
-            if (shared_memory.data->workers[index].denied) {
-                throw Error("device memory budget", 503, "device_memory_limit");
-            }
-            throw Error("worker initialization failed", 503, "worker_initialization_failed");
+            throw Error("worker initialization failed", 503, child.failure_code);
         }
         check(message == "ready" && model->unchanged(), "model changed", 503);
     }

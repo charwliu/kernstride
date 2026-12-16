@@ -35,6 +35,11 @@ namespace {
         static const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         return end;
     }
+    void check_drain(AdmissionClock::time_point now = AdmissionClock::now()) {
+        if (stopping && now >= shutdown_deadline()) {
+            throw Error("shutdown", 503, "shutdown");
+        }
+    }
     struct Child {
         const char* failure_code = "execution_aborted";
         AdmissionClock::time_point deadline = AdmissionClock::time_point::max();
@@ -59,6 +64,18 @@ namespace {
         pid_t pid = -1;
         S pending;
         int slot = -1;
+        // A worker may report an explicit failure before closing its transport.
+        void check_device_denial() {
+            if (slot < 0) {
+                return;
+            }
+            auto& memory = engine::runtime::memory;
+            engine::runtime::WorkerMemory::Lease ledger(memory, 0);
+            if (memory.data->workers[slot].denied) {
+                failure_code = "device_memory_limit";
+                throw Error("device memory budget", 503, failure_code);
+            }
+        }
         ~Child() {
             close();
         }
@@ -195,12 +212,8 @@ namespace {
                 char b[8192];
                 auto n = ::read(fd, b, sizeof b);
                 if (n <= 0 && slot >= 0) {
-                    auto& m = engine::runtime::memory;
-                    engine::runtime::WorkerMemory::Lease ledger(m, 0);
-                    failure_code = m.data->workers[slot].denied ? "device_memory_limit" : "worker_exit";
-                    if (m.data->workers[slot].denied) {
-                        throw Error("device memory budget", 503, "device_memory_limit");
-                    }
+                    check_device_denial();
+                    failure_code = "worker_exit";
                 }
                 check(n > 0, "worker read", 503);
                 check(pending.size() < 1048576, "worker protocol limit", 503);
@@ -210,6 +223,7 @@ namespace {
         V receive() {
             auto v = j::parse(line());
             if (v.is_object() && v.as_object().contains("worker_failure")) {
+                check_device_denial();
                 failure_code = "worker_execution_failed";
                 throw Error("worker execution failed", 503, failure_code);
             }
@@ -532,8 +546,9 @@ namespace {
                 auto [mime, data] = media.handle(path,
                                                  input,
                                                  {[&] {
+                                                      check_drain();
                                                       pollfd p{s.native_handle(), POLLIN, 0};
-                                                      check(!stopping && poll(&p, 1, 0) == 0, "disconnected", 499);
+                                                      check(poll(&p, 1, 0) == 0, "disconnected", 499);
                                                   },
                                                   emit,
                                                   wait,
@@ -559,7 +574,7 @@ namespace {
                 return request_profile(m, first_media);
             };
             auto connected = [&] {
-                check(!stopping || std::chrono::steady_clock::now() < shutdown_deadline(), "shutdown", 503);
+                check_drain();
                 pollfd p{s.native_handle(), POLLIN, 0};
                 if (poll(&p, 1, 0) > 0) {
                     char c;
@@ -888,6 +903,7 @@ int serve() {
             }
         }
     }
+    (void)shutdown_deadline(); // Start the shared grace period even if no worker is polling yet.
     if (bound.matches()) {
         unlink(opt.admin.c_str());
     }
