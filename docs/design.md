@@ -765,7 +765,7 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。省略 `detail` 或 `te
 
 #### 流式输出与工具调用
 
-CLI 接受 LF 和 CRLF，只有空行才能结束事件。单行最多 64 MiB，与 JSON 解析器默认字节上限一致。事件 JSON 各层的键必须唯一。Chat 块不能夹带 Responses 响应对象或序号，Responses 事件不能夹带 Chat 的 `choices` 或顶层错误。只有起始和终态事件携带 `response` 对象。
+CLI 仅在 HTTP 200 且媒体类型为 `text/event-stream` 时解析事件。媒体类型忽略大小写，允许附带参数。接受 LF 和 CRLF，拒绝孤立的 CR，只有空行才能结束事件。单行最多 64 MiB，不计行尾的 LF 或 CRLF。事件及 HTTP 错误正文的 JSON 各层键必须唯一。HTTP 错误正文无效、传输中断或超过 64 KiB 时仅报告 HTTP 状态。Chat 块和错误帧不能夹带 Responses 事件类型、响应对象或序号，Responses 事件不能夹带 Chat 的 `choices` 或顶层错误。只有起始和终态事件携带 `response` 对象。
 
 CLI 核对 Responses 的正文增量和完成事件。无正文时输出数组为空。有正文时，完成的消息必须保留已确认的完整内容段。失败时，已显示的文本应原样包含在同一条 `incomplete` 助手消息中。若失败响应与已显示内容不一致，CLI 在原错误详情后追加提示。
 

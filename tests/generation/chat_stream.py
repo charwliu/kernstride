@@ -25,6 +25,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(body)
         text = body["messages"][-1]["content"] if "messages" in body else "media"
+        if text in ("partial_http_error", "oversize_http_error"):
+            payload = b'{"error":{"code":"ambiguous"}}'
+            if text == "oversize_http_error":
+                payload = payload.ljust(65537)
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(payload) + int(text == "partial_http_error")))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if text == "duplicate_http_error":
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b'{"error":{"code":"first","code":"ambiguous"}}')
+            return
         if text == "budget":
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
@@ -33,7 +47,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "param": "messages", "message": "context exceeded"}}).encode())
             return
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        mode = self.server.media if self.path.endswith("/responses") else text
+        if mode != "missing_mime":
+            mime = {"wrong_mime": "application/json", "prefix_mime": "text/event-stream-extra",
+                    "crlf": "Text/Event-Stream; charset=UTF-8"}.get(mode, "text/event-stream")
+            self.send_header("Content-Type", mime)
         self.end_headers()
         error = {"message": "service timeout", "code": "service_timeout"}
 
@@ -86,6 +104,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             part["text"] = "visible"
             if mode == "mixed":
                 identity["choices"] = []
+            if mode == "null_error":
+                identity["error"] = None
             if mode == "embedded":
                 identity["response"] = dict(id="resp_a")
             if mode != "no_delta":
@@ -121,12 +141,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("output_text.delta", delta="late", **identity)
             return
         done = b"data: [DONE]\n\n"
-        if text == "oversize":
-            block = b"x" * (1024 * 1024)
-            for _ in range(64):
-                self.wfile.write(block)
-            self.wfile.write(b"x")
+        if text == "mixed_error":
+            event({"sequence_number": 0, "response": {}, "error": error})
             return
+        if text in ("oversize", "crlf"):
+            # An SSE comment of exactly 64 MiB, excluding its line ending.
+            block = b"x" * (1024 * 1024)
+            self.wfile.write(b":" + block[1:])
+            for _ in range(63):
+                self.wfile.write(block)
+            if text == "oversize":
+                self.wfile.write(b"x")
+                return
+            self.wfile.write(b"\r")
+            self.wfile.write(b"\n")
         if text == "bare":
             self.wfile.write(done)
             return
@@ -145,6 +173,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     payload = json.dumps(frame).replace('"content":', '"content": "first", "content":')
                     self.wfile.write(b"data: " + payload.encode() + b"\n\n")
                     return
+                if text == "bare_cr":
+                    self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\r\r\n\n")
+                    return
                 if text in ("spaces", "indent", "crlf"):
                     prefix = b" data: " if text == "indent" else b"data: "
                     ending = b"\n \n" if text == "spaces" else b"\r\n\r\n"
@@ -158,7 +189,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             chunk({}, "stop")
             self.wfile.write(done)
             return
-        foreign = text in ("changed_id", "changed_choice", "mixed", "duplicate_key", "spaces", "indent")
+        foreign = text in ("wrong_mime", "missing_mime", "prefix_mime", "bare_cr", "changed_id", "changed_choice", "mixed", "duplicate_key", "spaces", "indent")
         chunk(dict(content="foreign" if foreign else "visible"),
               name="b" if text == "changed_id" else "a", index=int(text == "changed_choice"))
         if text in ("usage", "duplicate_usage", "wrong_object", "wrong_model", "partial"):
@@ -205,16 +236,24 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         assert result.stdout == (b"visible" if args == ["hi"] else b"")
     result = subprocess.run(cli + ["crlf"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     assert not result.returncode and result.stdout == b"visible\n", result
-    for text in ("oversize", "spaces", "indent", "mixed", "duplicate_key", "usage", "duplicate_usage", "wrong_model", "wrong_object", "partial",
+    for text in ("partial_http_error", "oversize_http_error",
+                 "wrong_mime", "missing_mime", "prefix_mime", "bare_cr", "mixed_error", "duplicate_http_error",
+                 "oversize", "spaces", "indent", "mixed", "duplicate_key", "usage", "duplicate_usage", "wrong_model", "wrong_object", "partial",
                  "tool_calls", "function_call", "changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
         result = subprocess.run(cli + [text], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"foreign" not in result.stdout and b"late" not in result.stdout, (text, result)
+        if text in ("wrong_mime", "missing_mime", "prefix_mime"):
+            assert not result.stdout and b"expected text/event-stream" in result.stderr, result
+        if text == "mixed_error":
+            assert b"unexpected stream error envelope" in result.stderr, result
+        if text.endswith("_http_error"):
+            assert b"HTTP 400" in result.stderr and b"ambiguous" not in result.stderr, result
         if text == "oversize":
             assert not result.stdout and b"stream line too long" in result.stderr, result
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("chat_error", "failed_type", "failed_partial", "failed_text", "failed_id", "failed_status",
+    for server.media in ("wrong_mime", "missing_mime", "null_error", "chat_error", "failed_type", "failed_partial", "failed_text", "failed_id", "failed_status",
                          "mixed", "embedded", "no_delta", "changed_part", "joined", "partial", "wrong_model", "wrong_object",
                          "missing_event", "wrong_event", "failed_start", "early_output", "bad_item", "bad_details",
                          "missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
@@ -228,7 +267,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
             assert (b"inconsistent failed output" in result.stderr) == (server.media != "failed_partial"), result
         if server.media == "chat_error":
             assert b"unexpected stream error envelope" in result.stderr, result
-        if server.media in ("joined", "mixed", "embedded"):
+        if server.media in ("wrong_mime", "missing_mime", "null_error", "joined", "mixed", "embedded"):
             assert not result.stdout, result
         if not result.returncode:
             assert result.stdout == b"visible\n", result

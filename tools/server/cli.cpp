@@ -1,4 +1,5 @@
 #include <CommonCrypto/CommonDigest.h>
+#include <boost/beast/core/string.hpp>
 #include <cerrno>
 #include <csignal>
 #include <curl/curl.h>
@@ -170,6 +171,7 @@ namespace {
     struct Curl {
         CURL* p = curl_easy_init();
         curl_slist* headers = nullptr;
+        bool transfer_complete = false;
         Curl() {
             check(p, "curl");
             curl_easy_setopt(p, CURLOPT_NOSIGNAL, 1L);
@@ -184,9 +186,10 @@ namespace {
             curl_easy_setopt(p, CURLOPT_HTTPHEADER, headers);
         }
 
-        void go(const S& url) const {
+        void go(const S& url) {
             curl_easy_setopt(p, CURLOPT_URL, url.c_str());
             auto rc = curl_easy_perform(p);
+            transfer_complete = rc == CURLE_OK;
             long status = 0;
             curl_easy_getinfo(p, CURLINFO_RESPONSE_CODE, &status);
             if (status && status != 200) {
@@ -514,6 +517,9 @@ stream_idle_timeout_ms = 600000
         }
 
         void http_error() {
+            if (!engine::json::parse(pending)) {
+                return; // Keep the HTTP status when the error body is malformed or ambiguous.
+            }
             boost::system::error_code ec;
             auto body = j::parse(pending, ec);
             if (!ec && body.is_object() && body.as_object().contains("error")) {
@@ -578,7 +584,8 @@ stream_idle_timeout_ms = 600000
             const bool envelope = type == "response.created" || type == "response.in_progress" ||
                                   type == "response.failed" || type == "response.completed" ||
                                   type == "response.incomplete";
-            check(!frame.contains("choices") && frame.contains("response") == envelope, "unexpected response fields");
+            check(!frame.contains("choices") && !frame.contains("error") && frame.contains("response") == envelope,
+                  "unexpected response fields");
             event.clear();
             check(get(frame, "sequence_number") == sequence, "invalid response sequence");
             if (sequence == 0) {
@@ -713,7 +720,9 @@ stream_idle_timeout_ms = 600000
             auto value = j::parse(payload);
             const auto& frame = value.as_object();
             if (auto e = frame.if_contains("error"); e && !e->is_null()) {
-                check(!responses && !frame.contains("choices"), "unexpected stream error envelope");
+                check(!responses && !frame.contains("choices") && !frame.contains("type") &&
+                          !frame.contains("response") && !frame.contains("sequence_number"),
+                      "unexpected stream error envelope");
                 failed(*e, "stream failed");
                 return;
             }
@@ -728,6 +737,13 @@ stream_idle_timeout_ms = 600000
             try {
                 if (!self.status) {
                     curl_easy_getinfo(self.curl, CURLINFO_RESPONSE_CODE, &self.status);
+                    if (self.status == 200) {
+                        char* content = nullptr;
+                        curl_easy_getinfo(self.curl, CURLINFO_CONTENT_TYPE, &content);
+                        S mime = content ? content : "";
+                        check(boost::beast::iequals(trim(mime.substr(0, mime.find(';'))), "text/event-stream"),
+                              "expected text/event-stream");
+                    }
                 }
                 if (self.status != 200) {
                     // Never interpret an HTTP error body as generated text.
@@ -742,16 +758,20 @@ stream_idle_timeout_ms = 600000
                 self.pending.append(ptr, a * b);
                 size_t i;
                 while ((i = self.pending.find('\n', offset)) != S::npos) {
-                    check(i <= limit, "stream line too long");
                     offset = 0;
                     auto length = i && self.pending[i - 1] == '\r' ? i - 1 : i;
-                    self.line(self.pending.substr(0, length));
+                    check(length <= limit, "stream line too long");
+                    auto line = self.pending.substr(0, length);
+                    check(!line.contains('\r'), "invalid stream line ending");
+                    self.line(line);
                     self.pending.erase(0, i + 1);
                     if (!self.error.empty()) {
                         return 0;
                     }
                 }
-                check(self.pending.size() <= limit, "stream line too long");
+                // CR may be the first half of a split CRLF at the exact line limit.
+                check(self.pending.size() <= limit || (self.pending.size() == limit + 1 && self.pending.back() == '\r'),
+                      "stream line too long");
                 return a * b;
             }
             catch (const Error& e) {
@@ -879,7 +899,7 @@ stream_idle_timeout_ms = 600000
                         (media ? video ? "/kernstride/v1/responses" : "/v1/responses" : "/v1/chat/completions"));
             }
             catch (const Error&) {
-                if (stream.status >= 400) {
+                if (stream.status >= 400 && curl.transfer_complete) {
                     stream.http_error();
                 }
                 if (!stream.error.empty()) {
