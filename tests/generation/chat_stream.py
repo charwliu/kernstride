@@ -37,8 +37,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         error = {"message": "service timeout", "code": "service_timeout"}
 
-        def event(data):
-            self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
+        def event(data, complete=True):
+            self.wfile.write(b"data: " + json.dumps(data).encode() + (b"\n\n" if complete else b"\n"))
 
         if self.path.endswith("/responses"):
             mode = self.server.media
@@ -49,7 +49,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if mode != "missing_event":
                     name = "other" if mode == "wrong_event" else kind
                     self.wfile.write(f"event: response.{name}\n".encode())
-                event(dict(type="response." + kind, sequence_number=seq, **data))
+                if "response" in data:
+                    data["response"].update(model=body["model"], object="response")
+                    if kind == "completed" and mode == "wrong_model":
+                        data["response"]["model"] = "foreign"
+                    if mode == "wrong_object":
+                        data["response"]["object"] = "chat.completion"
+                complete = (mode, kind) not in (("joined", "output_text.delta"), ("partial", "completed"))
+                event(dict(type="response." + kind, sequence_number=seq, **data), complete)
                 seq += 1
 
             for status in ("created", "in_progress"):
@@ -97,7 +104,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             event({"type": "response.completed"})
             return
         def chunk(delta, reason=None, name="a", index=0):
-            event(dict(id=name, choices=[dict(index=index, delta=delta, finish_reason=reason)]))
+            obj = "response" if text == "wrong_object" else "chat.completion.chunk"
+            model = "foreign" if text == "wrong_model" and "content" in delta else body["model"]
+            event(dict(id=name, object=obj, model=model,
+                       choices=[dict(index=index, delta=delta, finish_reason=reason)]))
 
         chunk(dict(role="assistant"))
         if text in ("tool_calls", "function_call"):
@@ -108,6 +118,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         foreign = text in ("changed_id", "changed_choice")
         chunk(dict(content="foreign" if foreign else "visible"),
               name="b" if text == "changed_id" else "a", index=int(text == "changed_choice"))
+        if text in ("usage", "duplicate_usage", "wrong_object", "wrong_model", "partial"):
+            chunk({}, "stop")
+            for _ in range({"usage": 1, "duplicate_usage": 2}.get(text, 0)):
+                event(dict(id="a", object="chat.completion.chunk", model=body["model"], choices=[], usage={}))
+            self.wfile.write(done[:-1] if text == "partial" else done)
+            return
         if text == "unfinished":
             self.wfile.write(done)
             return
@@ -144,18 +160,22 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"service_timeout" in result.stderr and b"HTTP 200" not in result.stderr, result
         assert result.stdout == (b"visible" if args == ["hi"] else b"")
-    for text in ("tool_calls", "function_call", "changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
+    for text in ("usage", "duplicate_usage", "wrong_model", "wrong_object", "partial",
+                 "tool_calls", "function_call", "changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
         result = subprocess.run(cli + [text], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"foreign" not in result.stdout and b"late" not in result.stdout, (text, result)
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("missing_event", "wrong_event", "failed_start", "early_output", "bad_item", "bad_details",
+    for server.media in ("joined", "partial", "wrong_model", "wrong_object",
+                         "missing_event", "wrong_event", "failed_start", "early_output", "bad_item", "bad_details",
                          "missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
         result = subprocess.run(cli + ["--image", str(fixture)], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
         assert (result.returncode == 0) == (server.media in ("ok", "length")), (server.media, result)
         assert b"late" not in result.stdout and b"foreign" not in result.stdout, result
+        if server.media == "joined":
+            assert not result.stdout, result
         if not result.returncode:
             assert result.stdout == b"visible\n", result
     requests.clear()

@@ -192,6 +192,7 @@ stream_idle_timeout_ms = 600000
 struct Stream {
     CURL* curl;
     bool responses;
+    S model, data_line;
     S pending, text, error, response_id, event, item_id;
     enum class Phase { empty, message, content, text_done, part_done, item_done };
     Phase phase = Phase::empty;
@@ -218,14 +219,13 @@ struct Stream {
             failed(body.at("error"), "HTTP " + std::to_string(status));
     }
     S chat(const O& frame) {
-        check(!frame.contains("type"), "unexpected Responses event");
+        check(!frame.contains("type") && get(frame, "object") == "chat.completion.chunk" &&
+              field(frame, "model") == model, "unexpected chat response");
+        // run_remote never requests stream_options.include_usage.
+        check(get(frame, "usage").is_null(), "unexpected chat usage");
         if (!role) response_id = field(frame, "id");
         check(!response_id.empty() && field(frame, "id") == response_id, "invalid chat response ID");
         const auto& choices = frame.at("choices").as_array();
-        if (choices.empty()) {
-            check(finished && get(frame, "usage").is_object(), "unexpected usage");
-            return {};
-        }
         check(!finished && choices.size() == 1, "unexpected chat choice");
         const auto& choice = choices[0].as_object();
         check(get(choice, "index") == 0, "invalid chat choice index");
@@ -257,7 +257,8 @@ struct Stream {
         } else check(type != "response.created" && type != "response.in_progress", "duplicate response start");
         ++sequence;
         if (auto value = frame.if_contains("response"))
-            check(field(value->as_object(), "id") == response_id, "changed response ID");
+            check(field(value->as_object(), "id") == response_id && get(value->as_object(), "object") == "response" &&
+                  field(value->as_object(), "model") == model, "changed response identity");
         if (type == "response.failed") {
             const auto& result = frame.at("response").as_object();
             check(get(result, "status") == "failed" && get(result, "incomplete_details").is_null() &&
@@ -326,20 +327,29 @@ struct Stream {
         return {};
     }
     void line(const S& data) {
-        if (data.empty()) {
+        if (data.starts_with(':')) {
+            return;
+        }
+        if (!data.empty()) {
+            check(!done && data_line.empty(), "missing stream boundary or data after terminal");
+            if (data.starts_with("event:")) {
+                check(responses && event.empty(), "unexpected stream event");
+                event = trim(data.substr(6));
+                check(!event.empty(), "empty stream event");
+            } else {
+                check(data.starts_with("data:"), "invalid stream field");
+                data_line = trim(data.substr(5));
+                check(!data_line.empty(), "empty stream data");
+            }
+            return;
+        }
+        if (data_line.empty()) {
             check(event.empty(), "missing event data");
             return;
         }
-        if (data.starts_with(':')) return;
-        check(!done, "data after stream terminal");
-        if (data.starts_with("event:")) {
-            check(responses && event.empty(), "unexpected stream event");
-            event = trim(data.substr(6));
-            check(!event.empty(), "empty stream event");
-            return;
-        }
-        check(data.starts_with("data:"), "invalid stream field");
-        auto payload = trim(data.substr(5));
+        // Commit a single JSON event only after the SSE blank line.
+        S payload;
+        payload.swap(data_line);
         if (payload == "[DONE]") {
             check(!responses && finished, "premature stream terminal");
             done = true;
@@ -434,7 +444,7 @@ void run_remote(const S& name,const engine::cli::GenerationRequest& request){
  }
  messages.emplace_back(O{{"role","user"},{"content",media?V(parts):V(line)}});
  S body=serialize(O{{"model",name},{media?"input":"messages",messages},{"stream",true}});
- Curl curl;Stream stream{curl.p,media};
+ Curl curl;Stream stream{curl.p,media,name};
  curl_easy_setopt(curl.p,CURLOPT_IPRESOLVE,CURL_IPRESOLVE_V4);
  curl.header("Content-Type: application/json");curl.header("Expect:");
  if(!opt.key.empty())curl.header("Authorization: Bearer "+opt.key);

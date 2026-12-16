@@ -257,7 +257,7 @@ KSPrepared* ks_prepare_voice_clone(const KSModel* m, const char* text, const cha
     using namespace ks;
     return embedded::boundary<KSPrepared*>([&] {
         check(m && m->qwenSpeech && m->qwenSpeech->base && reference && *reference,
-              "expected Qwen3-TTS Base and reference audio");
+              "reference_audio");
         auto p = std::make_unique<KSPrepared>();
         p->speech = std::make_shared<embedded::SpeechPlan>(m->speech,
                                                            KS_SPEECH_SYNTHESIZE,

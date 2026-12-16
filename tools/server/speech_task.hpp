@@ -6,7 +6,10 @@ using namespace ks;
 inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr) {
     O event = j::parse(child.line(120000, cancelled)).as_object();
     if (field(event, "type") == "speech.error") {
-        throw Error(field(event, "message"), 422);
+        const auto param = field(event, "param");
+        if (param == "voice" || param == "language" || param == "file" || param == "reference_audio")
+            throw Error(param);
+        throw Error("speech processing failed", 422);
     }
     return event;
 }
@@ -30,7 +33,7 @@ struct SpeechPlan {
         if (qwen) {
             check(!recognize && speed == 1, "Qwen3-TTS only accepts synthesis at native speed");
             check(qwen->base == !reference.empty(),
-                  "Base requires reference audio, CustomVoice requires a preset voice");
+                  "reference_audio");
             if (qwen->base) {
                 check(voice.empty(), "cannot mix a preset voice and reference audio");
                 voice = "clone";
@@ -44,7 +47,7 @@ struct SpeechPlan {
                 }
                 std::ranges::transform(voice, voice.begin(), [](unsigned char c) { return char(std::tolower(c)); });
                 check(std::ranges::any_of(qwen->voices, [&](const V& v) { return str(v) == voice; }),
-                      "unknown Qwen3-TTS voice");
+                      "voice");
             }
             qwen->verify();
             request["model"] = qwen->root.string();
@@ -54,7 +57,7 @@ struct SpeechPlan {
                                                   {"ru", "russian"}};
             S code(locale, std::strcspn(locale, "-"));
             std::ranges::transform(code, code.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-            check(languages.contains(code), "Unsupported Qwen3-TTS language", 422);
+            check(languages.contains(code), "language");
             request["language"] = languages.at(code);
         } else {
             check(reference.empty() && transcript.empty(), "voice cloning requires Qwen3-TTS Base");

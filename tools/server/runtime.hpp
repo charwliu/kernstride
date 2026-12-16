@@ -442,6 +442,13 @@ struct Runtime {
         const auto id = queue.push(model->digest, target, expiry, label);
         bool queued = true;
         Clock::duration memory_wait{};
+        auto wait_for_memory = [&] {
+            const auto before = Clock::now();
+            queue.pressure(id, before);
+            changed.notify_all();
+            changed.wait_until(lock, std::min(expiry, before + std::chrono::milliseconds(100)));
+            memory_wait += Clock::now() - before;
+        };
         auto busy = [&](const S& digest, const S& session) { return unavailable(digest, session); };
         try {
             for (;;) {
@@ -463,7 +470,7 @@ struct Runtime {
                     std::array<uint64_t, 8> charge{};
                     {
                         SharedMemory::Lease ledger(shared_memory, 0);
-                        live = h.workers[8].charge() + h.workers[9].charge();
+                        live = h.media_charge();
                         for (size_t i = 0; i < 8; ++i) {
                             charge[i] = h.workers[i].charge();
                         }
@@ -517,33 +524,33 @@ struct Runtime {
                             }
                             if (shortage) {
                                 if (!evict_idle_speech() && !evict_language()) {
-                                    const auto before = Clock::now();
-                                    queue.pressure(id, before);
-                                    changed.notify_all();
-                                    changed.wait_until(lock, std::min(expiry, before + std::chrono::milliseconds(100)));
-                                    memory_wait += Clock::now() - before;
+                                    wait_for_memory();
                                 }
                                 continue;
                             }
                         }
-                        {
+                        // A preview or another task can claim memory between snapshots.
+                        // Recheck atomically, then release the ledger before waiting.
+                        auto reserve = [&] {
                             SharedMemory::Lease ledger(shared_memory, 0);
                             limits.check_at(Clock::now());
-                            auto extra = selected->model ? temporary : requested;
-                            check(h.reserved() <= h.budget - extra, "concurrent memory reservation", 503);
+                            const auto extra = selected->model ? temporary : requested;
+                            const auto device = selected->model ? 0 : requested - model->host - temporary;
+                            if (!h.can_reserve(extra, device)) {
+                                return false;
+                            }
                             auto& w = h.workers[selected->index];
                             if (!selected->model) {
-                                const auto device = requested - model->host - temporary;
-                                uint64_t used = h.preview_device;
-                                for (auto& allocation : h.workers) {
-                                    used += std::max(allocation.current, allocation.planned);
-                                }
-                                check_device_budget(device <= h.device_limit && used <= h.device_limit - device);
                                 h.experts[selected->index] = {};
                                 w.host = model->host;
-                                w.planned = requested - w.host - temporary;
+                                w.planned = device;
                             }
                             w.host += temporary;
+                            return true;
+                        };
+                        if (!reserve()) {
+                            wait_for_memory();
+                            continue;
                         }
                         selected->failure.clear();
                         selected->failure_code = "";

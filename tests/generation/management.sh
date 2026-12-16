@@ -69,6 +69,13 @@ image = dict(type='input_image', image_url='data:image/png;base64,' + base64.b64
 error = request('responses', 413, dict(model='test:v1', stream=True, input=[dict(role='user', content=[image])]))
 assert error['error']['param'] == 'input[0].content[0].image_url' and not sessions()
 
+for path, fields, key in [
+    ('audio/speech', dict(input='hello', voice='kernstride-unavailable-voice-999'), 'voice'),
+    ('audio/speech', dict(input='hello', language='zz-XX'), 'language'),
+    ('audio/transcriptions', dict(file='YWJj'), 'file'),
+]:
+    error = request(path, 400, dict(model='apple-speech', **fields))['error']
+    assert error['param'] == key and error['message'] == key, error
 subprocess.run([exe, 'stop', 'apple-speech'], check=True)
 for bad in (dict(invalid=1), dict(speed=3), dict(response_format='mp3'), dict(language=''),
             dict(voice=42), dict(stream='yes'), dict(language=False), dict(reference_audio=[]),

@@ -154,19 +154,24 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
 
 @main struct SpeechWorker {
     static func main() async {
+        var parameter: String?
         do {
             guard let line = readLine() else { throw Failure("Missing request") }
             let q = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
             if q.model != nil {
+                parameter = "reference_audio"
                 try await qwenSpeech(q)
                 return
             }
             if let path = q.path {
                 guard q.task == "recognize" else { throw Failure("Expected recognition request") }
+                parameter = "file"
+                let file = try audio(path)
+                parameter = "language"
                 guard let selected = await SpeechTranscriber.installedLocales.first(where: {
                     q.matchesLocale($0.identifier)
                 }) else { throw Failure("No installed offline recognizer for " + q.locale) }
-                let file = try audio(path)
+                parameter = nil
                 try emit(["type": "ready", "sample_rate": Int(file.processingFormat.sampleRate),
                           "channels": file.processingFormat.channelCount, "frames": file.length])
                 if readLine() == "begin" {
@@ -179,14 +184,18 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
                 let name = q.voice ?? ""
                 let chosen = name.isEmpty ? voices.first.flatMap { AVSpeechSynthesisVoice(language: $0.language) } :
                     voices.first { $0.identifier == name || $0.name == name }
+                parameter = name.isEmpty ? "language" : "voice"
                 guard let voice = chosen, q.matchesLocale(voice.language) else {
                     throw Failure("No matching local voice for " + q.locale + " " + name)
                 }
+                parameter = nil
                 try emit(["type": "ready", "voice": voice.identifier])
                 if readLine() == "begin" { try await synthesize(q, voice: voice) }
             }
         } catch {
-            try? emit(["type": "speech.error", "message": String(describing: error)])
+            var event = ["type": "speech.error", "message": String(describing: error)]
+            event["param"] = parameter
+            try? emit(event)
             exit(1)
         }
     }

@@ -78,6 +78,16 @@ struct WorkerMemory {
         };
         Stats experts[8];
         Snapshot entries[32];
+        uint64_t media_charge() const {
+            return workers[8].charge() + workers[9].charge() + preview_host + preview_device;
+        }
+        bool can_reserve(uint64_t extra, uint64_t device) const {
+            if (extra > budget || reserved() > budget - extra || device > device_limit) return false;
+            if (!device) return true;
+            uint64_t used = preview_device;
+            for (const auto& w : workers) used += std::max(w.current, w.planned);
+            return used <= device_limit - device;
+        }
         uint64_t reserved() const {
             uint64_t total = capacity + sizeof(Header) + preview_host + preview_device;
             for (auto& w : workers) {

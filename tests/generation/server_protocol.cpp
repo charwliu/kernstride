@@ -241,6 +241,15 @@ struct PrefixCacheTest {
         shared.create(root.path, 2 << 20, 500 + getpagesize(), 1024, getpagesize());
         auto& h = *shared.data;
         check(effective_ram_bytes() == 1024, "admission uses mapped RAM capacity");
+        const auto available = h.budget - h.reserved();
+        check(h.can_reserve(available, 500), "cold reservation before preview");
+        h.preview_host = 100;
+        h.preview_device = 50;
+        check(h.media_charge() == 150 && !h.can_reserve(available, 0) &&
+              !h.can_reserve(available - 150, 451) && h.can_reserve(available - 150, 450),
+              "preview must count at selection and final reservation");
+        h.preview_host = h.preview_device = 0;
+        check(h.can_reserve(available, 500), "reservation after preview release");
         h.workers[1].current = 100;
         check(shared.fits(400) && !shared.fits(401), "device cap includes sibling allocations");
         h.workers[1].planned = h.budget;
@@ -1079,10 +1088,30 @@ int main(int argc, char** argv) {
         auto nestedConst = parameters(R"({"type":"object","properties":{"n":{"const":{"a":[1,2.0]}}}})");
         arguments(nestedConst, R"({"a":[1.0,2]})");
         rejects([&] { arguments(nestedConst, R"({"a":[true,2]})"); });
+        for (auto rule : {R"({"type":"integer","minimum":5,"anyOf":[{"maximum":4}]})",
+                          R"({"type":"integer","minimum":5,"anyOf":[{"enum":[1,2]}]})",
+                          R"({"type":"integer","minimum":1.2,"anyOf":[{"anyOf":[{"maximum":1.9}]}]})",
+                          R"({"type":"array","minItems":2,"anyOf":[{"maxItems":1}]})"}) {
+            rejects([&] { parameters(S(R"({"type":"object","properties":{"n":)") + rule + "}}"); });
+        }
+        rejects([&] { parameters(R"({"type":"object","properties":{"n":{"enum":[1,2]}},"required":["n"],"anyOf":[{"properties":{"n":{"minimum":5}}}]})"); });
+        rejects([&] { parameters(R"({"type":"object","properties":{"n":{"type":"array","minItems":1,"items":{"type":"string"},"anyOf":[{"items":{"type":"integer"}}]}}})"); });
+        auto viable = parameters(R"({"type":"object","properties":{"n":{"type":"integer","minimum":5,"anyOf":[{"maximum":4},{"enum":[5,6]}]}}})");
+        arguments(viable, "5");
+        auto nullable = parameters(R"({"type":"object","properties":{"n":{"type":["integer","null"],"minimum":5,"anyOf":[{"maximum":4}]}}})");
+        arguments(nullable, "null");
         auto variants = body;
         auto& fn = variants.at("tools").at(0).as_object();
         fn.erase("strict");
         fn["parameters"] = j::parse(R"({"type":"object","anyOf":[{"type":"object","properties":{"n":{"type":"integer"}}},{"type":"object","properties":{"other":{"type":"boolean"}}}]})");
+        auto arrayTypes = variants;
+        auto& schemaArray = arrayTypes.at("tools").at(0).at("parameters");
+        schemaArray = j::parse(R"({"type":"object","anyOf":[{"type":["object"],"properties":{"n":{"type":"integer"}}},{"type":["object"]}]})");
+        Request arrayVariant(arrayTypes, false, false);
+        check(arguments(arrayVariant, "3") == R"({"n":3})", "strict object type array");
+        rejects([&] { arguments(arrayVariant, "true"); });
+        schemaArray = j::parse(R"({"type":"object","properties":{"n":{"type":"integer"}},"anyOf":[{"properties":{"n":{"type":"string"}}}]})");
+        rejects([&] { Request impossible(arrayTypes, false, false); });
         Request inferred(variants, false, false);
         check(arguments(inferred, "3") == R"({"n":3})", "strict object alternatives");
         rejects([&] { arguments(inferred, "true"); });

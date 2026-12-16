@@ -63,7 +63,8 @@ bool function_name(const S& name) {
     static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
     return std::regex_match(name, pattern);
 }
-bool valid(const V&,const O&);
+bool valid(const V&,const O&,const V* knownEnum=nullptr);
+bool possible(const O&,std::vector<const O*>);
 void spec(O& o,int strict,const S& path,bool parameters=true){
  const auto prefix=path+".";
  for(const auto& [name,value]:o)if(value.is_null())check(name=="const"||name=="default",prefix+S(name));
@@ -113,7 +114,7 @@ void spec(O& o,int strict,const S& path,bool parameters=true){
     const bool variants=o.contains("anyOf")&&
         std::ranges::all_of(o.at("anyOf").as_array(),[](const V& branch){
             return branch.is_object()&&(branch.as_object().contains("properties")||
-                                        get(branch.as_object(),"type")=="object");
+                                        contains(get(branch.as_object(),"type"),"object"));
         });
     if(strict<0){
        o["required"]=names;
@@ -143,18 +144,16 @@ void spec(O& o,int strict,const S& path,bool parameters=true){
  }
  if(auto a=o.if_contains("items"))nested(*a,"items");
  if(auto literal=o.if_contains("const"))check(valid(*literal,o),prefix+"const");
- if(auto values=o.if_contains("enum")){
-    O rules=o;
-    rules.erase("enum");
-    check(std::ranges::any_of(values->as_array(),[&](const V& v){return valid(v,rules);}),prefix+"enum");
- }
+ else if(auto values=o.if_contains("enum"))
+    check(std::ranges::any_of(values->as_array(),[&](const V& v){return valid(v,o,values);}),prefix+"enum");
+ else if(o.contains("anyOf"))check(possible(o,{}),prefix+"anyOf");
 }
-bool valid(const V&v,const O&o){
+bool valid(const V&v,const O&o,const V* knownEnum){
  if(auto k=o.if_contains("type");k&&!contains(*k,v.is_object()?"object":v.is_string()?"string":v.is_array()?"array":v.is_bool()?"boolean":v.is_null()?"null":"number")&&
  !(v.is_number()&&contains(*k,"integer")&&
    (!v.is_double()||std::trunc(v.as_double())==v.as_double())))return false;
- if(auto a=o.if_contains("anyOf");a&&!std::ranges::any_of(a->as_array(),[&](auto&x){return valid(v,x.as_object());}))return false;
- if(auto a=o.if_contains("enum");a&&!std::ranges::any_of(a->as_array(),[&](const V& x){return equivalent(v,x);}))return false;
+ if(auto a=o.if_contains("anyOf");a&&!std::ranges::any_of(a->as_array(),[&](auto&x){return valid(v,x.as_object(),knownEnum);}))return false;
+ if(auto a=o.if_contains("enum");a&&a!=knownEnum&&!std::ranges::any_of(a->as_array(),[&](const V& x){return equivalent(v,x);}))return false;
  if(auto a=o.if_contains("const");a&&!equivalent(v,*a))return false;
  if(v.is_object()){
  auto props=get(o,"properties",O{}),extra=get(o,"additionalProperties",true),req=get(o,"required",A{});
@@ -172,6 +171,128 @@ bool valid(const V&v,const O&o){
      (!o.contains("minimum")||numeric_order(v,o.at("minimum"))>=0)&&
      (!o.contains("maximum")||numeric_order(v,o.at("maximum"))<=0);
  return true;
+}
+// Intersect each anyOf path with its enclosing constraints. A branch that
+// cannot match is harmless when another branch still admits a value.
+bool possible(const O& schema, std::vector<const O*> rules) {
+    rules.push_back(&schema);
+    // A literal must satisfy the entire path. Its own enum membership is
+    // already known, so avoid scanning that list again for each candidate.
+    auto matches = [&](const V& value, const V* known = nullptr) {
+        return std::ranges::all_of(rules, [&](const O* rule) { return valid(value, *rule, known); });
+    };
+    if (auto v = schema.if_contains("const")) {
+        return matches(*v);
+    }
+    if (auto values = schema.if_contains("enum")) {
+        return std::ranges::any_of(values->as_array(), [&](const V& v) { return matches(v, values); });
+    }
+    if (auto branches = schema.if_contains("anyOf")) {
+        return std::ranges::any_of(branches->as_array(),
+                                   [&](const V& branch) { return possible(branch.as_object(), rules); });
+    }
+    auto allows = [&](const char* kind) {
+        return std::ranges::all_of(rules, [&](const O* rule) {
+            auto type = rule->if_contains("type");
+            return !type || contains(*type, kind) ||
+                   (std::string_view(kind) == "integer" && contains(*type, "number"));
+        });
+    };
+    for (auto kind : {"null", "string", "boolean"}) {
+        if (allows(kind)) {
+            return true;
+        }
+    }
+    if (allows("integer")) {
+        const V *lo = nullptr, *hi = nullptr;
+        for (auto rule : rules) {
+            if (auto v = rule->if_contains("minimum"); v && (!lo || numeric_order(*v, *lo) > 0)) {
+                lo = v;
+            }
+            if (auto v = rule->if_contains("maximum"); v && (!hi || numeric_order(*v, *hi) < 0)) {
+                hi = v;
+            }
+        }
+        if (!lo || !hi) {
+            return true;
+        }
+        if (allows("number")) {
+            if (numeric_order(*lo, *hi) <= 0) {
+                return true;
+            }
+        } else if (numeric_order(lo->is_double() ? V(std::ceil(lo->as_double())) : *lo,
+                                 hi->is_double() ? V(std::floor(hi->as_double())) : *hi) <= 0) {
+            return true;
+        }
+    }
+    auto compatible_fields = [](std::vector<const O*> fields) {
+        // Prefer a finite domain, then a nested choice, regardless of whether
+        // the constraint came from the common property or the local branch.
+        auto priority = [](const O* field) {
+            return field->contains("const") || field->contains("enum") ? 2 : field->contains("anyOf") ? 1 : 0;
+        };
+        auto it = std::ranges::max_element(fields, {}, priority);
+        const auto* selected = *it;
+        fields.erase(it);
+        return possible(*selected, std::move(fields));
+    };
+    if (allows("array")) {
+        uint64_t low = 0, high = UINT64_MAX;
+        for (auto rule : rules) {
+            if (auto v = rule->if_contains("minItems")) {
+                low = std::max(low, v->to_number<uint64_t>());
+            }
+            if (auto v = rule->if_contains("maxItems")) {
+                high = std::min(high, v->to_number<uint64_t>());
+            }
+        }
+        if (!low) {
+            return true;
+        }
+        if (low <= high) {
+            std::vector<const O*> items;
+            for (auto rule : rules) {
+                if (auto v = rule->if_contains("items")) {
+                    items.push_back(&v->as_object());
+                }
+            }
+            if (items.size() < 2 || compatible_fields(std::move(items))) {
+                return true;
+            }
+        }
+    }
+    if (!allows("object")) {
+        return false;
+    }
+    std::set<S> required;
+    for (auto rule : rules) {
+        if (auto keys = rule->if_contains("required")) {
+            for (const auto& key : keys->as_array()) {
+                required.insert(str(key));
+            }
+        }
+    }
+    for (const auto& key : required) {
+        std::vector<const O*> fields;
+        for (auto rule : rules) {
+            auto props = rule->if_contains("properties");
+            auto field = props ? props->as_object().if_contains(key) : nullptr;
+            if (!field) {
+                field = rule->if_contains("additionalProperties");
+            }
+            if (!field || *field == true) {
+                continue;
+            }
+            if (*field == false) {
+                return false;
+            }
+            fields.push_back(&field->as_object());
+        }
+        if (fields.size() > 1 && !compatible_fields(std::move(fields))) {
+            return false;
+        }
+    }
+    return true;
 }
 bool parse_argument(V& value){
  if(!value.is_string())return false;
