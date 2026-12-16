@@ -647,7 +647,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 | `--speech` · `apple-speech` | `/v1/audio/transcriptions` | `file` 和可选 `language`，返回含 `text` 的 JSON |
 | `--speech` · `apple-speech` | `/v1/audio/speech` | `input`、可选 `voice`、`language` 和 `speed`，返回 WAV |
 | `--tts-model [ID=]PATH` · `qwen3-tts` | `/v1/audio/speech` | 可重复注册 CustomVoice 和 Base 快照。前者用 `voice`，后者用 `reference_audio` 和可选 `reference_text`，语速固定为 1，返回 WAV |
-| `--image-model [ID=]PATH` · `qwen-image-2.1` | `/v1/images/generations`、`/v1/images/edits` | `prompt` 及可选 `size`、`steps`、`guidance`、`seed`。编辑另传 `image`，JSON 数组支持 1–8 张。只接受 `n=1` 和 `response_format=b64_json`。类型、范围或图片解码错误返回具体字段名，单图定位到 `image`，数组元素定位到 `image[i]`。响应为 `data[0].b64_json` 中的 PNG |
+| `--image-model [ID=]PATH` · `qwen-image-2.1` | `/v1/images/generations`、`/v1/images/edits` | `prompt` 及可选 `size`、`steps`、`guidance`、`seed`。编辑支持 1–8 张参考图。JSON 使用 `image` 字符串或数组，multipart 按上传顺序接收重复的 `image` 或 `image[]` 文件字段。两种写法不能混用。单个 `image` 按单图处理，`image[]` 即使只有一张也按数组处理。其他表单字段不允许重复。只接受 `n=1` 和 `response_format=b64_json`。类型、范围或图片解码错误返回具体字段名，单图定位到 `image`，数组元素定位到 `image[i]`。响应为 `data[0].b64_json` 中的 PNG |
 
 图像和 TTS 参数可重复使用，模型 ID 必须唯一。同一登记目录中的服务在运行期间持有媒体 ID 的共享文件锁。语言模型登记以独占锁保护同名标签，冲突时拒绝写入。`kernstride stop ID` 释放空闲模型，`kernstride load ID` 或后续请求重新加载，`ps --json` 的 `media_models` 显示加载与占用状态。媒体端点沿用排队和服务时限。回收空闲资源后，语言、图像和语音任务在写入预留账本前复核连接、停机状态和截止时间。媒体排队计时包含接纳期间的资源回收耗时。识别发送 `speech.segment`，合成发送 `speech.audio`（Base64 PCM，流式 `response_format=pcm`），终止事件为 `speech.completed`。图像发送 `image.progress`，最终由 `image.completed` 返回 PNG。开始流式响应后的错误发送 `error`，不重放任务。
 

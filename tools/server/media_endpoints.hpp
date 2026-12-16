@@ -146,6 +146,8 @@ struct MediaEndpoints {
               "multipart boundary");
         auto marker = "--" + boundary;
         O result;
+        A images;
+        S imageField;
         size_t pos = 0;
         while (true) {
             check(body.compare(pos, marker.size(), marker) == 0, "multipart delimiter");
@@ -190,7 +192,12 @@ struct MediaEndpoints {
             }
             check(pos != S::npos && !result.contains(key), "multipart field");
             auto value = body.substr(end + 4, pos - end - 4);
-            if (key == "file" || key == "image" || key == "reference_audio") {
+            if (key == "image" || key == "image[]") {
+                // Retain the wire order and defer scalar/array selection until the final boundary.
+                check((images.empty() || key == imageField) && images.size() < 8, "image");
+                imageField = key;
+                images.emplace_back(base64(std::move(value), false));
+            } else if (key == "file" || key == "reference_audio") {
                 result[key] = base64(std::move(value), false);
             } else if (key == "steps" || key == "seed" || key == "n" || key == "guidance" || key == "speed" ||
                        key == "stream") {
@@ -202,6 +209,11 @@ struct MediaEndpoints {
                 result[key] = value;
             }
             pos += 2;
+        }
+        if (images.size() == 1 && imageField == "image") {
+            result["image"] = std::move(images.front());
+        } else if (!images.empty()) {
+            result["image"] = std::move(images);
         }
         return result;
     }

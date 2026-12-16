@@ -841,6 +841,47 @@ int main(int argc, char** argv) {
         };
         rejects([&] { form("input", S(1, char(255))); });
         check(field(form("file", S(1, char(255))), "file") == "/w==", "raw bytes allowed for files");
+        auto upload = [](S name, S bytes) {
+            return "--ks\r\nContent-Disposition: form-data; name=\"" + name +
+                   "\"; filename=\"ignored\"\r\n\r\n" + bytes + "\r\n";
+        };
+        const S end = "--ks--\r\n";
+        for (S key : {"image", "image[]"}) {
+            S body = upload(key, S("\xff\0", 2));
+            auto one = MediaEndpoints::parse(mime, body + end).at("image");
+            check(key == "image" ? one == "/wA=" : one == A{"/wA="}, "single image field shape");
+            body += upload("prompt", "edit");
+            for (int i = 1; i < 8; ++i) body += upload(key, std::to_string(i));
+            auto parsed = MediaEndpoints::parse(mime, body + end);
+            const auto& images = parsed.at("image").as_array();
+            check(images.size() == 8 && images.front() == "/wA=" && images.back() == "Nw==" &&
+                  parsed.at("prompt") == "edit", "ordered multipart images");
+            rejects([&] { MediaEndpoints::parse(mime, body + upload(key, "9") + end); });
+        }
+        rejects([&] { MediaEndpoints::parse(mime, upload("image", "a") + upload("image[]", "b") + end); });
+        rejects([&] { MediaEndpoints::parse(mime, upload("image[]", "a") + upload("image", "b") + end); });
+        rejects([&] { MediaEndpoints::parse(mime, upload("input", "a") + upload("input", "b") + end); });
+        {
+            Temp home;
+            auto previous = opt.home;
+            opt.home = home.path;
+            MediaEndpoints media;
+            auto missing_image = [&](S fields, S expected) {
+                auto parsed = MediaEndpoints::parse(mime, upload("model", "missing") + upload("prompt", "edit") +
+                                                         fields + end);
+                try {
+                    media.handle("/v1/images/edits", parsed, {});
+                } catch (const Error& e) {
+                    check(e.status == 400 && e.what() == expected, "multipart image error path");
+                    return;
+                }
+                throw Error("accepted empty image");
+            };
+            missing_image(upload("image", ""), "image");
+            missing_image(upload("image[]", ""), "image[0]");
+            missing_image(upload("image", "a") + upload("image", ""), "image[1]");
+            opt.home = previous;
+        }
         auto data = MediaEndpoints::parse(mime, part + "--ks--\r\n");
         check(data.size() == 1 && field(data, "file") == "YQBi", "binary media field");
         auto inside = MediaEndpoints::parse(mime, part + "--ks--tail\r\nb\r\n--ks--\r\n");
