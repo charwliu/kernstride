@@ -697,6 +697,8 @@ kernstride stop qwen4:oq4e
 | `stop <model>` | 语言模型按标签暂停接纳，排空该标签的在途工作后卸载，保留标签和服务进程。排队请求保留原时限，其他标签和媒体任务仍可接纳。 |
 | `launch codex [--model <model>] [--config]` | 选择通过工具调用验收的模型。默认启动 Codex，`--config` 只生成配置。 |
 
+本地管理套接字每次连接处理一行 JSON 请求，含换行最多 64 KiB。请求为两个字符串组成的数组 `[操作, 模型名]`。`ps`、`runtime`、`clear` 要求模型名为空，`load`、`stop`、`capabilities` 要求模型名非空且不含 NUL。服务在派发前拒绝未知操作及格式错误的请求。客户端接收的响应正文上限为 64 MiB，拒绝重复 JSON 键。`ps --json` 要求 `sessions` 是最多 8 项的数组，`media` 与 `media_models` 均为对象。
+
 标签如 `qwen4:oq4e`、`qwen4:8bit` 分别绑定实际模型产物，不能通过改名改变精度。请求接纳时固定修订和量化身份，重绑标签不改变在途请求。登记、下载、卸载走当前用户专属的本地管理通道，HTTP 请求只能引用已登记模型名。`kernstride bench` 使用固定输入在进程内生成，输出目录、执行轨迹和性能指标只用于该命令。
 
 使用 `python3 tests/generation/chat_stream.py build` 验证交互中断及两种 SSE 错误。CLI 保留已输出正文，在 stderr 报告流中的错误码和消息，并以非零状态退出。

@@ -309,12 +309,24 @@ namespace {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     }
     template <class T>
-    S readline(T& s) {
-        net::streambuf b(65536);
+    S readline(T& s, size_t limit) {
+        net::streambuf b(limit);
         net::read_until(s, b, "\n");
         S line;
         std::getline(std::istream(&b), line);
         return line;
+    }
+    bool valid_management_request(const V& args) {
+        if (!args.is_array() || args.as_array().size() != 2 || !args.at(0).is_string() || !args.at(1).is_string()) {
+            return false;
+        }
+        const auto& op = args.at(0).as_string();
+        const auto& name = args.at(1).as_string();
+        if (op == "ps" || op == "runtime" || op == "clear") {
+            return name.empty();
+        }
+        return (op == "load" || op == "stop" || op == "capabilities") && !name.empty() &&
+               name.find('\0') == j::string::npos;
     }
     void manage(Local::socket s, MediaEndpoints& media, V a) {
         V result;
@@ -367,8 +379,10 @@ namespace {
             } else if (op == "runtime") {
                 result = runtime.report();
                 result.as_object()["media_models"] = media.status();
-            } else {
+            } else if (op == "ps") {
                 result = runtime.status();
+            } else {
+                throw Error("invalid management request");
             }
         }
         catch (...) {
@@ -704,8 +718,23 @@ V control(S op, S name) {
     Local::socket s(ctx);
     s.connect(Local::endpoint(opt.admin.string()));
     net::write(s, net::buffer(serialize(A{op, name}) + "\n"));
-    auto v = j::parse(readline(s));
+    // A runtime report or registration manifest can exceed the request limit.
+    const auto line = readline(s, engine::json::Limits{}.max_bytes + 1);
+    const S error = op == "ps" || op == "runtime" ? "invalid model status" : "invalid management response";
+    check(bool(engine::json::parse(line)), error);
+    boost::system::error_code ec;
+    auto v = j::parse(line, ec);
+    check(!ec, error);
     check(!v.is_object() || !v.as_object().contains("error"), "management");
+    if (op == "runtime") {
+        check(v.is_object(), error);
+        const auto& report = v.as_object();
+        const auto sessions = report.if_contains("sessions");
+        const auto media = report.if_contains("media");
+        const auto models = report.if_contains("media_models");
+        check(sessions && sessions->is_array() && sessions->as_array().size() <= max_language_sessions &&
+                  media && media->is_object() && models && models->is_object(), error);
+    }
     return v;
 }
 int serve() {
@@ -770,7 +799,12 @@ int serve() {
                 net::post(queries, [x = std::move(s), &media, &admin_pool]() mutable {
                     try {
                         timeout(x.native_handle(), 30);
-                        auto args = j::parse(readline(x));
+                        boost::system::error_code ec;
+                        auto args = j::parse(readline(x, 65536), ec);
+                        if (ec || !valid_management_request(args)) {
+                            net::write(x, net::buffer(serialize(O{{"error", "invalid management request"}}) + "\n"));
+                            return;
+                        }
                         auto op = str(args.at(0));
                         if (op == "ps" || op == "runtime") {
                             manage(std::move(x), media, std::move(args));

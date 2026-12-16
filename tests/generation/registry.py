@@ -65,8 +65,10 @@ with tempfile.TemporaryDirectory() as directory:
 
     class Status(socketserver.StreamRequestHandler):
         def handle(self):
-            assert json.loads(self.rfile.readline()) == ["ps", ""]
-            self.wfile.write(json.dumps(self.server.reply).encode() + b"\n")
+            op, name = json.loads(self.rfile.readline())
+            assert not name and op in ("ps", "runtime")
+            reply = self.server.reply
+            self.wfile.write((reply if isinstance(reply, bytes) else json.dumps(reply).encode()) + b"\n")
 
     control = home / f"control-{port}.sock"
     with socketserver.UnixStreamServer(str(control), Status) as admin:
@@ -89,6 +91,18 @@ with tempfile.TemporaryDirectory() as directory:
                busy + busy.replace(b"slot=0", b"slot=7").replace(b"busy", b"0"))
             ps({"0": dict(slot, id="org/fixture", idle_unload_seconds=300)},
                busy.replace(b"alpha", b"org/fixture").replace(b"busy", b"300"))
+            admin.reply = dict(sessions=[], media={}, media_models={
+                f"model-{i}": dict(architecture="fixture", loaded=False, busy=False) for i in range(1200)
+            })
+            large = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
+            assert large.returncode == 0 and json.loads(large.stdout) == admin.reply, large.stderr
+            for malformed in (None, {}, dict(sessions=[{}] * 9, media={}, media_models={}),
+                              dict(sessions=[], media=None, media_models={})):
+                admin.reply = malformed
+                bad = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
+                assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == b"invalid model status", bad
+            ps(b'{"0":null,"0":' + json.dumps(slot).encode() + b'}')
+            ps(b'{"0":')
             ps([])
             ps({"0": slot, "1": None})
             for field in ("device_bytes", "reserved_bytes", "idle_unload_seconds", "context"):
@@ -140,6 +154,14 @@ with tempfile.TemporaryDirectory() as directory:
                 error = json.loads(stream.read(int(response_headers["Content-Length"])))["error"]
                 assert error["param"] == param, error
 
+    def management(args):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(str(control))
+            client.sendall(json.dumps(args).encode() + b"\n")
+            with client.makefile("rb") as stream:
+                return json.loads(stream.readline())
+
     with subprocess.Popen([exe, "serve", "--cache-ram-mib", "0"], env=env) as server:
         try:
             for _ in range(200):
@@ -149,6 +171,14 @@ with tempfile.TemporaryDirectory() as directory:
                 time.sleep(0.05)
             else:
                 raise AssertionError("startup timeout")
+            assert management(["ps", ""]) == {}
+            for args in (["unknown", ""], ["ps"], ["ps", "extra"], ["runtime", None],
+                         ["clear", "extra"], ["load", ""], ["stop", "a\0b"], ["stop", "missing", "extra"],
+                         ["capabilities", 1], [], {}):
+                assert management(args) == {"error": "invalid management request"}, args
+            assert "sessions" in management(["runtime", ""])
+            report = json.loads(query("ps", "--json", ok=True))
+            assert report["sessions"] == [] and report["media_models"] == {}
             expect_response("Expect: 100-Continue", 100)
             expect_response("Expect: unsupported", 417)
             expect_response("Expect: 100-continue\r\nexpect: 100-continue", 417)
