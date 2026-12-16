@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "kernstride/json.hpp"
 #include "native.hpp"
 namespace ks {
@@ -453,7 +454,12 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // Keep raw strings when the schema permits them. Try each object-level
     // alternative as a unit, so values cannot be mixed across incompatible branches.
-    bool convert_arguments(const O& raw, const O& schema, O& result, const O& root) {
+    bool convert_arguments(const O& raw, const O& schema, O& result, const O& root, const O& original) {
+        // Nested branches inherit conversions. Decode each wire value at most once,
+        // even when decoding a quoted JSON value produces another string.
+        auto decode = [&](std::string_view key, V& value) {
+            return value == original.at(key) && parse_argument(value);
+        };
         O candidate = raw;
         auto props = schema.if_contains("properties");
         for (auto& [key, value] : candidate) {
@@ -470,7 +476,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             if (valid(value, rule->as_object())) {
                 continue;
             }
-            if (!parse_argument(value) || !valid(value, rule->as_object())) {
+            if (!decode(key, value) || !valid(value, rule->as_object())) {
                 return false;
             }
         }
@@ -483,7 +489,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         auto consider = [&](O converted) {
             size_t preserved = 0;
             for (const auto& field : converted) {
-                preserved += field.value().is_string();
+                preserved += field.value() == original.at(field.key());
             }
             if (!found || preserved > best || (preserved == best && serialize(converted) < serialize(result))) {
                 best = preserved;
@@ -503,10 +509,10 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                 if (!expected) {
                     return;
                 }
-                if (value.is_string() && !expected->is_string() && !parse_argument(value)) {
-                    return;
+                if (equivalent(value, *expected)) {
+                    continue;
                 }
-                if (!equivalent(value, *expected)) {
+                if (!decode(key, value) || !equivalent(value, *expected)) {
                     return;
                 }
             }
@@ -525,7 +531,8 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         if (auto branches = schema.if_contains("anyOf")) {
             for (auto& branch : branches->as_array()) {
                 O converted;
-                if (convert_arguments(candidate, branch.as_object(), converted, root) && valid(converted, schema)) {
+                if (convert_arguments(candidate, branch.as_object(), converted, root, original) &&
+                    valid(converted, schema)) {
                     consider(std::move(converted));
                 }
             }
@@ -805,6 +812,13 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         S path;
     };
     std::map<S, PendingCall> pending;
+    auto require_results = [&] {
+        if (!pending.empty()) {
+            // Report the first unresolved call in input order, independent of random call IDs.
+            auto first = std::ranges::min_element(pending, {}, [](const auto& entry) { return entry.second.ordinal; });
+            throw Error(first->second.path);
+        }
+    };
     std::set<S> seen;
     size_t groupSize = 0;
     struct Turn {
@@ -848,17 +862,13 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         }
         if (!chat && kind == "function_call") {
             if (turns.empty() || turns.back().role != "assistant") {
-                if (!pending.empty()) {
-                    throw Error(pending.begin()->second.path);
-                }
+                require_results();
                 turns.push_back({"assistant", "", {}});
             }
             calls.push_back(v);
         } else {
             check(kind == "message", path + ".type");
-            if (!pending.empty()) {
-                throw Error(pending.begin()->second.path);
-            }
+            require_results();
             check(contains(A{"user", "system", "assistant", "developer"}, V(role)), path + ".role");
             keys(o,
                  chat ? (role == "assistant" ? "role name content tool_calls" : "role name content")
@@ -936,9 +946,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             turns.back().calls.push_back(body + "</function>\n");
         }
     }
-    if (!pending.empty()) {
-        throw Error(pending.begin()->second.path);
-    }
+    require_results();
     if (!sys.empty()) {
         turns.insert(turns.begin(), Turn{"system", V(join(sys, "\n\n")), {}});
     }
@@ -1059,7 +1067,7 @@ A Request::calls(S raw) const {
         consume("</function>");
         consume(close);
         ws();
-        check(convert_arguments(rawArgs, schema, args, schema), "arguments");
+        check(convert_arguments(rawArgs, schema, args, schema, rawArgs), "arguments");
         for (const auto& field : args) {
             render_argument(field.value(), "arguments");
         }

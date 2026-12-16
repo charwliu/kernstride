@@ -1321,6 +1321,16 @@ int main(int argc, char** argv) {
                        "tools[0].parameters.const");
         invalid_option(R"({"tools":[{"type":"function","name":"read","strict":false,"parameters":{"type":"object","enum":[{"n":["</tool_call>"]},{"":2}]}}]})",
                        "tools[0].parameters.enum");
+        invalid_option(R"({"input":[
+            {"type":"function_call","name":"read","call_id":"z","arguments":"{}"},
+            {"type":"function_call","name":"read","call_id":"a","arguments":"{}"}]})",
+            "input[0].call_id");
+        invalid_option(R"({"messages":[{"role":"assistant","tool_calls":[
+            {"id":"b","type":"function","function":{"name":"read","arguments":"{}"}},
+            {"id":"z","type":"function","function":{"name":"read","arguments":"{}"}},
+            {"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"b","content":"ok"},{"role":"user","content":"next"}]})",
+            "messages[0].tool_calls[1].id", true);
         invalid_option(R"({"messages":[{"role":"assistant","tool_calls":[]}]})", "messages[0].content", true);
         invalid_option(R"({"messages":[{"role":"assistant","tool_calls":null}]})", "messages[0].content", true);
         invalid_option(R"({"instructions":[{"type":"output_text","text":"x"}]})", "instructions[0].type");
@@ -1608,6 +1618,26 @@ int main(int argc, char** argv) {
         auto literalAlternatives = parameters(R"({"type":"object","anyOf":[{"enum":[{"n":3},{"n":"4"},{"n":4}]}]})");
         check(j::parse(arguments(literalAlternatives, "3")).at("n") == 3, "object enum conversion");
         check(j::parse(arguments(literalAlternatives, "4")).at("n") == "4", "preserve valid string");
+        const S quotedOne = R"("1")";
+        for (auto rule : {R"({"type":"object","properties":{"n":{"const":"1"}}})",
+                          R"({"type":"object","const":{"n":"1"}})",
+                          R"({"type":"object","enum":[{"n":"1"},{"n":"2"}]})",
+                          R"({"type":"object","anyOf":[{"const":{"n":"1"}}]})"}) {
+            auto request = parameters(rule);
+            check(j::parse(arguments(request, quotedOne)).at("n") == "1", "decode a constrained JSON string");
+            rejects([&] { arguments(request, R"("3")"); });
+        }
+        auto once = parameters(R"({"type":"object","properties":{"n":{"enum":["1",1]}},"anyOf":[{"properties":{"n":{"type":"integer"}}}]})");
+        rejects([&] { arguments(once, quotedOne); });
+        check(j::parse(arguments(once, "1")).at("n") == 1, "one JSON conversion per argument");
+        auto preferRaw = j::parse(R"({"type":"object","anyOf":[{"properties":{"n":{"const":"1"},"x":{"type":"integer"}}},{"properties":{"n":{"type":"string"},"x":{"type":"integer"}}}]})");
+        for (int order = 0; order < 2; ++order) {
+            auto request = parameters(serialize(preferRaw));
+            auto calls = request.calls(R"(<tool_call><function=read><parameter=n>"1"</parameter><parameter=x>2</parameter></function></tool_call>)");
+            auto values = j::parse(str(calls.at(0).at("arguments")));
+            check(str(values.at("n")) == quotedOne && values.at("x") == 2, "prefer original string over decoded string");
+            std::swap(preferRaw.at("anyOf").at(0), preferRaw.at("anyOf").at(1));
+        }
         auto numeric = parameters(R"({"type":"object","properties":{"n":{"type":"integer","enum":[1],"const":1.0}}})");
         for (auto value : {"1", "1.0", "1e0"})
             check(j::parse(arguments(numeric, value)).at("n").to_number<double>() == 1, "numeric equality");
