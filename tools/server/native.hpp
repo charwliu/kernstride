@@ -220,7 +220,9 @@ struct Output {
     int seq = 0;
     A items;
     engine::cli::OutputParser parser{r.reasoning, {}, {}};
-    bool terminal = false;
+    bool started = false, terminal = false;
+    static int cached_count(const V& prefix, int tokens);
+    O finish_worker(const A& record, int budget, uint64_t& next);
     void failed(O error);
     void start();
     void push(S);

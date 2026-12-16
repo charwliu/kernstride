@@ -1380,6 +1380,7 @@ int main(int argc, char** argv) {
         auto truncated = collect(thinking, "private</thi", false);
         check(truncated.at("status") == "incomplete" && truncated.at("output").as_array().empty(), "hidden truncation");
         Output probe{thinking, [](O){}, 3, 0};
+        probe.start();
         probe.push("private</think>done");
         const O diagnostics{{"rejected_draft_tokens", 7}};
         auto usage = probe.finish(4, true, 2, diagnostics).at("usage");
@@ -1389,9 +1390,91 @@ int main(int argc, char** argv) {
         chat["reasoning_effort"] = "none";
         Request chatRequest(chat, true, false);
         Output chatProbe{chatRequest, [](O){}, 3, 0};
+        chatProbe.start();
         chatProbe.push("done");
         check(chatProbe.finish(1, true, 0, diagnostics).at("usage").at("completion_tokens_details")
                   .at("rejected_draft_tokens") == 7, "Chat draft diagnostics");
+    }
+    {
+        check(Output::cached_count(O{{"cached", 10}}, 10) == 10, "full prefix hit");
+        for (auto bad : A{-1, 11, 1.5, nullptr, UINT64_MAX}) {
+            rejects([&] { Output::cached_count(O{{"cached", bad}}, 10); });
+        }
+        O details{{"draft_tokens", 4}, {"accepted_draft_tokens", 1}, {"rejected_draft_tokens", 3},
+                  {"verification_batches", 1}, {"max_physical_rows", 4}, {"max_valid_rows", 3}, {"max_draft_depth", 2}};
+        A record{3, false, 12, 1, details};
+        for (bool chat : {false, true}) {
+            O input{{"model", "q"}, {"stream", true}, {"stream_options", O{{"include_usage", true}}}};
+            input[chat ? "messages" : "input"] = A{O{{"role", "user"}, {"content", "hi"}}};
+            Request request(input, chat, false);
+            A emitted;
+            Output out{request, [&](O event) { emitted.emplace_back(std::move(event)); }, 10, 5};
+            uint64_t next = 7;
+            rejects([&] { out.push("early"); });
+            out.start();
+            rejects([&] { out.start(); });
+            out.push("visible");
+            auto before = emitted.size();
+            auto invalid = [&](A part) {
+                try {
+                    out.finish_worker(part, 3, next);
+                    throw std::runtime_error("accepted invalid worker record");
+                } catch (const Error& e) {
+                    check(e.status == 502 && e.code == "invalid_model_output", "worker error classification");
+                }
+                check(emitted.size() == before && next == 7 && !out.terminal, "published invalid accounting");
+            };
+            invalid({});
+            invalid({3.0, false, 12, 1, details});
+            invalid({0, true, 9, 0, details});
+            invalid({4, true, 13, 1, details});
+            invalid({2, false, 11, 1, details});
+            invalid({3, false, 13, 1, details});
+            invalid({3, false, 12, 4, details});
+            invalid({3, true, 12, 3, details});
+            auto noBatch = details;
+            noBatch["verification_batches"] = 0;
+            invalid({3, false, 12, 1, noBatch});
+            auto noRows = details;
+            for (auto key : {"max_valid_rows", "max_physical_rows", "max_draft_depth"}) noRows[key] = 0;
+            invalid({3, false, 12, 1, noRows});
+            invalid({3, false, 12, 1, O{}});
+            for (auto key : {"draft_tokens", "accepted_draft_tokens", "rejected_draft_tokens",
+                             "max_valid_rows", "max_draft_depth", "verification_batches"}) {
+                auto bad = record;
+                bad.at(4).at(key) = S(key) == "verification_batches" ? -1 : 9;
+                invalid(bad);
+            }
+            auto inflated = details;
+            inflated["accepted_draft_tokens"] = 3;
+            inflated["rejected_draft_tokens"] = 1;
+            invalid({3, false, 12, 1, inflated});
+            auto result = out.finish_worker(record, 3, next);
+            check(next == 12 && result.at("usage").at("total_tokens") == 13 && out.terminal, "validated commit");
+            before = emitted.size();
+            out.failed({});
+            rejects([&] { out.finish_worker(record, 3, next); });
+            rejects([&] { out.push("late"); });
+            check(emitted.size() == before, "event after terminal");
+
+            auto zero = details;
+            for (auto& field : zero) field.value() = 0;
+            Output immediate{request, [](O) {}, 10, 10};
+            immediate.start();
+            auto stopped = immediate.finish_worker(A{1, true, 10, 0, zero}, 3, next);
+            check(next == 10 && stopped.at("usage").at("total_tokens") == 11, "first token stop");
+
+            Output failed{request, [&](O event) { emitted.emplace_back(std::move(event)); }, 10, 5};
+            failed.start();
+            failed.push("prefix");
+            before = emitted.size();
+            failed.failed({{"message", "lost worker"}});
+            failed.failed({});
+            rejects([&] { failed.finish(3, true); });
+            check(emitted.size() == before + 1 &&
+                  (chat ? emitted.back().as_object().contains("error") : emitted.back().at("type") == "response.failed"),
+                  "single failure terminal");
+        }
     }
     auto huge = body;
     huge.at("tools").at(0).at("parameters").at("properties").at("n").as_object()["maximum"] = 9007199254740992LL;

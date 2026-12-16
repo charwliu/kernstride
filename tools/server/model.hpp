@@ -122,7 +122,7 @@ inline uint64_t streamed_savings(const P& root, const O& entry) {
 }
 struct PreparedRequest {
     S payload;
-    int tokens;
+    int tokens, budget;
 };
 struct Model {
     O entry;
@@ -158,7 +158,8 @@ struct Model {
             }
             check(count > 0, "empty input");
             if (count <= capacity - std::max(1, r.limit)) {
-                return {serialize(A{parts, r.limit, r.temperature, r.top, r.reasoning}), count};
+                const int budget = r.limit ? r.limit : std::min(4096, capacity - count);
+                return {serialize(A{parts, r.limit, r.temperature, r.top, r.reasoning}), count, budget};
             }
             if (!r.media.compact(r.segments)) {
                 throw Error(r.limit ? r.limit_field : r.chat ? "messages" : "input", 400, "context_length_exceeded");

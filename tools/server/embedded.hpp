@@ -520,8 +520,7 @@ KSChatResources ks_chat_resources(const KSPrepared* p) {
     KSChatResources result{};
     result.input_tokens = input.prepared.tokens;
     result.context = input.model->entry.at("context").to_number<uint32_t>();
-    result.output_tokens =
-        input.request.limit ? uint32_t(input.request.limit) : std::min(4096u, result.context - result.input_tokens);
+    result.output_tokens = input.prepared.budget;
     result.state_bytes = input.model->restore_budget;
     result.media_workspace_bytes = media.reservation();
     result.decoded_bytes = media.bytes;
@@ -643,7 +642,8 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
         check(!*input->cancelled && !lease->cancelled, "cancelled", 499);
         lease->permit->slot.child.cancelled = [l = lease.get()] { return l->cancelled.load(); };
         auto emit = [l = lease.get()](O event) { l->events.push_back(serialize(event)); };
-        lease->output.reset(new Output{p.request, emit, p.prepared.tokens, prefix.at("cached").to_number<int>()});
+        const int cached = Output::cached_count(prefix, p.prepared.tokens);
+        lease->output.reset(new Output{p.request, emit, p.prepared.tokens, cached});
         lease->output->start();
         return generation.release();
     });
@@ -677,11 +677,7 @@ const char* ks_next(KSGeneration* g) {
                     continue;
                 }
                 if (part.is_array()) {
-                    l.permit->next = part.at(2).to_number<uint64_t>();
-                    l.output->finish(part.at(0).to_number<int>(),
-                                     part.at(1).as_bool(),
-                                     part.at(3).to_number<int>(),
-                                     part.at(4).as_object());
+                    l.output->finish_worker(part.as_array(), l.input->prepared.budget, l.permit->next);
                     l.permit->healthy = true;
                     // Remaining events own their serialized bytes. Neither the
                     // output adapter nor the prepared input is needed to drain them.

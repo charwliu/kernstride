@@ -405,8 +405,6 @@ namespace {
                 reply({{"error", error}}, e.status);
             } else if (media_stream) {
                 event({{"type", "error"}, {"error", error}});
-            } else if (chat) {
-                event({{"error", error}});
             } else if (output) {
                 output->failed(std::move(error));
             }
@@ -582,7 +580,7 @@ namespace {
                     auto& child = permit.slot.child;
                     const int tokens = prepared.tokens;
                     auto prefix = prepare_prefix(permit, r, *descriptor);
-                    int cached = prefix.at("cached").to_number<int>();
+                    int cached = Output::cached_count(prefix, tokens);
                     diagnostic(request_id,
                                "prefix ",
                                field(prefix.as_object(), "source"),
@@ -617,10 +615,7 @@ namespace {
                         connected();
                         child.check_service();
                         if (part.is_array()) {
-                            permit.next = part.at(2).to_number<uint64_t>();
-                            int count = part.at(0).to_number<int>();
-                            auto response = out.finish(
-                                count, part.at(1).as_bool(), part.at(3).to_number<int>(), part.at(4).as_object());
+                            auto response = out.finish_worker(part.as_array(), prepared.budget, permit.next);
                             diagnostic(request_id,
                                        model,
                                        " input ",
@@ -628,7 +623,7 @@ namespace {
                                        " cached ",
                                        cached,
                                        " output ",
-                                       count,
+                                       part.at(0),
                                        " response_id=",
                                        out.id);
                             if (!streaming) {

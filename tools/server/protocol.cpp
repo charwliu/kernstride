@@ -1113,11 +1113,57 @@ O Output::response(S status, V usage, V error) {
     }
     return o;
 }
+namespace {
+    void require_accounting(bool valid) {
+        if (!valid) {
+            throw Error("Invalid worker accounting", 502, "invalid_model_output");
+        }
+    }
+    uint64_t counter(const V& value) {
+        require_accounting(nonnegative_integer(value));
+        return value.to_number<uint64_t>();
+    }
+    uint64_t counter(const O& object, const char* key) {
+        auto value = object.if_contains(key);
+        require_accounting(value != nullptr);
+        return counter(*value);
+    }
+} // namespace
+int Output::cached_count(const V& prefix, int tokens) {
+    require_accounting(prefix.is_object() && tokens > 0);
+    auto cached = counter(prefix.as_object(), "cached");
+    require_accounting(cached <= uint64_t(tokens));
+    return int(cached);
+}
+O Output::finish_worker(const A& record, int budget, uint64_t& next) {
+    require_accounting(record.size() == 5 && record[1].is_bool() && record[4].is_object());
+    const auto count = counter(record[0]), position = counter(record[2]), reasoning = counter(record[3]);
+    const bool stopped = record[1].as_bool();
+    require_accounting(budget > 0 && count > 0 && count <= uint64_t(budget) && (stopped || count == uint64_t(budget)));
+    // The last selection is returned without consuming it into the resident session.
+    require_accounting(position == uint64_t(tokens) + count - 1 && reasoning <= count - uint64_t(stopped));
+    const auto& details = record[4].as_object();
+    auto draft = counter(details, "draft_tokens"), accepted = counter(details, "accepted_draft_tokens");
+    require_accounting(accepted <= draft && accepted < count &&
+                       counter(details, "rejected_draft_tokens") == draft - accepted);
+    auto rows = counter(details, "max_valid_rows"), depth = counter(details, "max_draft_depth");
+    auto physical = counter(details, "max_physical_rows");
+    require_accounting(rows ? rows <= physical && depth < rows : physical == 0 && depth == 0);
+    auto batches = counter(details, "verification_batches");
+    require_accounting(batches < count && (batches ? rows > 0 : draft == 0));
+    auto result = finish(int(count), stopped, int(reasoning), details);
+    next = position;
+    return result;
+}
 void Output::failed(O error) {
     if (terminal) {
         return;
     }
     terminal = true;
+    if (r.chat) {
+        emit({{"error", std::move(error)}});
+        return;
+    }
     if (!text.empty()) {
         items[0].at("status") = "incomplete";
         items[0].at("content").at(0).at("text") = text;
@@ -1125,6 +1171,8 @@ void Output::failed(O error) {
     event("failed", {{"response", response("failed", nullptr, std::move(error))}});
 }
 void Output::start() {
+    check(!started && !terminal, "output already started", 500);
+    started = true;
     if (r.chat) {
         chunk({{"role", "assistant"}, {"content", ""}});
     } else {
@@ -1154,6 +1202,7 @@ void Output::append(S t) {
     text += t;
 }
 void Output::push(S piece) {
+    check(started && !terminal, "output not active", 500);
     try {
         parser.push(piece, [&](S t) { append(std::move(t)); });
     }
@@ -1162,6 +1211,7 @@ void Output::push(S piece) {
     }
 }
 O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics) {
+    check(started && !terminal, "output not active", 500);
     diagnostics["reasoning_tokens"] = reasoningTokens;
     if (reasoningTokens < 0 || reasoningTokens > n) {
         throw Error("Invalid reasoning segment", 502, "invalid_model_output");
@@ -1202,6 +1252,7 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics) {
             msg["tool_calls"] = tc;
         }
         V reason = !stopped ? "length" : tc.empty() ? "stop" : "tool_calls";
+        terminal = true;
         chunk({}, reason);
         if (r.usage) {
             emit(chat({}, usage));
