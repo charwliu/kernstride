@@ -1,6 +1,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <boost/beast/core/string.hpp>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <curl/curl.h>
 #include <iomanip>
@@ -1285,10 +1286,13 @@ int main_cli(int argc, char** argv) {
             check(next() == "-f", "argument");
             file = next();
         }
-        std::istringstream input(read(file));
+        std::ifstream input(file);
+        check(input.is_open(), "Modelfile");
         S line, source;
         int context = 65536;
+        bool has_context = false;
         while (std::getline(input, line)) {
+            check(!line.contains('\0'), "Modelfile");
             std::istringstream row(line);
             S key, extra;
             if (!(row >> key) || key.starts_with('#')) {
@@ -1298,21 +1302,30 @@ int main_cli(int argc, char** argv) {
                 c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
             }
             if (key == "FROM") {
+                check(source.empty(), "duplicate FROM");
                 row >> std::ws;
+                check(row.peek() != '#', "FROM");
                 auto quote = row.peek() == '\'' ? '\'' : '"';
-                row >> std::quoted(source, quote);
+                check((row >> std::quoted(source, quote)) && !source.empty(), "FROM");
             } else if (key == "PARAMETER") {
-                S arg;
-                row >> arg >> context;
-                check(arg == "num_ctx", "num_ctx");
+                S arg, value;
+                check((row >> arg >> value) && arg == "num_ctx", "num_ctx");
+                check(!has_context, "duplicate num_ctx");
+                const auto end = value.data() + value.size();
+                auto [ptr, ec] = std::from_chars(value.data(), end, context);
+                check(ec == std::errc{} && ptr == end && context >= 1 && context <= 131072, "num_ctx");
+                has_context = true;
             } else {
                 throw Error("Modelfile");
             }
             check(static_cast<bool>(row) && (!(row >> extra) || extra.starts_with('#')), "Modelfile");
         }
+        check(input.eof() && !input.bad(), "Modelfile");
         check(!source.empty(), "FROM");
         if (source.starts_with("~/")) {
-            source = env("HOME") + source.substr(1);
+            const auto home = env("HOME");
+            check(!home.empty(), "HOME");
+            source = home + source.substr(1);
         }
         auto candidate = fs::absolute(file).parent_path() / source;
         if (engine::is_hub_model_id(source) && !fs::exists(candidate) && !fs::is_symlink(candidate)) {
