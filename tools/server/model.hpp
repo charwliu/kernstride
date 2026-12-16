@@ -55,6 +55,25 @@ inline S engine_identity() {
     static const S digest = hash_file(opt.exe);
     return digest;
 }
+// Use one field order for the server's digest and the launcher's independent reconstruction.
+inline O capability_profile(const O& entry, const S& identity, const S& mode, const S& kv, int rows,
+                            bool image, bool video) {
+    const int verify = mode == "mtp" ? 3 : mode == "dflash2" ? rows : 0;
+    O profile{{"identity", identity},
+              {"mode", mode},
+              {"kv_format", kv},
+              {"verify_rows", verify},
+              {"visual_verify_rows", image ? (mode == "mtp" ? 2 : verify) : 0},
+              {"image", image},
+              {"video", image && video},
+              {"max_visual_tokens", MediaLimits::visualTokens},
+              {"max_media_bytes", MediaLimits::decodedBytes},
+              {"context", entry.at("context")},
+              {"revision", entry.at("revision")}};
+    profile["profile"] = sha(serialize(profile));
+    return profile;
+}
+
 inline uint64_t budget() {
     if (opt.memory) {
         return uint64_t(opt.memory) << 20;

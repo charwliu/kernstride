@@ -350,27 +350,7 @@ namespace {
                 result = model->entry;
                 if (op == "capabilities") {
                     auto& m = model->entry;
-                    const bool vision = visual(m);
-                    O profile{{"identity", model->digest},
-                              {"mode", opt.mode},
-                              {"kv_format", opt.kv},
-                              {"verify_rows",
-                               opt.mode == "mtp"       ? 3
-                               : opt.mode == "dflash2" ? opt.rows
-                                                       : 0},
-                              {"visual_verify_rows",
-                               vision ? (opt.mode == "mtp"       ? 2
-                                         : opt.mode == "dflash2" ? opt.rows
-                                                                 : 0)
-                                      : 0},
-                              {"image", vision},
-                              {"video", vision && opt.video},
-                              {"max_visual_tokens", MediaLimits::visualTokens},
-                              {"max_media_bytes", MediaLimits::decodedBytes},
-                              {"context", m.at("context")},
-                              {"revision", m.at("revision")}};
-                    profile["profile"] = sha(serialize(profile));
-                    result = profile;
+                    result = capability_profile(m, model->digest, opt.mode, opt.kv, opt.rows, visual(m), opt.video);
                 }
             } else if (op == "clear") {
                 runtime.release({}, true);

@@ -21,7 +21,10 @@ class Admin(socketserver.StreamRequestHandler):
                 record.write_text(json.dumps(dict(entry, revision="changed")))
             if mode == "final_socket":
                 control.rename(saved)
-        self.wfile.write(json.dumps(profile).encode() + b"\n")
+        reply = profile
+        if mode == "changed_profile" and state["checks"] == 2:
+            reply = capabilities(kv_format="int8")
+        self.wfile.write(json.dumps(reply).encode() + b"\n")
 
 
 class Responses(http.server.BaseHTTPRequestHandler):
@@ -50,7 +53,17 @@ exe = Path(sys.argv[1]).resolve() / "kernstride"
 digest = hashlib.sha256(exe.read_bytes()).hexdigest()
 identity = hashlib.sha256(json.dumps([{}, digest], separators=(",", ":")).encode()).hexdigest()
 entry = dict(id="test", context=4096, revision="r1", manifest={})
-profile = dict(context=4096, revision="r1", identity=identity, profile="fixture", image=False)
+
+
+def capabilities(**changes):
+    fields = dict(identity=identity, mode="native", kv_format="bf16", verify_rows=0, visual_verify_rows=0,
+                  image=False, video=False, max_visual_tokens=4096, max_media_bytes=536870912,
+                  context=4096, revision="r1")
+    fields.update(changes)
+    fields["profile"] = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+    return fields
+
+
 with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Responses) as httpd:
     port = httpd.server_port
     root = Path(tmp)
@@ -65,7 +78,21 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     with socketserver.UnixStreamServer(str(control), Admin) as admin:
         for server in [admin, httpd]:
             threading.Thread(target=server.serve_forever, daemon=True).start()
-        for mode, posts in [("symlink", 0), ("mid_probe", 1), ("optional", 3), ("final_socket", 8),
+        mode = "invalid_profile"
+        record.write_text(json.dumps(entry))
+        for profile in [dict(capabilities(), profile="0" * 64), capabilities(mode="other"),
+                        capabilities(kv_format="fp32"), capabilities(mode="mtp", verify_rows=2),
+                        capabilities(mode="dflash2", verify_rows=3), capabilities(video=True),
+                        capabilities(visual_verify_rows=2), capabilities(max_media_bytes=0),
+                        capabilities(max_visual_tokens=1), capabilities(image=1), None]:
+            state = dict(checks=0, posts=0)
+            result = subprocess.run([exe, "launch", "codex", "--model", "test", "--config"],
+                                    capture_output=True, env=env, timeout=10)
+            assert result.returncode and b"invalid server capabilities" in result.stderr, (profile, result)
+            assert state == dict(checks=1, posts=0) and config.read_bytes() == original
+            assert not list(root.glob("kernstride-models-*.json"))
+        profile = capabilities()
+        for mode, posts in [("changed_profile", 8), ("symlink", 0), ("mid_probe", 1), ("optional", 3), ("final_socket", 8),
                             ("registration", 8), ("ok", 8)]:
             if mode == "symlink":
                 control.rename(saved)
@@ -78,7 +105,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             if saved.exists():
                 saved.replace(control)
             if mode != "ok":
-                reason = b"model changed" if mode == "registration" else b"control socket"
+                reason = {"registration": b"model changed", "changed_profile": b"server capabilities changed"}.get(
+                    mode, b"control socket")
                 assert result.returncode and reason in result.stderr, (mode, result)
                 assert config.read_bytes() == original
                 if mode == "symlink":
@@ -90,6 +118,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
                 assert settings["model_context_window"] == 4096
                 catalog = json.loads(Path(settings["model_catalog_json"]).read_text())
                 assert catalog["models"][0]["supports_parallel_tool_calls"]
+        catalogs = {settings["model_catalog_json"]}
+        for profile in [capabilities(mode="mtp", verify_rows=3),
+                        capabilities(mode="dflash2", verify_rows=8, kv_format="int8")]:
+            state = dict(checks=0, posts=0)
+            subprocess.run([exe, "launch", "codex", "--model", "test", "--config"],
+                           check=True, env=env, timeout=10)
+            assert state == dict(checks=2, posts=8)
+            catalogs.add(tomllib.loads(config.read_text())["model_catalog_json"])
+        assert len(catalogs) == 3
         admin.shutdown()
         httpd.shutdown()
 print("Online Codex profile checks passed")

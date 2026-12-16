@@ -420,6 +420,27 @@ namespace {
         return j::parse(response);
     }
 
+    void verify_capabilities(const V& report, const O& entry) {
+        const S error = "invalid server capabilities";
+        check(report.is_object(), error);
+        const auto& profile = report.as_object();
+        const auto mode = get(profile, "mode"), kv = get(profile, "kv_format");
+        const auto image = get(profile, "image"), video = get(profile, "video");
+        const auto rows = get(profile, "verify_rows");
+        check((mode == "native" || mode == "mtp" || mode == "dflash2") && (kv == "bf16" || kv == "int8") &&
+                  image.is_bool() && video.is_bool() && (mode != "dflash2" || rows == 4 || rows == 8 || rows == 16),
+              error);
+        check(get(entry, "revision").is_string() && !field(entry, "revision").empty() &&
+                  get(profile, "revision") == entry.at("revision") && get(profile, "context") == entry.at("context") &&
+                  entry.contains("manifest"),
+              "model changed");
+        const auto identity = sha(serialize(A{entry.at("manifest"), engine_identity()}));
+        check(get(profile, "identity") == V(identity), "model changed");
+        const int width = mode == "dflash2" ? rows.to_number<int>() : 0;
+        check(profile == capability_profile(entry, identity, str(mode), str(kv), width, image.as_bool(), video.as_bool()),
+              error);
+    }
+
     void launch(S name, bool config, std::vector<S> args) {
         check(!config || args.empty(), "argument");
         auto home = env("CODEX_HOME");
@@ -456,9 +477,7 @@ namespace {
             auto send = [&](const O& request) { return probe_response(request, *socket); };
             auto profile = control("capabilities", name);
             socket->verify();
-            check(profile.at("revision") == m.at("revision") && profile.at("context") == m.at("context") &&
-                      str(profile.at("identity")) == sha(serialize(A{m.at("manifest"), engine_identity()})),
-                  "model changed");
+            verify_capabilities(profile, m);
             profileID = str(profile.at("profile"));
             if (profile.at("image").as_bool() && visual(m)) {
                 try {
