@@ -216,6 +216,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             event(frame)
 
         chunk(dict(role="assistant"))
+        if text == "empty_reply":
+            chunk({}, "stop")
+            self.wfile.write(done)
+            return
         if text in ("tool_calls", "function_call"):
             chunk({text: [{"index": 0}] if text == "tool_calls" else {"name": "read"}, "content": "foreign"})
             chunk({}, "stop")
@@ -233,8 +237,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if text == "unfinished":
             self.wfile.write(done)
             return
-        if text == "cancel":
-            started.set()
+        if text in ("cancel", "hold_open"):
+            if text == "cancel":
+                started.set()
             try:
                 self.rfile.read(1)
             except ConnectionResetError:
@@ -351,6 +356,17 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
     assert [p["type"] for p in parts] == ["input_text", "input_image", "input_text", "input_video"]
     assert parts[1]["image_url"] == "data:image/png;base64," + base64.b64encode(fixture.read_bytes()).decode()
     assert parts[3]["video_data"] == "data:video/mp4;base64," + base64.b64encode(clip.read_bytes()).decode()
+    # Close the reader before spawning the CLI so even the first write must fail.
+    # hold_open sends one delta and waits for the CLI to disconnect without a terminal event.
+    for args in (["next"], ["hold_open"], ["empty_reply"], ["--image", str(fixture)]):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as sink:
+            result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, stdout=sink,
+                                    stderr=subprocess.PIPE, timeout=10)
+        assert result.returncode == 1 and b"Chat output failed" in result.stderr, result
+        assert len(requests) == 1, requests
+        requests.clear()
     server.media = "failed"
     for args in (["hi"], ["--image", str(fixture)]):
         result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)

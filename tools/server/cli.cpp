@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <charconv>
 #include <csignal>
+#include <cstdio>
 #include <curl/curl.h>
 #include <iomanip>
 #include <mach-o/dyld.h>
@@ -573,6 +574,11 @@ stream_idle_timeout_ms = 600000
         throw Error("codex launch");
     }
 
+    void write_chat_output(std::string_view bytes) {
+        check(std::fwrite(bytes.data(), 1, bytes.size(), stdout) == bytes.size() && std::fflush(stdout) == 0,
+              "Chat output failed");
+    }
+
     struct Stream {
         CURL* curl;
         bool responses;
@@ -823,9 +829,9 @@ stream_idle_timeout_ms = 600000
                 return;
             }
             auto delta = responses ? response(frame) : chat(frame);
-            text += delta;
             if (!delta.empty()) {
-                std::cout << delta << std::flush;
+                write_chat_output(delta);
+                text += delta;
             }
         }
         static size_t write(char* ptr, size_t a, size_t b, void* ctx) {
@@ -1041,7 +1047,7 @@ stream_idle_timeout_ms = 600000
                 continue;
             }
             check(stream.done && stream.pending.empty(), "incomplete stream");
-            std::cout << '\n';
+            write_chat_output("\n");
             messages.emplace_back(O{{"role", "assistant"}, {"content", stream.text}});
         }
         while (interactive);
