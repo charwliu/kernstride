@@ -14,6 +14,7 @@
 #include "kernstride/text_decoder.hpp"
 #include "generation_entrypoints.hpp"
 #include "chat_interrupt.hpp"
+#include "output_parser.hpp"
 #include "generation_request.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #endif
@@ -212,7 +213,7 @@ namespace {
             if (terminal && ChatInterrupt::requested()) {
                 take(backend.reset());
                 position = 0;
-                finish(false);
+                finish(false, false);
                 std::println(stderr, "\nCancelled");
                 continue;
             }
@@ -223,7 +224,7 @@ namespace {
             }
             position += result.consumed_count;
             last_unconsumed = result.stop == StopReason::eos ? std::nullopt : std::optional(result.selected_ids.back());
-            finish(true);
+            finish(true, result.stop == StopReason::eos);
             emit("\n");
             if (!terminal) return 0;
         }
@@ -234,6 +235,18 @@ namespace {
     int byte_chat(const GenerationRequest& request, const ChatBackend& backend, const Decoder& decoder,
                   std::span<const uint32_t> eog, uint32_t vocab, Encode encode) {
         IncrementalUtf8 display;
+        OutputParser parser;
+        auto publish = [&](std::string_view piece, bool final, bool stopped) {
+            try {
+                parser.push(piece, emit);
+                if (final) {
+                    parser.finish(stopped, emit);
+                    require(parser.raw.empty(), ErrorCode::invalid_format, "Unexpected tool call in local chat");
+                }
+            } catch (const OutputParser::Invalid& error) {
+                fail(ErrorCode::invalid_format, error.message);
+            }
+        };
         return chat_loop(
             request, backend,
             {vocab, request.capacity, request.max_tokens, eog},
@@ -241,11 +254,12 @@ namespace {
             [&](const SelectedGenerationSelection& step) {
                 check_interrupt();
                 if (!step.is_eog) {
-                    emit(take(display.push(take(decoder.piece(step.token)))));
+                    publish(take(display.push(take(decoder.piece(step.token)))), false, false);
                 }
             },
-            [&](bool complete) {
-                if (complete) emit(take(display.finish()));
+            [&](bool complete, bool stopped) {
+                if (complete) publish(take(display.finish()), true, stopped);
+                parser = {};
                 display = IncrementalUtf8{};
             });
     }

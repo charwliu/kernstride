@@ -17,6 +17,8 @@ struct Resident {
     std::atomic<const char*> retryStage{""};
     std::atomic<const char*> retryReason{""};
     S failure, target;
+    SharedMemory::Progress failed_command{};
+    const char* failure_code = "";
     // Keep only scalar diagnostics after closing a failed worker.
     S identity, label;
     uint64_t capacity = 0;
@@ -181,6 +183,8 @@ struct Resident {
             vars["FEATURE_DISK"] = std::to_string(opt.visual_disk);
         }
         check(hash_file(opt.exe) == engine_identity(), "executable changed", 503);
+        shared_memory.data->progress[index].store({});
+        child.failure_code = "execution_aborted";
         child.start({"--resident-worker", root, serialize(m.at("context"))}, vars);
         phase = "warming";
         auto message = child.receive();
@@ -197,6 +201,7 @@ struct Resident {
             message = child.receive();
         }
         if (message == false) {
+            child.failure_code = "worker_initialization_failed";
             SharedMemory::Lease ledger(shared_memory, 0);
             if (shared_memory.data->workers[index].denied) {
                 throw Error("device memory budget", 503, "device_memory_limit");
@@ -376,7 +381,13 @@ struct Runtime {
                 slot.discard_on_release = false;
                 slot.close();
             } else if (consumed && !healthy) {
+                slot.failed_command = shared_memory.data->progress[slot.index].load();
                 slot.failure = slot.phase.load();
+                if (slot.failure == "ready" && *slot.failed_command.stage()) slot.failure = slot.failed_command.stage();
+                slot.failure_code = slot.child.failure_code;
+                diagnostic(request_id, "worker failure model=", slot.identity, " stage=", slot.failure,
+                           " command=", slot.failed_command.name(), " batch_width=", slot.failed_command.width,
+                           " code=", slot.failure_code);
                 slot.close();
                 slot.phase = "failed";
             } else if (healthy) {
@@ -390,6 +401,7 @@ struct Runtime {
                         w.planned = 0;
                     }
                 }
+                shared_memory.data->progress[slot.index].store({});
                 slot.failure.clear();
                 slot.phase = "idle";
             } else if (slot.child.pid <= 0) {
@@ -412,8 +424,10 @@ struct Runtime {
     };
     Permit admit(std::shared_ptr<const Model> model, S target = {}, std::function<void()> connected = {},
                  uint64_t temporary = 0, std::chrono::milliseconds wait = std::chrono::seconds(120),
-                 S request_id = uid("req_")) {
+                 S request_id = uid("req_"), Clock::time_point service = Clock::time_point::max()) {
         const auto start = Clock::now();
+        const AdmissionDeadline limits{start + wait, service};
+        limits.check_at(start);
         auto& h = *shared_memory.data;
         // The expert pool is permanent. Use the same ceiling for a cold
         // admission and for deciding when to discard an oversized warm slot.
@@ -421,7 +435,7 @@ struct Runtime {
         check(temporary <= maximum && model->bytes <= maximum - temporary, "media memory budget", 503);
 
         std::unique_lock lock(mutex);
-        const auto expiry = start + wait;
+        const auto expiry = limits.expiry();
         auto label = field(model->entry, "id");
         auto identity = model->digest;
         const auto capacity = model->entry.at("context").to_number<uint64_t>();
@@ -442,9 +456,7 @@ struct Runtime {
                         throw Error("worker recovering", 503, "worker_recovering");
                     }
                 }
-                if (now >= expiry) {
-                    throw Error("admission timeout", 429, "queue_timeout");
-                }
+                limits.check_at(now);
                 if (!draining && queue.eligible(id, now, busy)) {
                     Resident* selected = nullptr;
                     uint64_t live = 0;
@@ -514,9 +526,7 @@ struct Runtime {
                         }
                         {
                             SharedMemory::Lease ledger(shared_memory, 0);
-                            if (Clock::now() >= expiry) {
-                                throw Error("admission timeout", 429, "queue_timeout");
-                            }
+                            limits.check_at(Clock::now());
                             auto extra = selected->model ? temporary : requested;
                             check(h.reserved() <= h.budget - extra, "concurrent memory reservation", 503);
                             auto& w = h.workers[selected->index];
@@ -535,6 +545,9 @@ struct Runtime {
                             w.host += temporary;
                         }
                         selected->failure.clear();
+                        selected->failure_code = "";
+                        selected->child.failure_code = "execution_aborted";
+                        h.progress[selected->index].store({});
                         selected->label = std::move(label);
                         selected->identity = std::move(identity);
                         selected->capacity = capacity;
@@ -627,6 +640,9 @@ struct Runtime {
             auto& w = h.workers[s.index];
             auto charge = w.charge();
             auto stats = h.experts[s.index];
+            auto progress = s.failure.empty() ? h.progress[s.index].load() : s.failed_command;
+            const char* phase = s.phase.load();
+            if (std::string_view(phase) == "ready" && *progress.stage()) phase = progress.stage();
             device += w.current;
             sessions.emplace_back(O{{"slot", &s - slots.data()},
                                     {"generation", s.generation},
@@ -654,7 +670,10 @@ struct Runtime {
                                     {"memory_wait_ms", s.memory_ms},
                                     {"execution_ms", s.execution_ms},
                                     {"busy", s.busy},
-                                    {"phase", s.phase.load()},
+                                    {"phase", phase},
+                                    {"command", progress.name()},
+                                    {"batch_width", progress.width},
+                                    {"failure_code", s.failure_code},
                                     {"failure", s.failure},
                                     {"recovery_attempts", s.retries.load()},
                                     {"recovery_stage", s.retryStage.load()},

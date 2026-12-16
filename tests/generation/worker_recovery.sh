@@ -82,4 +82,14 @@ PYTHON
 test "$(grep -c '^event: response.created' "$work/stream")" = 1
 test "$(grep -c '^prefill recovery ' "$work/log")" = 1
 grep -E '^warmup_pipelines|^prefill recovery' "$work/log"
+"$exe" ps --json > "$work/status"
+python3 - "$work/status" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as status:
+    slot, = json.load(status)["sessions"]
+assert slot["phase"] == "failed" and slot["identity"], slot
+assert slot["failure"] == "decode" and slot["command"] == "select", slot
+assert slot["batch_width"] == 1 and slot["failure_code"] == "worker_exit", slot
+PYTHON
+grep -q "^worker failure .*stage=prefill .*request_id=$first_id" "$work/log"
 echo 'Recovered once before publication, failed without replay after publication'

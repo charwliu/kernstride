@@ -16,8 +16,8 @@ for i in $(seq 1 1200); do
     sleep .1
 done
 phrase=你好，欢迎使用语音识别。
-curl -fsS -F model=apple-speech -F input="$phrase" "$url/audio/speech" >"$work/ref.wav"
-curl -fsS -F model=apple-speech -F stream=true -F file=@"$work/ref.wav" "$url/audio/transcriptions" >"$work/asr"
+curl -fsS -F model=apple-speech -F language=zh-cn -F input="$phrase" "$url/audio/speech" >"$work/ref.wav"
+curl -fsS -F model=apple-speech -F language=ZH-cn -F stream=true -F file=@"$work/ref.wav" "$url/audio/transcriptions" >"$work/asr"
 grep -qx 'event: speech.segment' "$work/asr"
 grep -qx 'event: speech.completed' "$work/asr"
 curl -fsS -F model=clone -F input=今天的天气很好。 -F stream=true -F reference_audio=@"$work/ref.wav" \

@@ -31,7 +31,40 @@ struct WorkerMemory {
         char identity[64];
         char manifest[64];
     };
+    // A single lock-free store keeps the last command and its width together
+    // even if the resident process exits without sending a reply.
+    enum class Command : uint32_t { none, pin, resume, encode, prefix, save, select, decode, pair, adaptive };
+    struct Progress {
+        Command command;
+        uint32_t width;
+        const char* stage() const {
+            switch (command) {
+            case Command::pin: return "pin";
+            case Command::resume: return "restore";
+            case Command::encode: return "vision";
+            case Command::prefix: case Command::save: case Command::select: return "prefill";
+            case Command::decode: return "decode";
+            case Command::pair: case Command::adaptive: return "verify";
+            default: return "";
+            }
+        }
+        const char* name() const {
+            switch (command) {
+            case Command::pin: return "cache.pin";
+            case Command::resume: return "cache.resume";
+            case Command::encode: return "vision.encode";
+            case Command::prefix: return "consume_prefix";
+            case Command::save: return "cache.save";
+            case Command::select: case Command::decode: return "select";
+            case Command::pair: return "verify_next";
+            case Command::adaptive: return "verify_adaptive";
+            default: return "";
+            }
+        }
+    };
+    static_assert(std::atomic<Progress>::is_always_lock_free);
     struct Header {
+        std::atomic<Progress> progress[8]{};
         uint64_t budget, device_limit, capacity, cursor, serial, hits;
         uint64_t preview_host, preview_device, preview_denials;
         // Slots 0..7 are language workers, 8 is image, 9 is offline speech.
@@ -67,6 +100,17 @@ struct WorkerMemory {
         return n - std::min(n, mapped_experts.load());
     }
     uint64_t (*measure)() = nullptr;
+    void executing(Command command, uint32_t width = 0) noexcept {
+        if (data && slot < 8) data->progress[slot].store({command, width}, std::memory_order_relaxed);
+    }
+    // The graph may split a prefix or pad a verification window.
+    void dispatched_width(uint32_t width) noexcept {
+        if (!data || slot >= 8) return;
+        auto& record = data->progress[slot];
+        auto op = record.load(std::memory_order_relaxed);
+        if (op.width != width && (op.command == Command::prefix || op.command == Command::adaptive))
+            executing(op.command, width);
+    }
     void sample() {
         if (!data || !measure) {
             return;

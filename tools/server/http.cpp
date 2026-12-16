@@ -30,15 +30,18 @@ auto shutdown_deadline(){
  static const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);return end;
 }
 struct Child{
+ const char* failure_code = "execution_aborted";
  AdmissionClock::time_point deadline = AdmissionClock::time_point::max();
  std::function<bool()> cancelled;
  void check_service() {
      if (cancelled && cancelled()) {
          if(pid>0) kill(pid,SIGKILL);
+         failure_code = "cancelled";
          throw Error("cancelled",499,"cancelled");
      }
      if (AdmissionClock::now() >= deadline) {
          if (pid > 0) kill(pid, SIGKILL);
+         failure_code = "service_timeout";
          throw Error("session service timeout", 504, "service_timeout");
      }
  }
@@ -91,6 +94,7 @@ struct Child{
              check(rc >= 0 || errno == EINTR, "worker send", 503);
              continue;
          }
+         if (n <= 0) failure_code = "worker_write";
          check(n > 0, "worker write", 503);
          i += n;
      }
@@ -109,9 +113,10 @@ struct Child{
  check_service();
  if(rc<0&&errno==EINTR)continue;
  if(!rc&&Clock::now()<until)continue;
- if(rc<=0){if(pid>0)kill(pid,SIGKILL);throw Error("worker timeout",503);}
+ if(rc<=0){failure_code="worker_timeout";if(pid>0)kill(pid,SIGKILL);throw Error("worker timeout",503);}
  char b[8192];auto n=::read(fd,b,sizeof b);if(n<=0&&slot>=0){
  auto& m=engine::runtime::memory;engine::runtime::WorkerMemory::Lease ledger(m,0);
+ failure_code=m.data->workers[slot].denied?"device_memory_limit":"worker_exit";
  if(m.data->workers[slot].denied)throw Error("device memory budget",503,"device_memory_limit");
  }
  check(n>0,"worker read",503);
@@ -119,7 +124,10 @@ struct Child{
  }}
  V receive(){
     auto v=j::parse(line());
-    if(v.is_object() && v.as_object().contains("worker_failure")) throw Error("worker execution failed",503,"worker_execution_failed");
+    if(v.is_object() && v.as_object().contains("worker_failure")) {
+        failure_code="worker_execution_failed";
+        throw Error("worker execution failed",503,failure_code);
+    }
     return v;
  }
 };
@@ -314,7 +322,7 @@ void handle(Socket s, MediaEndpoints& media){
  for(unsigned attempt=0;;++attempt) {
  bool replayable=false;
  try {
- connected();auto permit=runtime.admit(descriptor,target.empty()?S{}:sha(target),connected,r.media.reservation(),wait,request_id);
+ connected();auto permit=runtime.admit(descriptor,target.empty()?S{}:sha(target),connected,r.media.reservation(),wait,request_id,deadline);
  if(service.count()){
      deadline=std::min(deadline,permit.started+service);
      permit.slot.child.deadline=deadline;
@@ -354,11 +362,6 @@ void handle(Socket s, MediaEndpoints& media){
     if(attempt || !replayable || streaming || e.status!=503 ||
        std::string_view(e.what())!="worker read" || !descriptor->unchanged() || stopping) throw;
     connected();
-    if(deadline!=AdmissionClock::time_point::max()){
-        auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-AdmissionClock::now());
-        if(left.count()<=0)throw Error("service timeout",504,"service_timeout");
-        wait=std::min(wait,left);
-    }
     diagnostic(request_id,"prefill recovery model=",descriptor->digest," attempt=1");
  }
  }

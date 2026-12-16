@@ -1,6 +1,7 @@
 /** @file @brief Qwen4 text model lowered onto the Metal Tensor graph executor. */
 #include "qwen4_graph.hpp"
 #include "../../runtime/verification_trace.hpp"
+#include "../../runtime/worker_memory.hpp"
 #include "qwen4_dflash2.hpp"
 
 #include <bit>
@@ -3019,6 +3020,7 @@ namespace {
             require(width && width <= prefill_chunk_width && supports_prefill_tail(static_cast<uint32_t>(width)) &&
                         position <= capacity_ && width <= capacity_ - position,
                     ErrorCode::invalid_argument, "Qwen4 prefill block width");
+            runtime::memory.dispatched_width(uint32_t(width));
             auto& prefill = prefill_plans_[select_tail ? 2 : width == prefill_chunk_width ? 0 : 1];
             const bool raw = !ngrams.rows.empty();
             const bool device = !ngrams.token_ids.empty();
@@ -3123,6 +3125,7 @@ namespace {
                 const auto& full = device_verify_windows_[dense_history][mode][tree_rows - 1];
                 if (full.inputs.graph && full.inputs.tree) width = tree_rows;
             }
+            runtime::memory.dispatched_width(width);
             auto& window = device_verify_windows_[dense_history][mode][width - 1];
             const bool reuse = pending_draft_ && pending_draft_->window == &window &&
                                pending_draft_->anchor == anchor && pending_draft_->position == position;
@@ -3303,6 +3306,7 @@ namespace {
             require(supports_adaptive_verification() && width && width <= verify_windows_.size() &&
                         proposals.size() + 1 == width && position <= capacity_ && width <= capacity_ - position,
                     ErrorCode::invalid_argument, "Qwen4 verification window shape");
+            runtime::memory.dispatched_width(width);
             // The last tentative row determines whether this whole window can use contiguous attention.
             // Even the contiguous variant appends index keys for the eventual sparse windows.
             const bool dense_history = sparse_history() && position + width <= qsa_dense_limit;
@@ -3371,6 +3375,7 @@ namespace {
         Qwen4Verification verify(uint32_t position, std::array<Qwen4GraphInput, 2> values, uint32_t candidate,
                                  bool allow_bonus, bool capture) {
             settle_draft();
+            runtime::memory.dispatched_width(2);
             if (allow_bonus && !capture && use_retained_gdn()) {
                 auto batch = verify_window(position, values, std::span(&candidate, 1));
                 return {std::move(batch.steps.front()), batch.steps.size() == 2

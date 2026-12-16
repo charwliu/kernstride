@@ -56,6 +56,7 @@ void send(const json::Value& value) {
 static int run_worker(const char* path, const char* capacity, bool& ready) {
     using V = json::Value;
     runtime::memory.attach();
+    using Command = runtime::WorkerMemory::Command;
     GenerationRequest request;
     request.model = path;
     request.capacity = std::stoull(capacity);
@@ -124,14 +125,17 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     continue;
                 }
                 std::vector<uint32_t> prompt(n, 42);
+                runtime::memory.executing(Command::prefix, uint32_t(n));
                 unwrap(session.consume_prefix(prompt));
                 unwrap(session.reset());
             }
         }
         send(V(std::string("decode")));
+        runtime::memory.executing(Command::decode, 1);
         auto token = unwrap(session.consume_selected(42, true)).token;
         if (session.supports_verification() && request.capacity >= 3) {
             send(V(std::string("verify")));
+            runtime::memory.executing(Command::adaptive, tree_rows);
             unwrap(session.verify_adaptive(token,
                                            decoder.model_end_tokens(),
                                            std::min<uint64_t>(tree_rows, request.capacity - 1),
@@ -145,8 +149,10 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
     }
     runtime::memory.sample();
     ready = true;
+    runtime::memory.executing(Command::none);
     send(V(std::string("ready")));
     while (std::getline(std::cin, line)) {
+        runtime::memory.executing(Command::pin);
         const auto parsed = unwrap(json::parse(line));
         const auto& args = parsed.array();
         std::vector<Visual> media;
@@ -266,6 +272,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         for (;;) {
             {
                 runtime::DeviceTurn turn;
+                runtime::memory.executing(Command::resume);
                 source = cache.resume(session, snapshot, committed);
             }
             if (source == "invalid") cache.discard(snapshot);
@@ -277,6 +284,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             // A digest-valid snapshot may still have an incompatible state schema.
             // Re-admit a strictly shorter candidate before restoring any of its blocks.
             retries_ms += elapsed_ms(begin);
+            runtime::memory.executing(Command::pin);
             snapshot = cache.pin(std::span(ids).first(snapshot.position), 0);
             std::cout << "[" << snapshot.position << "," << snapshot.bytes() << ",\"" << snapshot.source << "\"]"
                       << std::endl;
@@ -329,6 +337,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             }
         }
         if (!missing.empty()) {
+            runtime::memory.executing(Command::encode, uint32_t(missing.size()));
             V::Array needed;
             for (auto i : destinations) {
                 needed.push_back(json::number(uint64_t(i)));
@@ -433,6 +442,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                         std::min<size_t>({prefix.size(), width ? width * (overlap ? 2u : 1u) : 32, boundary}));
                     {
                         runtime::DeviceTurn turn;
+                        runtime::memory.executing(Command::prefix, width ? uint32_t(part.size()) : 1u);
                         if (width) unwrap(session.consume_prefix(part));
                         else for (auto id : part) unwrap(session.consume_selected(id, false));
                     }
@@ -444,6 +454,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     record_boundary();
                     if (committed.size() == safe && (safe < target || target >= ids.size() || prefix.size() >= 2048) && safe >= 16 &&
                         !prefix.empty()) {
+                        runtime::memory.executing(Command::save);
                         cache.save(session, committed);
                     }
                     // At long-prefill boundaries give the transport a cancellation point.
@@ -454,10 +465,14 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 }
             }
             // Leave the last input outside the snapshot. It must feed the head on every hit.
-            if (committed.size() >= 16 && committed.size() > restored_position) cache.save(session, committed, true);
+            if (committed.size() >= 16 && committed.size() > restored_position) {
+                runtime::memory.executing(Command::save);
+                cache.save(session, committed, true);
+            }
             suffix_ms = elapsed_ms(suffix_start);
             const auto selection_start = Clock::now();
             runtime::DeviceTurn turn;
+            runtime::memory.executing(Command::select, 1);
             next = select(ids.back());
             selection_ms = elapsed_ms(selection_start);
         }
@@ -514,6 +529,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 // selects the CLI trace path and would disable production MTP trees.
                 if (!media.empty() && mode == "mtp") {
                     runtime::DeviceTurn turn;
+                    runtime::memory.executing(Command::pair, 2);
                     auto pair = unwrap(session.verify_next(next, decoder.model_end_tokens(), false));
                     batch.steps.push_back(std::move(pair.first));
                     if (pair.second) {
@@ -524,6 +540,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     batch.draft_depth = 1;
                 } else {
                     runtime::DeviceTurn turn;
+                    runtime::memory.executing(Command::adaptive, uint32_t(std::min<uint64_t>(tree_rows, left)));
                     batch = unwrap(session.verify_adaptive(
                         next, decoder.model_end_tokens(), left, false, tree_rows));
                 }
@@ -576,6 +593,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     capture::save(session, trace, committed, chunks, request.capacity, profile, next);
                 }
             } else {
+                runtime::memory.executing(Command::decode, 1);
                 next = [&]{runtime::DeviceTurn turn;return select(next);}();
                 emit_token(next);
                 if (audit_root) record_boundary();

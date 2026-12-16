@@ -157,10 +157,13 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
                 try await qwenSpeech(q)
                 return
             }
+            func matches(_ tag: String) -> Bool {
+                tag.replacingOccurrences(of: "_", with: "-").caseInsensitiveCompare(q.locale) == .orderedSame
+            }
             if let path = q.path {
                 guard q.task == "recognize" else { throw Failure("Expected recognition request") }
                 guard let selected = await SpeechTranscriber.installedLocales.first(where: {
-                    $0.identifier.replacingOccurrences(of: "_", with: "-") == q.locale
+                    matches($0.identifier)
                 }) else { throw Failure("No installed offline recognizer for " + q.locale) }
                 let file = try audio(path)
                 try emit(["type": "ready", "sample_rate": Int(file.processingFormat.sampleRate),
@@ -171,11 +174,11 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
                 }
             } else {
                 guard q.task == "synthesize" else { throw Failure("Expected synthesis request") }
-                let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == q.locale }
+                let voices = AVSpeechSynthesisVoice.speechVoices().filter { matches($0.language) }
                 let name = q.voice ?? ""
-                let chosen = name.isEmpty ? AVSpeechSynthesisVoice(language: q.locale) :
+                let chosen = name.isEmpty ? voices.first.flatMap { AVSpeechSynthesisVoice(language: $0.language) } :
                     voices.first { $0.identifier == name || $0.name == name }
-                guard let voice = chosen, voice.language == q.locale else {
+                guard let voice = chosen, matches(voice.language) else {
                     throw Failure("No matching local voice for " + q.locale + " " + name)
                 }
                 try emit(["type": "ready", "voice": voice.identifier])

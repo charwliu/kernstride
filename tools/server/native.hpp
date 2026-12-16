@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "image_grid.hpp"
+#include "../output_parser.hpp"
 namespace engine::cli {
 int media_command(int, char**);
 int serve_worker(const char*, const char*);
@@ -176,11 +177,11 @@ struct Output {
     const Request& r;
     std::function<void(O)> emit;
     int tokens, cached;
-    S text, pending, raw, id = uid(r.chat ? "chatcmpl-" : "resp_"), mid = uid("msg_");
+    S text, id = uid(r.chat ? "chatcmpl-" : "resp_"), mid = uid("msg_");
     long created = time(nullptr);
     int seq = 0;
     A items;
-    bool thinking = r.reasoning;
+    engine::cli::OutputParser parser{r.reasoning, {}, {}};
     bool terminal = false;
     void failed(O error);
     void start();

@@ -390,7 +390,7 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 
 ### 本机语音识别与合成
 
-**已实现。** C++ 以 `Model::openSpeech(executable)` 打开本地语音后端，传入 KernStride 可执行文件的路径。同目录的 `ks_speech_worker` 是独立的 Swift 进程，使用 Speech 和 AVFoundation，不请求麦克风权限，不下载语音资源。语言用 BCP 47 标记，默认 `zh-CN`。缺少对应资源或指定音色时返回错误。HTTP 服务须显式开启语音端点，文件由服务接收后写入私有临时目录。
+**已实现。** C++ 以 `Model::openSpeech(executable)` 打开本地语音后端，传入 KernStride 可执行文件的路径。同目录的 `ks_speech_worker` 是独立的 Swift 进程，使用 Speech 和 AVFoundation，不请求麦克风权限，不下载语音资源。语言用 BCP 47 标记，默认 `zh-CN`。Apple 合成与离线识别匹配语言标签时忽略大小写，指定音色的名称和 ID 仍精确匹配。缺少对应资源或指定音色时返回错误。HTTP 服务须显式开启语音端点，文件由服务接收后写入私有临时目录。
 
 - **准备与接纳。** 识别将输入复制到请求私有目录，限制为 128 MiB、10 分钟、8–96 kHz、单声道或双声道。准备时探测格式和帧数。C++ 和 Swift 通过 `audioFormat` 查询识别输入的采样率、声道和帧数，`resources` 报告内存估算。合成时固定音色标识。执行时复核准备结果。一次性许可不使用会话 ID，进程内只接纳一个执行中的语音任务。共享账本预留 256 MiB 宿主工作区，识别另按源帧数计入各声道 FP32 和每帧 8 字节暂存。系统服务管理模型内存，预留值是估算，完成事件的 `worker_peak_rss_bytes` 仅计工作进程。
 - **识别。** `SpeechTranscriber` 使用本机已安装的语言资源，`SpeechAnalyzer` 消费音频文件。每个最终分段发布 `speech.segment`，含 `text`、`start_us`、`end_us`，以音频起点为零。按顺序拼接各段得到 `speech.completed.text`。无语音时允许返回空转录。
@@ -517,7 +517,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 | `X-KernStride-Queue-Ms` | 1–120000，默认 120000，从申请接纳起算 | 返回 429 `queue_timeout`，不占用执行许可 |
 | `X-KernStride-Service-Ms` | 1–3600000，默认不另设整次执行时限，从接纳成功起算 | 在启动和 worker 通信边界检查剩余时间。超时返回 504 `service_timeout`，已开始的 SSE 发送协议错误。已启动的执行失败后丢弃该 worker 的可写状态，释放预留 |
 
-服务时限覆盖装载、预热、前缀处理和生成。同步文件操作和向客户端写出数据可能推迟超时报告，客户端连接仍有独立的 I/O 超时。验收使用两个槽位，同时提交同一会话的写请求与另一会话的请求，核对后者能独立接纳、前者排队超时、执行超时后可以重新申请并正常生成。
+服务时限覆盖装载、预热、前缀处理和生成。预填充重试沿用首次接纳的服务截止时间。重新排队时由先到的截止时间决定错误类别，服务时限先到或同时到返回 504，队列时限先到返回 429。同步文件操作和向客户端写出数据可能推迟超时报告，客户端连接仍有独立的 I/O 超时。验收使用两个槽位，同时提交同一会话的写请求与另一会话的请求，核对后者能独立接纳、前者排队超时、执行超时后可以重新申请并正常生成。
 
 ### 生命周期与恢复
 
@@ -534,7 +534,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 **已实现。** 语言 worker 的启动、编译或预热遇到进程退出、启动不可用或传输超时，先回收旧进程并清除失效的设备计量，保留接纳预留。最多额外尝试两次，分别等待 100 和 200 毫秒，受请求服务时限约束。`ps --json` 提供 `recovery_attempts`、`recovery_stage` 和 `recovery_reason`。模型身份变化、配置或预算错误直接失败。HTTP 纯文本贪心请求在固定前缀后、收到第一个生成结果前遇到 worker 读端断开时，可在原服务时限内重新接纳一次。重试须复核产物身份，禁用于媒体、采样、验证采集及完整 logits 审计。显式执行错误、超时和取消不重放。首个正文或推理事件对外发布、工具调用交给执行方或派发结果变成未知，任一条件成立即停止自动重放整次请求。已经发布部分内容的请求以明确的流错误结束。工具执行及续生成按[工具重试边界](#工具重试边界)处理。停止服务时先关闭接纳，限时排空在途工作，再取消剩余请求。默认诊断记录请求 ID、阶段和资源数据。HTTP 在 `X-Request-ID` 返回服务端生成的标识。语言请求的接纳、前缀查找与恢复、首词、解码、重试和执行耗时日志沿用同一个 `request_id`，完成日志另列协议的 `response_id`。含正文的复现材料由调用方明确开启并限制留存。
 
-**就绪与恢复判定。** 进程存活、端口可连接和模型就绪是三个独立条件。恢复期间状态查询应能返回失败阶段和恢复进度，生成请求在重新就绪前返回 503。模型文件损坏、配置不支持等确定性错误直接进入 `failed`。可恢复故障先隔离旧执行上下文，再按有上限的退避策略重建，超过重试预算后停止。故障复现至少记录模型身份、执行阶段、命令、批宽和错误类别。恢复服务与重放用户请求分别判断〔1〕〔3〕。
+**就绪与恢复判定。** 进程存活、端口可连接和模型就绪是三个独立条件。恢复期间状态查询应能返回失败阶段和恢复进度，生成请求在重新就绪前返回 503。模型文件损坏、配置不支持等确定性错误直接进入 `failed`。可恢复故障先隔离旧执行上下文，再按有上限的退避策略重建，超过重试预算后停止。语言 worker 通过共享内存同步执行命令和批宽。失败时日志和 `ps --json` 的 `sessions` 保留模型身份 `identity`、阶段 `failure`、命令 `command`、批宽 `batch_width` 和错误类别 `failure_code`。非批处理的缓存操作批宽为 0。恢复服务与重放用户请求分别判断〔1〕〔3〕。
 
 ### 内存接纳与 prefill 调度
 
@@ -640,7 +640,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 ## 本地 Server 模式
 
-**已实现。多模态 HTTP 接口。** 按启动参数在 `GET /v1/models` 及单模型查询中登记下列能力，关闭的端点返回 404。各端点共用鉴权和 32 MiB 请求体上限。接受 JSON 或带边界的 multipart 表单。JSON 文件字段传 Base64，表单文件字段传原始字节。忽略上传文件名，服务负责创建与回收私有文件。客户端断连触发取消。默认一次返回完整结果，`stream=true` 使用 SSE。`ps --json` 的 `media` 分列图像和语音的设备占用、峰值与预留。
+**已实现。多模态 HTTP 接口。** 按启动参数在 `GET /v1/models` 及单模型查询中登记下列能力，关闭的端点返回 404。各端点共用鉴权和 32 MiB 请求体上限。接受 JSON 或带边界的 multipart 表单。媒体类型、头名和参数名忽略大小写，允许分号后省略空格、带引号的参数值及边界后的其他参数。JSON 文件字段传 Base64，表单文件字段传原始字节。忽略上传文件名，服务负责创建与回收私有文件。客户端断连触发取消。默认一次返回完整结果，`stream=true` 使用 SSE。`ps --json` 的 `media` 分列图像和语音的设备占用、峰值与预留。
 
 | 开关和模型 ID | POST 端点 | 输入与结果 |
 | --- | --- | --- |
@@ -763,7 +763,7 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。拒绝无法兑现的�
 
 - **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。没有工具调用且没有可见正文时，助手消息返回空字符串，也接受旧版返回的显式 `content: null`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
-- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项且对象字段仅在分支中声明时，由各对象分支分别限定必需字段并拒绝额外字段。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
+- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项时，若 `anyOf` 各分支均为对象，每个分支要求公共字段和本分支字段同时存在，并拒绝其余字段。公共字段仍受外层类型和取值约束。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
 - **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染。通过调用 ID 找到原调用在该组中的序号，在并行结果前标明该序号（从 1 开始）。单调用保持原正文，随机调用 ID 不写入模型输入。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
 - **执行边界。** 每次 HTTP 生成在交出整组调用后结束。执行、授权、幂等和结果回填由客户端负责。服务不执行命令，也不自动重试外部工具。首个工具项对外发布后禁止透明重放。若客户端已在条目完成时开始执行，随后断连须先核对调用记录，不能依赖重发请求获得相同调用 ID。缓存恢复不恢复工具执行记录。
 - **计量。** 非流式响应由同一事件序列聚合。输入计入模板和命中的前缀，缓存命中数作为输入子集单列。输出按已确认的生成词元计量，包含工具参数，排除拒绝的草稿和重放。两个端点分别映射到 `prompt_tokens/completion_tokens` 和 `input_tokens/output_tokens`。
@@ -796,7 +796,7 @@ supports_websockets = false
 
 启动器检查服务、模型、工具能力及有效上下文，按本机 Codex 支持的目录格式生成 `model_catalog_json` 并将绝对路径写入该 profile。只公开已验证的文本、函数工具和上下文能力，使用 Codex 实际声明的函数和命名空间工具，关闭未实现的服务端搜索和远端压缩。若启用鉴权，提供方设置 `env_key = "KERNSTRIDE_API_KEY"`，密钥通过环境传入。原子更新受管配置，保留用户默认提供方、凭据和其他 profile，遇到同名非受管配置报冲突。启动等价于 `codex --profile kernstride`。服务不可用时明确报错，禁止自动转发到云端。
 
-以 [Codex 实际请求](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) 和本机版本录制的脱敏样本验证兼容性。接收 `store=false`、空 `include`、普通文本格式和非语义的客户端元数据。模型目录禁用加密推理历史、自由格式工具与服务端工具，禁止将无法解析的历史项丢弃后继续推理。若客户端仍发送不支持的必需字段，验收失败并记录字段路径。配置生成成功和模型列表可见均不足以判定可用。
+以 [Codex 实际请求](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) 和本机版本录制的脱敏样本验证兼容性。接收 `store=false`、空 `include`、普通文本格式和非语义的客户端元数据。请求 `reasoning.encrypted_content` 时返回 400，`error.param` 为 `include`。模型目录禁用加密推理历史、自由格式工具与服务端工具，禁止将无法解析的历史项丢弃后继续推理。若客户端仍发送不支持的必需字段，验收失败并记录字段路径。配置生成成功和模型列表可见均不足以判定可用。
 
 当前服务默认 64K，支持配置到 128K。Codex 配置取登记窗口，按模型、KV 格式、设备预算和实际验证结果决定可用窗口。启动前核实容量，预留输出和工具历史空间，超限明确报错，禁止静默裁剪系统指令、工具定义或仓库上下文。
 
@@ -862,7 +862,7 @@ Qwen4 适配器负责聊天模板、停止词元和输出协议。`.toolCalling`
 
 Swift 执行器从 Foundation Models 读取 transcript 和本轮允许的工具定义。C++ 解析器跨 token 缓存工具标记，在收到完整调用后按参数 schema 生成结构化事件。Swift 复核工具名与参数，再通过生成事件通道交给 `LanguageModelSession` 调用已注册的 Swift `Tool` 包装器。工具结果进入 transcript，下一次执行器调用按相同调用 ID 渲染工具消息并继续生成。截断或无效调用返回明确错误。[Apple 生成事件通道](https://developer.apple.com/documentation/foundationmodels/languagemodelexecutorgenerationchannel) · [Apple 工具执行流程](https://developer.apple.com/documentation/foundationmodels/expanding-generation-with-tool-calling)
 
-CLI、Foundation Models 和[本地 Server](#本地-server-模式)共用语言模型的输出解析器。流式客户端收到已确认的事件，完整响应聚合同一事件序列。一次用户请求可以包含多次 Executor 生成，依序发布事件并最终只产生一个请求终态。协议差异由接入层转换。工具调用闭合且通过校验后才发布可执行事件，正文、推理段和工具参数各自保留解析状态。能力查询使用实际装载结果，请求准备时拒绝当前任务未声明的输入类型〔1〕〔2〕。
+CLI、Foundation Models 和[本地 Server](#本地-server-模式)共用[语言模型的输出解析器](../tools/output_parser.hpp)。本地 CLI 仅显示确认的正文，未声明工具时收到工具调用会报错，取消后清空本轮解析状态。流式客户端收到已确认的事件，完整响应聚合同一事件序列。一次用户请求可以包含多次 Executor 生成，依序发布事件并最终只产生一个请求终态。协议差异由接入层转换。工具调用闭合且通过校验后才发布可执行事件，正文、推理段和工具参数各自保留解析状态。能力查询使用实际装载结果，请求准备时拒绝当前任务未声明的输入类型〔1〕〔2〕。
 
 **Qwen4 输出示例。** 模型适配器识别推理段、正文和工具段。典型的 `<tool_call>` 内含 `<function=read>`，参数段 `<parameter=n>3</parameter>` 按函数声明转换类型。若 `n` 声明为整数，完整调用闭合并通过校验后才发布 `read` 和 `{"n":3}`。标记跨词元或跨流分片时保留未完成部分，不能把半个标记当正文发送。达到生成上限时，已识别的工具起始标记前缀按调用截断处理，推理标记残片和孤立的 `<` 不输出。正常结束时保留单独的 `<`，能明确判定为普通正文的尖括号按原文交付。HTTP 与 Swift 分别将同一调用包装成协议事件和本地工具调用，复用相同的调用 ID 进行结果配对〔1〕〔2〕。
 

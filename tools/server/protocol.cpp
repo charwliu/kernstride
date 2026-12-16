@@ -71,14 +71,27 @@ void spec(O& o,int strict,const S& path){
  for(auto& x:req.as_array())check(contains(names,x)&&fields.insert(str(x)).second,prefix+"required["+std::to_string(index++)+"]");
  if(auto a=o.if_contains("additionalProperties");a&&!a->is_bool())nested(*a,"additionalProperties");
  if(contains(kinds,"object")||o.contains("properties")||o.contains("required")||o.contains("additionalProperties")){
-    // A pure object union is closed by its branches. Closing the wrapper
-    // against an empty property list would reject every non-empty variant.
-    const bool variants=names.empty()&&o.contains("anyOf")&&
+    // Close each object variant over the union of common and local keys.
+    // The wrapper still validates the common constraints. Empty rules in
+    // the branches allow those keys without duplicating nested schemas.
+    const bool variants=o.contains("anyOf")&&
         std::ranges::all_of(o.at("anyOf").as_array(),[](const V& branch){
             return branch.is_object()&&(branch.as_object().contains("properties")||
                                         get(branch.as_object(),"type")=="object");
         });
-    if(strict<0&&!variants){o["required"]=names;o["additionalProperties"]=false;}
+    if(strict<0){
+       o["required"]=names;
+       if(!variants)o["additionalProperties"]=false;
+       else{
+          o.erase("additionalProperties");
+          for(auto& branch:o.at("anyOf").as_array()){
+             auto& b=branch.as_object();
+             if(!b.contains("properties"))b["properties"]=O{};
+             if(b.at("properties").is_object())
+                for(auto& name:names)b.at("properties").as_object().emplace(str(name),O{});
+          }
+       }
+    }
     if(strict>0){
        check(get(o,"additionalProperties")==false,prefix+"additionalProperties");
        for(auto& k:names)check(contains(req,k),prefix+"required");
@@ -199,7 +212,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
    check(effort=="none"||effort=="medium","reasoning.effort");
    reasoning=effort=="medium";
  }
- auto inc=get(b,"include",A{});check(inc==A{}||inc==A{"reasoning.encrypted_content"},"include");
+ auto inc=get(b,"include",A{});check(inc==A{},"include");
  auto text=get(b,"text",O{});
  check(text.is_object(),"text");
  keys(text.as_object(),"format","text.");
@@ -475,42 +488,17 @@ void Output::append(S t){
  text+=t;
 }
 void Output::push(S piece){
- if(!raw.empty()){raw+=piece;return;}
- pending+=piece;
- while(!pending.empty()){
- auto i=pending.find('<');
- if(i!=0){if(!thinking)append(pending.substr(0,i));pending.erase(0,i);continue;}
- constexpr std::string_view begin="<think>",end="</think>";
- if(pending.starts_with(begin)){
-   if(thinking)throw Error("Nested reasoning marker",502,"invalid_model_output");
-   thinking=true;pending.erase(0,begin.size());continue;
- }
- if(pending.starts_with(end)){thinking=false;pending.erase(0,end.size());continue;}
- if(begin.starts_with(pending)||end.starts_with(pending))return;
- if(!thinking){
-   if(pending.starts_with(open)){raw.swap(pending);return;}
-   if(open.starts_with(pending))return;
-   append("<");
- }
- pending.erase(0,1);
- }
+ try{parser.push(piece,[&](S t){append(std::move(t));});}
+ catch(const engine::cli::OutputParser::Invalid& e){throw Error(e.message,502,e.code);}
 }
 O Output::finish(int n,bool stopped,int reasoningTokens,O diagnostics){
  diagnostics["reasoning_tokens"]=reasoningTokens;
- if(reasoningTokens<0||reasoningTokens>n||(thinking&&stopped))
+ if(reasoningTokens<0||reasoningTokens>n)
     throw Error("Invalid reasoning segment",502,"invalid_model_output");
- if(thinking)pending.clear();
- // push() buffers only undecided marker prefixes. A lone comparison
- // operator at a normal stop is ordinary text.
- if(!pending.empty() && pending!="<"){
-    if(open.starts_with(pending))throw Error("Truncated tool call",502,"invalid_tool_call");
-    if(stopped)throw Error("Incomplete reasoning marker",502,"invalid_model_output");
-    pending.clear();
- }
- if(!stopped && pending=="<")pending.clear();
- if(!stopped&&!raw.empty())throw Error("Truncated tool call",502,"invalid_tool_call");
- append(pending);A calls;
- try{if(stopped)calls=r.calls(raw);}catch(...){throw Error("Invalid generated tool call",502,"invalid_tool_call");}
+ try{parser.finish(stopped,[&](S t){append(std::move(t));});}
+ catch(const engine::cli::OutputParser::Invalid& e){throw Error(e.message,502,e.code);}
+ A calls;
+ try{if(stopped)calls=r.calls(parser.raw);}catch(...){throw Error("Invalid generated tool call",502,"invalid_tool_call");}
  O usage{{"total_tokens",tokens+n}},details{{"cached_tokens",cached}};
  if(r.chat){
  usage["prompt_tokens"]=tokens;usage["completion_tokens"]=n;usage["completion_tokens_details"]=std::move(diagnostics);usage["prompt_tokens_details"]=details;

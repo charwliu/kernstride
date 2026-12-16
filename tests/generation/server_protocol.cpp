@@ -105,6 +105,16 @@ static void admission_test() {
     }
     AdmissionQueue q;
     auto now = AdmissionClock::now(), end = now + std::chrono::seconds(1);
+    for (auto deadline : {AdmissionDeadline{end, now}, AdmissionDeadline{now, now}, AdmissionDeadline{now, end}}) {
+        deadline.check_at(now - std::chrono::milliseconds(1));
+        bool rejected = false;
+        try { deadline.check_at(end); }
+        catch (const Error& e) {
+            rejected = deadline.service == now ? e.status == 504 && e.code == "service_timeout"
+                                               : e.status == 429 && e.code == "queue_timeout";
+        }
+        check(rejected, "replay timeout must preserve the first deadline");
+    }
     auto expired = q.push("m", "x", now);
     auto a = q.push("m", "a", end);
     auto a2 = q.push("m", "a", end);
@@ -477,6 +487,18 @@ O collect(const Request& r, S text, bool stopped = true) {
 }
 } // namespace
 int main(int argc, char** argv) {
+    {
+        engine::cli::OutputParser parser;
+        S text;
+        auto emit = [&](std::string_view piece) { text += piece; };
+        for (auto piece : {"a<th", "ink>private</th", "ink>b<tool_", "call>secret"}) parser.push(piece, emit);
+        parser.finish(true, emit);
+        check(text == "ab" && parser.raw == "<tool_call>secret", "local chat visible output");
+        parser = {};
+        parser.push("c<thi", emit);
+        parser.finish(false, emit);
+        check(text == "abc", "local chat truncated marker");
+    }
     hub_cache_test();
     tool_probe_test();
     admission_test();
@@ -486,11 +508,16 @@ int main(int argc, char** argv) {
                        S("a\0b", 3) + "\r\n";
         auto data = MediaEndpoints::parse(mime, part + "--ks--\r\n");
         check(data.size() == 1 && field(data, "file") == "YQBi", "binary media field");
+        auto mixed = MediaEndpoints::parse("Multipart/Form-Data; Boundary=ks; charset=utf-8",
+            "--ks\r\ncontent-disposition: FORM-DATA;filename=\"a;name=bad\";NAME=\"input\"\r\n\r\nhello\r\n--ks--");
+        check(field(mixed, "input") == "hello", "case-insensitive multipart parameters");
         auto binary = MediaEndpoints::parse(mime, part + "--ks-extra\r\n--ks\r\nContent-Disposition: form-data; "
                                             "name=\"speed\"\r\n\r\n1.25\r\n--ks--");
         check(base64(field(binary, "file"), true) == S("a\0b", 3) + "\r\n--ks-extra" &&
                   binary.at("speed").to_number<double>() == 1.25, "multipart audio and speed");
-        for (const auto& bad : {part + part + "--ks--", part, part + "--ks--garbage"}) {
+        for (const auto& bad : {part + part + "--ks--", part, part + "--ks--garbage",
+                                S("--ks\r\nX-Test: form-data; name=bad\r\n\r\nx\r\n--ks--"),
+                                S("--ks\r\nContent-Disposition: form-data; name=a; name=b\r\n\r\nx\r\n--ks--")}) {
             bool rejected = false;
             try {
                 MediaEndpoints::parse(mime, bad);
@@ -760,6 +787,7 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error("Accepted " + expected);
         };
+        invalid_option(R"({"include":["reasoning.encrypted_content"]})", "include");
         invalid_option(R"({"text":{"verbosity":"unsupported"}})", "text.verbosity");
         invalid_option(R"({"text":{"format":{"type":"text","schema":{}}}})", "text.format.schema");
         invalid_option(R"({"stream_options":{"include_usage":1}})", "stream_options.include_usage");
@@ -896,6 +924,18 @@ int main(int argc, char** argv) {
         rejects([&] { arguments(inferred, "true"); });
         rejects([&] { inferred.calls("<tool_call><function=read></function></tool_call>"); });
         rejects([&] { inferred.calls("<tool_call><function=read><parameter=n>3</parameter><parameter=other>true</parameter></function></tool_call>"); });
+        fn["parameters"] = j::parse(R"({"type":"object","properties":{"base":{"type":"integer"}},"anyOf":[{"properties":{"x":{"type":"integer"}}},{"properties":{"y":{"type":"boolean"}}}]})");
+        Request common(variants, false, false);
+        auto mixed_call = [&](const S& args) {
+            return common.calls("<tool_call><function=read>" + args + "</function></tool_call>");
+        };
+        const S base = "<parameter=base>1</parameter>", x = "<parameter=x>2</parameter>",
+                y = "<parameter=y>true</parameter>";
+        check(j::parse(str(mixed_call(base+x).at(0).at("arguments"))) == j::parse(R"({"base":1,"x":2})") &&
+              j::parse(str(mixed_call(y+base).at(0).at("arguments"))) == j::parse(R"({"base":1,"y":true})"),
+              "strict branches with common properties");
+        for (auto bad : {base, x, base+x+y, base+x+"<parameter=z>0</parameter>"})
+            rejects([&] { mixed_call(bad); });
         auto extra = parameters(R"({"type":"object","additionalProperties":{"type":"integer"}})");
         check(arguments(extra, "3") == R"({"n":3})", "typed additional property");
         rejects([&] { arguments(extra, "true"); });

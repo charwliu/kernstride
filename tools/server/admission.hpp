@@ -6,6 +6,17 @@
 namespace ks {
 using AdmissionClock = std::chrono::steady_clock;
 
+// A replay can exhaust either its own queue budget or the original service budget.
+struct AdmissionDeadline {
+    AdmissionClock::time_point queue, service;
+    auto expiry() const { return std::min(queue, service); }
+    void check_at(AdmissionClock::time_point now) const {
+        if (now < expiry()) return;
+        if (service <= queue) throw Error("service timeout", 504, "service_timeout");
+        throw Error("admission timeout", 429, "queue_timeout");
+    }
+};
+
 inline std::chrono::milliseconds request_limit(std::string_view field, unsigned maximum) {
     unsigned ms = 0;
     check(!field.empty(), "empty request timeout");

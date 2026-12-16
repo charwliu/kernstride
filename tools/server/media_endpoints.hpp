@@ -2,6 +2,8 @@
 #include "kernstride/inference_bridge.h"
 #include "registry.hpp"
 #include "kernstride/json.hpp"
+#include <boost/beast/core/string.hpp>
+#include <boost/beast/http/rfc7230.hpp>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -109,22 +111,30 @@ struct MediaEndpoints {
         return ids;
     }
     // Client data never supplies a path. Only the server chooses local filenames.
+    static S parameter(const S& header, const S& name) {
+        auto start = header.find(';');
+        check(start != S::npos, "multipart " + name);
+        S value;
+        for (auto [key, text] : boost::beast::http::param_list{std::string_view(header).substr(start)}) {
+            if (boost::beast::iequals(key, name)) {
+                check(value.empty() && !text.empty(), "multipart " + name);
+                value = text;
+            }
+        }
+        check(!value.empty(), "multipart " + name);
+        return value;
+    }
     static O parse(const S& content, const S& body) {
-        if (!content.starts_with("multipart/form-data")) {
+        if (!boost::beast::iequals(trim(content.substr(0, content.find(';'))), "multipart/form-data")) {
             check(bool(engine::json::parse(body)), "JSON");
             return j::parse(body).as_object();
         }
-        auto pos = content.find("boundary=");
-        check(pos != S::npos, "multipart boundary");
-        S boundary = trim(content.substr(pos + 9));
-        if (boundary.size() > 1 && boundary.front() == '"' && boundary.back() == '"') {
-            boundary = boundary.substr(1, boundary.size() - 2);
-        }
+        S boundary = parameter(content, "boundary");
         check(!boundary.empty() && boundary.size() <= 70 && boundary.find_first_of("\r\n") == S::npos,
               "multipart boundary");
         auto marker = "--" + boundary;
         O result;
-        pos = 0;
+        size_t pos = 0;
         while (true) {
             check(body.compare(pos, marker.size(), marker) == 0, "multipart delimiter");
             pos += marker.size();
@@ -135,13 +145,21 @@ struct MediaEndpoints {
             check(body.compare(pos, 2, "\r\n") == 0, "multipart header");
             auto end = body.find("\r\n\r\n", pos);
             check(end != S::npos && end - pos <= 4096, "multipart header");
-            S header = body.substr(pos, end - pos);
-            auto name = header.find(" name=\"");
-            check(name != S::npos, "multipart name");
-            name += 7;
-            auto quote = header.find('"', name);
-            check(quote != S::npos, "multipart name");
-            auto key = header.substr(name, quote - name);
+            S key;
+            for (size_t line = pos + 2; line < end;) {
+                auto next = body.find("\r\n", line);
+                auto header = body.substr(line, next - line);
+                auto colon = header.find(':');
+                check(colon != S::npos, "multipart header");
+                if (boost::beast::iequals(header.substr(0, colon), "Content-Disposition")) {
+                    auto disposition = header.substr(colon + 1);
+                    check(key.empty() && boost::beast::iequals(trim(disposition.substr(0, disposition.find(';'))),
+                                                               "form-data"), "multipart disposition");
+                    key = parameter(disposition, "name");
+                }
+                line = next + 2;
+            }
+            check(!key.empty(), "multipart name");
             // A boundary prefix inside binary media is ordinary payload.
             const auto delimiter = "\r\n" + marker;
             pos = end + 4;
