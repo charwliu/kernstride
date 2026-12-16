@@ -55,6 +55,11 @@ image = dict(type='input_image', image_url='data:image/png;base64,' + base64.b64
 error = request('responses', 413, dict(model='test:v1', stream=True, input=[dict(role='user', content=[image])]))
 assert error['error']['param'] == 'input[0].content[0].image_url' and not sessions()
 
+subprocess.run([exe, 'stop', 'apple-speech'], check=True)
+for bad in (dict(invalid=1), dict(speed=3), dict(response_format='mp3'), dict(language='')):
+    request('audio/speech', 400, dict(model='apple-speech', input='hello', **bad))
+    assert not json.loads(subprocess.check_output([exe, 'ps', '--json']))['media_models']['apple-speech']['loaded']
+
 body = dict(model='test:v1', input='Count from 1 to 500', max_output_tokens=128)
 assert request('responses', 504, body, {'X-KernStride-Service-Ms':'1'})['error']['code'] == 'service_timeout'
 failed, = sessions()

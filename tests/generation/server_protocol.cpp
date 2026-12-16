@@ -513,6 +513,8 @@ int main(int argc, char** argv) {
                        S("a\0b", 3) + "\r\n";
         auto data = MediaEndpoints::parse(mime, part + "--ks--\r\n");
         check(data.size() == 1 && field(data, "file") == "YQBi", "binary media field");
+        auto inside = MediaEndpoints::parse(mime, part + "--ks--tail\r\nb\r\n--ks--\r\n");
+        check(base64(field(inside, "file"), true) == S("a\0b", 3) + "\r\n--ks--tail\r\nb", "false closing boundary");
         auto mixed = MediaEndpoints::parse("Multipart/Form-Data; Boundary=ks; charset=utf-8",
             "--ks\r\ncontent-disposition: FORM-DATA;filename=\"a;name=bad\";NAME=\"input\"\r\n\r\nhello\r\n--ks--");
         check(field(mixed, "input") == "hello", "case-insensitive multipart parameters");
@@ -536,6 +538,10 @@ int main(int argc, char** argv) {
     // Stand in for AVFoundation so the protocol test can check the exact
     // token scaffolding, cache identity and budget without a media fixture.
     if (argc > 1 && S(argv[1]) == "--media-worker") {
+        if (S(argv[2]) == "resource") { puts("media_unavailable"); return 3; }
+        if (S(argv[2]) == "exit") return 1;
+        if (S(argv[2]) == "invalid") { puts("media_invalid"); return 2; }
+        if (S(argv[2]) == "wait") { sleep(3); return 0; }
         const bool decode = S(argv[2]) == "decode";
         if (!decode && S(argv[4]) == "image" && read(argv[3]).ends_with("grid")) {
             std::cout << (argc == 8 && S(argv[7]) == "statistics" ?
@@ -569,6 +575,24 @@ int main(int argc, char** argv) {
     }
     engine::cli::PrefixCacheTest::run();
     opt.exe = fs::canonical(argv[0]);
+    auto worker_error = [](S action, MediaControl control, int expected, S code) {
+        try {
+            media_plan({"--media-worker", action}, control);
+        } catch (const Error& e) {
+            check(e.status == expected && e.code == code, "media error classification");
+            return;
+        }
+        throw Error("expected media error");
+    };
+    worker_error("resource", {}, 503, "media_worker_failed");
+    worker_error("exit", {}, 503, "media_worker_failed");
+    worker_error("invalid", {}, 400, "invalid_request");
+    MediaControl slow;
+    slow.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    worker_error("wait", slow, 504, "service_timeout");
+    MediaControl cancel;
+    cancel.cancelled = [checks = 0]() mutable { return ++checks > 1; };
+    worker_error("wait", cancel, 499, "cancelled");
     auto& header = *engine::runtime::memory.data;
     const S previewURL = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\ngrid", false);
     auto preview = [&] {
@@ -642,7 +666,20 @@ int main(int argc, char** argv) {
     padded.append(imageSegments,
                   O{{"type", "input_image"}, {"image_url", "data:image/png;base64,iVBORw0KGgo="}}, false, false);
     check(str(padded.resolve("padded").at(0)) == sha(S(9 * 9 * 4 * 1536 * 2, 'A')), "ignore NoCopy page padding");
-    O video_part{{"type", "input_video"}, {"video_data", "data:video/mp4;base64," + base64("0000ftypisom", false)}};
+    auto video_fixture = [](S mime, S brand) {
+        auto box = S("\0\0\0\x14" "ftyp", 8) + brand + S(4, '\0') + "mp42";
+        return O{{"type", "input_video"}, {"video_data", "data:video/" + mime + ";base64," + base64(box, false)}};
+    };
+    auto probe_video = [&](S mime, S brand) {
+        Media m;
+        A parts;
+        m.append(parts, video_fixture(mime, brand), false, true);
+    };
+    probe_video("quicktime", "qt  ");
+    probe_video("mp4", "dash");
+    rejects([&] { probe_video("mp4", "qt  "); });
+    rejects([&] { probe_video("quicktime", "isom"); });
+    O video_part = video_fixture("mp4", "isom");
     Media automatic, paired;
     A expanded, standard;
     automatic.append(expanded, video_part, false, true);
@@ -968,6 +1005,15 @@ int main(int argc, char** argv) {
         auto extra = parameters(R"({"type":"object","additionalProperties":{"type":"integer"}})");
         check(arguments(extra, "3") == R"({"n":3})", "typed additional property");
         rejects([&] { arguments(extra, "true"); });
+        auto schema = j::parse(R"({"type":"object","anyOf":[{"properties":{"x":{"type":"integer"},"y":{"type":"integer"}}},{"properties":{"x":{"type":"string"},"y":{"type":"integer"}}}]})");
+        for (int i = 0; i < 2; ++i) {
+            auto request = parameters(serialize(schema));
+            auto calls = request.calls("<tool_call><function=read>" + x + "<parameter=y>3</parameter></function></tool_call>");
+            check(j::parse(str(calls.at(0).at("arguments"))) == j::parse(R"({"x":"2","y":3})"), "prefer raw anyOf strings");
+            std::swap(schema.at("anyOf").at(0), schema.at("anyOf").at(1));
+        }
+        auto constrained = parameters(R"({"type":"object","const":{"n":3},"anyOf":[{"anyOf":[{"properties":{"n":{"type":"string"}}},{"properties":{"n":{"type":"integer"}}}]}]})");
+        check(arguments(constrained, "3") == R"({"n":3})", "outer constraint on nested alternatives");
         auto alternatives = parameters(R"({"type":"object","anyOf":[{"properties":{"n":{"type":"integer"}}},{"properties":{"n":{"type":"boolean"}}}]})");
         check(arguments(alternatives, "3") == R"({"n":3})" &&
               arguments(alternatives, "true") == R"({"n":true})", "object-level anyOf conversion");

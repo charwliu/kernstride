@@ -203,7 +203,7 @@ namespace {
         return value;
     }
 
-    A preview(std::vector<S> args, const S& digest) {
+    A preview(std::vector<S> args, const S& digest, const MediaControl& control) {
         const auto key = decoder_identity() + digest;
         std::unique_lock gate(previewGate, std::defer_lock);
         check(gate.try_lock_for(std::chrono::seconds(10)), "preview busy", 429);
@@ -212,10 +212,10 @@ namespace {
             if (auto it = previews.find(key); it != previews.end())
                 return it->second;
         }
-        auto metadata = j::parse(process(args)).as_array();
+        auto metadata = media_plan(args, control);
         PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>());
         args.emplace_back("statistics");
-        auto plan = j::parse(process(args)).as_array();
+        auto plan = media_plan(args, control);
         check(plan.size() == 5 && metadata.size() == 4 && std::equal(metadata.begin(), metadata.end(), plan.begin()),
               "preview plan changed", 503);
         const auto& counts = plan.back().as_array();
@@ -230,8 +230,26 @@ namespace {
         return plan;
     }
 }
+static bool video_signature(std::string_view raw, const S& mime) {
+    if (raw.size() < 16 || raw.substr(4, 4) != "ftyp") return false;
+    uint32_t size = 0;
+    for (unsigned char byte : raw.substr(0, 4)) size = (size << 8) | byte;
+    if (size < 16 || size > raw.size() || size % 4) return false;
+    // A recognized major brand takes precedence over compatibility declarations.
+    auto major = raw.substr(8, 4);
+    if (major == "qt  ") return mime == "video/quicktime";
+    if (mime != "video/mp4") return false;
+    auto mp4 = [](std::string_view brand) {
+        return brand == "isom" || brand == "mp41" || brand == "mp42" || brand == "avc1" ||
+               brand == "M4V " || (brand.starts_with("iso") && brand[3] >= '2' && brand[3] <= '9');
+    };
+    if (mp4(major)) return true;
+    for (size_t i = 16; i < size; i += 4)
+        if (mp4(raw.substr(i, 4))) return true;
+    return false;
+}
 void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile,
-                   const S& path) {
+                   const S& path, const MediaControl& control) {
     check(jobs.size() < MediaLimits::items, path, 413);
     bool video = native && get(o, "type") == "input_video";
     S url, detail = "auto", temporal = "auto";
@@ -279,12 +297,12 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
     } catch (const Error& e) {
         throw Error(source, e.status, e.code);
     }
-    check(video ? ((mime == "video/mp4" || mime == "video/quicktime") && raw.size() >= 12 && raw.substr(4, 4) == "ftyp")
+    check(video ? video_signature(raw, mime)
                 : ((mime == "image/png" && raw.starts_with("\x89PNG\r\n\x1a\n")) ||
                    (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
                    (mime == "image/webp" && raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP")),
           source);
-    S file = root.path / (std::to_string(jobs.size()) + (video ? ".mp4" : ".img"));
+    S file = root.path / (std::to_string(jobs.size()) + (video ? (mime == "video/quicktime" ? ".mov" : ".mp4") : ".img"));
     atomic(file, raw);
     std::vector<S> args{
         "--media-worker", "probe", file, video ? "video" : "image", std::to_string(start), std::to_string(end)};
@@ -295,7 +313,7 @@ void Media::append(A& segments, const O& o, bool chat, bool native, image_grid::
     const bool adaptive = !video && detail == "auto";
     A plan;
     try {
-        plan = adaptive ? preview(args, digest) : j::parse(process(args)).as_array();
+        plan = adaptive ? preview(args, digest, control) : media_plan(args, control);
     } catch (const Error& e) {
         if (e.status == 400 || e.status == 413) throw Error(source, e.status, e.code);
         throw;
@@ -452,7 +470,7 @@ void Media::Lease::verify(const S& scope) const {
                   hash_file(job.args[2])==job.digest, "expired media lease", 409);
     }
 }
-A Media::resolve(const S& scope, const A* missing) {
+A Media::resolve(const S& scope, const A* missing, const MediaControl& control) {
     A result;
     size_t cursor = 0;
     for (auto& job : jobs) {
@@ -473,7 +491,12 @@ A Media::resolve(const S& scope, const A* missing) {
             auto args = job.args;
             args.push_back(std::to_string(job.w * 2));
             args.push_back(std::to_string(job.h * 2));
-            check(j::parse(process(args)) == job.plan, "media plan changed");
+            try {
+                check(media_plan(args, control) == job.plan, "media plan changed", 503);
+            } catch (const Error& e) {
+                if (e.status == 400 || e.status == 413) throw Error(job.path, e.status, e.code);
+                throw;
+            }
             std::vector<S> verified;
             for (size_t i = 0; i < groups; ++i) {
                 auto file = args[2] + ".patches" + (args[3] == "video" ? "." + std::to_string(i) : "");

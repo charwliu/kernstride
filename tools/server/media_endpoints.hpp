@@ -165,7 +165,10 @@ struct MediaEndpoints {
             pos = end + 4;
             while ((pos = body.find(delimiter, pos)) != S::npos) {
                 const auto suffix = pos + delimiter.size();
-                if (body.compare(suffix, 2, "\r\n") == 0 || body.compare(suffix, 2, "--") == 0) break;
+                if (body.compare(suffix, 2, "\r\n") == 0) break;
+                if (body.compare(suffix, 2, "--") == 0 &&
+                    (suffix + 2 == body.size() || (suffix + 4 == body.size() && body.compare(suffix + 2, 2, "\r\n") == 0)))
+                    break;
                 pos = suffix;
             }
             check(pos != S::npos && !result.contains(key), "multipart field");
@@ -240,14 +243,14 @@ struct MediaEndpoints {
         };
         auto id = field(body, "model");
         check(!id.empty() && enabled(path, id), "media model", 404);
-        auto selected = load(id);
         auto locale = field(body, "language", "zh-CN");
-        check(locale.find('\0') == S::npos, "language");
+        check(!locale.empty() && locale.size() <= 64 && locale.find('\0') == S::npos, "language");
         if (path == "/v1/audio/transcriptions") {
             keys(body, "model stream file language response_format");
 
             check(field(body, "response_format", "json") == "json", "response_format");
             auto input = save(field(body, "file"), "audio");
+            auto selected = load(id);
             auto result =
                 run(ks_prepare_speech(
                         selected.get(), KS_SPEECH_RECOGNIZE, input.c_str(), locale.c_str(), nullptr, 1, nullptr),
@@ -256,30 +259,37 @@ struct MediaEndpoints {
         }
         if (path == "/v1/audio/speech") {
             keys(body, "model stream input voice speed language response_format reference_audio reference_text");
-            auto m = selected.get();
-            check(m, "speech model", 404);
             const auto* format = connected.stream ? "pcm" : "wav";
             check(field(body, "response_format", format) == format, "response_format");
             auto text = field(body, "input"), voice = field(body, "voice");
             auto output = temp.path / "speech.wav";
-            auto speed = get(body, "speed", 1).to_number<double>();
+            auto rate = get(body, "speed", 1);
+            check(rate.is_number(), "speed");
+            auto speed = rate.to_number<double>();
+            const bool system = registry.at(id).architecture == "system";
+            check(system ? speed >= 0.5 && speed <= 2 : speed == 1, "speed");
+            check(!trim(text).empty() && text.size() <= 8192, "input");
+            check(voice.size() <= 256, "voice");
             check(text.find('\0') == S::npos && voice.find('\0') == S::npos && locale.find('\0') == S::npos,
                   "speech text");
             const auto* destination = connected.stream ? nullptr : output.c_str();
             O terminal;
             if (body.contains("reference_audio")) {
-                check(voice.empty() && speed == 1, "clone options");
+                check(!system && voice.empty() && speed == 1, "clone options");
                 auto reference = save(field(body, "reference_audio"), "reference");
                 auto transcript = field(body, "reference_text");
-                check(transcript.find('\0') == S::npos, "reference text");
+                check(transcript.size() <= 8192 && (transcript.empty() || !trim(transcript).empty()) &&
+                      transcript.find('\0') == S::npos, "reference text");
+                auto selected = load(id);
                 terminal = run(ks_prepare_voice_clone(
-                                   m, text.c_str(), locale.c_str(), reference.c_str(), transcript.c_str(), destination),
+                                   selected.get(), text.c_str(), locale.c_str(), reference.c_str(), transcript.c_str(), destination),
                                connected);
             } else {
                 check(!body.contains("reference_text"), "reference_audio");
+                auto selected = load(id);
                 terminal =
                     run(ks_prepare_speech(
-                            m, KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(), voice.c_str(), speed, destination),
+                            selected.get(), KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(), voice.c_str(), speed, destination),
                         connected);
             }
             if (connected.stream) {
@@ -305,6 +315,11 @@ struct MediaEndpoints {
         r.steps = get(body, "steps", 40).to_number<unsigned>();
         r.guidance = get(body, "guidance", 1).to_number<float>();
         r.seed = get(body, "seed", 0).to_number<uint64_t>();
+        check(!prompt.empty() && prompt.size() <= 32768, "prompt");
+        check(r.width <= 4096 && r.height <= 4096 && !(r.width % 32 || r.height % 32) &&
+              r.width * r.height <= 16384 * 256, "size");
+        check(r.steps && r.steps <= 1000, "steps");
+        check(r.guidance >= 1 && r.guidance <= 100, "guidance");
         r.reference_resolution = 1024;
         std::vector<P> inputs;
         std::vector<const char*> filenames;
@@ -324,6 +339,7 @@ struct MediaEndpoints {
             r.images = filenames.data();
             r.image_count = filenames.size();
         }
+        auto selected = load(id);
         auto result = run(ks_prepare(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, nullptr, &r), connected);
         return {"application/json",
                 serialize(O{{"created", time(nullptr)},

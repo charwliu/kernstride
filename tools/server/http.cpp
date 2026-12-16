@@ -161,7 +161,7 @@ void pin_prefix(Runtime::Permit& permit,Request& r,const PreparedRequest& prepar
  if (r.media.jobs.empty()) {
      child.send("go");
  } else {
-     auto patches = r.media.resolve(scope);
+     auto patches = r.media.resolve(scope,nullptr,{child.deadline,child.cancelled});
      // Cold inputs acquire their verified patch digests during the first decode.
      // Keep the original scope and previously pinned digests for activate() to verify.
      for (size_t i = 0; i < permit.media.digests.size(); ++i) {
@@ -187,7 +187,7 @@ V prepare_prefix(Runtime::Permit& permit,Request& r,const Model& model){
     prefix=child.receive();
  }
  if(auto* needed=prefix.as_object().if_contains("decode")){
-    r.media.resolve(scope,&needed->as_array());
+    r.media.resolve(scope,&needed->as_array(),{child.deadline,child.cancelled});
     child.send("go");
     prefix=child.receive();
  }
@@ -313,10 +313,12 @@ void handle(Socket s, MediaEndpoints& media){
  auto model=field(body.as_object(),"model");auto registry=models();
  if(!registry.contains(model))throw Error("model",404,"model_not_found");
  auto&m=registry.at(model).as_object();
- auto& r=request.emplace(body.as_object(),chat,video,vision_profile(m));
+ auto connected=[&]{check(!stopping||std::chrono::steady_clock::now()<shutdown_deadline(),"shutdown",503);pollfd p{s.native_handle(),POLLIN,0};if(poll(&p,1,0)>0){char c;check(recv(p.fd,&c,1,MSG_PEEK|MSG_DONTWAIT)>0,"disconnected",499);}};
+ MediaControl probe;
+ probe.cancelled=[&]{ connected();return false; };
+ auto& r=request.emplace(body.as_object(),chat,video,vision_profile(m),probe);
  if(!r.media.jobs.empty())check(visual(m),r.media.jobs.front().path+".type");
  auto descriptor=Model::resolve(m);const auto prepared=descriptor->prepare(r);
- auto connected=[&]{check(!stopping||std::chrono::steady_clock::now()<shutdown_deadline(),"shutdown",503);pollfd p{s.native_handle(),POLLIN,0};if(poll(&p,1,0)>0){char c;check(recv(p.fd,&c,1,MSG_PEEK|MSG_DONTWAIT)>0,"disconnected",499);}};
  S target(req["X-KernStride-Session"]);check(target.size()<=128,"session");
  auto deadline=AdmissionClock::time_point::max();
  for(unsigned attempt=0;;++attempt) {
@@ -368,12 +370,26 @@ void handle(Socket s, MediaEndpoints& media){
  }catch(const Error&e){fail(e);}catch(...){fail(Error("Malformed request"));}
 }
 }
-S process(const std::vector<S>&args){
- Child p;p.start(args);
+A media_plan(const std::vector<S>&args,const MediaControl& control){
+ Child p;
+ p.deadline=std::min(control.deadline,AdmissionClock::now()+std::chrono::seconds(45));
+ p.cancelled=control.cancelled;
+ p.check_service();
  S result;
- try{result=p.line(45000);}catch(...){throw Error("media decode");}
+ try {
+     p.start(args);
+     result=p.line();
+ } catch(const Error& e) {
+     if(p.pid>0) kill(p.pid,SIGKILL);
+     if(e.status==503) throw Error("media worker unavailable",503,"media_worker_failed");
+     throw;
+ }
  check(result!="media_limit","media size",413);
- return result;
+ check(result!="media_invalid","media decode");
+ boost::system::error_code ec;
+ auto plan=j::parse(result,ec);
+ if(ec || !plan.is_array() || plan.as_array().size()<4 || !plan.at(2).is_array()) throw Error("media worker reply",503,"media_worker_failed");
+ return std::move(plan.as_array());
 }
 V control(S op,S name){
  net::io_context ctx;Local::socket s(ctx);s.connect(Local::endpoint(opt.admin.string()));

@@ -15,7 +15,14 @@
 #include <vector>
 namespace engine::cli {
 namespace {
+    struct InvalidMedia : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
     void ensure(bool ok, const char* msg) {
+        if (!ok)
+            throw InvalidMedia(msg);
+    }
+    void require_resource(bool ok, const char* msg) {
         if (!ok)
             throw std::runtime_error(msg);
     }
@@ -54,11 +61,11 @@ namespace {
                 (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
                 (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES
             };
-            ensure(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)props,
+            require_resource(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)props,
                                        &f->pixels) == kCVReturnSuccess,
                    "Pixel allocation");
             auto pixels = f->pixels;
-            ensure(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel lock");
+            require_resource(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel lock");
             auto stride = CVPixelBufferGetBytesPerRow(pixels);
             auto base = CVPixelBufferGetBaseAddress(pixels);
             if (!base || stride < size_t(w) * 4) {
@@ -77,7 +84,7 @@ namespace {
             }
             CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
             CGContextRelease(context);
-            ensure(CVPixelBufferUnlockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel unlock");
+            require_resource(CVPixelBufferUnlockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel unlock");
             if (cache &&
                 CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, pixels, nullptr, MTLPixelFormatBGRA8Unorm, w,
                                                           h, 0, &f->mapped) == kCVReturnSuccess)
@@ -89,14 +96,14 @@ namespace {
                                                                            mipmapped:NO];
                 desc.storageMode = MTLStorageModeShared;
                 f->texture = [device newTextureWithDescriptor:desc];
-                ensure(f->texture &&
+                require_resource(f->texture &&
                            CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
                        "Pixel upload");
                 [f->texture replaceRegion:MTLRegionMake2D(0, 0, w, h)
                               mipmapLevel:0
                                 withBytes:CVPixelBufferGetBaseAddress(pixels)
                               bytesPerRow:stride];
-                ensure(CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
+                require_resource(CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
                        "Upload unlock");
                 uploaded += size_t(w) * h * 4;
             }
@@ -203,12 +210,10 @@ namespace {
         auto gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
         gen.requestedTimeToleranceBefore = gen.requestedTimeToleranceAfter = kCMTimeZero;
-        printf("[%u,%u,[", w, h);
         auto converter = decode ? std::make_unique<Converter>() : nullptr;
         std::shared_ptr<Frame> previous, current;
         for (unsigned i = 0; i < frames; ++i) {
             auto t = samples[slots[i]].first;
-            printf("%s%lld", i ? "," : "", static_cast<long long>(micros(t)));
             if (decode) {
                 if (!i || slots[i] != slots[i - 1]) {
                     CMTime actual;
@@ -225,6 +230,9 @@ namespace {
                 }
             }
         }
+        printf("[%u,%u,[", w, h);
+        for (unsigned i = 0; i < frames; ++i)
+            printf("%s%lld", i ? "," : "", static_cast<long long>(micros(samples[slots[i]].first)));
         printf("],%s,[", slots.size() > samples.size() ? "true" : "false");
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].second);
@@ -264,9 +272,13 @@ int media_command(int argc, char** argv) {
             puts("media_limit");
             return 2;
         }
-        catch (const std::exception& e) {
-            fprintf(stderr, "%s\n", e.what());
+        catch (const InvalidMedia&) {
+            puts("media_invalid");
             return 2;
+        }
+        catch (const std::exception&) {
+            puts("media_unavailable");
+            return 3;
         }
     }
 }

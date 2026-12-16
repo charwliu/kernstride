@@ -44,13 +44,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.server.media == "failed":
                 event({"type": "response.failed", "response": {"error": error}})
                 return
-            for seq, status in enumerate(["created", "in_progress", "completed"]):
-                if status == "completed" and self.server.media == "missing":
-                    return
-                event({"type": "response." + status, "sequence_number": seq,
-                       "response": {"id": "resp_a", "status": status}})
-            if self.server.media == "late":
-                event({"type": "response.output_text.delta", "sequence_number": 3, "delta": "late"})
+            mode = self.server.media
+            seq = 0
+
+            def send(kind, **data):
+                nonlocal seq
+                event(dict(type="response." + kind, sequence_number=seq, **data))
+                seq += 1
+
+            for status in ("created", "in_progress"):
+                send(status, response=dict(id="resp_a", status="in_progress", output=[]))
+            item = dict(id="msg", type="message", role="assistant", status="in_progress", content=[])
+            send("output_item.added", output_index=0, item=item)
+            part = dict(type="output_text", text="")
+            identity = dict(output_index=0, content_index=0, item_id="msg")
+            send("content_part.added", part=part, **identity)
+            if mode in identity:
+                identity[mode] = "foreign" if mode == "item_id" else 1
+                send("output_text.delta", delta="foreign", **identity)
+                return
+            part["text"] = "visible"
+            send("output_text.delta", delta="visible", **identity)
+            send("output_text.done", text="visible", **identity)
+            send("content_part.done", part=part, **identity)
+            status = "incomplete" if mode == "length" else "completed"
+            item.update(content=[part], status=status)
+            send("output_item.done", output_index=0, item=item)
+            if mode == "missing":
+                return
+            terminal = dict(id="resp_a", status=status, output=[] if mode == "wrong_output" else [item])
+            if mode == "length":
+                terminal["incomplete_details"] = dict(reason="max_output_tokens")
+            send(status, response=terminal)
+            if mode == "late":
+                send("output_text.delta", delta="late", **identity)
             return
         done = b"data: [DONE]\n\n"
         if text == "bare":
@@ -59,8 +86,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if text == "wrong":
             event({"type": "response.completed"})
             return
-        event({"choices": [{"delta": {"role": "assistant"}}]})
-        event({"choices": [{"delta": {"content": "visible"}}]})
+        def chunk(delta, reason=None, name="a", index=0):
+            event(dict(id=name, choices=[dict(index=index, delta=delta, finish_reason=reason)]))
+
+        chunk(dict(role="assistant"))
+        foreign = text in ("changed_id", "changed_choice")
+        chunk(dict(content="foreign" if foreign else "visible"),
+              name="b" if text == "changed_id" else "a", index=int(text == "changed_choice"))
         if text == "unfinished":
             self.wfile.write(done)
             return
@@ -70,8 +102,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.rfile.read(1)
             except ConnectionResetError:
                 pass
-        elif text in ("next", "late", "missing", "duplicate"):
-            event({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        elif foreign or text in ("next", "late", "missing", "duplicate"):
+            chunk({}, "stop")
             if text != "missing":
                 self.wfile.write(done)
             if text == "late":
@@ -97,16 +129,19 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"service_timeout" in result.stderr and b"HTTP 200" not in result.stderr, result
         assert result.stdout == (b"visible" if args == ["hi"] else b"")
-    for text in ("bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
+    for text in ("changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
         result = subprocess.run(cli + [text], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-        assert result.returncode and b"late" not in result.stdout, (text, result)
+        assert result.returncode and b"foreign" not in result.stdout and b"late" not in result.stdout, (text, result)
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("missing", "late", "ok"):
+    for server.media in ("missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
         result = subprocess.run(cli + ["--image", str(fixture)], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
-        assert (result.returncode == 0) == (server.media == "ok") and b"late" not in result.stdout, result
+        assert (result.returncode == 0) == (server.media in ("ok", "length")), (server.media, result)
+        assert b"late" not in result.stdout and b"foreign" not in result.stdout, result
+        if not result.returncode:
+            assert result.stdout == b"visible\n", result
     requests.clear()
     master, slave = pty.openpty()
     with subprocess.Popen(cli, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:

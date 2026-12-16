@@ -129,6 +129,10 @@ struct MediaLimits {
     static constexpr unsigned decodedBytes = 536870912, originalPixels = 1048576;
     static constexpr unsigned videoDurationUs = 600000000, sampledFrames = 16;
 };
+struct MediaControl {
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+    std::function<bool()> cancelled;
+};
 struct Media {
     Temp root;
     struct Job {
@@ -154,9 +158,10 @@ struct Media {
     };
     uint64_t reservation() const;
     Lease pin(const S& scope);
-    void append(A&, const O&, bool, bool, image_grid::VisionProfile = {}, const S& path = "content");
+    void append(A&, const O&, bool, bool, image_grid::VisionProfile = {}, const S& path = "content",
+                const MediaControl& = {});
     bool compact(A&);
-    A resolve(const S& scope, const A* missing = nullptr);
+    A resolve(const S& scope, const A* missing = nullptr, const MediaControl& = {});
     static void clear();
 };
 bool visual(const O&);
@@ -173,7 +178,7 @@ struct Request {
     S limit_field;
     int limit;
     double temperature, top;
-    Request(const O&, bool, bool, image_grid::VisionProfile = {});
+    Request(const O&, bool, bool, image_grid::VisionProfile = {}, const MediaControl& = {});
     A calls(S) const;
 };
 struct Output {
@@ -204,6 +209,6 @@ V control(S, S = "");
 int main_cli(int, char**);
 bool run_on_server(engine::cli::GenerationRequest&);
 int serve();
-S process(const std::vector<S>&);
+A media_plan(const std::vector<S>&, const MediaControl& = {});
 
 } // namespace ks

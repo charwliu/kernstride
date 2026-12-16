@@ -145,7 +145,7 @@ bool valid(const V&v,const O&o){
 }
 // Keep raw strings when the schema permits them. Try each object-level
 // alternative as a unit, so values cannot be mixed across incompatible branches.
-bool convert_arguments(const O& raw,const O& schema,O& result){
+bool convert_arguments(const O& raw,const O& schema,O& result,const O& root){
  O candidate=raw;
  auto props=schema.if_contains("properties");
  for(auto& [key,value]:candidate){
@@ -161,15 +161,27 @@ bool convert_arguments(const O& raw,const O& schema,O& result){
     value=j::parse(text,ec);
     if(ec||!valid(value,rule->as_object()))return false;
  }
- if(valid(candidate,schema)){result=std::move(candidate);return true;}
+ // Do not discard a conversion that an enclosing const or enum requires.
+ if(valid(candidate,schema) && (&schema == &root || valid(candidate,root))){
+    result=std::move(candidate);
+    return true;
+ }
  if(auto branches=schema.if_contains("anyOf")){
+    size_t best = 0;
+    bool found = false;
     for(auto& branch:branches->as_array()){
        O converted;
-       if(convert_arguments(candidate,branch.as_object(),converted)&&valid(converted,schema)){
-          result=std::move(converted);
-          return true;
+       if(convert_arguments(candidate,branch.as_object(),converted,root)&&valid(converted,schema)){
+          size_t preserved = 0;
+          for(const auto& field:converted) preserved += field.value().is_string();
+          if(!found || preserved > best || (preserved == best && serialize(converted) < serialize(result))){
+             best = preserved;
+             found = true;
+             result = std::move(converted);
+          }
        }
     }
+    return found;
  }
  return false;
 }
@@ -193,7 +205,7 @@ S content(const V& v,const S& path){
  return s;
 }
 }
-Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile):chat(c){
+Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile,const MediaControl& control):chat(c){
  keys(b,"model stream temperature top_p tools tool_choice parallel_tool_calls store metadata prompt_cache_key user stream_options "s+
  (chat?"messages max_tokens max_completion_tokens n reasoning_effort":"input instructions max_output_tokens include text client_metadata truncation background reasoning previous_response_id"));
  check(get(b,"model").is_string(),"model");
@@ -417,7 +429,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  const auto path=t.path+"["+std::to_string(partIndex++)+"]";
  check(x.is_object(),path);
  if(contains(A{"input_text","text"},get(x.as_object(),"type")))buf+=text_part(x.as_object(),path);
- else{if(!buf.empty())part(false,buf);buf.clear();media.append(segments,x.as_object(),chat,native,profile,path);}
+ else{if(!buf.empty())part(false,buf);buf.clear();media.append(segments,x.as_object(),chat,native,profile,path,control);}
  }
  if(!buf.empty())part(false,buf);
  }else part(false,str(t.value));
@@ -460,7 +472,7 @@ A Request::calls(S raw)const{
  rawArgs[k]=std::move(value);ws();
  }
  consume("</function>");consume(close);ws();
- check(convert_arguments(rawArgs,schema,args),"arguments");O call{{"name",name},{"arguments",serialize(args)},{"call_id",uid("call_")}};
+ check(convert_arguments(rawArgs,schema,args,schema),"arguments");O call{{"name",name},{"arguments",serialize(args)},{"call_id",uid("call_")}};
  if(namespaces.contains(name)){auto pos=name.find('.');call["namespace"]=name.substr(0,pos);call["name"]=name.substr(pos+1);}
  result.emplace_back(call);
  }

@@ -172,7 +172,10 @@ stream_idle_timeout_ms = 600000
 struct Stream {
     CURL* curl;
     bool responses;
-    S pending, text, error, response_id, event;
+    S pending, text, error, response_id, event, item_id;
+    enum class Phase { empty, message, content, text_done, part_done, item_done };
+    Phase phase = Phase::empty;
+    V completed_item;
     bool done = false, role = false, finished = false;
     uint64_t sequence = 0;
     long status = 0;
@@ -196,6 +199,8 @@ struct Stream {
     }
     S chat(const O& frame) {
         check(!frame.contains("type"), "unexpected Responses event");
+        if (!role) response_id = field(frame, "id");
+        check(!response_id.empty() && field(frame, "id") == response_id, "invalid chat response ID");
         const auto& choices = frame.at("choices").as_array();
         if (choices.empty()) {
             check(finished && get(frame, "usage").is_object(), "unexpected usage");
@@ -203,6 +208,7 @@ struct Stream {
         }
         check(!finished && choices.size() == 1, "unexpected chat choice");
         const auto& choice = choices[0].as_object();
+        check(get(choice, "index") == 0, "invalid chat choice index");
         const auto& delta = choice.at("delta").as_object();
         if (!role) {
             check(get(delta, "role") == "assistant", "missing assistant role");
@@ -238,9 +244,56 @@ struct Stream {
             const auto& result = frame.at("response").as_object();
             check("response." + field(result, "status") == type && get(result, "error").is_null(),
                   "invalid response terminal");
+            const auto& output = result.at("output").as_array();
+            check((phase == Phase::empty && output.empty()) ||
+                  (phase == Phase::item_done && output.size() == 1 && output.front() == completed_item &&
+                   output.front().at("status") == result.at("status")), "inconsistent response output");
+            if (type == "response.incomplete")
+                check(result.at("incomplete_details").at("reason") == "max_output_tokens", "incomplete reason");
             done = true;
+            return {};
         }
-        return type == "response.output_text.delta" ? str(frame.at("delta")) : S{};
+        if (sequence <= 2) {
+            check(frame.contains("response"), "missing response");
+            return {};
+        }
+        // The CLI requests one assistant message with a single text part and no tools.
+        check(get(frame, "output_index") == 0, "invalid output index");
+        if (type == "response.output_item.added" || type == "response.output_item.done") {
+            const auto& item = frame.at("item").as_object();
+            check(get(item, "type") == "message" && get(item, "role") == "assistant", "unexpected output item");
+            const auto& parts = item.at("content").as_array();
+            if (type == "response.output_item.added") {
+                item_id = field(item, "id");
+                check(phase == Phase::empty && !item_id.empty() && parts.empty(), "invalid output start");
+                phase = Phase::message;
+            } else {
+                check(phase == Phase::part_done && field(item, "id") == item_id && parts.size() == 1 &&
+                      parts.front().at("type") == "output_text" && str(parts.front().at("text")) == text,
+                      "inconsistent output item");
+                completed_item = item;
+                phase = Phase::item_done;
+            }
+            return {};
+        }
+        check(!item_id.empty() && field(frame, "item_id") == item_id && get(frame, "content_index") == 0,
+              "invalid content identity");
+        if (type == "response.content_part.added") {
+            check(phase == Phase::message && frame.at("part").at("type") == "output_text" &&
+                  frame.at("part").at("text") == "", "invalid content start");
+            phase = Phase::content;
+        } else if (type == "response.output_text.delta") {
+            check(phase == Phase::content, "unexpected text delta");
+            return str(frame.at("delta"));
+        } else if (type == "response.output_text.done") {
+            check(phase == Phase::content && str(get(frame, "text")) == text, "inconsistent output text");
+            phase = Phase::text_done;
+        } else if (type == "response.content_part.done") {
+            check(phase == Phase::text_done && frame.at("part").at("type") == "output_text" &&
+                  str(frame.at("part").at("text")) == text, "inconsistent content part");
+            phase = Phase::part_done;
+        } else throw Error("unexpected response event");
+        return {};
     }
     void line(const S& data) {
         if (data.empty() || data.starts_with(':')) return;

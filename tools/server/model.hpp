@@ -195,11 +195,14 @@ struct Model {
     }
     static std::shared_ptr<const Model> resolve(const O& m) {
         static std::mutex mutex;
-        static std::shared_ptr<const Model> current;
+        // Slots and in-flight requests own descriptors. Do not keep stopped models alive.
+        static std::vector<std::weak_ptr<const Model>> descriptors;
         std::lock_guard guard(mutex);
         P root = field(m, "path");
-        if (current && current->entry == m && current->unchanged()) {
-            return current;
+        std::erase_if(descriptors, [](const auto& ref) { return ref.expired(); });
+        for (const auto& ref : descriptors) {
+            if (auto current = ref.lock(); current && current->entry == m && current->unchanged())
+                return current;
         }
         auto files = inventory(root);
         check(m.contains("manifest"), "missing artifact identity, re-register model", 503);
@@ -251,8 +254,9 @@ struct Model {
         check(opt.mode != "dflash2" || description.at("dflash2_backend").as_bool(), "DFlash2 unavailable");
         auto tokenizer = engine::QwenTokenizer::load(root);
         check(bool(tokenizer) && files == inventory(root), "tokenizer identity", 503);
-        current = std::make_shared<Model>(
+        auto current = std::make_shared<Model>(
             Model{m, files, std::move(*tokenizer), bytes, host, state, sha(serialize(A{manifest, engine_identity()}))});
+        descriptors.push_back(current);
         return current;
     }
 };

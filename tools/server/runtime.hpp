@@ -472,12 +472,14 @@ struct Runtime {
                         auto& s = slots[i];
                         if (s.busy) {
                             live += charge[s.index];
-                        } else if (!selected ||
+                        } else if (!selected || (!s.model && selected->model && selected->model != model) ||
                                    (s.model == model &&
                                     (selected->model != model || (s.target == target && selected->target != target)))) {
                             selected = &s;
                         }
                     }
+                    if (selected && selected->model != model)
+                        check_device_budget(model->bytes - model->host <= h.device_limit - h.expert_size);
                     auto requested = selected && selected->model == model ? charge[selected->index] : model->bytes;
                     if (selected && selected->model == model && requested > maximum - temporary) {
                         selected->close();
