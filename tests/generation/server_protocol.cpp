@@ -255,12 +255,12 @@ static void admission_test() {
     check(bounded.eligible(large, now, idle) && !bounded.eligible(last, now, idle), "no starvation");
     bounded.cancel(large);
     check(bounded.eligible(later, now, idle), "cancel protected reservation");
-    check(request_limit("120000", 120000).count() == 120000, "queue limit");
+    check(request_limit("120000", 120000, "X-KernStride-Queue-Ms").count() == 120000, "queue limit");
     for (auto value : {"", "0", "-1", "5ms", "120001", "99999999999999"}) {
         try {
-            request_limit(value, 120000);
+            request_limit(value, 120000, "X-KernStride-Queue-Ms");
         } catch (const Error& e) {
-            check(e.status == 400, "timeout validation status");
+            check(e.status == 400 && S(e.what()) == "X-KernStride-Queue-Ms", "timeout validation status");
             continue;
         }
         throw Error("invalid timeout accepted");

@@ -21,10 +21,10 @@ def chunk(tag, data):
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) +
        chunk(b"IDAT", zlib.compress(bytes(2))) + chunk(b"IEND", b""))
-def request(path, data=None, content_type="application/json", timeout=60):
+def request(path, data=None, content_type="application/json", timeout=60, headers=None):
     conn = http.client.HTTPConnection(sys.argv[1], timeout=timeout)
     body = json.dumps(data) if isinstance(data, dict) else data
-    conn.request("GET" if data is None else "POST", "/v1/" + path, body, {"Content-Type": content_type})
+    conn.request("GET" if data is None else "POST", "/v1/" + path, body, {"Content-Type": content_type, **(headers or {})})
     response = conn.getresponse()
     result = response.status, json.load(response)
     conn.close()
@@ -34,6 +34,9 @@ assert status == 200
 endpoints = {m["id"]:set(m["endpoints"]) for m in models["data"] if "endpoints" in m}
 assert endpoints["qwen-image-2.1"] == {"/v1/images/generations", "/v1/images/edits"}
 assert endpoints["clone"] == endpoints["qwen3-tts"] == {"/v1/audio/speech"}
+for key in ["X-KernStride-Queue-Ms", "X-KernStride-Service-Ms"]:
+    status, result = request("images/edits", {}, headers={key: "0"})
+    assert status == 400 and result["error"]["param"] == key, (status, result)
 for image, key in [("YQ==", "image"), ([base64.b64encode(png).decode(), "YQ=="], "image[1]")]:
     status, result = request("images/edits", dict(model="qwen-image-2.1", prompt="test", size="128x128",
                                                    image=image, steps=1, stream=True))

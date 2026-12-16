@@ -470,28 +470,36 @@ namespace {
                 reply({{"object", "list"}, {"data", list}});
                 return;
             }
+            chat = path == "/v1/chat/completions";
+            const bool video = opt.video && path == "/kernstride/v1/responses";
+            const bool media_request = MediaEndpoints::matches(path);
+            check(req.method() == http::verb::post &&
+                      (media_request ? media.enabled(path) : (video || chat || path == "/v1/responses")),
+                  "endpoint", 404);
+
+            // Finish route and header validation before inviting a client to upload its body.
+            S target;
+            if (!media_request) {
+                constexpr auto session = "X-KernStride-Session";
+                check(req.count(session) <= 1 && req[session].size() <= 128, session);
+                target = req[session];
+            }
             auto limit = [&](const char* key, unsigned maximum, unsigned fallback) {
-                check(req.count(key) <= 1, "duplicate timeout");
-                return req.count(key) ? request_limit(S(req[key]), maximum) : std::chrono::milliseconds(fallback);
+                check(req.count(key) <= 1, key);
+                return req.count(key) ? request_limit(req[key], maximum, key) : std::chrono::milliseconds(fallback);
             };
             auto wait = limit("X-KernStride-Queue-Ms", 120000, 120000);
             auto service = limit("X-KernStride-Service-Ms", 3600000, 0);
-            auto read_body = [&] {
-                check(!req.count(http::field::transfer_encoding) && parser.content_length().value_or(0) > 0, "body");
-                check(req.count(http::field::content_type) <= 1, "Content-Type");
-                if (req.count(http::field::expect)) {
-                    check(req.count(http::field::expect) == 1 &&
-                              boost::beast::iequals(req[http::field::expect], "100-continue"),
-                          "Expect", 417);
-                    write("HTTP/1.1 100 Continue\r\n\r\n");
-                }
-                http::read(s, buffer, parser);
-            };
-            chat = path == "/v1/chat/completions";
-            bool video = opt.video && path == "/kernstride/v1/responses";
-            if (req.method() == http::verb::post && MediaEndpoints::matches(path)) {
-                check(media.enabled(path), "endpoint", 404);
-                read_body();
+            check(!req.count(http::field::transfer_encoding) && parser.content_length().value_or(0) > 0, "body");
+            check(req.count(http::field::content_type) <= 1, "Content-Type");
+            if (req.count(http::field::expect)) {
+                check(req.count(http::field::expect) == 1 &&
+                          boost::beast::iequals(req[http::field::expect], "100-continue"),
+                      "Expect", 417);
+                write("HTTP/1.1 100 Continue\r\n\r\n");
+            }
+            http::read(s, buffer, parser);
+            if (media_request) {
                 auto input = MediaEndpoints::parse(S(req[http::field::content_type]), req.body());
                 if (auto stream = input.if_contains("stream")) {
                     check(stream->is_bool(), "stream");
@@ -527,15 +535,9 @@ namespace {
                 write(data);
                 return;
             }
-            check(req.method() == http::verb::post && (video || chat || path == "/v1/responses"), "endpoint", 404);
-
-            check(req.count("X-KernStride-Session") <= 1, "duplicate session");
-            read_body();
             check(bool(engine::json::parse(req.body())), "JSON");
             auto body = j::parse(req.body(), ec);
             check(!ec && body.is_object(), "body");
-            S target(req["X-KernStride-Session"]);
-            check(target.size() <= 128, "session");
             O m;
             auto resolve = [&](const S& name, const S& first_media) {
                 m = registered_model(name);

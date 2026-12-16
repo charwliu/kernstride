@@ -510,7 +510,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 内存预留暂时失败时，该请求让其他会话或模态尝试接纳。包括预览工作区在内的资源释放后立即唤醒等待者。内存预留失败后最多等待 100 毫秒再试，期间无关通知不延后原重试时间，剩余等待仍计入内存等待。同一命名会话的后续请求不能越过它。等待期间若已有三次其他请求获准，该请求在槽位可用时获得优先权，直至成功、取消或超时。单请求超出硬预算时直接拒绝。
 
-**已实现。HTTP 请求时限。** Responses、Chat 和原生视频请求可分别指定以下请求头。值为十进制整数毫秒，重复、为空、越界或带单位均返回 400。模型解析、分词和媒体预检在入队前完成。
+**已实现。HTTP 请求时限。** Responses、Chat、原生视频及独立图像和语音请求可分别指定以下请求头。值为十进制整数毫秒，重复、为空、越界或带单位均返回 400，`error.param` 指明对应的请求头。模型解析、分词和媒体预检在入队前完成。
 
 | 请求头 | 范围及默认行为 | 到期处理 |
 | --- | --- | --- |
@@ -707,7 +707,7 @@ kernstride stop qwen4:oq4e
 
 | 接口 | 请求和结果 |
 | --- | --- |
-| [GET /v1/models](https://platform.openai.com/docs/api-reference/models/list)、`GET /v1/models/{id}` | 返回授权可见的已登记模型列表或单个模型对象。ID 与 CLI 标签一致。单模型查询在去除查询串后只解码一次百分号编码，允许编码的冒号和仓库名分隔符。查询不触发权重装载。 |
+| [GET /v1/models](https://platform.openai.com/docs/api-reference/models/list)、`GET /v1/models/{id}` | 返回授权可见的已登记模型列表或单个模型对象。ID 与 CLI 标签一致。单模型查询在去除查询串后只解码一次百分号编码，允许编码的冒号和仓库名分隔符。百分号编码不完整、解码后含控制字符或不是有效 UTF-8 时返回 400。查询不触发权重装载。 |
 | [POST /v1/chat/completions](https://platform.openai.com/docs/api-reference/chat/create) | 接受 `model`、`messages`、`max_completion_tokens`、`stream`、`stream_options.include_usage`。返回 `chat.completion` 或 `chat.completion.chunk`。支持单个 choice。 |
 | [POST /v1/responses](https://platform.openai.com/docs/api-reference/responses/create) | 接受 `model`、`instructions`、字符串或有序条目数组 `input`、`max_output_tokens`、`stream`。返回含 `id`、`status`、`output` 和 `usage` 的 Response 或具名 SSE 事件。Codex 使用此接口。 |
 
@@ -781,7 +781,7 @@ CLI 核对 Responses 的正文增量和完成事件。无正文时输出数组�
 
 默认仅允许回环地址，禁用跨域访问。配置密钥时校验 Bearer token，密钥和请求正文不写入默认日志。远程接入须经启用 TLS 和鉴权的代理。每个请求独立分配请求 ID 和可写会话。缓存按授权范围和[前缀身份](#前缀复用与状态发布)隔离，默认关闭 HTTP 请求的 SSD 持久化。不得将连接、模型标签或客户端提供的缓存键单独用作会话身份。
 
-请求须提供唯一的本机 `Host`，重复时返回 403。启用鉴权时须提供唯一的 `Authorization`，重复时返回 401。文本和媒体 POST 请求在读取正文前检查请求头。重复的 `Content-Type` 返回 400。单个 `Expect: 100-continue` 忽略大小写，通过头部检查后返回临时响应 100，重复或不支持的 `Expect` 返回 417。临时响应只表示可以上传正文，模型接纳仍须等待正文校验。
+请求须提供唯一的本机 `Host`，重复时返回 403。启用鉴权时须提供唯一的 `Authorization`，重复时返回 401。文本和媒体 POST 请求先确认端点可用，再检查请求时限，关闭的端点返回 404。语言请求的 `X-KernStride-Session` 只能出现一次，长度上限为 128 字节。重复或超长时在读取正文前返回 400，`error.param` 指明该请求头。重复的 `Content-Type` 返回 400。单个 `Expect: 100-continue` 忽略大小写，通过头部检查后返回临时响应 100，重复或不支持的 `Expect` 返回 417。临时响应只表示可以上传正文，模型接纳仍须等待正文校验。
 
 限制请求体、队列长度、等待时间和每条流的待发送字节数。依次执行鉴权与格式检查、模型解析、`prepare`、`admit`、`begin`，接纳前不发送 SSE 成功响应。文本请求先检查采样选项、工具、历史和全部媒体段的格式，再按模型能力探测媒体和选择网格。HTTP 和内嵌请求在启动媒体探测前检查视觉能力，不支持时返回首个媒体段的 `type` 路径。语音参数错误返回 400，`error.param` 指向 `voice`、`language`、`file` 或 `reference_audio` 等原字段。HTTP 响应不转发语音工作进程的底层诊断。错误使用 `error.message/type/param/code`，格式或上下文错误返回 400，鉴权失败 401，模型不存在 404，请求体过大 413，队列满 429，运行时暂不可用 503。流已开始后按对应协议发送错误并关闭，禁止伪造正常完成或重放已发布内容。断连、取消和慢客户端超时统一停止后续派发，等待在途 Ticket 完成后释放资源，只发布已确认的缓存状态。
 

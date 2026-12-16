@@ -1,6 +1,7 @@
 #pragma once
 #include <fcntl.h>
 #include <sys/file.h>
+#include "kernstride/json.hpp"
 #include "native.hpp"
 
 namespace ks {
@@ -55,6 +56,7 @@ inline S decode_model_id(std::string_view encoded) {
         check(static_cast<unsigned char>(c) >= 32 && c != 127, "model id encoding");
         id += c;
     }
+    check(engine::json::valid_utf8(id), "model id encoding");
     return id;
 }
 } // namespace ks

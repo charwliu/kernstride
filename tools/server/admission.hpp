@@ -23,11 +23,11 @@ struct AdmissionDeadline {
     }
 };
 
-inline std::chrono::milliseconds request_limit(std::string_view field, unsigned maximum) {
+inline std::chrono::milliseconds request_limit(std::string_view field, unsigned maximum, const char* key) {
     unsigned ms = 0;
-    check(!field.empty(), "empty request timeout");
+    check(!field.empty(), key);
     auto [end, error] = std::from_chars(field.data(), field.data() + field.size(), ms);
-    check(error == std::errc{} && end == field.data() + field.size() && ms && ms <= maximum, "request timeout");
+    check(error == std::errc{} && end == field.data() + field.size() && ms && ms <= maximum, key);
     return std::chrono::milliseconds(ms);
 }
 
