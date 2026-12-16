@@ -68,15 +68,19 @@ static void tool_probe_test() {
               "https://huggingface.co/org/repo/resolve/" + revision + "/config.json", "snapshot path");
     check(snapshot_url("org/repo", revision, "dflash2/model.safetensors") ==
               "https://huggingface.co/org/repo/resolve/" + revision + "/dflash2/model.safetensors", "draft path");
-    auto probe = [](S text, S status = "completed", V tokens = 130) {
+    auto probe = [](S text, S status = "completed", V tokens = 130, S fault = {}) {
         O part{{"type","output_text"},{"text",text}};
         O message{{"id","msg"},{"type","message"},{"role","assistant"},{"status","completed"},{"content",A{part}}};
+        if (!fault.empty()) message[fault] = O{};
         return accepts_red_probe(O{{"id","resp"},{"model","fixture"},{"object","response"},{"status",status},
                                    {"output",A{message}},{"usage",O{{"input_tokens",tokens}}}}, "fixture");
     };
     check(probe(" Red. ") && probe("RED") && !probe("not red") && !probe("red or blue") &&
           !probe("red","incomplete") && !probe("red","failed") && !probe("red","completed",64) &&
           !probe("red","completed",65.5), "red probe");
+    for (auto key : {"error", "incomplete_details"}) {
+        check(!probe("red", "completed", 130, key), "accepted inconsistent image probe");
+    }
     auto trial = [](int mode, bool wrong, bool duplicate, S fault = {}) {
         const bool parallel = mode == 1;
         return probe_tools("fixture", mode, [&](const O& body) -> V {
@@ -113,6 +117,21 @@ static void tool_probe_test() {
             bool resumed = body.at("tool_choice") == "none";
             O reply{{"object", "response"}, {"id", resumed ? "second" : "first"}, {"status", "completed"},
                     {"model", "fixture"}, {"output", output}};
+            auto& item = reply.at("output").at(0).as_object();
+            if (fault == "call_error" && !resumed) item["error"] = O{};
+            if (fault == "call_details" && !resumed) item["incomplete_details"] = O{};
+            if (fault == "message_error" && resumed) item["error"] = O{};
+            if (fault == "message_details" && resumed) item["incomplete_details"] = O{};
+            if (fault == "part_error" && resumed) item.at("content").at(0).as_object()["error"] = O{};
+            if (fault == "part_details" && resumed) item.at("content").at(0).as_object()["incomplete_details"] = O{};
+            if (fault == "wrapped" && resumed) reply["response"] = O{};
+            if (fault == "event_type" && resumed) reply["type"] = "response.completed";
+            if (fault == "control_id" && resumed) item["id"] = S("a\0b", 3);
+            if (fault == "chat" && resumed) reply["choices"] = A{};
+            if (fault == "event" && !resumed) reply["sequence_number"] = 0;
+            if (fault == "blank_response") reply["id"] = resumed ? "  " : " ";
+            if (fault == "blank_item") item["id"] = " ";
+            if (fault == "blank_call" && !resumed) item["call_id"] = "  ";
             if (fault == "error" && !resumed) reply["error"] = O{{"code", "failed"}};
             if (fault == "details" && resumed) reply["incomplete_details"] = O{};
             if (fault == "model" && resumed) reply["model"] = "other";
@@ -125,7 +144,9 @@ static void tool_probe_test() {
           "forced tool probes");
     check(!trial(false, true, false) && !trial(true, false, true), "unverified tool capabilities");
     for (auto fault : {"error", "details", "model", "replay", "partial", "namespace", "same_id", "duplicate_key",
-                       "role", "part", "unfinished", "suffix"}) {
+                       "role", "part", "unfinished", "suffix", "call_error", "call_details", "message_error",
+                       "message_details", "part_error", "part_details", "chat", "event", "wrapped", "event_type",
+                       "control_id", "blank_response", "blank_item", "blank_call"}) {
         check(!trial(0, false, false, fault), "accepted invalid probe: "s + fault);
     }
     check(!trial(1, false, false, "repeat_item") && !trial(1, false, false, "cross_id"), "duplicate probe item ID");

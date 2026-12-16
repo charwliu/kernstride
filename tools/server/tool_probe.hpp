@@ -1,13 +1,29 @@
 #pragma once
+#include <algorithm>
 #include "kernstride/json.hpp"
 #include "native.hpp"
 
 namespace ks {
+inline bool probe_id(const O& object, const char* key) {
+    auto value = object.if_contains(key);
+    if (!value || !value->is_string()) {
+        return false;
+    }
+    const auto& id = value->as_string();
+    return id.find_first_not_of(' ') != S::npos &&
+           std::ranges::none_of(id, [](unsigned char c) { return c < 32 || c == 127; });
+}
+
+inline bool probe_clean(const O& object) {
+    return get(object, "error").is_null() && get(object, "incomplete_details").is_null();
+}
+
 inline const A* completed_probe(const V& result, const S& model) {
     auto obj = result.if_object();
     if (!obj || get(*obj, "object") != "response" || get(*obj, "model") != V(model) ||
-        get(*obj, "status") != "completed" || !get(*obj, "error").is_null() ||
-        !get(*obj, "incomplete_details").is_null() || !get(*obj, "id").is_string() || field(*obj, "id").empty()) {
+        get(*obj, "status") != "completed" || !probe_clean(*obj) || !probe_id(*obj, "id") ||
+        obj->contains("choices") || obj->contains("sequence_number") || obj->contains("response") ||
+        obj->contains("type")) {
         return nullptr;
     }
     auto output = obj->if_contains("output");
@@ -17,13 +33,12 @@ inline const A* completed_probe(const V& result, const S& model) {
     std::set<S> ids;
     for (const auto& item : output->as_array()) {
         auto o = item.if_object();
-        if (!o || get(*o, "status") != "completed" || !get(*o, "id").is_string() || field(*o, "id").empty() ||
+        if (!o || get(*o, "status") != "completed" || !probe_clean(*o) || !probe_id(*o, "id") ||
             !ids.insert(field(*o, "id")).second) {
             return nullptr;
         }
         if (get(*o, "type") == "function_call" &&
-            (!get(*o, "call_id").is_string() || field(*o, "call_id").empty() ||
-             !ids.insert(field(*o, "call_id")).second)) {
+            (!probe_id(*o, "call_id") || !ids.insert(field(*o, "call_id")).second)) {
             return nullptr;
         }
     }
@@ -37,7 +52,7 @@ inline const V* probe_text(const O& message) {
         return nullptr;
     }
     auto part = content->as_array().front().if_object();
-    if (!part || get(*part, "type") != "output_text" || !get(*part, "text").is_string()) {
+    if (!part || !probe_clean(*part) || get(*part, "type") != "output_text" || !get(*part, "text").is_string()) {
         return nullptr;
     }
     return part->if_contains("text");
