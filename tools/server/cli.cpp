@@ -186,6 +186,23 @@ namespace {
             curl_easy_setopt(p, CURLOPT_HTTPHEADER, headers);
         }
 
+        static size_t collect(char* p, size_t a, size_t b, void* ctx) {
+            try {
+                auto& bytes = *static_cast<S*>(ctx);
+                if (a * b > engine::json::Limits{}.max_bytes - bytes.size()) {
+                    return 0;
+                }
+                bytes.append(p, a * b);
+                return a * b;
+            }
+            catch (...) {
+                return 0;
+            }
+        }
+        void collect_json(S& response) {
+            curl_easy_setopt(p, CURLOPT_WRITEFUNCTION, collect);
+            curl_easy_setopt(p, CURLOPT_WRITEDATA, &response);
+        }
         void go(const S& url) {
             curl_easy_setopt(p, CURLOPT_URL, url.c_str());
             auto rc = curl_easy_perform(p);
@@ -315,21 +332,7 @@ namespace {
         }
         curl_easy_setopt(curl.p, CURLOPT_PROXY, "");
         curl_easy_setopt(curl.p, CURLOPT_POSTFIELDS, body.c_str());
-        auto sink = +[](char* p, size_t a, size_t b, void* ctx) -> size_t {
-            try {
-                auto& bytes = *static_cast<S*>(ctx);
-                if (a * b > engine::json::Limits{}.max_bytes - bytes.size()) {
-                    return 0;
-                }
-                bytes.append(p, a * b);
-                return a * b;
-            }
-            catch (...) {
-                return 0;
-            }
-        };
-        curl_easy_setopt(curl.p, CURLOPT_WRITEFUNCTION, sink);
-        curl_easy_setopt(curl.p, CURLOPT_WRITEDATA, &response);
+        curl.collect_json(response);
         curl.go("http://" + opt.host + "/v1/responses");
         check(bool(engine::json::parse(response)), "invalid probe JSON");
         return j::parse(response);
@@ -794,33 +797,49 @@ stream_idle_timeout_ms = 600000
         opt.admin = opt.home / ("control-" + std::to_string(opt.port) + ".sock");
     }
     bool server_available(const S& name) {
-        Curl curl;
+        const bool hub = engine::is_hub_model_id(name);
+        check(valid_alias(name) || hub, "model");
         const bool managed = fs::is_socket(opt.admin);
-        if (managed && !opt.key.empty()) {
-            curl.header("Authorization: Bearer " + opt.key);
+        const S url = "http://" + opt.host + "/v1/models" + (managed ? "/" + name : "");
+        for (bool initial = true;; initial = false) {
+            Curl curl;
+            if (managed && !opt.key.empty()) {
+                curl.header("Authorization: Bearer " + opt.key);
+            }
+            S response;
+            curl.collect_json(response);
+            curl_easy_setopt(curl.p, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(curl.p, CURLOPT_PROXY, "");
+            curl_easy_setopt(curl.p, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+            curl_easy_setopt(curl.p, CURLOPT_TIMEOUT, 10L);
+            const auto rc = curl_easy_perform(curl.p);
+            long status = 0, os_error = 0;
+            curl_easy_getinfo(curl.p, CURLINFO_OS_ERRNO, &os_error);
+            curl_easy_getinfo(curl.p, CURLINFO_RESPONSE_CODE, &status);
+            // A failed recheck after registration must never switch execution modes.
+            if (initial && rc == CURLE_COULDNT_CONNECT && os_error == ECONNREFUSED) {
+                return false;
+            }
+            check(rc == CURLE_OK, curl_easy_strerror(rc));
+            check(managed, "No matching KernStride control socket");
+            const auto http = "HTTP " + std::to_string(status);
+            check(status == 200 || (status == 404 && initial && hub), http);
+            check(bool(engine::json::parse(response)), "invalid model lookup");
+            boost::system::error_code ec;
+            auto value = j::parse(response, ec);
+            check(!ec && value.is_object(), "invalid model lookup");
+            const auto& model = value.as_object();
+            if (status == 404) {
+                auto error = model.if_contains("error");
+                check(error && error->is_object() && get(error->as_object(), "code") == "model_not_found", http);
+                ensure_cached(name);
+                continue;
+            }
+            check(get(model, "object") == "model" && get(model, "id") == V(name) && get(model, "error").is_null(),
+                  "invalid model lookup");
+            check(!model.contains("endpoints"), "expected a language model");
+            return true;
         }
-        // Probe only the requested ID. An uncached Hub name may be registered after this probe.
-        S url = "http://" + opt.host + "/v1/models";
-        if (managed && (valid_alias(name) || engine::is_hub_model_id(name))) {
-            url += "/" + name;
-        }
-        curl_easy_setopt(curl.p, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(curl.p, CURLOPT_PROXY, "");
-        curl_easy_setopt(curl.p, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-        curl_easy_setopt(curl.p, CURLOPT_TIMEOUT, 10L);
-        curl_easy_setopt(curl.p, CURLOPT_WRITEFUNCTION, +[](char*, size_t a, size_t b, void*) { return a * b; });
-        const auto rc = curl_easy_perform(curl.p);
-        long status = 0, os_error = 0;
-        curl_easy_getinfo(curl.p, CURLINFO_OS_ERRNO, &os_error);
-        curl_easy_getinfo(curl.p, CURLINFO_RESPONSE_CODE, &status);
-        // Only a refused initial connection allows local execution. Never replay a request.
-        if (rc == CURLE_COULDNT_CONNECT && os_error == ECONNREFUSED) {
-            return false;
-        }
-        check(rc == CURLE_OK, curl_easy_strerror(rc));
-        check(managed, "No matching KernStride control socket");
-        check(status == 200 || status == 404, "HTTP " + std::to_string(status));
-        return true;
     }
     void run_remote(const S& name, const engine::cli::GenerationRequest& request) {
         A parts, messages;
@@ -849,7 +868,6 @@ stream_idle_timeout_ms = 600000
                   {vid ? "video_data" : "image_url", "data:" + mime.at(ext) + ";base64," + base64(read(x), false)}});
         }
         const bool media = !parts.empty(), interactive = !request.single_turn;
-        ensure_cached(name);
         using engine::cli::ChatInterrupt;
         ChatInterrupt interrupt(interactive);
         do {

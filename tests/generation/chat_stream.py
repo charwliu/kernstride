@@ -1,4 +1,5 @@
 """Exercise the CLI's stream reader and interrupt handling without a model."""
+import hashlib
 import http.server
 import json
 import os
@@ -17,9 +18,30 @@ requests = []
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
+        mode = self.server.lookup
+        self.server.lookups.append(self.path)
+        result = {"object": "model", "id": self.path.removeprefix("/v1/models/"), "created": 0,
+                  "owned_by": "kernstride"}
+        status = 200
+        if mode == "unrelated_404":
+            status, result = 404, {"error": {"code": "invalid_request"}}
+        elif mode == "unknown":
+            status, result = 404, {"error": {"code": "model_not_found"}}
+        elif mode == "other_id":
+            result["id"] = "other"
+        elif mode == "list":
+            result = {"object": "list", "data": [result]}
+        elif mode == "media":
+            result["endpoints"] = ["/v1/images/edits"]
+        elif mode == "error":
+            result["error"] = {"code": "failed"}
+        payload = json.dumps(result).encode()
+        if mode == "duplicate":
+            payload = b'{"id":"other",' + payload[1:]
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(b'{"data":[]}')
+        self.wfile.write(payload)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -227,6 +249,26 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
     os.environ.pop("KERNSTRIDE_API_KEY", None)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     cli = [str(pathlib.Path(sys.argv[1]).resolve() / "kernstride"), "run", "test"]
+    server.lookups = []
+    for server.lookup in ("unknown", "other_id", "list", "media", "error", "duplicate"):
+        result = subprocess.run(cli + ["next"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout and not requests, (server.lookup, result, requests)
+        assert server.lookups == ["/v1/models/test"], server.lookups
+        server.lookups.clear()
+    # A Hub registration can race with the first GET. Only an explicit model miss
+    # permits a recheck, and a second miss must not send the prompt.
+    repo = "org/fixture"
+    digest = hashlib.sha256(repo.encode()).hexdigest()
+    record = pathlib.Path(root) / f"model-hf@{digest}.json"
+    record.write_text(json.dumps({"id": repo, "created": 0}))
+    for server.lookup, count in [("unknown", 2), ("unrelated_404", 1)]:
+        result = subprocess.run(cli[:-1] + [repo, "next"], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10)
+        assert result.returncode and b"HTTP 404" in result.stderr and not requests, result
+        assert server.lookups == ["/v1/models/" + repo] * count, server.lookups
+        server.lookups.clear()
+    record.unlink()
+    server.lookup = "ok"
     fixture = pathlib.Path(root) / "transport.png"
     fixture.write_bytes(b"opaque")
     server.media = "failed"
