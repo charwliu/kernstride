@@ -245,12 +245,8 @@ struct Stream {
     }
     S response(const O& frame) {
         const auto type = field(frame, "type");
-        check(type.starts_with("response.") && (event.empty() || event == type), "unexpected response event");
+        check(type.starts_with("response.") && event == type, "unexpected response event");
         event.clear();
-        if (type == "response.failed") {
-            failed(frame.at("response").at("error"), "stream failed");
-            return {};
-        }
         check(get(frame, "sequence_number") == sequence, "invalid response sequence");
         if (sequence == 0) {
             check(type == "response.created", "missing response.created");
@@ -262,6 +258,13 @@ struct Stream {
         ++sequence;
         if (auto value = frame.if_contains("response"))
             check(field(value->as_object(), "id") == response_id, "changed response ID");
+        if (type == "response.failed") {
+            const auto& result = frame.at("response").as_object();
+            check(get(result, "status") == "failed" && get(result, "incomplete_details").is_null() &&
+                  get(result, "error").is_object(), "invalid failed response");
+            failed(result.at("error"), "stream failed");
+            return {};
+        }
         if (type == "response.completed" || type == "response.incomplete") {
             const auto& result = frame.at("response").as_object();
             check("response." + field(result, "status") == type && get(result, "error").is_null(),
@@ -272,11 +275,15 @@ struct Stream {
                    output.front().at("status") == result.at("status")), "inconsistent response output");
             if (type == "response.incomplete")
                 check(result.at("incomplete_details").at("reason") == "max_output_tokens", "incomplete reason");
+            else check(get(result, "incomplete_details").is_null(), "unexpected incomplete details");
             done = true;
             return {};
         }
         if (sequence <= 2) {
-            check(frame.contains("response"), "missing response");
+            const auto& result = frame.at("response").as_object();
+            check(get(result, "status") == "in_progress" && get(result, "error").is_null() &&
+                  get(result, "incomplete_details").is_null() && result.at("output").as_array().empty(),
+                  "invalid response start");
             return {};
         }
         // The CLI requests one assistant message with a single text part and no tools.
@@ -287,10 +294,11 @@ struct Stream {
             const auto& parts = item.at("content").as_array();
             if (type == "response.output_item.added") {
                 item_id = field(item, "id");
-                check(phase == Phase::empty && !item_id.empty() && parts.empty(), "invalid output start");
+                check(get(item, "status") == "in_progress" && phase == Phase::empty && !item_id.empty() && parts.empty(), "invalid output start");
                 phase = Phase::message;
             } else {
-                check(phase == Phase::part_done && field(item, "id") == item_id && parts.size() == 1 &&
+                check((get(item, "status") == "completed" || get(item, "status") == "incomplete") &&
+                      phase == Phase::part_done && field(item, "id") == item_id && parts.size() == 1 &&
                       parts.front().at("type") == "output_text" && str(parts.front().at("text")) == text,
                       "inconsistent output item");
                 completed_item = item;
@@ -318,11 +326,16 @@ struct Stream {
         return {};
     }
     void line(const S& data) {
-        if (data.empty() || data.starts_with(':')) return;
+        if (data.empty()) {
+            check(event.empty(), "missing event data");
+            return;
+        }
+        if (data.starts_with(':')) return;
         check(!done, "data after stream terminal");
         if (data.starts_with("event:")) {
             check(responses && event.empty(), "unexpected stream event");
             event = trim(data.substr(6));
+            check(!event.empty(), "empty stream event");
             return;
         }
         check(data.starts_with("data:"), "invalid stream field");

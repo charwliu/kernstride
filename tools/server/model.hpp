@@ -62,6 +62,10 @@ inline uint64_t budget() {
     check(sysctlbyname("hw.memsize", &bytes, &length, nullptr, 0) == 0, "memory budget", 503);
     return bytes / 4 * 3;
 }
+inline uint64_t effective_ram_bytes() {
+    const auto* header = engine::runtime::memory.data;
+    return header ? header->capacity : uint64_t(opt.ram) << 20;
+}
 inline uint32_t expert_slots(const O& entry) {
     if (!opt.expert_mib) {
         return 0;
@@ -215,7 +219,7 @@ struct Model {
             bytes += size;
         }
         check(!savings && bytes <= maximum &&
-                  (uint64_t(opt.ram) << 20) + sizeof(engine::runtime::WorkerMemory::Header) <= maximum - bytes,
+                  effective_ram_bytes() + sizeof(engine::runtime::WorkerMemory::Header) <= maximum - bytes,
               "memory budget",
               503);
         check(seal(root, files, &manifest) == manifest, "artifact identity", 503);

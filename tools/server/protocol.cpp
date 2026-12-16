@@ -63,6 +63,7 @@ bool function_name(const S& name) {
     static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
     return std::regex_match(name, pattern);
 }
+bool valid(const V&,const O&);
 void spec(O& o,int strict,const S& path,bool parameters=true){
  const auto prefix=path+".";
  for(const auto& [name,value]:o)if(value.is_null())check(name=="const"||name=="default",prefix+S(name));
@@ -80,6 +81,12 @@ void spec(O& o,int strict,const S& path,bool parameters=true){
  check(!o.contains("type")||!kinds.as_array().empty(),prefix+"type");
  std::set<S> types;
  for(auto& k:kinds.as_array())check(contains(A{"null","integer","boolean","number","object","array","string"},k)&&types.insert(str(k)).second,prefix+"type");
+ if(types.size()==1&&types.contains("integer")&&o.contains("minimum")&&o.contains("maximum")){
+    auto low=o.at("minimum"),high=o.at("maximum");
+    if(low.is_double())low=std::ceil(low.as_double());
+    if(high.is_double())high=std::floor(high.as_double());
+    check(numeric_order(low,high)<=0,prefix+"maximum");
+ }
  auto nested=[&](V& child,const S& key,bool top=false){
     check(child.is_object(),prefix+key);
     spec(child.as_object(),strict,prefix+key,top);
@@ -135,6 +142,12 @@ void spec(O& o,int strict,const S& path,bool parameters=true){
     }
  }
  if(auto a=o.if_contains("items"))nested(*a,"items");
+ if(auto literal=o.if_contains("const"))check(valid(*literal,o),prefix+"const");
+ if(auto values=o.if_contains("enum")){
+    O rules=o;
+    rules.erase("enum");
+    check(std::ranges::any_of(values->as_array(),[&](const V& v){return valid(v,rules);}),prefix+"enum");
+ }
 }
 bool valid(const V&v,const O&o){
  if(auto k=o.if_contains("type");k&&!contains(*k,v.is_object()?"object":v.is_string()?"string":v.is_array()?"array":v.is_bool()?"boolean":v.is_null()?"null":"number")&&
@@ -160,6 +173,20 @@ bool valid(const V&v,const O&o){
      (!o.contains("maximum")||numeric_order(v,o.at("maximum"))<=0);
  return true;
 }
+bool parse_argument(V& value){
+ if(!value.is_string())return false;
+ const auto text=str(value);
+ if(!engine::json::parse(text))return false; // Reject duplicate keys before Boost collapses them.
+ boost::system::error_code ec;
+ value=j::parse(text,ec);
+ return !ec;
+}
+S render_argument(const V& value,const S& path){
+ auto text=value.is_string()?str(value):serialize(value);
+ for(auto tag:{"</parameter>","</function>","<tool_call>","</tool_call>"})
+    check(text.find(tag)==S::npos,path);
+ return text;
+}
 // Keep raw strings when the schema permits them. Try each object-level
 // alternative as a unit, so values cannot be mixed across incompatible branches.
 bool convert_arguments(const O& raw,const O& schema,O& result,const O& root){
@@ -171,36 +198,46 @@ bool convert_arguments(const O& raw,const O& schema,O& result,const O& root){
     if(!rule||*rule==true)continue;
     if(*rule==false)return false;
     if(valid(value,rule->as_object()))continue;
-    if(!value.is_string())return false;
-    const auto text=str(value);
-    if(!engine::json::parse(text))return false; // Reject duplicate keys before Boost collapses them.
-    boost::system::error_code ec;
-    value=j::parse(text,ec);
-    if(ec||!valid(value,rule->as_object()))return false;
+    if(!parse_argument(value)||!valid(value,rule->as_object()))return false;
  }
- // Do not discard a conversion that an enclosing const or enum requires.
  if(valid(candidate,schema) && (&schema == &root || valid(candidate,root))){
     result=std::move(candidate);
     return true;
  }
+ size_t best=0;
+ bool found=false;
+ auto consider=[&](O converted){
+    size_t preserved=0;
+    for(const auto& field:converted)preserved+=field.value().is_string();
+    if(!found||preserved>best||(preserved==best&&serialize(converted)<serialize(result))){
+       best=preserved;
+       found=true;
+       result=std::move(converted);
+    }
+ };
+ // Object literals constrain several fields together. Follow their types
+ // directly instead of enumerating every string/JSON combination.
+ auto literal=[&](const V& target){
+    if(!target.is_object()||target.as_object().size()!=candidate.size())return;
+    O converted=candidate;
+    for(auto& [key,value]:converted){
+       auto expected=target.as_object().if_contains(key);
+       if(!expected)return;
+       if(value.is_string()&&!expected->is_string()&&!parse_argument(value))return;
+       if(!equivalent(value,*expected))return;
+    }
+    if(valid(converted,schema)&&valid(converted,root))consider(std::move(converted));
+ };
+ if(auto v=schema.if_contains("const"))literal(*v);
+ if(auto values=schema.if_contains("enum"))for(const auto& v:values->as_array())literal(v);
  if(auto branches=schema.if_contains("anyOf")){
-    size_t best = 0;
-    bool found = false;
     for(auto& branch:branches->as_array()){
        O converted;
-       if(convert_arguments(candidate,branch.as_object(),converted,root)&&valid(converted,schema)){
-          size_t preserved = 0;
-          for(const auto& field:converted) preserved += field.value().is_string();
-          if(!found || preserved > best || (preserved == best && serialize(converted) < serialize(result))){
-             best = preserved;
-             found = true;
-             result = std::move(converted);
-          }
-       }
+       if(convert_arguments(candidate,branch.as_object(),converted,root)&&valid(converted,schema))
+          consider(std::move(converted));
     }
-    return found;
  }
- return false;
+ return found;
 }
 // History metadata is validated but never included in the prompt.
 template<class F>
@@ -280,6 +317,15 @@ S content(const V& v,const S& path){
 Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile,const MediaControl& control,const ResolveProfile& resolve):chat(c){
  keys(b,"model stream temperature top_p tools tool_choice parallel_tool_calls store metadata prompt_cache_key user stream_options "s+
  (chat?"messages max_tokens max_completion_tokens n reasoning_effort":"input instructions max_output_tokens include text client_metadata truncation background reasoning previous_response_id"));
+ for(auto key:{"metadata","client_metadata"})if(auto map=b.if_contains(key);map&&!map->is_null()){
+    check(map->is_object()&&map->as_object().size()<=16,key);
+    for(const auto& [name,value]:map->as_object()){
+       check(!name.empty()&&name.size()<=64&&name.find('\0')==S::npos,key);
+       check(value.is_string()&&value.as_string().size()<=512&&value.as_string().find('\0')==S::npos,S(key)+"."+S(name));
+    }
+ }
+ for(auto key:{"prompt_cache_key","user"})if(auto v=b.if_contains(key);v&&!v->is_null())
+    check(v->is_string()&&v->as_string().size()<=512&&v->as_string().find('\0')==S::npos,key);
  check(get(b,"model").is_string(),"model");
  model=field(b,"model");check(!model.empty(),"model");
  auto flag=[&](const S& key,bool fallback){
@@ -496,7 +542,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
        S body="<function="+name+">\n";
        for(auto&[k,x]:args.as_object()){
           check(parameter_name(k),base+".arguments");
-          body+="<parameter="+S(k)+">\n"+(x.is_string()?str(x):serialize(x))+"\n</parameter>\n";
+          body+="<parameter="+S(k)+">\n"+render_argument(x,base+".arguments")+"\n</parameter>\n";
        }
        turns.back().calls.push_back(body+"</function>\n");
     }
@@ -569,7 +615,9 @@ A Request::calls(S raw)const{
  rawArgs[k]=std::move(value);ws();
  }
  consume("</function>");consume(close);ws();
- check(convert_arguments(rawArgs,schema,args,schema),"arguments");O call{{"name",name},{"arguments",serialize(args)},{"call_id",uid("call_")}};
+ check(convert_arguments(rawArgs,schema,args,schema),"arguments");
+ for(const auto& field:args)render_argument(field.value(),"arguments");
+ O call{{"name",name},{"arguments",serialize(args)},{"call_id",uid("call_")}};
  if(namespaces.contains(name)){auto pos=name.find('.');call["namespace"]=name.substr(0,pos);call["name"]=name.substr(pos+1);}
  result.emplace_back(call);
  }

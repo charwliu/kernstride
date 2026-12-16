@@ -236,8 +236,7 @@ struct MediaEndpoints {
     }
     std::pair<S, S> handle(const S& path, const O& body, const Transfer& connected) {
         Temp temp;
-        auto save = [&](S encoded, S name) {
-            const S key = name == "reference" ? "reference_audio" : name == "audio" ? "file" : "image";
+        auto save = [&](S encoded, S name, const S& key) {
             S data;
             try { data = base64(std::move(encoded), true); }
             catch (const Error& e) { throw Error(key, e.status, e.code); }
@@ -261,7 +260,7 @@ struct MediaEndpoints {
             keys(body, "model stream file language response_format");
 
             check(field(body, "response_format", "json") == "json", "response_format");
-            auto input = save(field(body, "file"), "audio");
+            auto input = save(field(body, "file"), "audio", "file");
             resolve();
             auto selected = load(id);
             auto result =
@@ -293,7 +292,7 @@ struct MediaEndpoints {
             if (body.contains("reference_audio")) {
                 check(!system, "reference_audio");
                 check(voice.empty(), "voice");
-                auto reference = save(field(body, "reference_audio"), "reference");
+                auto reference = save(field(body, "reference_audio"), "reference", "reference_audio");
                 auto selected = load(id);
                 terminal = run(ks_prepare_voice_clone(
                                    selected.get(), text.c_str(), locale.c_str(), reference.c_str(), transcript.c_str(), destination),
@@ -313,38 +312,53 @@ struct MediaEndpoints {
         keys(body, "model stream prompt size n response_format image steps seed guidance");
 
         bool edit = path == "/v1/images/edits";
-        check(edit == body.contains("image") && get(body, "n", 1) == 1 &&
-                  field(body, "response_format", "b64_json") == "b64_json",
-              "image options");
-        auto size = field(body, "size", "1024x1024"), prompt = field(body, "prompt");
-        check(std::regex_match(size, std::regex("[1-9][0-9]{1,4}x[1-9][0-9]{1,4}")) && prompt.find('\0') == S::npos,
-              "prompt or size");
+        check(edit == body.contains("image"), "image");
+        auto integer = [&](const S& key, uint64_t fallback) {
+            auto v = body.if_contains(key);
+            if (!v) return fallback;
+            check(v->is_uint64() || (v->is_int64() && v->as_int64() >= 0), key);
+            return v->to_number<uint64_t>();
+        };
+        check(integer("n", 1) == 1, "n");
+        check(field(body, "response_format", "b64_json") == "b64_json", "response_format");
+        check(get(body, "prompt").is_string(), "prompt");
+        auto prompt = field(body, "prompt");
+        check(!prompt.empty() && prompt.size() <= 32768 && prompt.find('\0') == S::npos, "prompt");
+        if (auto v = body.if_contains("size")) check(v->is_string(), "size");
+        auto size = field(body, "size", "1024x1024");
+        check(std::regex_match(size, std::regex("[1-9][0-9]{1,4}x[1-9][0-9]{1,4}")), "size");
         KSImageRequest r{};
         auto output = temp.path / "out";
         r.output = output.c_str();
         r.prompt = prompt.c_str();
         r.width = std::stoul(size);
         r.height = std::stoul(size.substr(size.find('x') + 1));
-        r.steps = get(body, "steps", 40).to_number<unsigned>();
-        r.guidance = get(body, "guidance", 1).to_number<float>();
-        r.seed = get(body, "seed", 0).to_number<uint64_t>();
-        check(!prompt.empty() && prompt.size() <= 32768, "prompt");
+        auto steps = integer("steps", 40);
+        check(steps && steps <= 1000, "steps");
+        r.steps = static_cast<unsigned>(steps);
+        if (auto v = body.if_contains("guidance")) check(v->is_number(), "guidance");
+        auto guidance = get(body, "guidance", 1).to_number<double>();
+        check(guidance >= 1 && guidance <= 100, "guidance");
+        r.guidance = static_cast<float>(guidance);
+        r.seed = integer("seed", 0);
         check(r.width <= 4096 && r.height <= 4096 && !(r.width % 32 || r.height % 32) &&
               r.width * r.height <= 16384 * 256, "size");
-        check(r.steps && r.steps <= 1000, "steps");
-        check(r.guidance >= 1 && r.guidance <= 100, "guidance");
         r.reference_resolution = 1024;
         std::vector<P> inputs;
         std::vector<const char*> filenames;
         if (edit) {
             auto& files = body.at("image");
             if (files.is_array()) {
-                check(!files.as_array().empty() && files.as_array().size() <= 8, "image count");
+                check(!files.as_array().empty() && files.as_array().size() <= 8, "image");
                 for (auto& file : files.as_array()) {
-                    inputs.push_back(save(str(file), std::to_string(inputs.size())));
+                    auto index = std::to_string(inputs.size());
+                    auto key = "image[" + index + "]";
+                    check(file.is_string(), key);
+                    inputs.push_back(save(str(file), index, key));
                 }
             } else {
-                inputs.push_back(save(str(files), "ref"));
+                check(files.is_string(), "image");
+                inputs.push_back(save(str(files), "ref", "image"));
             }
             for (auto& file : inputs) {
                 filenames.push_back(file.c_str());

@@ -41,20 +41,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
 
         if self.path.endswith("/responses"):
-            if self.server.media == "failed":
-                event({"type": "response.failed", "response": {"error": error}})
-                return
             mode = self.server.media
             seq = 0
 
             def send(kind, **data):
                 nonlocal seq
+                if mode != "missing_event":
+                    name = "other" if mode == "wrong_event" else kind
+                    self.wfile.write(f"event: response.{name}\n".encode())
                 event(dict(type="response." + kind, sequence_number=seq, **data))
                 seq += 1
 
             for status in ("created", "in_progress"):
-                send(status, response=dict(id="resp_a", status="in_progress", output=[]))
+                start = dict(id="resp_a", status="in_progress", output=[])
+                if mode == "failed_start":
+                    start.update(status="failed", error=error)
+                if mode == "early_output":
+                    start["output"] = [{}]
+                send(status, response=start)
+            if mode == "failed":
+                send("failed", response=dict(id="resp_a", status="failed", error=error))
+                return
             item = dict(id="msg", type="message", role="assistant", status="in_progress", content=[])
+            if mode == "bad_item":
+                item["status"] = "completed"
             send("output_item.added", output_index=0, item=item)
             part = dict(type="output_text", text="")
             identity = dict(output_index=0, content_index=0, item_id="msg")
@@ -73,7 +83,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if mode == "missing":
                 return
             terminal = dict(id="resp_a", status=status, output=[] if mode == "wrong_output" else [item])
-            if mode == "length":
+            if mode in ("length", "bad_details"):
                 terminal["incomplete_details"] = dict(reason="max_output_tokens")
             send(status, response=terminal)
             if mode == "late":
@@ -140,7 +150,8 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
+    for server.media in ("missing_event", "wrong_event", "failed_start", "early_output", "bad_item", "bad_details",
+                         "missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
         result = subprocess.run(cli + ["--image", str(fixture)], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
         assert (result.returncode == 0) == (server.media in ("ok", "length")), (server.media, result)

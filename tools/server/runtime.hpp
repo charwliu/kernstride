@@ -117,7 +117,7 @@ struct Resident {
         child.close();
         std::map<S, S> vars{{"DRAFT", opt.mode}, {"KV", opt.kv},
                             {"ROWS", std::to_string(opt.rows)},
-                            {"RAM", std::to_string(opt.ram)},
+                            {"RAM", std::to_string(effective_ram_bytes() >> 20)},
                             {"RESTORE_BYTES", std::to_string(model->restore_budget)},
                             {"FEATURE_RAM", std::to_string(opt.features)}};
         {
