@@ -2058,8 +2058,8 @@ public:
         const bool verify8 = serial_math && tokens == 8;
         const bool column = verify8 || (serial_math && tokens == 3);
         const bool column_q4 = column && bits(0) == 4 && bits(1) == 4 && bits(2) == 4;
-        const bool chained = column_q4 && device.apple_gpu_family() == 9 && hidden / 64 <= 64;
         const bool column_q8 = column && bits(0) == 8 && bits(1) == 8 && bits(2) == 8;
+        const bool chained = (column_q4 || (column_q8 && tokens == 3)) && device.apple_gpu_family() == 9 && hidden / 64 <= 64;
         const bool mpp_q8 = verify8 && column_q8 && device.apple_gpu_family() == 9;
         // Bound both indirect grids even when every route is distinct.
         const uint32_t tile_rows =
@@ -2105,7 +2105,7 @@ public:
         const auto grids = expert_grids(routed[0], tiles, count, chained);
         for (auto [tile_list, grid, second] : grids) {
             if (chained) {
-                kernel("tensor_affine_column_moe_chained_q4",
+                kernel(column_q4 ? "tensor_affine_column_moe_chained_q4" : "tensor_affine_column_moe_chained_q8",
                        {max_tiles * (intermediate / 32 + hidden / 64), 1, 1},
                        64,
                        {read(input),
@@ -2893,7 +2893,7 @@ public:
         const uint32_t tiles = rows / GGUF_COLUMN_COLUMNS;
         const bool wide = tokens >= 8 && rows >= 8192;
         const bool full = tokens == 8 && rows >= 2048;
-        const uint32_t panels = full ? 1 : (tokens - 1) / (wide ? GGUF_WIDE_COLUMN_ROWS : GGUF_COLUMN_ROWS) + 1;
+        const uint32_t panels = (full || tokens == 3) ? 1 : (tokens - 1) / (wide ? GGUF_WIDE_COLUMN_ROWS : GGUF_COLUMN_ROWS) + 1;
         const uint32_t splits =
             DispatchPolicy{device.device_name(), device.gpu_core_count()}.tiled_column_splits(rows, columns, bits16);
         const uint64_t elements = uint64_t{tokens} * rows;
@@ -2905,7 +2905,8 @@ public:
             initial_.emplace(id, std::vector<std::byte>(bytes));
             counters = update(id);
         }
-        kernel(std::string(kernel_name) + (full   ? "_r8"
+        kernel(std::string(kernel_name) + (tokens == 3 ? "_r3"
+                                           : full ? "_r8"
                                            : wide ? "_wide"
                                                   : ""),
                {tiles, splits, panels},
@@ -3023,9 +3024,12 @@ public:
                 "Metal HC column shape");
         const auto planes = tiled_q8_register_planes(device, {weights, 4 * hidden, {}}, rank);
         const bool four_rows = tokens == 8 && rank == 32 * GGUF_COLUMN_SPLITS;
-        const auto panel = four_rows ? 4u : GGUF_COLUMN_ROWS;
+        const bool three_rows = tokens == 3 && rank == 32 * GGUF_COLUMN_SPLITS && hidden == 2048;
+        const auto panel = three_rows ? 3u : four_rows ? 4u : GGUF_COLUMN_ROWS;
         const auto name =
-            four_rows && hidden == 2048 ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r8_w2048"
+            three_rows ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r3_w2048"
+                                      : "tensor_tiled_hc_column_mix_r3_w2048")
+            : four_rows && hidden == 2048 ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r8_w2048"
                                                        : "tensor_tiled_hc_column_mix_r8_w2048")
             : four_rows
                 ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r8" : "tensor_tiled_hc_column_mix_r8")

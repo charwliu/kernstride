@@ -1901,8 +1901,8 @@ void check_native_expert_dirty_padding(const std::filesystem::path& library) {
                 codes[j] = uint8_t((j * 19 + j / width * 7 + i) % (1u << b));
             tensors[i] = fixtures[i].affine_weights(width, width, n, b, i < 3 ? 64 : 128, codes);
         }
-        for (const auto [tokens, tile] : std::array<std::pair<uint32_t, uint32_t>, 15>{
-                 {{1, 0}, {2, 0}, {4, 0}, {5, 0}, {8, 0}, {13, 0}, {16, 0}, {5, 8}, {9, 8}, {17, 8}, {33, 8},
+        for (const auto [tokens, tile] : std::array<std::pair<uint32_t, uint32_t>, 16>{
+                 {{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {8, 0}, {13, 0}, {16, 0}, {5, 8}, {9, 8}, {17, 8}, {33, 8},
                   {5, 32}, {9, 32}, {17, 32}, {33, 32}}}) {
             const uint32_t slots = !tile && tokens >= 4 ? 8 : 2;
             Builder builder;
@@ -1951,15 +1951,15 @@ void check_native_expert_dirty_padding(const std::filesystem::path& library) {
                     const auto inject = builder.constant("Residual injection", std::as_bytes(std::span(zeros)));
                     residual = builder.floats(uint64_t{tokens} * width * 4, "Residual", Kind::state);
                     builder.zero(*residual);
-                    const bool chained = tokens == 8 && bits == 4 && device.apple_gpu_family() == 9;
+                    const bool chained = (tokens == 3 || (tokens == 8 && bits == 4)) && device.apple_gpu_family() == 9;
                     builder.short_affine_experts(device, routed, shared, x, routes, prob, gate, *residual, inject,
                                                  flag, tokens, slots, experts, width, width, {},
-                                                 tokens >= 8 && (!chained || dirty));
+                                                 (tokens == 3 || tokens >= 8) && (!chained || dirty));
                     // Use the original two-row Column reference on the clean
                     // pass. The fixture has at most ten distinct routed experts,
                     // so both descriptor grids fit the eight-row allocation.
-                    if (tokens == 8) {
-                        const bool mpp = bits == 8 && device.apple_gpu_family() == 9;
+                    if (tokens == 8 || tokens == 3) {
+                        const bool mpp = tokens == 8 && bits == 8 && device.apple_gpu_family() == 9;
                         const std::string path = chained && !dirty ? "short" : mpp ? "mpp" : "column";
                         unsigned matched = 0;
                         for (size_t i = first_node; i < builder.description.nodes.size(); ++i) {
@@ -1975,8 +1975,9 @@ void check_native_expert_dirty_padding(const std::filesystem::path& library) {
                             if (!k->function.starts_with("tensor_affine_" + path + "_moe_")) continue;
                             ++matched;
                             if (chained && dirty) {
-                                require(k->function == "tensor_affine_column_moe_chained_q4", ErrorCode::numerical,
-                                        "Expected chained Q4 experts");
+                                require(k->function == (bits == 4 ? "tensor_affine_column_moe_chained_q4"
+                                                                 : "tensor_affine_column_moe_chained_q8"),
+                                        ErrorCode::numerical, "Expected chained experts");
                             } else if (!dirty && !chained) {
                                 k->function.replace(k->function.find(path), path.size(), "short");
                             }
@@ -2313,7 +2314,7 @@ void check_column_row_parity(const std::filesystem::path& library, uint32_t rows
     const auto weights = fixture.affine_weights(rows, columns, 1, bits, 64, codes);
     auto device = take(gpu::MetalMatvec::create(library, 48u << 20));
     for (const uint32_t tokens : {2u, 3u, 4u, 8u, 13u, max_tokens}) {
-        if (head_bits && tokens != 8) continue;
+        if (head_bits && tokens != 8 && tokens != 3) continue;
         gpu::detail::MetalTensorGraphBuilder builder;
         builder.description.key = {"tiled-column", "fp32", "test", device.graph_device_generation(),
                                    tokens, 1, graph::OutputMode::full_logits};
@@ -2332,7 +2333,7 @@ void check_column_row_parity(const std::filesystem::path& library, uint32_t rows
                              : builder.tiled_q8_column(device, weight, x, rows, columns, count);
         };
         const auto batched = project(input, tokens);
-        if (head_bits && columns == 2048 && rows == 8192 && device.apple_gpu_family() == 9) {
+        if (head_bits && tokens == 8 && columns == 2048 && rows == 8192 && device.apple_gpu_family() == 9) {
             const auto& kernel = std::get<graph::Kernel>(builder.description.nodes.back().operation);
             require(kernel.function == (head_bits == 6 ? "tensor_q6_mpp_logits_r8" : "tensor_q8_mpp_logits_r8"), ErrorCode::numerical,
                     "Eight-row vocabulary head did not select MPP");
@@ -2361,15 +2362,15 @@ void check_column_row_parity(const std::filesystem::path& library, uint32_t rows
     }
 }
 
-void check_fused_q8_eight_rows(const std::filesystem::path& library, std::array<uint32_t, 3> widths,
-                               uint32_t stride) {
+void check_fused_q8_rows(const std::filesystem::path& library, std::array<uint32_t, 3> widths,
+                               uint32_t stride, uint32_t tokens) {
     using Kind = graph::ResourceKind;
     using Builder = gpu::detail::MetalTensorGraphBuilder;
-    constexpr uint32_t tokens = 8, columns = 2048;
+    constexpr uint32_t columns = 2048;
     const uint32_t live = widths[0] + widths[1] + widths[2];
     auto device = take(gpu::MetalMatvec::create(library, 128u << 20));
     Builder builder;
-    builder.description.key = {"fused-q8-eight", "bf16", "test", device.graph_device_generation(),
+    builder.description.key = {"fused-q8-rows", "bf16", "test", device.graph_device_generation(),
                                tokens, 1, graph::OutputMode::full_logits};
     std::array<Fixture, 3> files;
     std::array<Tensor, 3> weights;
@@ -2405,7 +2406,7 @@ void check_fused_q8_eight_rows(const std::filesystem::path& library, std::array<
     for (uint32_t row = 0; row < tokens; ++row) {
         require(std::memcmp(result[0].data() + row * stride * sizeof(uint16_t),
                             result[row + 1].data(), live * sizeof(uint16_t)) == 0,
-                ErrorCode::numerical, "Eight-row fused Q8 projection differs from single-row projection");
+                ErrorCode::numerical, "Fused Q8 projection differs from single-row projection");
     }
 }
 
@@ -5198,8 +5199,10 @@ int main(int argc, char** argv) {
         }
         check_affine_q8_split_k(argv[1]);
         check_affine_register_tiles(argv[1]);
-        check_fused_q8_eight_rows(argv[1], {8192, 4096, 64}, 12544);
-        check_fused_q8_eight_rows(argv[1], {8192, 512, 512}, 9216);
+        for (auto rows : {3u, 8u}) {
+            check_fused_q8_rows(argv[1], {8192, 4096, 64}, 12544, rows);
+            check_fused_q8_rows(argv[1], {8192, 512, 512}, 9216, rows);
+        }
         check_column_row_parity(argv[1], 64, 2048);
         check_column_row_parity(argv[1], 2048, 4096);
         check_column_row_parity(argv[1], 8192, 256);

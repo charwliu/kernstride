@@ -412,27 +412,28 @@ inline void tiled_column_project(
     threadgroup float (&parts)[GGUF_COLUMN_SPLITS][Panel][GGUF_COLUMN_COLUMNS]) {
     const uint columns = shape.y, stride = shape.z, splits = shape.w;
     const uint row_start = group.z * Panel;
-    const uint rows = min(uint(Panel), shape.x - row_start);
+    const uint rows = Panel == 3 ? 3u : min(uint(Panel), shape.x - row_start);
     const uint groups = columns / 32, column = group.x * GGUF_COLUMN_COLUMNS + lane;
     const uint begin = group.y * groups / splits, end = (group.y + 1) * groups / splits;
     const uint first = begin + sg * (end - begin) / GGUF_COLUMN_SPLITS;
     const uint last = begin + (sg + 1) * (end - begin) / GGUF_COLUMN_SPLITS;
     float sums[Panel];
     // Keep native FP16 weight rounding and the 32-term FP32 chain.
-    // An eight-row panel reuses each decoded chunk across the entire batch.
+    // Full three- and eight-row panels decode each weight chunk once.
     // Pair independent rows for both fused and standalone projections. This
     // bounds live activations without changing the FP32 chain within a row.
     constexpr bool pair_rows = Panel == 8 && Ep == EpNone;
-    column_dot_rows<F, Panel, Panel == 8, pair_rows>(
+    column_dot_rows<F, Panel, Panel == 8 || Panel == 3, pair_rows>(
                                     [&](uint r) { return input + ulong(row_start + r) * columns; },
                                     Panel == 8 ? 8u : rows, columns, codes, high, meta, column,
                                     first, last, table, sums);
-    if constexpr (Panel == 8 && Ep == EpNone) {
-        static_assert(GGUF_COLUMN_SPLITS == Panel);
+    if constexpr ((Panel == 8 || Panel == 3) && Ep == EpNone) {
+        static_assert(Panel <= GGUF_COLUMN_SPLITS);
         // One SIMD group per output row, in the same order as the scalar reduction.
         if (splits == 1) {
             for (uint r = 0; r < Panel; ++r) parts[sg][r][lane] = sums[r];
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg >= Panel) return;
             float total = 0.f;
             for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += parts[s][sg][lane];
             output[ulong(row_start + sg) * output_stride + column_offset + column] = Out(total);
@@ -525,9 +526,13 @@ TILED_COLUMN(tensor_tiled_q8_column_low_wide, FmtAF8G64, bfloat, EpHyperLow, GGU
 TILED_COLUMN(tensor_tiled_q8_column_logits_wide, FmtAF8G64, float, EpNone, GGUF_WIDE_COLUMN_ROWS)
 TILED_COLUMN(tensor_tiled_q6_column_logits_wide, FmtAF6G64, float, EpNone, GGUF_WIDE_COLUMN_ROWS)
 TILED_COLUMN(tensor_tiled_q8_column_bf16_r8, FmtAF8G64, bfloat, EpNone, 8)
+TILED_COLUMN(tensor_tiled_q8_column_bf16_r3, FmtAF8G64, bfloat, EpNone, 3)
 TILED_COLUMN(tensor_tiled_q8_column_low_r8, FmtAF8G64, bfloat, EpHyperLow, 8)
+TILED_COLUMN(tensor_tiled_q8_column_low_r3, FmtAF8G64, bfloat, EpHyperLow, 3)
 TILED_COLUMN(tensor_tiled_q8_column_logits_r8, FmtAF8G64, float, EpNone, 8)
+TILED_COLUMN(tensor_tiled_q8_column_logits_r3, FmtAF8G64, float, EpNone, 3)
 TILED_COLUMN(tensor_tiled_q6_column_logits_r8, FmtAF6G64, float, EpNone, 8)
+TILED_COLUMN(tensor_tiled_q6_column_logits_r3, FmtAF6G64, float, EpNone, 3)
 #undef TILED_COLUMN
 
 // HyperMix column epilogue. Keep each stream's gate in the threadgroup.
@@ -538,9 +543,9 @@ kernel void tiled_column_hc_mix(device const bfloat* input [[buffer(0)]],
                                  constant uint3& p [[buffer(5)]], uint2 tile [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint first = tile.y * Panel;
-    // Eight rank-256 rows use two full panels. Each SIMD group owns
-    // exactly one 32-element dot and reuses its weights across four rows.
-    constexpr bool full = Panel == 4;
+    // Rank-256 batches of three or eight use one or two complete panels.
+    // Each SIMD group owns a single 32-element dot across the panel.
+    constexpr bool full = Panel == 4 || Panel == 3;
     // Specialize the rank as well as the split range so weight-plane
     // strides and activation row offsets are constants in the full panel.
     const uint k = full ? 32u * GGUF_COLUMN_SPLITS : p.x;
@@ -582,7 +587,9 @@ TILED_COLUMN_HC(tensor_tiled_hc_column_mix_bf16, bfloat, GGUF_COLUMN_ROWS, 0)
 TILED_COLUMN_HC(tensor_tiled_hc_column_mix_r8, float, 4, 0)
 TILED_COLUMN_HC(tensor_tiled_hc_column_mix_bf16_r8, bfloat, 4, 0)
 TILED_COLUMN_HC(tensor_tiled_hc_column_mix_r8_w2048, float, 4, 2048)
+TILED_COLUMN_HC(tensor_tiled_hc_column_mix_r3_w2048, float, 3, 2048)
 TILED_COLUMN_HC(tensor_tiled_hc_column_mix_bf16_r8_w2048, bfloat, 4, 2048)
+TILED_COLUMN_HC(tensor_tiled_hc_column_mix_bf16_r3_w2048, bfloat, 3, 2048)
 #undef TILED_COLUMN_HC
 
 template <class F>

@@ -352,7 +352,8 @@ kernel void tensor_affine_column_moe_down<ExpertFormats<FmtAF8G64>, true>(device
 // Adapted from Splash moe_expert_gguf_chained. A down group either observes
 // its ready flag or hands its column back to the last gate/up producer.
 // The second exchange owns the column, even if all consumers ran first.
-kernel void tensor_affine_column_moe_chained_q4(
+template<class Formats>
+kernel void tensor_affine_column_moe_chained(
     device bfloat* input [[buffer(0)]], device const MoeTileDescriptor* tiles [[buffer(1)]],
     device const uint* count [[buffer(2)]], device uchar* grw [[buffer(3)]], device uchar* grm [[buffer(4)]],
     device uchar* urw [[buffer(5)]], device uchar* urm [[buffer(6)]], device uchar* gsw [[buffer(7)]],
@@ -363,7 +364,6 @@ kernel void tensor_affine_column_moe_chained_q4(
     constant MoeGgufGateUpParams& p [[buffer(19)]], constant MoeAffineDownParams& d [[buffer(20)]],
     uint i [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
-    using Formats = ExpertFormats<FmtAF4G64>;
     constexpr uint ready = 1, delegated = 2;
     const uint gates = p.output_size / 32, downs = d.output_size / 64, producers = gates * count[0];
     const uint y = i < producers ? i / gates : (i - producers) / downs;
@@ -402,6 +402,16 @@ kernel void tensor_affine_column_moe_chained_q4(
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     down(x);
 }
+
+#define CHAINED_MOE(Name, Format) \
+template [[host_name(#Name)]] kernel void tensor_affine_column_moe_chained<ExpertFormats<Format>>( \
+    device bfloat*, device const MoeTileDescriptor*, device const uint*, \
+    device uchar*, device uchar*, device uchar*, device uchar*, device uchar*, device uchar*, device uchar*, device uchar*, \
+    device bfloat*, device const uint*, device uchar*, device uchar*, device uchar*, device uchar*, \
+    device bfloat*, device atomic_uint*, constant MoeGgufGateUpParams&, constant MoeAffineDownParams&, uint, uint, uint, uint);
+CHAINED_MOE(tensor_affine_column_moe_chained_q4, FmtAF4G64)
+CHAINED_MOE(tensor_affine_column_moe_chained_q8, FmtAF8G64)
+#undef CHAINED_MOE
 
 template<class Formats>
 kernel void tensor_affine_short_moe_gate(device bfloat* input [[buffer(0)]], device const MoeTileDescriptor* tiles [[buffer(1)]],
