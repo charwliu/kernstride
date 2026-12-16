@@ -125,6 +125,11 @@ struct LocalInferenceAudit {
         let prepared = try runtime.prepare(.chat(query))
         let budget = prepared.countInputTokens
         query.input = []
+        var invalid = prepared.events(session:"prepared\0x").makeAsyncIterator()
+        do {
+            _ = try await invalid.next()
+            throw InferenceError("Invalid session admitted")
+        } catch let error as InferenceError where error.description == "Invalid session" {}
         var checked = false
         for try await data in prepared.events(session:"prepared") {
             let event = try JSONSerialization.jsonObject(with:data) as? [String:Any]
@@ -146,6 +151,17 @@ struct LocalInferenceAudit {
             _ = try await duplicate.next()
             throw InferenceError("Duplicate prepared generation")
         } catch let error as InferenceError where error.description == "Prepared request already consumed" {}
+        do {
+            try runtime.reset(session:"prepared\0x")
+            throw InferenceError("Invalid reset accepted")
+        } catch let error as InferenceError where error.description == "Invalid session" {}
+        guard try runtime.contextLimit(session:"prepared") == runtime.contextLimit else {
+            throw InferenceError("Resident session capacity")
+        }
+        try runtime.reset(session:"prepared")
+        guard (try? runtime.contextLimit(session:"prepared")) == nil else {
+            throw InferenceError("Reset session still resident")
+        }
         print("Prepared request budget, single consumption and draft diagnostics passed")
         if ProcessInfo.processInfo.environment["KS_TEST_PREPARED_ONLY"] == "1" { return }
         let model = try KernstrideLanguageModel(runtime:runtime,session:id,ledger:ledger)

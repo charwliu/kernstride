@@ -39,10 +39,24 @@ wait "$client"
 grep -q '"output"' "$work/result"
 request '{"model":"test","input":"请依次列出一到一百。","stream":true,"max_output_tokens":128}' >"$work/stream" &
 client=$!
-await_match '^event: response.created' "$work/stream"
+await_match '^event: response.output_text.delta' "$work/stream"
 interrupt_worker
 wait "$client"
-grep -q '^event: response.failed' "$work/stream"
+python3 - "$work/stream" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as stream:
+    events = [json.loads(line[6:]) for line in stream if line.startswith("data: ")]
+assert [e["sequence_number"] for e in events] == list(range(len(events)))
+assert events[0]["type"] == "response.created"
+assert [e["type"] for e in events if e["type"] in
+        ("response.failed", "response.completed", "response.incomplete")] == ["response.failed"]
+assert events[-1]["type"] == "response.failed"
+first, last = events[0]["response"], events[-1]["response"]
+assert all(first[k] == last[k] for k in ("id", "model", "created_at"))
+assert last["status"] == "failed" and last["error"]["message"]
+text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+assert text and last["output"][0]["content"][0]["text"] == text
+PYTHON
 test "$(grep -c '^event: response.created' "$work/stream")" = 1
 test "$(grep -c '^prefill recovery ' "$work/log")" = 1
 grep -E '^warmup_pipelines|^prefill recovery' "$work/log"

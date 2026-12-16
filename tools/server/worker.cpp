@@ -184,7 +184,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         const auto temperature = args.at(2).real(), top_p = args.at(3).real();
         const auto limit = args.at(1).u64();
         bool hit =
-            std::ranges::starts_with(ids, committed) && (ids.size() > committed.size() || (greedy && temperature == 0));
+            std::ranges::starts_with(ids, committed) && (ids.size() > committed.size() || (!audit && greedy && temperature == 0));
         std::cout << "[" << ids.size() << "," << (media.empty() && active_media.empty() && hit ? committed.size() : 0)
                   << "]" << std::endl;
         if (!std::getline(std::cin, line)) break;
@@ -224,7 +224,12 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             continue;
         }
         require(line == "begin", ErrorCode::invalid_argument, "Invalid prefix lease");
-        const auto begin = std::chrono::steady_clock::now();
+        using Clock = std::chrono::steady_clock;
+        auto elapsed_ms = [](Clock::time_point start) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        };
+        auto begin = Clock::now();
+        double retries_ms = 0;
         if (audit_root) {
             require(limit && limit <= 256, ErrorCode::resource_limit, "Audit output budget");
             const auto dir = std::filesystem::path(audit_root);
@@ -259,6 +264,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 runtime::DeviceTurn turn;
                 source = cache.resume(session, snapshot, committed);
             }
+            if (source == "invalid") cache.discard(snapshot);
             snapshot.image.reset();
             snapshot.charge.reset();
             if (source != "invalid") {
@@ -266,12 +272,14 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             }
             // A digest-valid snapshot may still have an incompatible state schema.
             // Re-admit a strictly shorter candidate before restoring any of its blocks.
+            retries_ms += elapsed_ms(begin);
             snapshot = cache.pin(std::span(ids).first(snapshot.position), 0);
             std::cout << "[" << snapshot.position << "," << snapshot.bytes() << ",\"" << snapshot.source << "\"]"
                       << std::endl;
             require(bool(std::getline(std::cin, line)) && line == "begin",
                     ErrorCode::invalid_argument,
                     "Invalid replacement lease");
+            begin = Clock::now();
         }
         std::vector<uint32_t> chunks;
         auto record_boundary = [&] {
@@ -374,9 +382,13 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         }
 #endif
         unwrap(session.set_visual_inputs(std::move(spans)));
-        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin);
+        const auto& metrics = cache.metrics;
+        const auto restore_ms = metrics.pin_ms + retries_ms + elapsed_ms(begin);
+        std::fprintf(stderr, "cache pin_ms=%.3f ssd_read_bytes=%llu ssd_read_ms=%.3f ssd_verify_ms=%.3f upload_ms=%.3f\n",
+                     metrics.pin_ms, static_cast<unsigned long long>(metrics.read_bytes), metrics.read_ms,
+                     metrics.verify_ms, metrics.upload_ms);
         send(V(V::Object{{"cached", json::number(uint64_t(committed.size()))}, {"source", V(source)},
-                         {"restore_ms", json::number(elapsed.count())}}));
+                         {"restore_ms", json::number(restore_ms)}}));
         auto select = [&](uint32_t token) {
             uint32_t next;
             if (temperature == 0) {
@@ -395,6 +407,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             committed.push_back(token);
             return next;
         };
+        const auto suffix_start = Clock::now();
+        double suffix_ms = 0, selection_ms = 0;
         uint32_t next = greedy.value_or(0);
         if (ids.size() > committed.size()) {
             const auto restored_position = committed.size();
@@ -435,8 +449,11 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             }
             // Leave the last input outside the snapshot. It must feed the head on every hit.
             if (committed.size() >= 16 && committed.size() > restored_position) cache.save(session, committed, true);
+            suffix_ms = elapsed_ms(suffix_start);
+            const auto selection_start = Clock::now();
             runtime::DeviceTurn turn;
             next = select(ids.back());
+            selection_ms = elapsed_ms(selection_start);
         }
         const auto budget = limit ? limit : std::min<uint64_t>(4096, request.capacity - ids.size());
         IncrementalUtf8 utf8;
@@ -468,8 +485,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             }
         };
         std::fprintf(stderr,
-                     "worker_first_token_ms %.3f\n",
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+                     "worker_first_token_ms %.3f suffix_prefill_ms=%.3f selection_ms=%.3f\n",
+                     metrics.pin_ms + retries_ms + elapsed_ms(begin), suffix_ms, selection_ms);
         const auto decoding = std::chrono::steady_clock::now();
         emit_token(next);
         record_boundary();

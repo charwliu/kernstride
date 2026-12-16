@@ -257,6 +257,7 @@ struct Model : Owner<KSModel, ks_model_close> {
 };
 struct Runtime {
     static Result<Permit> admit(PreparedRequest& request, const std::string& session = {}, uint32_t permit_ms = 60000) {
+        if (session.contains('\0')) return std::unexpected(Error{400, "session"});
         if (auto p = ks_admit_for(request.handle.get(), session.empty() ? nullptr : session.c_str(), permit_ms)) {
             return Permit(p);
         }
@@ -271,7 +272,13 @@ struct Runtime {
     static uint32_t contextLimit(const Model& model) {
         return ks_context_limit(model.handle.get());
     }
+    static Result<uint32_t> contextLimit(const Model& model, const std::string& session) {
+        if (session.contains('\0')) return std::unexpected(Error{400, "session"});
+        if (auto limit = ks_session_context_limit(model.handle.get(), session.c_str())) return limit;
+        return std::unexpected(lastError());
+    }
     static Result<void> reset(const Model& model, const std::string& session) {
+        if (session.contains('\0')) return std::unexpected(Error{400, "session"});
         if (!ks_reset(model.handle.get(), session.c_str())) {
             return std::unexpected(lastError());
         }

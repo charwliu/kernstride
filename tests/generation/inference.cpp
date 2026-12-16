@@ -51,10 +51,14 @@ int main(int argc, char** argv) try {
         ChatRequest::text("请用中文解释什么是前缀复用，字数限制在一百字之内。", 32)));
     auto q = take(model.prepare(ChatRequest::text("other")));
     auto dormant = take(model.prepare(ChatRequest::text("cancel before activation")));
+    const std::string invalid_id("test\0x", 6);
+    if (Runtime::admit(dormant, invalid_id)) return 33;
     auto revoked = take(Runtime::admit(dormant, "test"));
     dormant.cancel();
     // Keep the revoked permit alive across re-admission on the same session.
     auto old = take(Runtime::admit(p, "test"));
+    if (take(Runtime::contextLimit(model, "test")) != 8192 || Runtime::contextLimit(model, "missing") ||
+        Runtime::contextLimit(model, invalid_id) || Runtime::reset(model, invalid_id)) return 31;
     if (Runtime::begin(dormant, std::move(revoked))) {
         return 11;
     }
@@ -76,6 +80,7 @@ int main(int argc, char** argv) try {
         return 4;
     }
     {
+        if (Runtime::contextLimit(model, "test")) return 32;
         auto fresh = take(Runtime::admit(p, "test"));
         old = std::move(fresh); // Destroy the stale ticket while the new lease is live.
         if (Runtime::admit(p, "other") || !Runtime::reset(model, "test")) return 13;

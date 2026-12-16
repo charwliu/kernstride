@@ -19,6 +19,8 @@ const char* ks_model_descriptor(const KSModel*);
 enum { KS_PROBE_AUTO, KS_PROBE_PARALLEL, KS_PROBE_REQUIRED, KS_PROBE_NAMED };
 int ks_model_probe_tools(const KSModel*, int probe);
 uint32_t ks_context_limit(const KSModel*);
+/* Returns zero and sets the thread-local error if the session is not resident. */
+uint32_t ks_session_context_limit(const KSModel*, const char* session);
 // Exactly one payload is borrowed during prepare. Image tasks use a null session.
 typedef enum {
     KS_CHAT,

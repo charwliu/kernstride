@@ -365,6 +365,19 @@ const char* ks_model_descriptor(const KSModel* model) {
 uint32_t ks_context_limit(const KSModel* model) {
     return model ? model->context : 0;
 }
+uint32_t ks_session_context_limit(const KSModel* m, const char* session) {
+    using namespace ks;
+    return embedded::boundary<uint32_t>([&]() -> uint32_t {
+        check(m && m->model, "expected chat model");
+        const auto id = embedded::key(*m->model, session);
+        std::lock_guard lock(runtime.mutex);
+        for (const auto& resident : runtime.slots) {
+            if (resident.model && resident.target == id && resident.model->digest == m->model->digest)
+                return resident.model->entry.at("context").to_number<uint32_t>();
+        }
+        throw Error("Session not resident", 404);
+    });
+}
 KSPrepared* ks_prepare(const KSModel* m, KSTask task, const char* body, const KSImageRequest* image) {
     using namespace ks;
     return embedded::boundary<KSPrepared*>([&] {

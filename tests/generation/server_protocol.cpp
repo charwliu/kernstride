@@ -346,6 +346,34 @@ struct PrefixCacheTest {
         check(!h.hits, "candidate lookup alone does not count as RAM restoration");
         check(!cache.shared_match(prompt, 2) && !cache.shared_match(std::span(prompt).first(2), 0),
               "tail and live floor");
+        cache.discard(pinned);
+        check(!cache.pin(prompt, 0).image, "rejected RAM manifest removed");
+        setenv("KS_WORKER_CACHE", root.path.c_str(), 1);
+        setenv("KS_WORKER_DISK", "1", 1);
+        setenv("KS_WORKER_GLOBAL", "1", 1);
+        {
+            PrefixCache disk;
+            disk.publish(text_entry({7}));
+            disk.publish(e);
+            auto invalid = disk.pin(prompt, 0);
+            check(invalid.source == "ssd" && invalid.position == 2 && disk.metrics.read_bytes > e.bytes,
+                  "SSD manifest and payload charged");
+            disk.discard(invalid);
+            check(disk.pin(prompt, 0).position == 1, "fallback after incompatible schema");
+            auto replacement = e;
+            replacement.blocks[0].data[0] = std::byte{17};
+            disk.publish(replacement);
+            disk.discard(invalid);
+            auto newer = disk.pin(prompt, 0);
+            check(newer.position == 2 && newer.image->blocks.front().data.front() == std::byte{17},
+                  "stale eviction preserves replacement");
+            disk.begin_media();
+            check(!disk.metrics.read_bytes && !disk.metrics.pin_ms, "per-request cache metrics");
+        }
+        unsetenv("KS_WORKER_CACHE");
+        unsetenv("KS_WORKER_DISK");
+        unsetenv("KS_WORKER_GLOBAL");
+        cache.share(e);
         prompt[1] = 10;
         check(!cache.shared_match(prompt, 0), "history fork");
         prompt[1] = 8;
@@ -697,7 +725,49 @@ int main(int argc, char** argv) {
         rejects([&] { Request request(invalid, false, false); });
     }
     {
+        auto invalid_option = [&](S json, S expected, bool chat = false) {
+            auto invalid = body;
+            auto overrides = j::parse(json);
+            for (auto& [k, v] : overrides.as_object()) invalid[k] = v;
+            if (chat) {
+                invalid.erase("input");
+                invalid["messages"] = A{O{{"role","user"},{"content","test"}}};
+            }
+            try { Request request(invalid, chat, false); }
+            catch (const Error& error) {
+                check(error.status == 400 && error.what() == expected, expected);
+                return;
+            }
+            throw std::runtime_error("Accepted " + expected);
+        };
+        invalid_option(R"({"text":{"verbosity":"unsupported"}})", "text.verbosity");
+        invalid_option(R"({"text":{"format":{"type":"text","schema":{}}}})", "text.format.schema");
+        invalid_option(R"({"stream_options":{"include_usage":1}})", "stream_options.include_usage");
+        invalid_option(R"({"stream_options":{"other":true}})", "stream_options.other");
+        invalid_option(R"({"reasoning":{"summary":"auto"}})", "reasoning.summary");
+        invalid_option(R"({"tools":[{"type":"function","name":"read","cache":true}]})", "tools[0].cache");
+        invalid_option(R"({"tools":[{"type":"namespace","name":"ns","tools":[{"type":"function","extra":1}]}]})",
+                       "tools[0].tools[0].extra");
+        invalid_option(R"({"tools":[{"type":"function","function":{"name":"read","extra":1}}]})",
+                       "tools[0].function.extra", true);
+        invalid_option(R"({"tool_choice":{"type":"function","name":"read","extra":1}})", "tool_choice.extra");
+        invalid_option(R"({"tools":[],"tool_choice":{"type":"function","function":{"extra":1}}})",
+                       "tool_choice.function.extra", true);
         Request plain(body, false, false);
+        A events;
+        Output stream{plain, [&](O event) {
+            check(event.at("sequence_number") == events.size(), "failure sequence");
+            events.emplace_back(std::move(event));
+        }, 10, 0};
+        stream.start();
+        stream.push("visible<think>hidden");
+        stream.failed({{"message","worker read"}});
+        stream.failed({});
+        const auto& failed = events.back().at("response");
+        check(events.size() == 6 && events.back().at("type") == "response.failed" &&
+              failed.at("id") == events.front().at("response").at("id") && str(failed.at("model")) == plain.model &&
+              failed.at("output").at(0).at("content").at(0).at("text") == "visible" &&
+              failed.at("error").at("message") == "worker read", "preserve published output on failure");
         auto result = collect(plain, "A<think>" + call + "</think>B");
         check(result.at("output").as_array().size() == 1 &&
               result.at("output").at(0).at("content").at(0).at("text") == "AB", "private reasoning");

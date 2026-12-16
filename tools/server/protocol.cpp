@@ -101,7 +101,12 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  (chat?"messages max_tokens max_completion_tokens n reasoning_effort":"input instructions max_output_tokens include text client_metadata truncation background reasoning previous_response_id"));
  model=field(b,"model");check(!model.empty(),"model");
  stream=get(b,"stream",false).as_bool();parallel=get(b,"parallel_tool_calls",true).as_bool();
- usage=get(get(b,"stream_options",O{}).as_object(),"include_usage",false).as_bool();
+ auto options=get(b,"stream_options",O{});
+ check(options.is_object(),"stream_options");
+ keys(options.as_object(),"include_usage","stream_options.");
+ auto includeUsage=get(options.as_object(),"include_usage",false);
+ check(includeUsage.is_bool(),"stream_options.include_usage");
+ usage=includeUsage.as_bool();
  check(get(b,"store",false)==false&&get(b,"background",false)==false&&get(b,"previous_response_id").is_null()&&get(b,"n",1)==1&&field(b,"truncation","disabled")=="disabled","options");
  if(chat){
    auto effort=field(b,"reasoning_effort","none");
@@ -109,35 +114,73 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
    reasoning=effort=="medium";
  }
  if(auto option=b.if_contains("reasoning");option&&!option->is_null()){
-   keys(option->as_object(),"effort");
+   check(option->is_object(),"reasoning");
+   keys(option->as_object(),"effort","reasoning.");
+   check(get(option->as_object(),"effort","none").is_string(),"reasoning.effort");
    auto effort=field(option->as_object(),"effort","none");
    check(effort=="none"||effort=="medium","reasoning.effort");
    reasoning=effort=="medium";
  }
  auto inc=get(b,"include",A{});check(inc==A{}||inc==A{"reasoning.encrypted_content"},"include");
- check(field(get(get(b,"text",O{}).as_object(),"format",O{}).as_object(),"type","text")=="text","format");
+ auto text=get(b,"text",O{});
+ check(text.is_object(),"text");
+ keys(text.as_object(),"format","text.");
+ auto format=get(text.as_object(),"format",O{});
+ check(format.is_object(),"text.format");
+ keys(format.as_object(),"type","text.format.");
+ check(get(format.as_object(),"type","text")=="text","text.format.type");
  auto cap=get(b,chat?"max_completion_tokens":"max_output_tokens",get(b,"max_tokens"));
  limit=cap.is_null()?0:cap.to_number<int>();check(cap.is_null()||((cap.is_int64()||cap.is_uint64())&&limit>0&&limit<=131072),"max_tokens");
  temperature=get(b,"temperature",0).to_number<double>();top=get(b,"top_p",1).to_number<double>();
  check(temperature>=0&&temperature<=2&&top>0&&top<=1,"sampling");
- auto add=[&](const O& t,S ns){
- check(field(t,"type")=="function","tools.type");auto&f=chat?t.at("function").as_object():t;
- auto name=ns+field(f,"name");check(std::regex_match(name,std::regex("[A-Za-z0-9_.-]{1,128}"))&&!tools.contains(name),"tools.name");
+ auto add=[&](const V& tool,S ns,S path){
+ check(tool.is_object(),path);
+ const auto& t=tool.as_object();
+ check(get(t,"type")=="function",path+".type");
+ if(chat){
+   keys(t,"type function",path+".");
+   path+=".function";
+   check(t.contains("function")&&t.at("function").is_object(),path);
+ }
+ const auto& f=chat?t.at("function").as_object():t;
+ keys(f,chat?"name description parameters strict":"type name description parameters strict",path+".");
+ check(get(f,"name").is_string(),path+".name");
+ check(get(f,"description","").is_string(),path+".description");
+ check(!f.contains("strict")||f.at("strict").is_bool(),path+".strict");
+ auto name=ns+field(f,"name");check(std::regex_match(name,std::regex("[A-Za-z0-9_.-]{1,128}"))&&!tools.contains(name),path+".name");
  auto schema=get(f,"parameters",O{{"type","object"},{"properties",O{}}});
- check(schema.at("type")=="object","parameters");
+ check(schema.is_object()&&get(schema.as_object(),"type")=="object",path+".parameters");
  spec(schema.as_object(),f.contains("strict")?f.at("strict").as_bool():chat?0:-1);
  if(!ns.empty())namespaces.insert(name);
  tools[name]=O{{"name",name},{"description",field(f,"description")},{"parameters",schema}};
  };
  auto ts=get(b,"tools",A{});
+ check(ts.is_array(),"tools");
+ size_t index=0;
  for(auto&t:ts.as_array()){
- if(!chat&&t.at("type")=="namespace"){
- auto ns=str(t.at("name"));check(std::regex_match(ns,std::regex("[A-Za-z0-9_-]+")),"namespace");
- for(auto&f:t.at("tools").as_array())add(f.as_object(),ns+".");
- }else add(t.as_object(),"");
+ auto path="tools["+std::to_string(index++)+"]";
+ if(!chat&&t.is_object()&&get(t.as_object(),"type")=="namespace"){
+ keys(t.as_object(),"type name description tools",path+".");
+ check(get(t.as_object(),"description","").is_string(),path+".description");
+ check(get(t.as_object(),"name").is_string(),path+".name");
+ auto ns=str(t.at("name"));check(std::regex_match(ns,std::regex("[A-Za-z0-9_-]+")),path+".name");
+ check(t.as_object().contains("tools")&&t.at("tools").is_array(),path+".tools");
+ size_t child=0;
+ for(auto&f:t.at("tools").as_array())add(f,ns+".",path+".tools["+std::to_string(child++)+"]");
+ }else add(t,"",path);
  }
  auto choice=get(b,"tool_choice","auto");
- if(choice.is_object()){forced=str((chat?choice.at("function"):choice).at("name"));check(choice.at("type")=="function"&&tools.contains(forced),"tool_choice");choice="required";}
+ if(choice.is_object()){
+   keys(choice.as_object(),chat?"type function":"type name","tool_choice.");
+   check(get(choice.as_object(),"type")=="function","tool_choice.type");
+   if(chat){
+     check(choice.as_object().contains("function")&&choice.at("function").is_object(),"tool_choice.function");
+     keys(choice.at("function").as_object(),"name","tool_choice.function.");
+   }
+   auto name=get((chat?choice.at("function"):choice).as_object(),"name");
+   check(name.is_string()&&tools.contains(str(name)),chat?"tool_choice.function.name":"tool_choice.name");
+   forced=str(name);choice="required";
+ }
  check(contains(A{"auto","none","required"},choice),"tool_choice");
  required=choice=="required";if(choice=="none")tools.clear();check(!required||!tools.empty(),"tools");
  std::vector<S> sys,func;
@@ -250,6 +293,15 @@ O Output::response(S status,V usage,V error){
  O o{{"id",id},{"object","response"},{"created_at",created},{"model",r.model},{"status",status},{"output",items},{"usage",usage},{"error",error},{"store",false},{"parallel_tool_calls",r.parallel},{"incomplete_details",nullptr}};
  if(status=="incomplete")o["incomplete_details"]=O{{"reason","max_output_tokens"}};return o;
 }
+void Output::failed(O error){
+ if(terminal)return;
+ terminal=true;
+ if(!text.empty()){
+   items[0].at("status")="incomplete";
+   items[0].at("content").at(0).at("text")=text;
+ }
+ event("failed",{{"response",response("failed",nullptr,std::move(error))}});
+}
 void Output::start(){
  if(r.chat)chunk({{"role","assistant"},{"content",""}});
  else for(auto k:{"created","in_progress"})event(k,{{"response",response("in_progress")}});
@@ -329,6 +381,6 @@ O Output::finish(int n,bool stopped,int reasoningTokens,O diagnostics){
  event("function_call_arguments.done",{{"item_id",key},{"output_index",i},{"arguments",args},{"name",f.at("name")}});
  f["arguments"]=args;f["status"]="completed";items.emplace_back(f);event("output_item.done",{{"output_index",i},{"item",f}});
  }
- auto result=response(status,usage);event(status,{{"response",result}});return result;
+ auto result=response(status,usage);terminal=true;event(status,{{"response",result}});return result;
 }
 }

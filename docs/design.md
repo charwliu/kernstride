@@ -610,7 +610,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 #### 完全命中的首词
 
-当 `C == P` 时，可复用最近一次末行选词结果，前提是它确实对应状态 `P`，且本轮使用相同的贪心选择和约束。该记录给出**提示后的下一词**，提交位置仍为 `P`。要求返回完整 logits 时须有对应的词表结果。
+当 `C == P` 时，可复用最近一次末行选词结果，前提是它确实对应状态 `P`，且本轮使用相同的贪心选择和约束。该记录给出**提示后的下一词**，提交位置仍为 `P`。要求返回完整 logits 时须有对应的词表结果。当前驻留记录只保存贪心选词，因此启用 `KS_VISION_AUDIT` 时，完全命中也按下述规则重新生成末行。
 
 缺少合格的末行结果时，从可用的 `P-1` 状态正常消费最后一个输入 token 并运行 LM head。更早且身份相符的快照可先重放到 `P-1`。混合前缀的重放从原不可变媒体或身份相符的视觉特征重建同一混合嵌入和位置计划。只有驻留的 `P` 状态时，重置并按常规路径重算。始终以消费位置为准，避免在状态 `P` 上重复消费末词。
 
@@ -624,9 +624,11 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 | --- | --- |
 | 身份与格式 | 清单记录格式与状态布局版本、模型产物与 tokenizer/template 摘要、数值配置、KV 格式、所需草稿身份、已提交位置、实际 token ID 前缀及其摘要。混合前缀另记录有序媒体段、处理器身份、位置计划摘要和提交位置的 M-RoPE 偏移。每个状态片段记录种类、形状、长度和内容摘要。按前缀摘要定位条目，恢复前按同一内存快照规则校验完整前缀身份。 |
 | 写入与发布 | 从已提交的不可变快照异步导出，读取期间持有资源租约。写入前预留磁盘空间，在同一卷写临时数据，完成长度和摘要校验，按持久性要求同步后原子发布。索引只指向完整条目，重启时清理未发布的临时文件。 |
-| 恢复与回退 | 选取不超过匹配前缀的最新快照，预检身份、目录归属、版本、形状和声明长度。接纳时锁定快照租约，按解码及上传的峰值预留资源，再在有界暂存内读取、校验实际长度和摘要并装载。所有必需状态校验成功后才切换会话位置。旧格式和损坏条目视为未命中并淘汰。恢复失败时保留仍有效的会话状态，排空在途工作并归还恢复专用资源，用同一 `PreparedRequest` 针对较早快照或冷 prefill 重新接纳，按同一末词合同完成首词选择。 |
+| 恢复与回退 | 选取不超过匹配前缀的最新快照，预检身份、目录归属、版本、形状和声明长度。接纳时锁定快照租约，按解码及上传的峰值预留资源，再在有界暂存内读取、校验实际长度和摘要并装载。所有必需状态校验成功后才切换会话位置。旧格式和损坏条目视为未命中并淘汰。若摘要正确但恢复时发现状态布局不兼容，在原缓存锁内核对清单摘要，只淘汰被拒绝的版本。恢复失败时保留仍有效的会话状态，排空在途工作并归还恢复专用资源，用同一 `PreparedRequest` 针对较早快照或冷 prefill 重新接纳，按同一末词合同完成首词选择。 |
 | 配额与回收 | 设置命名空间及全局字节配额、卷剩余空间下限和写入预算。按最近使用情况回收无租约条目。磁盘紧张、无法取得预留或缓存被关闭时跳过写入。为用户提供清空缓存入口。 |
 | 性能与数值 | 分别记录命中的 token 数、读写字节、校验与上传耗时、后缀 prefill 和首词延迟。用代表性的长会话与重访负载比较冷跑、内存命中、SSD 命中。只有恢复端到端更快并通过承诺的数值验收时，才启用相应恢复路径。 |
+
+**恢复计时。** `restore_ms` 从查找快照到准备好后缀输入，累计每次候选查找和恢复，扣除等待宿主激活租约的时间。`pin_ms` 包含查找、读取和校验，`ssd_read_bytes` 与 `ssd_read_ms` 统计清单、词元及状态块的逻辑读取，`ssd_verify_ms` 统计清单与状态块的摘要计算。`upload_ms` 为会话恢复调用的耗时，含状态校验和上传。上述子项已计入恢复总时长。`suffix_prefill_ms` 和 `selection_ms` 分别记录后缀处理和末行选词，`worker_first_token_ms` 覆盖从查找到选出首词的工作时间。
 
 **跨重启复用。** 按完整快照恢复语言前缀，视觉特征独立查找。即使模型别名相同，KV 精度变化也会使旧语言快照失效。若只改动视频时间标记，采样帧和网格保持不变，且授权范围、执行身份和视觉特征键全部匹配，则可复用视觉特征，从首个变化的标记重算语言状态。磁盘命中仍要计入校验、暂存、上传和剩余输入的计算成本〔1〕〔3〕。
 
@@ -701,7 +703,7 @@ kernstride stop qwen4:oq4e
 
 **推理段。** Responses 使用 `reasoning.effort`，Chat Completions 使用 `reasoning_effort`。仅支持默认的 `none` 和开启独立推理段的 `medium`。流解析器跨分片识别起止标记，推理段不进入正文和工具派发。生成达到上限时丢弃尚未闭合的推理段并报告截断，正常停止时未闭合则报告模型输出错误。按 Qwen4 的控制词元统计段内生成词元，排除分隔标记，在对应的 usage 明细和 Swift 通道报告。
 
-两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。
+两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。嵌套选项同样校验，例如 `text.verbosity` 或 `tools[0].function.extra` 会返回 HTTP 400，`error.param` 标出对应字段。
 
 #### Qwen4 媒体输入协议
 
@@ -752,7 +754,7 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。拒绝无法兑现的�
 #### 流式输出与工具调用
 
 - **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
-- **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed` 并携带错误。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
+- **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
 - **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。
 - **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染，禁止按数组下标配对。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
 - **执行边界。** 每次 HTTP 生成在交出整组调用后结束。执行、授权、幂等和结果回填由客户端负责。服务不执行命令，也不自动重试外部工具。首个工具项对外发布后禁止透明重放。若客户端已在条目完成时开始执行，随后断连须先核对调用记录，不能依赖重发请求获得相同调用 ID。缓存恢复不恢复工具执行记录。
@@ -822,7 +824,7 @@ API 变更一次完成。C++ 公开头、Clang module map、Swift 适配器、�
 | `Model::prepare(request)` | 校验 `InferenceRequest` 的任务和输入，锁定编码或媒体处理参数，返回不透明的 `PreparedRequest` 和任务资源描述。 |
 | `Runtime::admit(prepared, target)` | 接受现有会话 ID、新会话配置或单次任务目标。返回可移交、一次性消费的执行许可，持有目标、预算和所需租约。丢弃许可时归还未使用的资源。 |
 | `Runtime::begin(prepared, permit)` | 消费许可，创建或租用绑定的会话或单次执行资源，返回与该目标绑定的 `Generation`。各执行任务可复用只读权重。 |
-| `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | 查询指定会话或配置的实际上下文容量。重置推进会话代际、作废旧许可并在安全边界释放租约。即使调用方仍持有失效许可，未取消的 C++ 准备请求也可重新接纳。旧许可析构不会释放新租约。 |
+| `Runtime::contextLimit(target)` / `Runtime::reset(sessionID)` | C++ 用 `contextLimit(model)` 查询配置容量，用 `contextLimit(model, session)` 查询驻留会话。Swift 对应 `contextLimit` 和 `contextLimit(session:)`。查询不创建会话，尚未接纳、已重置或已逐出的会话返回 404。重置推进会话代际、作废旧许可并在安全边界释放租约。即使调用方仍持有失效许可，未取消的 C++ 准备请求也可重新接纳。旧许可析构不会释放新租约。 |
 | `Generation::next()` / `Generation::cancel()` | 拉取任务支持的文本、工具、进度、媒体或终态事件。取消可与推进并发请求且可重复，在下个安全提交边界生效。失败通过错误结果返回。 |
 
 每个文本会话独立持有 KV、递推状态和增量解码状态。文字、图像和视频理解共用 `ChatRequest`，Swift 保留消息中媒体引用和文本的顺序。Foundation Models 适配器将框架已公开且模型已验收的媒体输入映射到请求，Swift 推理接口可直接提交图像与视频理解、文生图和图像编辑。Swift 使用 `KernstrideRuntime(speechExecutable:)` 提交 `.recognize(audio:locale:)` 和 `.synthesize(text:locale:voice:speed:output:)`。C++ 运行时按[前缀复用合同](#前缀复用与状态发布)续算或恢复匹配的状态。Harness 在授权后可将任务注册为工具，返回文本结果或受控的媒体产物引用。
@@ -965,7 +967,7 @@ finish在调用任何外部读取器之前占用关闭状态，读取器同步�
 
 分别以 `"$QWEN4_OQ4E"` 和 `"$QWEN4_8BIT"` 为第二个参数运行 `sh tests/generation/streamed_experts.sh build "$QWEN4_OQ4E"`。指定的快照须含 MTP 和 DFlash2，环境变量 `TMPDIR` 指向可写的私有测试目录。`KS_TEST_PORT` 指定本机测试端口，默认 31489。默认使用 1,024 词元输入和 12 词元输出。`KS_TEST_TOKENS` 可选 1024、2052、131060，最后一项连输出共 128K。`KS_TEST_MODES="native mtp dflash2"` 选择执行路径，`KS_TEST_ROWS="4 8 16"` 覆盖 DFlash2 验证宽度。`KS_TEST_POOL_MIB` 指定槽池预算。每个配置重启服务，连续执行冷、热两次，检查无前缀命中，比较同模式同宽度下的词元、位置、响应状态和完整 FP32 logits。`KS_TEST_REVERSE=1` 增加反序测试。`execution_ms` 包括恢复、预填充和生成。 始终先采集同一分块下的全驻留 Native 基线。每次运行均与此基线及本模式全驻留结果逐位比较，推测模式还须实际执行验证。默认覆盖 DFlash2 的 4、8、16 行。`KS_TEST_PIPELINE=1` 和 `KS_TEST_PACK_DIR` 分别启用双缓冲及预排文件。
 
-`ks_server_protocol` 检查专家分片短读、文件变化和已固定的 RAM 快照跨逐出存活。`sh tests/generation/worker_recovery.sh build "$QWEN4_OQ4E"` 在独立服务上分别中断预填充和已发布事件的请求，检查恢复次数及失败事件。`sh tests/generation/media_server.sh build "$CUSTOM_VOICE" "$BASE" "$QWEN_IMAGE"` 使用系统合成的语音做识别和克隆，核对 SSE 事件、模型卸载与重载、排队和服务时限。独立构建启用 `-DKS_TEST_EXPERT_IO=ON` 后，运行 `sh tests/generation/expert_recovery.sh build "$QWEN4_OQ4E"` 在第 20 层写入 gate、up 后注入 down 短读，检查代际失效、无损坏前缀命中和恢复后的完整 logits。
+`ks_server_protocol` 检查专家分片短读、文件变化和已固定的 RAM 快照跨逐出存活。`sh tests/generation/worker_recovery.sh build "$QWEN4_OQ4E"` 在独立服务上分别中断预填充和已发布事件的请求，检查恢复次数、失败事件序号、响应身份和已发布文本。`sh tests/generation/prefix_audit.sh build "$QWEN4_OQ4E"` 对比普通完整命中、审计冷跑、RAM 与 SSD 恢复，逐位核对审计首行，并注入摘要正确但状态布局不兼容的 SSD 快照，验证回退、重新发布与再次命中。`sh tests/generation/media_server.sh build "$CUSTOM_VOICE" "$BASE" "$QWEN_IMAGE"` 使用系统合成的语音做识别和克隆，核对 SSE 事件、模型卸载与重载、排队和服务时限。独立构建启用 `-DKS_TEST_EXPERT_IO=ON` 后，运行 `sh tests/generation/expert_recovery.sh build "$QWEN4_OQ4E"` 在第 20 层写入 gate、up 后注入 down 短读，检查代际失效、无损坏前缀命中和恢复后的完整 logits。
 
 `sh tests/generation/expert_sessions.sh build "$QWEN4_OQ4E"` 同时请求两个语言槽，要求存在跨会话专家命中，并比较两个槽独立采集的完整 FP32 logits 和返回文本。`ks_graph_stage_failure_tests --run` 用独立小图检查 Metal 命令超时、失败上下文隔离和新上下文恢复。
 

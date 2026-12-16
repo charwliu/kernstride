@@ -240,7 +240,14 @@ public final class KernstrideRuntime: @unchecked Sendable {
     public func countInputTokens(_ request: InferenceRequest) throws -> Int {
         Int(try resources(request).input_tokens)
     }
+    public func contextLimit(session: String) throws -> Int {
+        guard !session.utf8.contains(0) else { throw InferenceError("Invalid session") }
+        let limit = ks_session_context_limit(handle, session)
+        guard limit != 0 else { throw InferenceError.current() }
+        return Int(limit)
+    }
     public func reset(session: String) throws {
+        guard !session.utf8.contains(0) else { throw InferenceError("Invalid session") }
         guard ks_reset(handle, session) != 0 else { throw InferenceError.current() }
     }
     private final class Reader: @unchecked Sendable {
@@ -266,6 +273,7 @@ public final class KernstrideRuntime: @unchecked Sendable {
             do {
                 try Task.checkCancellation()
                 if reader == nil {
+                    if session?.utf8.contains(0) == true { throw InferenceError("Invalid session") }
                     guard let prepare else { throw InferenceError("Concurrent stream read") }
                     self.prepare = nil
                     let pending = try prepare()

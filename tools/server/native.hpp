@@ -88,10 +88,10 @@ inline S join(const std::vector<S>& a, S sep) {
     }
     return r;
 }
-inline void keys(const O& o, S list) {
+inline void keys(const O& o, S list, const S& prefix = {}) {
     const S allowed = " " + list + " ";
     for (auto& [k, v] : o) {
-        check(v.is_null() || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")), S(k));
+        check(v.is_null() || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")), prefix + S(k));
     }
 }
 struct Options {
@@ -174,6 +174,8 @@ struct Output {
     int seq = 0;
     A items;
     bool thinking = r.reasoning;
+    bool terminal = false;
+    void failed(O error);
     void start();
     void push(S);
     void append(S);

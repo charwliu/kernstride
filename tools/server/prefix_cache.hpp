@@ -29,6 +29,7 @@ class PrefixCache {
         Qwen4State blocks;
         std::string media;
         size_t bytes = 0;
+        std::string checksum{};
     };
     using Image = std::shared_ptr<const Entry>;
     struct File {
@@ -243,6 +244,7 @@ class PrefixCache {
             }
             auto entry = std::make_shared<Entry>();
             entry->ids.assign(prompt.begin(), prompt.begin() + r->tokens);
+            entry->checksum.assign(r->manifest, 64);
             entry->media = a[0].string();
             entry->bytes = r->tokens * 4;
             for (auto& part : a.at(1).array()) {
@@ -370,10 +372,31 @@ class PrefixCache {
         size_t position;
         std::streamoff offset;
         V manifest;
+        std::string checksum;
     };
 
     static void expect(bool ok) {
         if (!ok) throw std::runtime_error("Invalid prefix image");
+    }
+
+    struct Timer {
+        double& total;
+        Clock::time_point start = Clock::now();
+        ~Timer() { total += std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+    };
+    void read_ssd(std::ifstream& in, char* data, size_t bytes) {
+        Timer timer{metrics.read_ms};
+        try {
+            in.read(data, bytes);
+        } catch (...) {
+            metrics.read_bytes += in.gcount();
+            throw;
+        }
+        metrics.read_bytes += in.gcount();
+    }
+    std::string verify_digest(std::span<const std::byte> data) {
+        Timer timer{metrics.verify_ms};
+        return digest(data);
     }
 
     // Called under the cache lock. Validate the entire prefix before reading any payload.
@@ -382,12 +405,12 @@ class PrefixCache {
         std::ifstream in(file.path, std::ios::binary);
         in.exceptions(std::ios::badbit | std::ios::failbit);
         uint64_t n;
-        in.read(reinterpret_cast<char*>(&n), 8);
+        read_ssd(in, reinterpret_cast<char*>(&n), 8);
         expect(n && n <= MiB && file.bytes <= image_limit + 2 * MiB);
         std::string checksum(64, 0), header(n, 0);
-        in.read(checksum.data(), 64);
-        in.read(header.data(), n);
-        expect(checksum == digest(std::as_bytes(std::span(header))));
+        read_ssd(in, checksum.data(), 64);
+        read_ssd(in, header.data(), n);
+        expect(checksum == verify_digest(std::as_bytes(std::span(header))));
         auto parsed = json::parse(header);
         expect(bool(parsed));
         const auto& h = parsed->array();
@@ -399,15 +422,16 @@ class PrefixCache {
             return;
         }
         std::vector<uint32_t> ids(cursor);
-        in.read(reinterpret_cast<char*>(ids.data()), cursor * 4);
+        read_ssd(in, reinterpret_cast<char*>(ids.data()), cursor * 4);
         expect(h[3].string() == image_key(std::as_bytes(std::span(ids)), h[5].string()));
         expect(file.path.filename() == identity + "-" + h[3].string() + ".ksp");
         if (!std::ranges::starts_with(prompt, ids)) return;
-        candidates.push_back({file, cursor, in.tellg(), std::move(*parsed)});
+        candidates.push_back({file, cursor, in.tellg(), std::move(*parsed), std::move(checksum)});
     }
 
     Image load(const Candidate& c, std::span<const uint32_t> prompt) {
         auto entry = std::make_shared<Entry>();
+        entry->checksum = c.checksum;
         entry->ids.assign(prompt.begin(), prompt.begin() + c.position);
         entry->media = media_id(c.position);
         entry->bytes = c.position * 4;
@@ -421,8 +445,8 @@ class PrefixCache {
             const auto size = p[1].u64();
             expect(size && size <= left && size <= 256 * MiB && size + entry->bytes <= image_limit);
             Qwen4StateBlock block{p[0].string(), std::vector<std::byte>(size)};
-            in.read(reinterpret_cast<char*>(block.data.data()), size);
-            expect(digest(block.data) == p[2].string());
+            read_ssd(in, reinterpret_cast<char*>(block.data.data()), size);
+            expect(verify_digest(block.data) == p[2].string());
             entry->blocks.push_back(std::move(block));
             entry->bytes += size;
             left -= size;
@@ -432,6 +456,10 @@ class PrefixCache {
     }
 
 public:
+    struct Metrics {
+        double pin_ms = 0, read_ms = 0, verify_ms = 0, upload_ms = 0;
+        uint64_t read_bytes = 0;
+    } metrics;
     uint64_t feature_budget() const {
         return feature_memory;
     }
@@ -491,6 +519,7 @@ public:
         }
     }
     void begin_media() {
+        metrics = {};
         segments.clear();
     }
     void add_media(size_t start, size_t h, size_t w, const std::string& identity) {
@@ -559,6 +588,7 @@ public:
         }
     };
     Lease pin(std::span<const uint32_t> prompt, size_t floor) {
+        Timer timer{metrics.pin_ms};
         auto charge = std::make_unique<RestoreCharge>();
         Image shared;
         try {
@@ -609,10 +639,36 @@ public:
         }
         return {nullptr, nullptr, floor ? "live" : "cold", floor};
     }
+    // A lease outlives the lookup lock. The same key can already hold a replacement.
+    void discard(const Lease& lease) const {
+        if (!lease.image) return;
+        const auto& image = *lease.image;
+        if (lease.source == "ram") {
+            auto& m = runtime::memory;
+            runtime::WorkerMemory::Lease lock(m, 1);
+            for (auto& r : m.data->entries) {
+                if (r.bytes && std::string_view(r.manifest, 64) == image.checksum)
+                    std::atomic_ref(r.bytes).store(0, std::memory_order_release);
+            }
+        } else if (lease.source == "ssd") {
+            const auto key = image_key(std::as_bytes(std::span(image.ids)), image.media);
+            const auto file = root / (identity + "-" + key + ".ksp");
+            Lock lock(root);
+            if (lock.fd < 0) return;
+            std::ifstream in(file, std::ios::binary);
+            std::string checksum(64, 0);
+            if (in.seekg(8).read(checksum.data(), 64) && checksum == image.checksum)
+                ::unlink(file.c_str());
+        }
+    }
     std::string resume(Qwen4Session& session, const Lease& lease, std::vector<uint32_t>& committed) {
         if (const auto& image = lease.image) {
             committed.reserve(image->ids.size());
-            if (auto restored = session.restore(image->ids, image->blocks); !restored) {
+            auto restored = [&] {
+                Timer timer{metrics.upload_ms};
+                return session.restore(image->ids, image->blocks);
+            }();
+            if (!restored) {
                 if (restored.error().code == ErrorCode::invalid_format) {
                     return "invalid";
                 }

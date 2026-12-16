@@ -214,12 +214,14 @@ void handle(Socket s, MediaEndpoints& media){
  auto reply=[&](O data,int status=200){
  auto body=serialize(data);write("HTTP/1.1 "+std::to_string(status)+(status==200?" OK":" Error")+"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body);};
  auto event=[&](O data){if(streaming)write((chat?S{}:"event: "+field(data,"type")+"\n")+"data: "+serialize(data)+"\n\n");};
+ std::optional<Request> request;
+ std::optional<Output> output;
  auto fail=[&](const Error&e){
  O error{{"code",e.code},{"type",e.status>=500?"server_error":"invalid_request_error"},{"message",e.what()},{"param",e.what()}};
  if(!streaming)reply({{"error",error}},e.status);
  else if(media_stream)event({{"type","error"},{"error",error}});
  else if(chat)event({{"error",error}});
- else event({{"type","response.failed"},{"response",O{{"status","failed"},{"error",error}}}});
+ else if(output)output->failed(std::move(error));
  };
  try{
  boost::beast::flat_buffer buffer;http::request_parser<http::string_body> parser;
@@ -287,7 +289,7 @@ void handle(Socket s, MediaEndpoints& media){
  auto body=j::parse(req.body());auto model=field(body.as_object(),"model");auto registry=models();
  if(!registry.contains(model))throw Error("model",404,"model_not_found");
  auto&m=registry.at(model).as_object();
- Request r(body.as_object(),chat,video,vision_profile(m));
+ auto& r=request.emplace(body.as_object(),chat,video,vision_profile(m));
  check(r.media.jobs.empty()||visual(m),"visual backend");
  auto descriptor=Model::resolve(m);const auto prepared=descriptor->prepare(r);
  auto connected=[&]{check(!stopping||std::chrono::steady_clock::now()<shutdown_deadline(),"shutdown",503);pollfd p{s.native_handle(),POLLIN,0};if(poll(&p,1,0)>0){char c;check(recv(p.fd,&c,1,MSG_PEEK|MSG_DONTWAIT)>0,"disconnected",499);}};
@@ -316,7 +318,7 @@ void handle(Socket s, MediaEndpoints& media){
      child.send("go");
  }
  replayable=false;
- Output out{r,event,tokens,cached};connected();child.check_service();
+ auto& out=output.emplace(Output{r,event,tokens,cached});connected();child.check_service();
  if(r.stream){write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");streaming=true;}
  out.start();
  while(true){
