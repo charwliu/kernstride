@@ -4,7 +4,7 @@
 #include "native.hpp"
 
 namespace ks {
-inline bool probe_id(const O& object, const char* key) {
+inline bool valid_response_id(const O& object, const char* key) {
     auto value = object.if_contains(key);
     if (!value || !value->is_string()) {
         return false;
@@ -14,16 +14,19 @@ inline bool probe_id(const O& object, const char* key) {
            std::ranges::none_of(id, [](unsigned char c) { return c < 32 || c == 127; });
 }
 
-inline bool probe_clean(const O& object) {
+inline bool no_response_errors(const O& object) {
     return get(object, "error").is_null() && get(object, "incomplete_details").is_null();
+}
+
+inline bool response_envelope(const O& object, const S& model) {
+    return get(object, "object") == "response" && get(object, "model") == V(model) &&
+           valid_response_id(object, "id") && !object.contains("choices") && !object.contains("sequence_number") &&
+           !object.contains("response") && !object.contains("type");
 }
 
 inline const A* completed_probe(const V& result, const S& model) {
     auto obj = result.if_object();
-    if (!obj || get(*obj, "object") != "response" || get(*obj, "model") != V(model) ||
-        get(*obj, "status") != "completed" || !probe_clean(*obj) || !probe_id(*obj, "id") ||
-        obj->contains("choices") || obj->contains("sequence_number") || obj->contains("response") ||
-        obj->contains("type")) {
+    if (!obj || !response_envelope(*obj, model) || get(*obj, "status") != "completed" || !no_response_errors(*obj)) {
         return nullptr;
     }
     auto output = obj->if_contains("output");
@@ -33,12 +36,12 @@ inline const A* completed_probe(const V& result, const S& model) {
     std::set<S> ids;
     for (const auto& item : output->as_array()) {
         auto o = item.if_object();
-        if (!o || get(*o, "status") != "completed" || !probe_clean(*o) || !probe_id(*o, "id") ||
+        if (!o || get(*o, "status") != "completed" || !no_response_errors(*o) || !valid_response_id(*o, "id") ||
             !ids.insert(field(*o, "id")).second) {
             return nullptr;
         }
         if (get(*o, "type") == "function_call" &&
-            (!probe_id(*o, "call_id") || !ids.insert(field(*o, "call_id")).second)) {
+            (!valid_response_id(*o, "call_id") || !ids.insert(field(*o, "call_id")).second)) {
             return nullptr;
         }
     }
@@ -52,7 +55,7 @@ inline const V* probe_text(const O& message) {
         return nullptr;
     }
     auto part = content->as_array().front().if_object();
-    if (!part || !probe_clean(*part) || get(*part, "type") != "output_text" || !get(*part, "text").is_string()) {
+    if (!part || !no_response_errors(*part) || get(*part, "type") != "output_text" || !get(*part, "text").is_string()) {
         return nullptr;
     }
     return part->if_contains("text");

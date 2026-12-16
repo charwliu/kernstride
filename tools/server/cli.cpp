@@ -637,9 +637,10 @@ stream_idle_timeout_ms = 600000
             // run_remote never requests stream_options.include_usage.
             check(get(frame, "usage").is_null(), "unexpected chat usage");
             if (!role) {
+                check(valid_response_id(frame, "id"), "invalid chat response ID");
                 response_id = field(frame, "id");
             }
-            check(!response_id.empty() && field(frame, "id") == response_id, "invalid chat response ID");
+            check(field(frame, "id") == response_id, "invalid chat response ID");
             const auto& choices = frame.at("choices").as_array();
             check(!finished && choices.size() == 1, "unexpected chat choice");
             const auto& choice = choices[0].as_object();
@@ -692,8 +693,6 @@ stream_idle_timeout_ms = 600000
             check(get(frame, "sequence_number") == sequence, "invalid response sequence");
             if (sequence == 0) {
                 check(type == "response.created", "missing response.created");
-                response_id = field(frame.at("response").as_object(), "id");
-                check(!response_id.empty(), "missing response ID");
             } else if (sequence == 1) {
                 check(type == "response.in_progress", "missing response.in_progress");
             } else {
@@ -701,10 +700,12 @@ stream_idle_timeout_ms = 600000
             }
             ++sequence;
             if (auto value = frame.if_contains("response")) {
-                check(field(value->as_object(), "id") == response_id &&
-                          get(value->as_object(), "object") == "response" &&
-                          field(value->as_object(), "model") == model,
-                      "changed response identity");
+                const auto& result = value->as_object();
+                check(response_envelope(result, model), "invalid response envelope");
+                if (type == "response.created") {
+                    response_id = field(result, "id");
+                }
+                check(field(result, "id") == response_id, "changed response identity");
             }
             if (type == "response.failed") {
                 const auto& result = frame.at("response").as_object();
@@ -737,8 +738,8 @@ stream_idle_timeout_ms = 600000
             }
             if (sequence <= 2) {
                 const auto& result = frame.at("response").as_object();
-                check(get(result, "status") == "in_progress" && get(result, "error").is_null() &&
-                          get(result, "incomplete_details").is_null() && result.at("output").as_array().empty(),
+                check(get(result, "status") == "in_progress" && no_response_errors(result) &&
+                          result.at("output").as_array().empty(),
                       "invalid response start");
                 return {};
             }
@@ -746,12 +747,13 @@ stream_idle_timeout_ms = 600000
             check(get(frame, "output_index") == 0, "invalid output index");
             if (type == "response.output_item.added" || type == "response.output_item.done") {
                 const auto& item = frame.at("item").as_object();
-                check(get(item, "type") == "message" && get(item, "role") == "assistant", "unexpected output item");
+                check(get(item, "type") == "message" && get(item, "role") == "assistant" &&
+                          valid_response_id(item, "id") && no_response_errors(item),
+                      "unexpected output item");
                 const auto& parts = item.at("content").as_array();
                 if (type == "response.output_item.added") {
                     item_id = field(item, "id");
-                    check(get(item, "status") == "in_progress" && phase == Phase::empty && !item_id.empty() &&
-                              parts.empty(),
+                    check(get(item, "status") == "in_progress" && phase == Phase::empty && parts.empty(),
                           "invalid output start");
                     phase = Phase::message;
                 } else {
@@ -767,8 +769,9 @@ stream_idle_timeout_ms = 600000
             check(!item_id.empty() && field(frame, "item_id") == item_id && get(frame, "content_index") == 0,
                   "invalid content identity");
             if (type == "response.content_part.added") {
-                check(phase == Phase::message && frame.at("part").at("type") == "output_text" &&
-                          frame.at("part").at("text") == "",
+                const auto& part = frame.at("part").as_object();
+                check(phase == Phase::message && no_response_errors(part) && part.at("type") == "output_text" &&
+                          part.at("text") == "",
                       "invalid content start");
                 phase = Phase::content;
             } else if (type == "response.output_text.delta") {
@@ -779,8 +782,9 @@ stream_idle_timeout_ms = 600000
                       "inconsistent output text");
                 phase = Phase::text_done;
             } else if (type == "response.content_part.done") {
-                check(phase == Phase::text_done && frame.at("part").at("type") == "output_text" &&
-                          str(frame.at("part").at("text")) == text,
+                const auto& part = frame.at("part").as_object();
+                check(phase == Phase::text_done && no_response_errors(part) && part.at("type") == "output_text" &&
+                          str(part.at("text")) == text,
                       "inconsistent content part");
                 completed_part = frame.at("part");
                 phase = Phase::part_done;

@@ -101,6 +101,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(f"event: response.{name}\n".encode())
                 if "response" in data:
                     data["response"].update(model=body["model"], object="response")
+                    if mode == "blank_response_id":
+                        data["response"]["id"] = "   "
+                    if mode == "mixed_start" and kind == "created":
+                        data["response"]["choices"] = []
+                    if mode == "nested_terminal" and kind == "completed":
+                        data["response"]["sequence_number"] = seq
                     if kind == "completed" and mode == "wrong_model":
                         data["response"]["model"] = "foreign"
                     if mode == "wrong_object":
@@ -123,11 +129,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("failed", response=dict(id="resp_a", status="failed", error=error, output=[]))
                 return
             item = dict(id="msg", type="message", role="assistant", status="in_progress", content=[])
+            if mode == "control_item_id":
+                item["id"] = "msg\x7f"
+            if mode == "item_error":
+                item["error"] = error
             if mode == "bad_item":
                 item["status"] = "completed"
             send("output_item.added", output_index=0, item=item)
             part = dict(type="output_text", text="")
-            identity = dict(output_index=0, content_index=0, item_id="msg")
+            if mode == "part_details":
+                part["incomplete_details"] = dict(reason="max_output_tokens")
+            identity = dict(output_index=0, content_index=0, item_id=item["id"])
             send("content_part.added", part=part, **identity)
             if mode in identity:
                 identity[mode] = "foreign" if mode == "item_id" else 1
@@ -157,11 +169,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("failed", response=dict(id="resp_a", status="failed", error=error, output=[item]))
                 return
             send("output_text.done", text=part["text"], **identity)
+            if mode == "part_done_error":
+                part["error"] = error
             send("content_part.done", part=part, **identity)
             if mode == "changed_part":
                 part["annotations"] = [{"type": "foreign"}]
             status = "incomplete" if mode == "length" else "completed"
             item.update(content=[part], status=status)
+            if mode == "item_done_details":
+                item["incomplete_details"] = dict(reason="max_output_tokens")
             send("output_item.done", output_index=0, item=item)
             if mode == "missing":
                 return
@@ -196,6 +212,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def chunk(delta, reason=None, name="a", index=0):
             obj = "response" if text == "wrong_object" else "chat.completion.chunk"
             model = "foreign" if text == "wrong_model" and "content" in delta else body["model"]
+            if text in ("blank_chat_id", "control_chat_id"):
+                name = "   " if text == "blank_chat_id" else "a\nb"
             frame = dict(id=name, object=obj, model=model,
                          choices=[dict(index=index, delta=delta, finish_reason=reason)])
             if "content" in delta:
@@ -244,7 +262,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.rfile.read(1)
             except ConnectionResetError:
                 pass
-        elif foreign or text in ("next", "crlf", "late", "missing", "duplicate"):
+        elif foreign or text in ("blank_chat_id", "control_chat_id", "next", "crlf", "late", "missing", "duplicate"):
             chunk({}, "stop")
             if text != "missing":
                 self.wfile.write(done)
@@ -374,12 +392,14 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         assert result.stdout == (b"visible" if args == ["hi"] else b"")
     result = subprocess.run(cli + ["crlf"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     assert not result.returncode and result.stdout == b"visible\n", result
-    for text in ("partial_http_error", "oversize_http_error",
+    for text in ("blank_chat_id", "control_chat_id", "partial_http_error", "oversize_http_error",
                  "wrong_mime", "missing_mime", "prefix_mime", "bare_cr", "mixed_error", "duplicate_http_error",
                  "oversize", "spaces", "indent", "mixed", "duplicate_key", "usage", "duplicate_usage", "wrong_model", "wrong_object", "partial",
                  "tool_calls", "function_call", "changed_id", "changed_choice", "bare", "wrong", "unfinished", "missing", "late", "duplicate", "budget"):
         result = subprocess.run(cli + [text], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and b"foreign" not in result.stdout and b"late" not in result.stdout, (text, result)
+        if text in ("blank_chat_id", "control_chat_id"):
+            assert not result.stdout and b"invalid chat response ID" in result.stderr, result
         if text in ("wrong_mime", "missing_mime", "prefix_mime"):
             assert not result.stdout and b"expected text/event-stream" in result.stderr, result
         if text == "mixed_error":
@@ -391,7 +411,9 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("wrong_mime", "missing_mime", "null_error", "chat_error", "failed_type", "failed_partial", "failed_text", "failed_id", "failed_status",
+    for server.media in ("blank_response_id", "control_item_id", "mixed_start", "nested_terminal",
+                         "item_error", "part_details", "part_done_error", "item_done_details",
+                         "wrong_mime", "missing_mime", "null_error", "chat_error", "failed_type", "failed_partial", "failed_text", "failed_id", "failed_status",
                          "mixed", "embedded", "no_delta", "changed_part", "joined", "partial", "wrong_model", "wrong_object",
                          "missing_event", "wrong_event", "failed_start", "early_output", "bad_item", "bad_details",
                          "missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
@@ -405,7 +427,10 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
             assert (b"inconsistent failed output" in result.stderr) == (server.media != "failed_partial"), result
         if server.media == "chat_error":
             assert b"unexpected stream error envelope" in result.stderr, result
-        if server.media in ("wrong_mime", "missing_mime", "null_error", "joined", "mixed", "embedded"):
+        if server.media in ("nested_terminal", "part_done_error", "item_done_details"):
+            assert result.stdout == b"visible", result
+        if server.media in ("blank_response_id", "control_item_id", "mixed_start", "item_error", "part_details",
+                            "wrong_mime", "missing_mime", "null_error", "joined", "mixed", "embedded"):
             assert not result.stdout, result
         if not result.returncode:
             assert result.stdout == b"visible\n", result
