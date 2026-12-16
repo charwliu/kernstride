@@ -71,7 +71,14 @@ void spec(O& o,int strict,const S& path){
  for(auto& x:req.as_array())check(contains(names,x)&&fields.insert(str(x)).second,prefix+"required["+std::to_string(index++)+"]");
  if(auto a=o.if_contains("additionalProperties");a&&!a->is_bool())nested(*a,"additionalProperties");
  if(contains(kinds,"object")||o.contains("properties")||o.contains("required")||o.contains("additionalProperties")){
-    if(strict<0){o["required"]=names;o["additionalProperties"]=false;}
+    // A pure object union is closed by its branches. Closing the wrapper
+    // against an empty property list would reject every non-empty variant.
+    const bool variants=names.empty()&&o.contains("anyOf")&&
+        std::ranges::all_of(o.at("anyOf").as_array(),[](const V& branch){
+            return branch.is_object()&&(branch.as_object().contains("properties")||
+                                        get(branch.as_object(),"type")=="object");
+        });
+    if(strict<0&&!variants){o["required"]=names;o["additionalProperties"]=false;}
     if(strict>0){
        check(get(o,"additionalProperties")==false,prefix+"additionalProperties");
        for(auto& k:names)check(contains(req,k),prefix+"required");
@@ -200,6 +207,8 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  check(format.is_object(),"text.format");
  keys(format.as_object(),"type","text.format.");
  check(get(format.as_object(),"type","text")=="text","text.format.type");
+ if(chat&&!get(b,"max_completion_tokens").is_null())
+    check(get(b,"max_tokens").is_null(),"max_tokens");
  limit_field=!chat?"max_output_tokens":get(b,"max_completion_tokens").is_null()?"max_tokens":"max_completion_tokens";
  auto cap=get(b,limit_field);
  limit=0;
@@ -226,7 +235,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
  }
  const auto& f=chat?t.at("function").as_object():t;
  keys(f,chat?"name description parameters strict":"type name description parameters strict",path+".");
- check(get(f,"name").is_string(),path+".name");
+ check(get(f,"name").is_string()&&!field(f,"name").empty(),path+".name");
  check(get(f,"description","").is_string(),path+".description");
  check(!f.contains("strict")||f.at("strict").is_bool(),path+".strict");
  auto name=ns+field(f,"name");check(std::regex_match(name,std::regex("[A-Za-z0-9_.-]{1,128}"))&&!tools.contains(name),path+".name");
@@ -319,7 +328,7 @@ Request::Request(const O& b,bool c,bool native,image_grid::VisionProfile profile
        keys(o,chat?(role=="assistant"?"role name content tool_calls":"role name content"):
                    "type role content id status phase",path+".");
        auto value=get(o,"content");
-       if(value.is_null()&&role=="assistant"&&o.contains("tool_calls"))value="";
+       if(chat&&role=="assistant"&&value.is_null()&&(o.contains("tool_calls")||o.contains("content")))value="";
        if(role=="developer")role="system";
        if(role=="system"&&turns.empty()){sys.push_back(content(value,path+".content"));continue;}
        if(role!="user"||!value.is_array())value=content(value,path+".content");
@@ -505,7 +514,7 @@ O Output::finish(int n,bool stopped,int reasoningTokens,O diagnostics){
  O usage{{"total_tokens",tokens+n}},details{{"cached_tokens",cached}};
  if(r.chat){
  usage["prompt_tokens"]=tokens;usage["completion_tokens"]=n;usage["completion_tokens_details"]=std::move(diagnostics);usage["prompt_tokens_details"]=details;
- O msg{{"role","assistant"},{"content",text.empty()?V(nullptr):V(text)}};A tc;
+ O msg{{"role","assistant"},{"content",text.empty()&&!calls.empty()?V(nullptr):V(text)}};A tc;
  for(auto&v:calls){auto&f=v.as_object();auto key=f.at("call_id");f.erase("call_id");O x{{"id",key},{"type","function"},{"function",f}};tc.emplace_back(x);x["index"]=tc.size()-1;chunk({{"tool_calls",A{x}}});}
  if(!tc.empty())msg["tool_calls"]=tc;
  V reason=!stopped?"length":tc.empty()?"stop":"tool_calls";

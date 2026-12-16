@@ -13,6 +13,7 @@
 #include "kernstride/qwen_tokenizer.hpp"
 #include "kernstride/text_decoder.hpp"
 #include "generation_entrypoints.hpp"
+#include "chat_interrupt.hpp"
 #include "generation_request.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #endif
@@ -68,6 +69,11 @@ namespace {
         return backend;
     }
 
+    constexpr const char* cancellation = "Chat turn interrupted";
+    void check_interrupt() {
+        if (ChatInterrupt::requested()) fail(ErrorCode::io, cancellation);
+    }
+
     /** @brief 让原有逐轮生成控制器相对于本轮起点计数。 */
     GenerationResult generate_turn(const ChatBackend& backend, std::span<const uint32_t> prompt,
                                    GenerationConfig config, uint64_t start, const SelectedGenerationObserver& observe) {
@@ -80,6 +86,7 @@ namespace {
         std::deque<std::pair<uint32_t, SelectedGenerationStep>> pending;
         const SelectedGenerationConsumer consume = [&](uint32_t id, bool select) {
             return attempt([&] {
+                check_interrupt();
                 SelectedGenerationStep step;
                 if (!pending.empty()) {
                     require(select && id == pending.front().first, ErrorCode::numerical,
@@ -111,6 +118,7 @@ namespace {
         if (backend.batch) {
             const ChunkPrefixGenerationConsumer prefix = [&](std::span<const uint32_t> ids) {
                 return attempt([&] {
+                    check_interrupt();
                     consumed = relative(take(backend.batch(ids)));
                     return consumed;
                 });
@@ -119,6 +127,7 @@ namespace {
             if (backend.tail) {
                 tail = [&](std::span<const uint32_t> ids) {
                     return attempt([&] {
+                        check_interrupt();
                         auto step = take(backend.tail(ids));
                         step.next_position = relative(step.next_position);
                         consumed = step.next_position;
@@ -146,15 +155,13 @@ namespace {
         uint64_t position = 0;
         std::optional<uint32_t> last_unconsumed;
         const bool terminal = !request.single_turn;
+        ChatInterrupt interrupt(terminal);
+        std::vector<uint32_t> history;
         std::string line;
         for (;;) {
-            if (terminal) {
-                std::print(stderr, "you> ");
-                require(std::fflush(stderr) == 0, ErrorCode::io, "Chat prompt output failed");
-            }
             if (!terminal) {
                 line = request.prompt;
-            } else if (!std::getline(std::cin, line)) {
+            } else if (!ChatInterrupt::read(line)) {
                 require(std::cin.eof() && !std::cin.bad(), ErrorCode::io, "Chat input failed");
                 return 0;
             }
@@ -167,13 +174,14 @@ namespace {
             if (terminal && line == "/reset") {
                 take(backend.reset());
                 position = 0;
+                history.clear();
                 last_unconsumed.reset();
                 continue;
             }
             if (terminal && line.empty()) {
                 continue;
             }
-            auto encoded = encode(line, position != 0);
+            auto encoded = encode(line, position != 0 || !history.empty());
             if (!encoded) {
                 if (!terminal || (encoded.error().code != ErrorCode::invalid_argument &&
                                   encoded.error().code != ErrorCode::resource_limit)) {
@@ -187,15 +195,35 @@ namespace {
                 // The generation controller leaves its final non-EOG selection outside the device state.
                 prompt.insert(prompt.begin(), *last_unconsumed);
             }
+            // A cancelled turn reset the backend. Replay only the committed
+            // prefix on the next turn, including the previous tail exactly once.
+            if (!position && !history.empty()) prompt.insert(prompt.begin(), history.begin(), history.end());
             if (prompt.size() > config.capacity - position) {
                 require(terminal, ErrorCode::invalid_argument, "Prompt exceeds chat capacity");
                 std::println(stderr, "Chat context is full or the message is too long. Use /reset to start over.");
                 continue;
             }
-            const auto result = generate_turn(backend, prompt, config, position, observe);
+            GenerationResult result;
+            try {
+                result = generate_turn(backend, prompt, config, position, observe);
+            } catch (const Failure& e) {
+                if (!terminal || !ChatInterrupt::requested() || e.error.message != cancellation) throw;
+            }
+            if (terminal && ChatInterrupt::requested()) {
+                take(backend.reset());
+                position = 0;
+                finish(false);
+                std::println(stderr, "\nCancelled");
+                continue;
+            }
+            if (terminal) {
+                if (!position) history.clear();
+                history.insert(history.end(), prompt.begin(), prompt.end());
+                history.insert(history.end(), result.selected_ids.begin(), result.selected_ids.end() - 1);
+            }
             position += result.consumed_count;
             last_unconsumed = result.stop == StopReason::eos ? std::nullopt : std::optional(result.selected_ids.back());
-            finish();
+            finish(true);
             emit("\n");
             if (!terminal) return 0;
         }
@@ -211,12 +239,13 @@ namespace {
             {vocab, request.capacity, request.max_tokens, eog},
             encode,
             [&](const SelectedGenerationSelection& step) {
+                check_interrupt();
                 if (!step.is_eog) {
                     emit(take(display.push(take(decoder.piece(step.token)))));
                 }
             },
-            [&] {
-                emit(take(display.finish()));
+            [&](bool complete) {
+                if (complete) emit(take(display.finish()));
                 display = IncrementalUtf8{};
             });
     }

@@ -108,7 +108,7 @@ KernStride 的张量层用 C++23 描述形状、存储和算子，Metal 后端�
 kernstride run /path/to/model.gguf
 ```
 
-终端未提供提示词时每行是一条用户消息。助手回复实时写入 stdout，交互提示写入 stderr。进程内模式复用模型、分词器和会话，服务模式逐轮提交对话历史。`/reset` 清空上下文，`/exit`、`/quit` 或 EOF 退出。
+终端未提供提示词时每行是一条用户消息。助手回复实时写入 stdout，交互提示写入 stderr。进程内模式复用模型、分词器和会话，服务模式逐轮提交对话历史。交互期间 Ctrl-C 取消本轮并返回提示符。服务模式断开本次请求并移除未完成的消息。进程内模式在执行边界取消，重置会话后在下一轮重放已完成轮次的词元。`/reset` 清空上下文，`/exit`、`/quit` 或 EOF 退出。
 
 进程内模式默认使用 Metal、4096 词元总容量、每轮最多 256 次选择。可用 `--backend`、`--capacity` 和 `--max-tokens` 调整。在上下文不足时，当前输入保持未消费，可用 `/reset` 开始新的对话。聊天无需输出目录。
 
@@ -691,6 +691,8 @@ kernstride stop qwen4:oq4e
 
 标签如 `qwen4:oq4e`、`qwen4:8bit` 分别绑定实际模型产物，不能通过改名改变精度。请求接纳时固定修订和量化身份，重绑标签不改变在途请求。登记、下载、卸载走当前用户专属的本地管理通道，HTTP 请求只能引用已登记模型名。`kernstride bench` 使用固定输入在进程内生成，输出目录、执行轨迹和性能指标只用于该命令。
 
+使用 `python3 tests/generation/chat_stream.py build` 验证交互中断及两种 SSE 错误。CLI 保留已输出正文，在 stderr 报告流中的错误码和消息，并以非零状态退出。
+
 ### OpenAI API 兼容范围
 
 客户端设置 `base_url=http://127.0.0.1:11435/v1`。只声明下表中的能力，按 OpenAI 的对象类型、字段和事件序列做合同测试。
@@ -751,13 +753,13 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。拒绝无法兑现的�
 1. **还原请求。** 字符串输入等价于一条用户消息。启用图像能力后，用户内容还可包含[媒体输入协议](#qwen4-媒体输入协议)定义的图像段。数组按原顺序接收 `message`、`function_call` 和 `function_call_output`。支持字符串正文、`input_text` 段和服务上一轮返回的助手 `output_text` 段。允许将完整的 `response.output` 原样追加到下一轮输入。每次请求重新提供本轮 `instructions`、工具和完整历史。仅引用服务端条目 ID 的 `item_reference` 无法独立恢复，返回 400。
 2. **确定可复用位置。** 先用当前指令、工具定义、历史和生成提示编码完整输入，再按[提交位置与恢复](#提交位置与恢复)查找同一授权范围的不可变快照。`prompt_cache_key` 只作为查找提示。重新渲染工具调用、修改工具 schema、压缩历史或切换模型后，逐词元核对实际前缀，在首个不匹配位置之前恢复。禁止直接拼接上一轮原始生成与新工具结果。没有快照时从零执行，完全命中遵循[首词规则](#完全命中的首词)。
 3. **交接快照。** 在释放写租约前保留可恢复的已提交前缀，供后续请求独立恢复。并发分支分别写入私有状态。缓存逐出、服务重启或 `store=false` 下不保存响应对象都不影响客户端凭完整历史续算。公开的 `response.id` 不授予缓存访问权。无鉴权时只在单用户本机信任域内复用，多用户接入必须由服务验证并区分主体。
-4. **核算预算。** 以完整编码长度和本轮输出上限检查有效窗口，命中部分仍占上下文。省略上限时取服务默认值与剩余容量的较小值，至少保留一个输出位置。显式预算为正整数且超过剩余窗口或全局上限时，统一返回 400 和 `context_length_exceeded`，`error.param` 保留调用方使用的 `max_output_tokens`、`max_completion_tokens` 或 `max_tokens`。非正整数或类型不符返回 `invalid_request`。Responses 在 `usage.input_tokens_details.cached_tokens` 报告实际免重算的输入长度，回退重放部分不算命中。
+4. **核算预算。** 以完整编码长度和本轮输出上限检查有效窗口，命中部分仍占上下文。省略上限时取服务默认值与剩余容量的较小值，至少保留一个输出位置。显式预算为正整数且超过剩余窗口或全局上限时，统一返回 400 和 `context_length_exceeded`，`error.param` 保留调用方使用的 `max_output_tokens`、`max_completion_tokens` 或 `max_tokens`。非正整数或类型不符返回 `invalid_request`。Chat 同时提供两个非空输出上限时以 `max_tokens` 为冲突字段返回 400。Responses 在 `usage.input_tokens_details.cached_tokens` 报告实际免重算的输入长度，回退重放部分不算命中。
 
 #### 流式输出与工具调用
 
-- **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
+- **Chat Completions。** SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。没有工具调用且没有可见正文时，助手消息返回空字符串，也接受旧版返回的显式 `content: null`。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
-- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
+- **工具声明。** 按 [OpenAI 函数调用协议](https://developers.openai.com/api/docs/guides/function-calling/) 将 Responses 的扁平函数定义和 Chat 的嵌套 `function` 定义映射到同一份 schema。支持 `none`、`auto`、`required` 和指定函数，按协议解析指定名称。拒绝空函数名（包括命名空间内的子函数）、重名、未声明的指定函数和不支持的 schema。显式 `strict=false` 支持可选字段，Responses 省略时按严格规则规范化，Chat 省略时按非严格处理。严格模式检查对象封闭性和必需字段。模型输出不满足约束时终止并报告错误。 参数 schema 支持类型、枚举、常量、对象字段、必需字段、额外字段策略、数组元素、数组长度上下限、数值上下限和 `anyOf`。准备时拒绝 `format`、无效类型、空分支及矛盾范围。整型边界保留 64 位精度。参数允许字符串时优先保留原文。需要转换时按显式属性或 `additionalProperties` 指定的类型解析，`anyOf` 按完整对象尝试各分支。Responses 省略严格选项且对象字段仅在分支中声明时，由各对象分支分别限定必需字段并拒绝额外字段。工具历史的 `arguments` 和模型生成的结构化 JSON 参数在解析时拒绝任意层级的重复键，整组校验通过后才发布工具事件。
 - **工具交接。** 复用[统一文本流](#统一文本流与-tool-calling)解析器。在发布首个工具项前校验整组调用的名称、JSON 参数、schema 和数量，`parallel_tool_calls=false` 最多一个。截断或无效时整组不派发。每个调用分配独立 `call_id`，与输出项 `id` 分离，`arguments` 是 JSON 字符串。Chat 将 `tool_calls[].id` 与后续 `tool_call_id` 配对。Responses 续轮按 `call_id` 匹配 `function_call_output`，接受字符串或文本段数组。并行结果允许乱序返回，按输入顺序渲染。通过调用 ID 找到原调用在该组中的序号，在并行结果前标明该序号（从 1 开始）。单调用保持原正文，随机调用 ID 不写入模型输入。新一轮生成前拒绝重复、缺失或无对应调用的结果。历史调用不授予当前轮工具权限。
 - **执行边界。** 每次 HTTP 生成在交出整组调用后结束。执行、授权、幂等和结果回填由客户端负责。服务不执行命令，也不自动重试外部工具。首个工具项对外发布后禁止透明重放。若客户端已在条目完成时开始执行，随后断连须先核对调用记录，不能依赖重发请求获得相同调用 ID。缓存恢复不恢复工具执行记录。
 - **计量。** 非流式响应由同一事件序列聚合。输入计入模板和命中的前缀，缓存命中数作为输入子集单列。输出按已确认的生成词元计量，包含工具参数，排除拒绝的草稿和重放。两个端点分别映射到 `prompt_tokens/completion_tokens` 和 `input_tokens/output_tokens`。

@@ -27,6 +27,26 @@ expect {
     eof { exit 1 }
 }
 prompt
+send -- "Count from 1 to 500, one number per line.\r"
+expect {
+    -re {\r?\n1} {}
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+send -- "\003"
+expect {
+    -exact "Cancelled" {}
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+prompt
+send -- "What was the result of the first calculation? Only the number.\r"
+expect {
+    -re {\r?\n5} {}
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+prompt
 send -- "/reset\r"
 prompt
 send -- "/exit\r"
@@ -85,5 +105,5 @@ echo "Online Hub registration and server reuse passed"
 KERNSTRIDE_API_KEY=wrong "$exe" run "$id" --max-tokens 8 "$prompt" </dev/null >"$work/options"
 grep -q 5 "$work/options"
 KERNSTRIDE_API_KEY=wrong interactive "$snapshot"
-test "$(grep -c "^$id input " "$work/log")" -eq 3
+test "$(grep -c "^$id input " "$work/log")" -eq 4
 echo "Explicit options and local snapshot passed"

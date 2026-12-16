@@ -17,7 +17,7 @@ printf 'FROM "%s"\nPARAMETER num_ctx 65536\n' "$model" >"$work/Modelfile"
 server=$!
 until grep -q 'KernStride http' "$work/log"; do kill -0 "$server"; sleep .2; done
 python3 - "$exe" <<'PY'
-import concurrent.futures, http.client, json, os, pathlib, subprocess, sys, time
+import base64, concurrent.futures, http.client, json, os, pathlib, struct, subprocess, sys, time, zlib
 exe = sys.argv[1]
 home = pathlib.Path(os.environ['KERNSTRIDE_HOME'])
 profile = home / 'codex'
@@ -43,6 +43,18 @@ assert bad.returncode and b'model id in use' in bad.stderr, bad
 assert len(request('models', 200)['data']) == 2
 assert request('models/test%3Av1', 200) == request('models/test:v1', 200)
 request('models/test%XZ', 400)
+
+# A valid, compressible grayscale raster over the worker's 16 Mi-pixel limit.
+def chunk(tag, value):
+    return struct.pack('>I', len(value)) + tag + value + struct.pack('>I', zlib.crc32(tag + value))
+
+w, h = 4097, 4096
+png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0)) +
+       chunk(b'IDAT', zlib.compress(bytes((w+1)*h))) + chunk(b'IEND', b''))
+image = dict(type='input_image', image_url='data:image/png;base64,' + base64.b64encode(png).decode())
+error = request('responses', 413, dict(model='test:v1', stream=True, input=[dict(role='user', content=[image])]))
+assert error['error']['param'] == 'input[0].content[0].image_url' and not sessions()
+
 body = dict(model='test:v1', input='Count from 1 to 500', max_output_tokens=128)
 assert request('responses', 504, body, {'X-KernStride-Service-Ms':'1'})['error']['code'] == 'service_timeout'
 failed, = sessions()

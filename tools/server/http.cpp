@@ -367,7 +367,10 @@ void handle(Socket s, MediaEndpoints& media){
 }
 S process(const std::vector<S>&args){
  Child p;p.start(args);
- try{return p.line(45000);}catch(...){throw Error("media decode");}
+ S result;
+ try{result=p.line(45000);}catch(...){throw Error("media decode");}
+ check(result!="media_limit","media size",413);
+ return result;
 }
 V control(S op,S name){
  net::io_context ctx;Local::socket s(ctx);s.connect(Local::endpoint(opt.admin.string()));

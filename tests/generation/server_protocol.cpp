@@ -795,6 +795,10 @@ int main(int argc, char** argv) {
                        "input[0].arguments");
         invalid_option(R"({"messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{\"x\":{\"a\":1,\"a\":2}}"}}]}]})",
                        "messages[0].tool_calls[0].function.arguments", true);
+        invalid_option(R"({"tools":[{"type":"namespace","name":"ns","tools":[{"type":"function","name":""}]}]})",
+                       "tools[0].tools[0].name");
+        invalid_option(R"({"max_tokens":131073,"max_completion_tokens":1})", "max_tokens", true);
+        invalid_option(R"({"max_tokens":1,"max_completion_tokens":1})", "max_tokens", true);
         invalid_option(R"({"max_output_tokens":-1})", "max_output_tokens");
         invalid_option(R"({"max_completion_tokens":1.5})", "max_completion_tokens", true);
         invalid_option(R"({"max_output_tokens":131073})", "max_output_tokens", false, false, "context_length_exceeded");
@@ -837,6 +841,15 @@ int main(int argc, char** argv) {
                {"reasoning_effort","medium"}};
         auto answer = collect(Request(chat, true, false), "private</think>public");
         check(answer.at("choices").at(0).at("message").at("content") == "public", "chat reasoning");
+        auto empty = collect(Request(chat, true, false), "private", false).at("choices").at(0);
+        check(empty.at("finish_reason") == "length" && empty.at("message").at("content") == "", "empty Chat reply");
+        auto follow = chat;
+        auto& messages = follow.at("messages").as_array();
+        messages.emplace_back(empty.at("message"));
+        messages.emplace_back(O{{"role","user"},{"content","continue"}});
+        Request replay(follow, true, false);
+        messages[1].at("content") = nullptr;
+        check(Request(follow, true, false).segments == replay.segments, "legacy empty Chat reply");
         chat["reasoning_effort"] = "invalid";
         rejects([&] { Request invalid(chat, true, false); });
         auto opted = body;
@@ -874,6 +887,15 @@ int main(int argc, char** argv) {
             auto raw = S(call).replace(call.find("\n3\n") + 1, 1, value);
             return str(collect(request, raw).at("output").at(0).at("arguments"));
         };
+        auto variants = body;
+        auto& fn = variants.at("tools").at(0).as_object();
+        fn.erase("strict");
+        fn["parameters"] = j::parse(R"({"type":"object","anyOf":[{"type":"object","properties":{"n":{"type":"integer"}}},{"type":"object","properties":{"other":{"type":"boolean"}}}]})");
+        Request inferred(variants, false, false);
+        check(arguments(inferred, "3") == R"({"n":3})", "strict object alternatives");
+        rejects([&] { arguments(inferred, "true"); });
+        rejects([&] { inferred.calls("<tool_call><function=read></function></tool_call>"); });
+        rejects([&] { inferred.calls("<tool_call><function=read><parameter=n>3</parameter><parameter=other>true</parameter></function></tool_call>"); });
         auto extra = parameters(R"({"type":"object","additionalProperties":{"type":"integer"}})");
         check(arguments(extra, "3") == R"({"n":3})", "typed additional property");
         rejects([&] { arguments(extra, "true"); });

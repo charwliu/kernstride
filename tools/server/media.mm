@@ -106,10 +106,11 @@ namespace {
                            (__bridge void*)b.texture);
         }
     };
+    struct MediaLimit {};
     void bounds(double width, double height) {
-        ensure(width > 0 && height > 0 && width * height <= 16777216 && width <= 8192 && height <= 8192 &&
-                   std::max(width, height) <= 64 * std::min(width, height),
-               "Unsupported media dimensions");
+        ensure(std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0, "Invalid media dimensions");
+        if (width * height > 16777216 || width > 8192 || height > 8192) throw MediaLimit{};
+        ensure(std::max(width, height) <= 64 * std::min(width, height), "Unsupported media aspect ratio");
     }
     int media(bool decode, NSString* path, bool video, int64_t start, int64_t end, bool paired, unsigned gw,
               unsigned gh, bool analyze) {
@@ -163,14 +164,16 @@ namespace {
         int64_t duration = micros(asset.duration);
         if (end < 0)
             end = duration;
-        ensure(start >= 0 && start < end && end <= duration && duration <= 600000000, "Video interval");
+        if (duration > 600000000) throw MediaLimit{};
+        ensure(start >= 0 && start < end && end <= duration, "Video interval");
         auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
         ensure(cursor != nil, "Video has no sample cursor");
         std::vector<std::pair<CMTime, size_t>> samples;
         size_t count = 0;
         do {
             auto t = cursor.presentationTimeStamp;
-            ensure(++count <= 72000 && CMTIME_IS_NUMERIC(t), "Video frame limit or invalid time");
+            if (++count > 72000) throw MediaLimit{};
+            ensure(CMTIME_IS_NUMERIC(t), "Invalid video time");
             for (AVAssetTrackSegment* segment in track.segments) {
                 const auto mapping = segment.timeMapping;
                 if (segment.empty || !CMTimeRangeContainsTime(mapping.source, t))
@@ -189,7 +192,7 @@ namespace {
             pts.push_back(micros(sample.first));
         const auto slots = ks::video_slots(pts, end - start, paired, 33554432ull / (uint64_t(w) * h));
         const unsigned frames = unsigned(slots.size());
-        ensure(uint64_t(w) * h * ((frames + 1) & ~1u) <= 67108864, "Video raster budget");
+        if (uint64_t(w) * h * ((frames + 1) & ~1u) > 67108864) throw MediaLimit{};
         auto gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         gen.appliesPreferredTrackTransform = YES;
         gen.requestedTimeToleranceBefore = gen.requestedTimeToleranceAfter = kCMTimeZero;
@@ -237,6 +240,10 @@ int media_command(int argc, char** argv) {
                          std::stoll(argv[5]), std::stoll(argv[6]), count == 8 && !strcmp(argv[7], "paired"),
                          decode ? std::stoul(argv[count]) : 0, decode ? std::stoul(argv[count + 1]) : 0,
                          !decode && count == 8 && !strcmp(argv[7], "statistics"));
+        }
+        catch (const MediaLimit&) {
+            puts("media_limit");
+            return 2;
         }
         catch (const std::exception& e) {
             fprintf(stderr, "%s\n", e.what());

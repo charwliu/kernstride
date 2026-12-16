@@ -1,5 +1,6 @@
 #include "registry.hpp"
 #include "../generation_request.hpp"
+#include "../chat_interrupt.hpp"
 #include "model.hpp"
 #include <cerrno>
 #include "tool_probe.hpp"
@@ -80,7 +81,7 @@ struct Curl{
  Curl(){check(p,"curl");curl_easy_setopt(p,CURLOPT_NOSIGNAL,1L);curl_easy_setopt(p,CURLOPT_TIMEOUT,600L);}
  ~Curl(){curl_slist_free_all(headers);curl_easy_cleanup(p);}
  void header(S s){headers=curl_slist_append(headers,s.c_str());curl_easy_setopt(p,CURLOPT_HTTPHEADER,headers);}
- void go(S url){curl_easy_setopt(p,CURLOPT_URL,url.c_str());auto rc=curl_easy_perform(p);long status=0;curl_easy_getinfo(p,CURLINFO_RESPONSE_CODE,&status);check(rc==CURLE_OK&&status==200,"HTTP "+std::to_string(status));}
+ void go(S url){curl_easy_setopt(p,CURLOPT_URL,url.c_str());auto rc=curl_easy_perform(p);long status=0;curl_easy_getinfo(p,CURLINFO_RESPONSE_CODE,&status);if(status&&status!=200)throw Error("HTTP "+std::to_string(status));check(rc==CURLE_OK,curl_easy_strerror(rc));check(status==200,"missing HTTP response");}
 };
 void pull(S name){
  tag(name);auto entry=object(opt.home/"sources.json").at(name).as_object();S repo=field(entry,"repo"),rev=field(entry,"revision");
@@ -169,7 +170,15 @@ stream_idle_timeout_ms = 600000
  args.insert(args.begin(),{"codex","--profile","kernstride"});std::vector<char*> a;for(auto&x:args)a.push_back(x.data());a.push_back(nullptr);execvp("codex",a.data());throw Error("codex launch");
 }
 struct Stream{
- S pending,text;bool done=false;
+ S pending,text,error;bool done=false;
+ void failed(const V& value){
+    error="stream failed";
+    if(!value.is_object())return;
+    for(auto key:{"code","message"}){
+        auto v=value.as_object().if_contains(key);
+        if(v&&v->is_string())error+=" "+str(*v);
+    }
+ }
  static size_t write(char*ptr,size_t a,size_t b,void*ctx){
  auto&self=*static_cast<Stream*>(ctx);
  try{
@@ -177,7 +186,9 @@ struct Stream{
  while((i=self.pending.find('\n'))!=S::npos){
  auto line=trim(self.pending.substr(0,i));self.pending.erase(0,i+1);if(!line.starts_with("data: "))continue;
  if(line=="data: [DONE]"){self.done=true;continue;}
- auto v=j::parse(line.substr(6));if(v.as_object().contains("error"))return 0;
+ auto v=j::parse(line.substr(6));
+ if(auto error=v.as_object().if_contains("error");error&&!error->is_null()){self.failed(*error);return 0;}
+ if(get(v.as_object(),"type")=="response.failed"){self.failed(v.at("response").at("error"));return 0;}
  S delta;
  if(auto choices=v.as_object().if_contains("choices")){if(!choices->as_array().empty())delta=field(choices->at(0).at("delta").as_object(),"content");}
  else if(v.at("type")=="response.output_text.delta")delta=str(v.at("delta"));
@@ -228,11 +239,12 @@ void run_remote(const S& name,const engine::cli::GenerationRequest& request){
  }
  const bool media=!parts.empty(),interactive=!request.single_turn;
  ensure_cached(name);
+ using engine::cli::ChatInterrupt;
+ ChatInterrupt interrupt(interactive);
  do{
  S line=request.prompt;
  if(interactive){
-    std::cerr<<"you> "<<std::flush;
-    if(!std::getline(std::cin,line)){check(std::cin.eof()&&!std::cin.bad(),"Chat input failed");return;}
+    if(!ChatInterrupt::read(line)){check(std::cin.eof()&&!std::cin.bad(),"Chat input failed");return;}
     if(line.ends_with('\r'))line.pop_back();
     if(line=="/exit"||line=="/quit"||line=="/bye")return;
     if(line=="/reset"){messages.clear();continue;}
@@ -246,7 +258,21 @@ void run_remote(const S& name,const engine::cli::GenerationRequest& request){
  if(!opt.key.empty())curl.header("Authorization: Bearer "+opt.key);
  curl_easy_setopt(curl.p,CURLOPT_PROXY,"");curl_easy_setopt(curl.p,CURLOPT_POSTFIELDS,body.c_str());
  curl_easy_setopt(curl.p,CURLOPT_WRITEFUNCTION,Stream::write);curl_easy_setopt(curl.p,CURLOPT_WRITEDATA,&stream);
- curl.go("http://"+opt.host+(media?video?"/kernstride/v1/responses":"/v1/responses":"/v1/chat/completions"));
+ if(interactive){
+    curl_easy_setopt(curl.p,CURLOPT_NOPROGRESS,0L);
+    curl_easy_setopt(curl.p,CURLOPT_XFERINFOFUNCTION,+[](void*,curl_off_t,curl_off_t,curl_off_t,curl_off_t){
+        return int(ChatInterrupt::requested());
+    });
+ }
+ try{
+    curl.go("http://"+opt.host+(media?video?"/kernstride/v1/responses":"/v1/responses":"/v1/chat/completions"));
+ }catch(const Error&){
+    if(!stream.error.empty())throw Error(stream.error);
+    if(!interactive||!ChatInterrupt::requested())throw;
+    messages.pop_back();
+    std::cerr<<"\nCancelled\n";
+    continue;
+ }
  check(stream.done,"incomplete stream");std::cout<<'\n';messages.emplace_back(O{{"role","assistant"},{"content",stream.text}});
  }while(interactive);
 }
