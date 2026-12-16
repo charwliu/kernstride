@@ -87,7 +87,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         return std::regex_match(name, pattern);
     }
     bool valid(const V&, const O&, const V* knownEnum = nullptr);
-    bool possible(const O&, std::vector<const O*>);
+    bool possible(std::vector<const O*>, size_t = 0);
     void spec(O& o, int strict, const S& path, bool parameters = true) {
         const auto prefix = path + ".";
         for (const auto& [name, value] : o) {
@@ -220,7 +220,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             check(std::ranges::any_of(values->as_array(), [&](const V& v) { return valid(v, o, values); }),
                   prefix + "enum");
         } else if (o.contains("anyOf")) {
-            check(possible(o, {}), prefix + "anyOf");
+            check(possible({&o}), prefix + "anyOf");
         }
     }
     bool valid(const V& v, const O& o, const V* knownEnum) {
@@ -285,22 +285,28 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // Intersect each anyOf path with its enclosing constraints. A branch that
     // cannot match is harmless when another branch still admits a value.
-    bool possible(const O& schema, std::vector<const O*> rules) {
-        rules.push_back(&schema);
-        // A literal must satisfy the entire path. Its own enum membership is
-        // already known, so avoid scanning that list again for each candidate.
-        auto matches = [&](const V& value, const V* known = nullptr) {
-            return std::ranges::all_of(rules, [&](const O* rule) { return valid(value, *rule, known); });
-        };
-        if (auto v = schema.if_contains("const")) {
-            return matches(*v);
+    bool possible(std::vector<const O*> rules, size_t next) {
+        // A finite domain can be checked against all the other rules directly.
+        for (auto rule : rules) {
+            auto matches = [&](const V& value, const V* known = nullptr) {
+                return std::ranges::all_of(rules, [&](const O* other) { return valid(value, *other, known); });
+            };
+            if (auto v = rule->if_contains("const")) return matches(*v);
+            if (auto values = rule->if_contains("enum")) {
+                return std::ranges::any_of(values->as_array(), [&](const V& v) { return matches(v, values); });
+            }
         }
-        if (auto values = schema.if_contains("enum")) {
-            return std::ranges::any_of(values->as_array(), [&](const V& v) { return matches(v, values); });
-        }
-        if (auto branches = schema.if_contains("anyOf")) {
-            return std::ranges::any_of(branches->as_array(),
-                                       [&](const V& branch) { return possible(branch.as_object(), rules); });
+        // Common and branch-local properties may each have alternatives.
+        // Keep both wrappers and select one branch from every outstanding anyOf.
+        while (next < rules.size()) {
+            if (auto branches = rules[next++]->if_contains("anyOf")) {
+                for (const auto& branch : branches->as_array()) {
+                    rules.push_back(&branch.as_object());
+                    if (possible(rules, next)) return true;
+                    rules.pop_back();
+                }
+                return false;
+            }
         }
         auto allows = [&](const char* kind) {
             return std::ranges::all_of(rules, [&](const O* rule) {
@@ -336,17 +342,6 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                 return true;
             }
         }
-        auto compatible_fields = [](std::vector<const O*> fields) {
-            // Prefer a finite domain, then a nested choice, regardless of whether
-            // the constraint came from the common property or the local branch.
-            auto priority = [](const O* field) {
-                return field->contains("const") || field->contains("enum") ? 2 : field->contains("anyOf") ? 1 : 0;
-            };
-            auto it = std::ranges::max_element(fields, {}, priority);
-            const auto* selected = *it;
-            fields.erase(it);
-            return possible(*selected, std::move(fields));
-        };
         if (allows("array")) {
             uint64_t low = 0, high = UINT64_MAX;
             for (auto rule : rules) {
@@ -367,7 +362,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                         items.push_back(&v->as_object());
                     }
                 }
-                if (items.size() < 2 || compatible_fields(std::move(items))) {
+                if (items.size() < 2 || possible(std::move(items))) {
                     return true;
                 }
             }
@@ -399,7 +394,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                 }
                 fields.push_back(&field->as_object());
             }
-            if (fields.size() > 1 && !compatible_fields(std::move(fields))) {
+            if (fields.size() > 1 && !possible(std::move(fields))) {
                 return false;
             }
         }

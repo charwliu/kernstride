@@ -478,6 +478,25 @@ KSMediaResources ks_media_resources(const KSPrepared* p, uint32_t index) {
             groups,
             groups * job.w * job.h};
 }
+KSMediaFormat ks_media_format(const KSPrepared* p, uint32_t index) {
+    if (!p || !p->input || index >= p->input->request.media.jobs.size()) return {};
+    const auto& job = p->input->request.media.jobs[index];
+    KSMediaFormat format{4, "BGRA8-sRGB", 0, 0};
+    if (job.args[3] == "video") {
+        if (job.plan.size() < 9 || !job.plan[7].is_int64() || !job.plan[8].is_int64()) return {};
+        format.start_us = job.plan[7].as_int64();
+        format.end_us = job.plan[8].as_int64();
+    }
+    return format;
+}
+int64_t ks_media_timestamp_us(const KSPrepared* p, uint32_t index, uint32_t frame) {
+    const auto item = ks_media_resources(p, index);
+    if (!item.video || frame >= item.sampled_frames) return -1;
+    const auto& plan = p->input->request.media.jobs[index].plan;
+    // Overlapping slots are [A,B,B,C,C,...]. Select each source sample once.
+    const auto slot = plan[3].as_bool() && frame ? 2 * frame - 1 : frame;
+    return plan[2].as_array()[slot].as_int64();
+}
 KSChatResources ks_chat_resources(const KSPrepared* p) {
     if (!p || !p->input) {
         return {};

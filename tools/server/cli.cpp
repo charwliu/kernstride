@@ -180,13 +180,7 @@ namespace {
                 curl_easy_setopt(curl.p, CURLOPT_WRITEDATA, f.get());
                 curl_easy_setopt(curl.p, CURLOPT_FOLLOWLOCATION, 1L);
                 curl_easy_setopt(curl.p, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-                std::string url{"https://huggingface.co/"};
-                url += repo;
-                url += "/resolve/";
-                url += rev;
-                url += '/';
-                url += file;
-                curl.go(url);
+                curl.go(snapshot_url(repo, rev, file));
                 f.reset();
                 check(hash_file(tmp) == str(v), "checksum");
                 fs::rename(tmp, path);
@@ -219,9 +213,7 @@ namespace {
                                        {"input", A{O{{"role", "user"}, {"content", content}}}},
                                        {"max_output_tokens", 16},
                                        {"temperature", 0}});
-        auto answer = str(result.at("output").at(0).at("content").at(0).at("text"));
-        return std::regex_search(answer, std::regex(R"(\bred\b)", std::regex::icase)) &&
-               result.at("usage").at("input_tokens").to_number<int>() > 64;
+        return accepts_red_probe(result);
     }
 
     V probe_response(const O& request) {
@@ -769,8 +761,8 @@ S hash_file(const P& p) {
 
 void atomic(const P& p, const S& s) {
     fs::create_directories(p.parent_path());
-    auto tmp = p.parent_path() / uid(".tmp-");
-    int fd = open(tmp.c_str(), O_WRONLY | O_EXCL | O_CREAT, 0600);
+    const auto tmp = p.parent_path() / uid(".tmp-");
+    const int fd = open(tmp.c_str(), O_WRONLY | O_EXCL | O_CREAT, 0600);
     check(fd >= 0, "file create");
     size_t i = 0;
     while (i < s.size()) {

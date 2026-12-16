@@ -239,8 +239,9 @@ namespace {
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].second);
         const auto t = track.preferredTransform;
-        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g]]\n",
-               track.trackID, t.a, t.b, t.c, t.d, t.tx, t.ty);
+        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld]\n",
+               track.trackID, t.a, t.b, t.c, t.d, t.tx, t.ty,
+               static_cast<long long>(start), static_cast<long long>(end));
         return 0;
     }
 } // namespace
