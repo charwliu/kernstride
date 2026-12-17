@@ -1376,8 +1376,17 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     if (batches) {
         require_accounting((depth == 0) == (rows == 1));
         require_accounting(draft >= rows - 1 && draft <= batches * (rows - 1) && accepted <= batches * depth);
-        if (opt.mode == "mtp" && !r.media.jobs.empty()) {
-            require_accounting(physical == 2 && rows == 2 && depth == 1 && draft == batches);
+        if (opt.mode == "mtp") {
+            // The first selection precedes verification. MTP never pads a
+            // window beyond the remaining budget, even for a short tail.
+            require_accounting(physical < uint64_t(budget));
+            if (!r.media.jobs.empty()) {
+                require_accounting(physical == 2 && rows == 2 && depth == 1 && draft == batches);
+            }
+        } else if (opt.mode == "dflash2") {
+            // Anchor-only fallbacks do not count as verification batches.
+            // The widest batch proposed rows - 1, every other batch at least one.
+            require_accounting(rows >= 2 && draft >= (rows - 1) + (batches - 1));
         }
     }
 
@@ -1393,7 +1402,13 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
         require_accounting(accepted - 1 <= (batches - 1) * depth &&
                            draft - 1 <= (batches - 1) * (rows - 1) && (rows == 2 || draft >= rows));
     } else {
-        require_accounting(accepted <= count - 1 - batches);
+        const auto after_anchors = count - 1 - batches;
+        require_accounting(accepted <= after_anchors);
+        if (opt.mode == "mtp" && r.temperature == 0) {
+            // Greedy MTP verifies whenever at least two selections remain.
+            // Only the very last budget slot can be a scalar decode.
+            require_accounting(after_anchors - accepted <= uint64_t(count == uint64_t(budget)));
+        }
     }
     O usage{{"draft_tokens", draft},
             {"accepted_draft_tokens", accepted},

@@ -1707,8 +1707,9 @@ int main(int argc, char** argv) {
             invalid(record);
             auto mtp = record;
             mtp.at(4).at("max_physical_rows") = 3;
+            invalid(mtp); // Only two selections remain after the first token.
             request.media.jobs.emplace_back();
-            invalid(mtp);
+            invalid({3, true, 12, 1, mtp.at(4)}, 4);
             auto pair = details;
             pair["draft_tokens"] = 1;
             pair["rejected_draft_tokens"] = 0;
@@ -1727,6 +1728,15 @@ int main(int argc, char** argv) {
             visual(0, 2, 1, 0);
             visual(1, 2, 2, 0);
             visual(UINT64_MAX, 2, 2, 1);
+            auto rejected = pair;
+            rejected["accepted_draft_tokens"] = 0;
+            rejected["rejected_draft_tokens"] = 1;
+            invalid({5, false, 14, 0, rejected}, 5);
+            invalid({3, true, 12, 0, rejected}, 5); // No scalar tail before the budget boundary.
+            auto zero = details;
+            for (auto& field : zero) field.value() = 0;
+            invalid({3, false, 12, 0, zero});
+            invalid({2, true, 11, 0, zero});
             auto missing = pair;
             missing["verification_batches"] = 2;
             invalid({4, false, 13, 0, missing}, 4);
@@ -1762,6 +1772,16 @@ int main(int argc, char** argv) {
             invalid({2, true, 11, 0, unconfirmed});
             opt.mode = "dflash2";
             opt.rows = 4;
+            auto sparse = rejected;
+            sparse["verification_batches"] = 2;
+            invalid({4, false, 13, 0, sparse}, 4);
+            sparse["draft_tokens"] = sparse["rejected_draft_tokens"] = 2;
+            sparse["max_physical_rows"] = sparse["max_valid_rows"] = 3;
+            invalid({4, false, 13, 0, sparse}, 4); // Two proposals in the widest batch, one in the other.
+            auto empty_batch = zero;
+            empty_batch["verification_batches"] = 1;
+            empty_batch["max_physical_rows"] = empty_batch["max_valid_rows"] = 1;
+            invalid({3, false, 12, 0, empty_batch});
             auto false_match = pair;
             false_match["matched_pair_end"] = true;
             invalid({2, true, 11, 0, false_match});
@@ -1814,10 +1834,27 @@ int main(int argc, char** argv) {
             rejects([&] { out.push("late"); });
             check(emitted.size() == before, "event after terminal");
 
-            auto zero = details;
-            for (auto& field : zero) field.value() = 0;
+            auto valid = [&](const O& stats, int count, bool stop, int budget) {
+                Output good{request, [](O) {}, 10, 0};
+                good.start();
+                good.finish_worker(A{count, stop, count + 9, 0, stats}, budget, next);
+                check(good.terminal && next == uint64_t(count + 9), "valid verification boundary");
+            };
+            sparse["draft_tokens"] = sparse["rejected_draft_tokens"] = 3;
+            valid(sparse, 4, false, 4);
+            valid(zero, 4, false, 4); // DFlash2 may fall back to anchor-only steps.
             opt.mode = "mtp";
+            valid(mtp.at(4).as_object(), 4, false, 4);
             request.media.jobs.emplace_back();
+            valid(zero, 1, true, 5);
+            valid(zero, 2, false, 2);
+            valid(rejected, 2, true, 5);
+            valid(rejected, 3, false, 3);
+            valid(rejected, 3, true, 3);
+            valid(pair, 3, false, 3);
+            request.temperature = 0.5;
+            valid(zero, 5, false, 5);
+            request.temperature = 0;
             pair["matched_pair_end"] = true;
             Output eog{request, [](O) {}, 10, 0};
             eog.start();
