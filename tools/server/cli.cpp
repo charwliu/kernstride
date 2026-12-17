@@ -307,6 +307,104 @@ namespace {
         return (mode == "native" || mode == "mtp" || mode == "dflash2") && (kv == "bf16" || kv == "int8");
     }
 
+    void validate_worker(const O& entry, const O& report) {
+        const S error = "invalid model status";
+        auto bounded = [&](const char* key, uint64_t limit = UINT64_MAX) {
+            const auto value = entry.if_contains(key);
+            check(valid_count(value) && value->to_number<uint64_t>() <= limit, error);
+            return value->to_number<uint64_t>();
+        };
+        auto text = [&](const char* key) -> const j::string& {
+            const auto value = entry.if_contains(key);
+            check(value && value->is_string(), error);
+            return value->as_string();
+        };
+        const auto& identity = text("identity");
+        check(identity.size() == 64 && identity.find_first_not_of("0123456789abcdef") == j::string::npos &&
+                  bounded("generation") > 0,
+              error);
+        check(entry.if_contains("busy") && entry.at("busy").is_bool() &&
+                  valid_duration(entry.if_contains("execution_ms")),
+              error);
+        const bool busy = entry.at("busy").as_bool();
+        const auto& phase = text("phase");
+        const auto& failure = text("failure");
+        const auto& code = text("failure_code");
+        const auto attempts = bounded("recovery_attempts", 2);
+        const auto& stage = text("recovery_stage");
+        const auto& reason = text("recovery_reason");
+        auto startup = [](const j::string& name) {
+            return name == "loading" || name == "recovering" || name == "compiling" || name == "warming" ||
+                   name == "warming_prefill" || name == "warming_decode" || name == "warming_verify";
+        };
+        auto active = [&](const j::string& name) {
+            return startup(name) || name == "ready" || name == "pin" || name == "restore" || name == "vision" ||
+                   name == "prefill" || name == "decode" || name == "verify";
+        };
+        check(entry.at("idle_unload_seconds").is_null() == (busy || !failure.empty()), error);
+        if (failure.empty()) {
+            check(code.empty() && (busy ? active(phase) || phase == "unloading" : phase == "idle"), error);
+        } else {
+            check(!busy && phase == "failed" && active(failure) &&
+                      (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
+                       code == "device_memory_limit" || code == "worker_timeout" || code == "worker_write" ||
+                       code == "worker_exit" || code == "invalid_worker_reply" || code == "worker_execution_failed" ||
+                       code == "worker_initialization_failed" ||
+                       (code == "worker_recovery_exhausted" && attempts == 2)),
+                  error);
+        }
+        // Startup publishes stage and reason before incrementing the atomic retry count.
+        check((stage.empty() || startup(stage)) &&
+                  (reason.empty() || reason == "worker_exit" || reason == "worker_timeout" || reason == "spawn") &&
+                  (attempts ? !stage.empty() && !reason.empty() : busy || (stage.empty() && reason.empty())),
+              error);
+
+        const auto capacity = checked_context(get(entry, "capacity"), error);
+        bounded("position", capacity);
+        const auto at = bounded("pinned_position", capacity);
+        const auto bytes = bounded("pinned_bytes", snapshot_limit);
+        const auto& source = text("pinned_source");
+        const auto ram = report.at("shared_ram_bytes").to_number<uint64_t>();
+        check((source.empty() && !at && !bytes) ||
+                  (busy && ((source == "cold" && !at && !bytes) || (source == "live" && at && !bytes) ||
+                            ((source == "ssd" || (source == "ram" && bytes <= ram)) && at && at < uint64_t(capacity) &&
+                             bytes > at * sizeof(uint32_t)))),
+              error);
+
+        const auto slots = bounded("expert_slots", 40 * 256);
+        const auto rows = bounded("prefill_row_limit", slots && slots < 256 ? slots / 8 : 2048);
+        if (slots) {
+            const auto& mode = report.at("mode");
+            // DFlash2 does not report its configured verification width here. Four rows is the minimum.
+            const unsigned minimum = mode == "native" ? 8 : mode == "mtp" ? 72 : 32;
+            check(slots >= minimum && (slots >= 256 || rows) &&
+                      report.at("shared_expert_bytes").to_number<uint64_t>() > 0,
+                  error);
+        }
+        bounded("expert_cross_session_hits", bounded("expert_hits"));
+        bounded("expert_evictions", bounded("expert_misses"));
+        bounded("expert_overlap_ns", bounded("expert_independent_gpu_ns"));
+        for (auto key : {"expert_read_bytes",
+                         "expert_packed_planes",
+                         "expert_load_ns",
+                         "expert_worker_disk_bytes",
+                         "expert_disk_unavailable",
+                         "expert_gpu_unavailable",
+                         "expert_staging_bound",
+                         "expert_wait_ns"}) {
+            bounded(key);
+        }
+        const auto& command = text("command");
+        const auto width = bounded("batch_width", UINT32_MAX);
+        check(((command.empty() || command == "cache.pin" || command == "cache.resume" || command == "cache.save") &&
+               width == 0) ||
+                  (command == "select" && width == 1) || (command == "verify_next" && width == 2) ||
+                  (command == "verify_adaptive" && width > 0 && width <= 16) ||
+                  (command == "consume_prefix" && width > 0 && width <= 2048) ||
+                  (command == "vision.encode" && width > 0 && width <= MediaLimits::visualTokens),
+              error);
+    }
+
     void validate_runtime(const O& report) {
         const S error = "invalid model status";
         check(get(report, "admission_policy") == "session_round_robin" &&
@@ -368,36 +466,7 @@ namespace {
             seen[index] = true;
             validate_session(entry, "model");
             validate_resources(entry);
-            const auto capacity = checked_context(get(entry, "capacity"), error);
-            auto bounded = [&](const char* key, uint64_t limit) {
-                auto value = entry.if_contains(key);
-                check(valid_count(value) && value->to_number<uint64_t>() <= limit, error);
-                return value->to_number<uint64_t>();
-            };
-            bounded("position", capacity);
-            bounded("pinned_position", capacity);
-            check(valid_count(entry.if_contains("pinned_bytes")), error);
-            bounded("recovery_attempts", 2);
-            for (auto key : {"phase", "failure_code", "recovery_stage", "recovery_reason", "command"}) {
-                check(entry.if_contains(key) && entry.at(key).is_string(), error);
-            }
-            const auto& command = entry.at("command").as_string();
-            const auto width = bounded("batch_width", UINT32_MAX);
-            check(
-                ((command.empty() || command == "cache.pin" || command == "cache.resume" || command == "cache.save") &&
-                 width == 0) ||
-                    (command == "select" && width == 1) || (command == "verify_next" && width == 2) ||
-                    (command == "verify_adaptive" && width > 0 && width <= 16) ||
-                    (command == "consume_prefix" && width > 0 && width <= 2048) ||
-                    (command == "vision.encode" && width > 0 && width <= MediaLimits::visualTokens),
-                error);
-            const auto busy = entry.if_contains("busy");
-            const auto failure = entry.if_contains("failure");
-            check(busy && busy->is_bool() && failure && failure->is_string() &&
-                      valid_duration(entry.if_contains("execution_ms")),
-                  error);
-            check(entry.at("idle_unload_seconds").is_null() == (busy->as_bool() || !failure->as_string().empty()),
-                  error);
+            validate_worker(entry, report);
         }
         const auto& media = report.at("media").as_object();
         for (auto key : {"image", "speech"}) {

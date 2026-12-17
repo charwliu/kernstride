@@ -133,7 +133,13 @@ with tempfile.TemporaryDirectory() as directory:
             resources = dict(queue_ms=0.1, memory_wait_ms=0, reserved_bytes=123, device_bytes=1,
                              device_peak_bytes=4, denied_bytes=0)
             media = dict(image=resources.copy(), speech=resources.copy())
-            session = dict(resources, slot=0, model="alpha", capacity=4096, busy=False, failure="",
+            experts = dict(expert_slots=0, prefill_row_limit=0, expert_hits=0, expert_cross_session_hits=0,
+                           expert_misses=0, expert_evictions=0, expert_read_bytes=0, expert_packed_planes=0,
+                           expert_load_ns=0, expert_worker_disk_bytes=0, expert_disk_unavailable=0,
+                           expert_independent_gpu_ns=0, expert_overlap_ns=0, expert_gpu_unavailable=0,
+                           expert_staging_bound=0, expert_wait_ns=0)
+            session = dict(resources, **experts, generation=1, identity="a" * 64, pinned_source="",
+                           slot=0, model="alpha", capacity=4096, busy=False, failure="",
                            idle_unload_seconds=300, execution_ms=1.5, position=4096, pinned_position=0,
                            pinned_bytes=0, command="", phase="idle", failure_code="", batch_width=0,
                            recovery_attempts=0, recovery_stage="", recovery_reason="")
@@ -172,9 +178,11 @@ with tempfile.TemporaryDirectory() as directory:
                                     device_peak_bytes=2**64 - 1)], device_bytes=1),
             ):
                 runtime_status(dict(report, **patch), False)
+            running = dict(session, busy=True, phase="ready", idle_unload_seconds=None)
+            failed = dict(session, phase="failed", failure="warming", failure_code="service_timeout",
+                          idle_unload_seconds=None, position=0)
             large = dict(report, device_bytes=5, device_limit_bytes=15, sessions=[
-                session, dict(session, slot=1, busy=True, idle_unload_seconds=None),
-                dict(session, slot=7, model="org/fixture", failure="warming", idle_unload_seconds=None),
+                session, dict(running, slot=1), dict(failed, slot=7, model="org/fixture"),
             ], media_models={
                 f"model-{i}": dict(architecture="fixture", loaded=False, busy=False) for i in range(1200)
             })
@@ -198,11 +206,52 @@ with tempfile.TemporaryDirectory() as directory:
             for command, width in (("cache.pin", 0), ("cache.resume", 0), ("cache.save", 0), ("select", 1),
                                    ("verify_next", 2), ("verify_adaptive", 16), ("consume_prefix", 2048),
                                    ("vision.encode", 17)):
-                active = dict(session, command=command, batch_width=width, busy=True, idle_unload_seconds=None,
+                active = dict(running, command=command, batch_width=width,
                               recovery_attempts=2, recovery_stage="warming", recovery_reason="worker_exit",
                               reserved_bytes=1, device_peak_bytes=10)
                 runtime_status(dict(report, sessions=[active]), True)
+            for mode, minimum in (("native", 8), ("mtp", 72), ("dflash2", 32)):
+                for slots in (minimum - 1, minimum):
+                    worker = dict(session, expert_slots=slots, prefill_row_limit=1)
+                    runtime_status(dict(report, mode=mode, sessions=[worker]), slots == minimum)
+            exhausted = dict(failed, failure_code="worker_recovery_exhausted", recovery_attempts=2,
+                             recovery_stage="warming_verify", recovery_reason="worker_timeout")
+            for valid in (
+                exhausted, dict(running, phase="unloading"),
+                dict(running, phase="recovering", recovery_stage="loading", recovery_reason="spawn"),
+                dict(session, recovery_attempts=1, recovery_stage="compiling", recovery_reason="worker_exit"),
+                dict(session, expert_slots=128, prefill_row_limit=16, expert_hits=2, expert_cross_session_hits=2,
+                     expert_evictions=1, expert_misses=1, expert_independent_gpu_ns=100, expert_overlap_ns=100),
+                dict(running, pinned_source="cold"), dict(running, pinned_source="live", pinned_position=4096),
+                dict(running, pinned_source="ram", pinned_position=2, pinned_bytes=128),
+                dict(running, pinned_source="ssd", pinned_position=4095, pinned_bytes=4 << 30),
+            ):
+                runtime_status(dict(report, sessions=[valid]), True)
             invalid_sessions = [
+                dict(failed, identity=False), dict(failed, identity=""), dict(failed, identity="z" * 64),
+                dict(failed, phase="ready"), dict(failed, busy=True), dict(failed, failure="unknown"),
+                dict(failed, failure_code=""), dict(failed, failure_code="unknown"),
+                dict(session, generation=0), dict(session, failure_code="worker_exit"),
+                dict(session, recovery_reason="spawn"), dict(running, phase="unknown"),
+                dict(exhausted, recovery_attempts=1), dict(exhausted, recovery_stage="decode"),
+                dict(exhausted, recovery_reason="unknown"), dict(exhausted, recovery_reason=""),
+                dict(running, pinned_source="unknown"), dict(session, pinned_source="cold"),
+                dict(running, pinned_position=1), dict(running, pinned_source="cold", pinned_position=1),
+                dict(running, pinned_source="live"), dict(running, pinned_source="live", pinned_position=2, pinned_bytes=1),
+                dict(running, pinned_source="ram", pinned_position=2, pinned_bytes=1),
+                dict(running, pinned_source="ram", pinned_position=2, pinned_bytes=129),
+                dict(running, pinned_source="ssd", pinned_position=2, pinned_bytes=8),
+                dict(running, pinned_source="ssd", pinned_position=4096, pinned_bytes=20000),
+                dict(running, pinned_source="ssd", pinned_position=1, pinned_bytes=(4 << 30) + 1),
+                dict(session, expert_hits=-1), dict(session, expert_worker_disk_bytes="0"),
+                dict(session, expert_wait_ns=1.5), dict(session, expert_read_bytes=False),
+                dict(session, expert_cross_session_hits=1), dict(session, expert_overlap_ns=1),
+                dict(session, expert_evictions=1), dict(session, expert_slots=10241),
+                dict(session, prefill_row_limit=2049), dict(session, expert_slots=128, prefill_row_limit=17),
+                dict(session, expert_slots=128),
+                *({k: v for k, v in session.items() if k != key}
+                  for key in (*experts, "generation", "identity", "phase", "failure_code", "pinned_source",
+                              "recovery_stage", "recovery_reason")),
                 dict(session, reserved_bytes=0), dict(session, device_peak_bytes=0),
                 dict(session, position=-1), dict(session, position=4097), dict(session, pinned_position=4097),
                 dict(session, pinned_bytes=False), dict(session, recovery_attempts=-1),
