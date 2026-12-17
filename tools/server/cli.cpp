@@ -455,6 +455,7 @@ namespace {
                 rejected += current;
             }
         };
+        const auto& media_models = report.at("media_models").as_object();
         std::array<bool, max_language_sessions> seen{};
         for (const auto& value : report.at("sessions").as_array()) {
             check(value.is_object(), error);
@@ -465,6 +466,7 @@ namespace {
             check(!seen[index], error);
             seen[index] = true;
             validate_session(entry, "model");
+            check(!media_models.contains(entry.at("model").as_string()), error);
             validate_resources(entry);
             validate_worker(entry, report);
         }

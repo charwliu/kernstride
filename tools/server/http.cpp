@@ -1138,8 +1138,11 @@ namespace {
             const auto* architecture = entry->if_contains("architecture");
             const auto* loaded = entry->if_contains("loaded");
             const auto* busy = entry->if_contains("busy");
-            if (!architecture || !architecture->is_string() || architecture->as_string().empty() || !loaded ||
-                !loaded->is_bool() || !busy || !busy->is_bool()) {
+            if (!architecture || !loaded || !loaded->is_bool() || !busy || !busy->is_bool()) {
+                return false;
+            }
+            if (id == "apple-speech" ? *architecture != "system"
+                                     : *architecture != "Qwen3-TTS" && *architecture != "Qwen-Image-2.1") {
                 return false;
             }
         }
@@ -1161,7 +1164,9 @@ namespace {
             return load && *id == V(name) && manifest && manifest->is_object() && !object->contains("error");
         }
         const auto* target = object->if_contains(name);
-        return target && valid_media_status(*object) && target->at("loaded").as_bool() == load;
+        // Only the stop target is captured under the model lock. Other entries can be loading.
+        return target && valid_media_status(*object) && target->at("loaded").as_bool() == load &&
+               (load || !target->at("busy").as_bool());
     }
 } // namespace
 

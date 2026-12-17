@@ -103,7 +103,23 @@ with tempfile.TemporaryDirectory() as directory:
             command("load", "error", {"error": loaded})
             command("stop", "error", {"error": stopped})
             command("load", "id", {"error": stopped, "id": loaded})
-            command("load", "apple-speech", {"apple-speech": loaded})
+            system = dict(loaded, architecture="system")
+            image = dict(loaded, architecture="Qwen-Image-2.1")
+            loading = dict(stopped, busy=True)
+            command("load", "apple-speech", {"apple-speech": system})
+            command("stop", "apple-speech", {"apple-speech": dict(system, loaded=False), "voice": loading})
+            command("load", "image", {"image": dict(image, busy=True)})
+            command("stop", "voice", {"voice": loading}, b"invalid management response")
+            bad_architectures = [
+                ("apple-speech", loaded), ("apple-speech", image), ("voice", system),
+                *(("voice", dict(loaded, architecture=value))
+                  for value in (None, False, "", "\0", "Qwen3-TTS\0", "unknown")),
+            ]
+            for key, invalid in bad_architectures:
+                command("load", key, {key: invalid}, b"invalid management response")
+                command("stop", key, {key: dict(invalid, loaded=False)}, b"invalid management response")
+                command("load", "alpha", {"alpha": loaded, key: invalid}, b"invalid management response")
+                command("stop", "alpha", {"alpha": stopped, key: invalid}, b"invalid management response")
             command("load", "a" * 96, {"a" * 96: loaded})
             bad_media_ids = ("bad\nid", "x\0y", "a" * 97, "a/b", "a b", "音频")
             for key in bad_media_ids:
@@ -184,9 +200,16 @@ with tempfile.TemporaryDirectory() as directory:
             large = dict(report, device_bytes=5, device_limit_bytes=15, sessions=[
                 session, dict(running, slot=1), dict(failed, slot=7, model="org/fixture"),
             ], media_models={
-                f"model-{i}": dict(architecture="fixture", loaded=False, busy=False) for i in range(1200)
+                f"model-{i}": stopped for i in range(1200)
             })
             runtime_status(large, True)
+            runtime_status(dict(report, media_models={"apple-speech": system, "voice": loading, "image": image}), True)
+            for key, invalid in bad_architectures:
+                runtime_status(dict(report, media_models={"image": image, key: invalid}), False)
+            for worker in (session, running, failed):
+                runtime_status(dict(report, sessions=[worker], media_models={"alpha": stopped}), False)
+            runtime_status(dict(large, media_models={"alpha": loaded}), False)
+            runtime_status(dict(large, media_models={"Alpha": loaded}), True)
             # Keep extreme exponents on the wire instead of rounding them in Python.
             for target in (session, media["image"], media["speech"]):
                 fields = ["queue_ms", "memory_wait_ms"]
