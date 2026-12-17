@@ -174,10 +174,11 @@ namespace {
                     : group == 0 ? "talker.model.codec_embedding.weight"
                                  : "talker.code_predictor.model.codec_embedding." + to_string(group - 1) + ".weight";
             auto& t = tensor(key);
-            ensure(t.shape.size() == 2 && t.shape[1] == 2048 && id < t.shape[0], "Speech embedding extent");
-            F f(2048);
-            for (unsigned i = 0; i < 2048; i++) {
-                f[i] = bf(t, id * 2048 + i);
+            ensure(t.shape.size() == 2 && t.shape[1] == speech_talker.hidden && id < t.shape[0],
+                   "Speech embedding extent");
+            F f(speech_talker.hidden);
+            for (unsigned i = 0; i < f.size(); i++) {
+                f[i] = bf(t, id * f.size() + i);
             }
             return f;
         }
@@ -188,9 +189,9 @@ namespace {
             }
         }
         unsigned sample(X logits, const std::set<unsigned>* history = nullptr, bool allowEnd = false) {
-            ensure(logits.c == (history ? 3072 : 2048), "Speech logits extent");
+            ensure(logits.c == (history ? speech_talker_vocab_size : speech_codebook_size), "Speech logits extent");
             auto v = logits.data() + (logits.n - 1) * logits.c;
-            std::vector<unsigned> ids(2048);
+            std::vector<unsigned> ids(speech_codebook_size);
             std::iota(ids.begin(), ids.end(), 0);
             if (history) {
                 if (allowEnd) {
@@ -249,7 +250,7 @@ namespace {
             X x;
             for (auto& frame : codes) {
                 for (unsigned id : frame) {
-                    ensure(id < 2048, "Speech code");
+                    ensure(id < speech_codebook_size, "Speech code");
                 }
             }
             auto ids = buffer(codes.size_bytes());
@@ -260,10 +261,10 @@ namespace {
                 unsigned end = g ? speech_code_groups : 1;
                 for (; g < end; g++) {
                     S b = a + ".vq.layers." + to_string(g ? g - 1 : 0) + "._codebook.";
-                    ensure(tensor(b + "embedding_sum").shape == std::vector<uint64_t>{2048, 256},
+                    ensure(tensor(b + "embedding_sum").shape == std::vector<uint64_t>{speech_codebook_size, 256},
                            "Speech codebook extent");
                     run("audio_dequantize",
-                        {ids, weight(b + "embedding_sum"), vector(b + "cluster_usage", 2048), values.buf()},
+                        {ids, weight(b + "embedding_sum"), vector(b + "cluster_usage", speech_codebook_size), values.buf()},
                         {256, speech_code_groups, g, unsigned(g > 1)},
                         values.n * 256);
                 }
@@ -397,7 +398,7 @@ namespace {
         auto a = conv(point(conv(stats(x, true), p + "asp.tdnn.conv"), Tanh), p + "asp.conv");
         auto y = conv(stats(x, false, a), p + "fc");
         sync();
-        ensure(y.c == 2048, "Speaker embedding extent");
+        ensure(y.c == speech_talker.hidden, "Speaker embedding extent");
         return F(y.data(), y.data() + y.c);
     }
 
@@ -436,7 +437,7 @@ namespace {
             unsigned end = g ? speech_code_groups : 1;
             for (; g < end; g++) {
                 S b = a + "layers." + to_string(g ? g - 1 : 0) + ".codebook.";
-                quantize(residual, weight(b + "embed_sum"), vector(b + "cluster_usage", 2048), ids, g);
+                quantize(residual, weight(b + "embed_sum"), vector(b + "cluster_usage", speech_codebook_size), ids, g);
             }
         }
         sync();

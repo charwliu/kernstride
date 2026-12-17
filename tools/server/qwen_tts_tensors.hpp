@@ -44,7 +44,7 @@ struct SpeechTensors {
         conv("speaker_encoder.mfa.conv", 1536, 1536, 1);
         conv("speaker_encoder.asp.tdnn.conv", 128, 4608, 1);
         conv("speaker_encoder.asp.conv", 1536, 128, 1);
-        conv("speaker_encoder.fc", 2048, 3072, 1);
+        conv("speaker_encoder.fc", engine::gpu::speech_talker.hidden, 3072, 1);
     }
 
     void codec_transformer(bool encoder) const {
@@ -80,8 +80,8 @@ struct SpeechTensors {
         for (unsigned i = 0; i < layers; ++i) {
             const auto codebook = prefix + (encoder ? ".layers." : ".vq.layers.") + std::to_string(i) +
                                   (encoder ? ".codebook." : "._codebook.");
-            expect(codebook + "cluster_usage", {2048});
-            expect(codebook + (encoder ? "embed_sum" : "embedding_sum"), {2048, 256});
+            expect(codebook + "cluster_usage", {engine::gpu::speech_codebook_size});
+            expect(codebook + (encoder ? "embed_sum" : "embedding_sum"), {engine::gpu::speech_codebook_size, 256});
             if (encoder) expect(codebook + "initialized", {1});
         }
     }
@@ -175,19 +175,22 @@ struct SpeechTensors {
         };
         transformer("talker.model", engine::gpu::speech_talker);
         transformer("talker.code_predictor.model", engine::gpu::speech_predictor);
-        expect("talker.model.text_embedding.weight", {151936, 2048});
-        expect("talker.model.codec_embedding.weight", {3072, 2048});
-        expect("talker.codec_head.weight", {3072, 2048});
+        constexpr auto hidden = engine::gpu::speech_talker.hidden;
+        constexpr auto predictor = engine::gpu::speech_predictor.hidden;
+        constexpr auto codes = engine::gpu::speech_codebook_size;
+        expect("talker.model.text_embedding.weight", {engine::gpu::speech_text_vocab_size, hidden});
+        expect("talker.model.codec_embedding.weight", {engine::gpu::speech_talker_vocab_size, hidden});
+        expect("talker.codec_head.weight", {engine::gpu::speech_talker_vocab_size, hidden});
         for (const S prefix : {"talker.text_projection.linear_fc1", "talker.text_projection.linear_fc2"}) {
-            expect(prefix + ".weight", {2048, 2048});
-            expect(prefix + ".bias", {2048});
+            expect(prefix + ".weight", {hidden, hidden});
+            expect(prefix + ".bias", {hidden});
         }
-        expect("talker.code_predictor.small_to_mtp_projection.weight", {1024, 2048});
-        expect("talker.code_predictor.small_to_mtp_projection.bias", {1024});
-        for (unsigned i = 0; i < 15; ++i) {
+        expect("talker.code_predictor.small_to_mtp_projection.weight", {predictor, hidden});
+        expect("talker.code_predictor.small_to_mtp_projection.bias", {predictor});
+        for (unsigned i = 0; i < engine::gpu::speech_code_groups - 1; ++i) {
             const auto suffix = std::to_string(i) + ".weight";
-            expect("talker.code_predictor.lm_head." + suffix, {2048, 1024});
-            expect("talker.code_predictor.model.codec_embedding." + suffix, {2048, 2048});
+            expect("talker.code_predictor.lm_head." + suffix, {codes, predictor});
+            expect("talker.code_predictor.model.codec_embedding." + suffix, {codes, hidden});
         }
     }
 };

@@ -22,8 +22,8 @@ struct QwenSpeechOptions {
 
     QwenSpeechOptions(const O& talker, bool base) {
         auto valid_id = [](const V& id) {
-            return (id.is_int64() && id.as_int64() >= 0 && id.as_int64() < 3072) ||
-                   (id.is_uint64() && id.as_uint64() < 3072);
+            return (id.is_int64() && id.as_int64() >= 0 && id.as_int64() < engine::gpu::speech_talker_vocab_size) ||
+                   (id.is_uint64() && id.as_uint64() < engine::gpu::speech_talker_vocab_size);
         };
         static const std::map<S, S> supported{{"zh", "chinese"},
                                               {"en", "english"},
@@ -165,6 +165,9 @@ struct QwenSpeech {
         require_value(config, "tts_bos_token_id", engine::gpu::speech_tts_bos);
         require_value(config, "tts_eos_token_id", engine::gpu::speech_tts_eos);
         check_transformer(cfg, engine::gpu::speech_talker);
+        require_value(cfg, "text_vocab_size", engine::gpu::speech_text_vocab_size);
+        require_value(cfg, "text_hidden_size", engine::gpu::speech_talker.hidden);
+        require_value(cfg, "vocab_size", engine::gpu::speech_talker_vocab_size);
         require_value(cfg, "codec_pad_id", engine::gpu::speech_codec_pad);
         require_value(cfg, "codec_bos_id", engine::gpu::speech_codec_bos);
         require_value(cfg, "codec_eos_token_id", engine::gpu::speech_codec_eos);
@@ -174,6 +177,7 @@ struct QwenSpeech {
         require_value(cfg, "num_code_groups", engine::gpu::speech_code_groups);
         const auto& predictor = section(cfg, "code_predictor_config");
         check_transformer(predictor, engine::gpu::speech_predictor);
+        require_value(predictor, "vocab_size", engine::gpu::speech_codebook_size);
         check(get(predictor, "num_code_groups") == engine::gpu::speech_code_groups,
               "unsupported Qwen3-TTS code_predictor_config.num_code_groups");
         return cfg;
@@ -190,6 +194,8 @@ struct QwenSpeech {
         const auto& encoder = section(cfg, "encoder_config");
         const auto& decoder = section(cfg, "decoder_config");
         require_value(encoder, "sampling_rate", engine::gpu::speech_sample_rate);
+        require_value(encoder, "codebook_size", engine::gpu::speech_codebook_size);
+        require_value(decoder, "codebook_size", engine::gpu::speech_codebook_size);
         require_value(encoder, "num_quantizers", engine::gpu::speech_encoder_quantizers);
         require_value(decoder, "num_quantizers", engine::gpu::speech_code_groups);
         require_value(encoder, "num_semantic_quantizers", engine::gpu::speech_semantic_quantizers);
@@ -208,6 +214,11 @@ struct QwenSpeech {
         check(field(config, "model_type") == "qwen3_tts" && field(config, "tts_model_size") == "1b7" &&
                   (base || field(config, "tts_model_type") == "custom_voice"),
               "expected Qwen3-TTS 12Hz 1.7B Base or CustomVoice");
+        if (base) {
+            const auto& speaker = section(config, "speaker_encoder_config");
+            require_value(speaker, "enc_dim", engine::gpu::speech_talker.hidden);
+            require_value(speaker, "sample_rate", engine::gpu::speech_sample_rate);
+        }
         for (auto name : {"model.safetensors", "vocab.json", "merges.txt", "tokenizer_config.json", "config.json"}) {
             check(mainFiles.contains(name), "missing Qwen3-TTS file: "s + name);
         }

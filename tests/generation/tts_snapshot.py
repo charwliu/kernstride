@@ -87,9 +87,14 @@ def check_config(snapshot, component, section, key, expected, wrong):
         target = config
         for name in section:
             target = target[name]
-        assert target[key] == expected
+        if expected is dict:
+            assert isinstance(target[key], dict)
+        else:
+            assert target[key] == expected
         if isinstance(expected, list):
             malformed = (expected[:-1], expected + [1], [float(expected[0]), *expected[1:]], expected[0])
+        elif expected is dict:
+            malformed = (0,)
         elif key == "rope_theta":
             malformed = (expected + 0.5,)
         else:
@@ -108,6 +113,11 @@ def check_config(snapshot, component, section, key, expected, wrong):
 main = Path("config.json")
 codec = Path("speech_tokenizer/config.json")
 talker = ("talker_config",)
+# Only Base has a speaker encoder.
+check_config(base, main, (), "speaker_encoder_config", dict, [])
+check_config(base, main, ("speaker_encoder_config",), "enc_dim", 2048, 1024)
+check_config(base, main, ("speaker_encoder_config",), "sample_rate", 24000, 16000)
+
 for snapshot in (base, *custom):
     for component, section, key, expected, wrong in (
         (main, (), "im_start_token_id", 151644, 151645),
@@ -115,6 +125,10 @@ for snapshot in (base, *custom):
         (main, (), "tts_pad_token_id", 151671, 151672),
         (main, (), "tts_bos_token_id", 151672, 151671),
         (main, (), "tts_eos_token_id", 151673, 151672),
+        (main, talker, "text_vocab_size", 151936, 32000),
+        (main, talker, "text_hidden_size", 2048, 1024),
+        (main, talker, "vocab_size", 3072, 2048),
+        (main, talker + ("code_predictor_config",), "vocab_size", 2048, 1024),
         (main, talker, "codec_pad_id", 2148, 2149),
         (main, talker, "codec_bos_id", 2149, 2150),
         (main, talker, "codec_eos_token_id", 2150, 2151),
@@ -129,6 +143,8 @@ for snapshot in (base, *custom):
         (codec, (), "decode_upsample_rate", 1920, 960),
         (codec, (), "encoder_valid_num_quantizers", 16, 8),
         (codec, ("encoder_config",), "sampling_rate", 24000, 16000),
+        (codec, ("encoder_config",), "codebook_size", 2048, 1024),
+        (codec, ("decoder_config",), "codebook_size", 2048, 1024),
         (codec, ("decoder_config",), "num_quantizers", 16, 8),
         (codec, ("encoder_config",), "num_quantizers", 32, 16),
         (codec, ("encoder_config",), "num_semantic_quantizers", 1, 2),

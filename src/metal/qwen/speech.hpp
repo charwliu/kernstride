@@ -16,6 +16,10 @@ inline constexpr unsigned speech_codec_think = 2154;
 inline constexpr unsigned speech_codec_think_bos = 2156;
 inline constexpr unsigned speech_codec_think_eos = 2157;
 inline constexpr unsigned speech_sample_rate = 24000;
+inline constexpr unsigned speech_text_vocab_size = 151936;
+inline constexpr unsigned speech_talker_vocab_size = 3072;
+// The predictor emits one index into the same codebook used by both codec stages.
+inline constexpr unsigned speech_codebook_size = 2048;
 inline constexpr unsigned speech_code_groups = 16;
 inline constexpr unsigned speech_samples_per_frame = 1920;
 inline constexpr unsigned speech_min_frames = 2;
