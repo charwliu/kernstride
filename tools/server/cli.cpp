@@ -383,14 +383,14 @@ namespace {
             check(!busy && phase == "failed" && active(failure) &&
                       (failure != "loading" || (!attempts && command.empty())) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
-                       (code == "device_memory_limit" && denied) ||
+                       (code == "device_memory_limit" && denied && !spawning(failure)) ||
+                       (code == "invalid_worker_reply" && !spawning(failure)) ||
                        (code == "worker_write" && writes) ||
-                       (failure != "loading" && (code == "worker_timeout" || code == "invalid_worker_reply" ||
-                                                 (code == "worker_exit" && !denied))) ||
+                       (failure != "loading" && (code == "worker_timeout" || (code == "worker_exit" && !denied))) ||
                        (code == "worker_execution_failed" && !startup(failure) && !denied) ||
                        (code == "worker_initialization_failed" && initializing(failure) && !denied) ||
                        (code == "worker_recovery_exhausted" && attempts == 2 &&
-                        (failure == "recovering" || initializing(failure)))),
+                        ((failure == "recovering" && command.empty()) || initializing(failure)))),
                   error);
         }
         // Admission resets the timer. Unloading an idle child can retain its last
