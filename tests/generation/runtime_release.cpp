@@ -987,6 +987,58 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     runtime.release();
 }
 
+static void startup_replies(const std::shared_ptr<Model>& fixture) {
+    const auto saved = opt;
+    auto model = std::make_shared<Model>(*fixture);
+    const S invalid = "invalid_worker_reply";
+    auto run = [&](const char* lines, const S& error = "") {
+        Resident slot;
+        slot.model = model;
+        check(setenv("KS_TEST_STARTUP_REPLY", lines, 1) == 0, "startup fixture");
+        if (error.empty()) {
+            slot.open_once();
+        } else {
+            expect_error(503, error, [&] { slot.open_once(); });
+            check(slot.child.failure_code == error, "startup failure code");
+        }
+        unsetenv("KS_TEST_STARTUP_REPLY");
+    };
+    opt.compile_mib = 0;
+    opt.mode = "native";
+    opt.warmup = false;
+    run("\"ready\"");
+    run("\"decode\"\n\"ready\"", invalid);
+    run("\"compiling\"\n\"ready\"", invalid);
+    run("\"unknown\"", invalid);
+    run("{}", invalid);
+    run("false", "worker_initialization_failed");
+
+    opt.warmup = true;
+    run("\"ready\""); // Native sessions without a Metal graph skip warmup.
+    run("\"prefill\"\n\"decode\"\n\"ready\"");
+    run("\"decode\"\n\"verify\"\n\"ready\"", invalid);
+    run("\"decode\"\n\"prefill\"\n\"ready\"", invalid);
+    run("\"decode\"\n\"decode\"\n\"ready\"", invalid);
+    run("\"prefill\"\n\"ready\"", invalid);
+    run("\"decode\"\nfalse", "worker_initialization_failed");
+
+    opt.compile_mib = 64;
+    opt.mode = "mtp";
+    opt.rows = 8;
+    run("\"compiling\"\n\"prefill\"\n\"decode\"\n\"verify\"\n\"ready\"");
+    run("\"decode\"\n\"verify\"\n\"ready\"", invalid);
+    run("\"compiling\"\n\"compiling\"\n\"decode\"\n\"verify\"\n\"ready\"", invalid);
+    run("\"compiling\"\n\"decode\"\n\"ready\"", invalid);
+    run("\"compiling\"\nfalse", "worker_initialization_failed");
+    model->entry["context"] = 3;
+    run("\"compiling\"\n\"decode\"\n\"verify\"\n\"ready\"");
+    run("\"compiling\"\n\"prefill\"\n\"decode\"\n\"verify\"\n\"ready\"", invalid);
+    model->entry["context"] = 2;
+    run("\"compiling\"\n\"decode\"\n\"ready\"");
+    run("\"compiling\"\n\"decode\"\n\"verify\"\n\"ready\"", invalid);
+    opt = saved;
+}
+
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
@@ -1000,6 +1052,10 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc == 4 && S(argv[1]) == "--resident-worker") {
+        if (const auto* lines = std::getenv("KS_TEST_STARTUP_REPLY")) {
+            std::puts(lines);
+            return 0;
+        }
         return 1; // Simulate a worker exiting before the ready handshake.
     }
     check(argc == 2 || argc == 3, "usage: ks_runtime_release MODEL_DIR [CUSTOM_VOICE_DIR]");
@@ -1112,6 +1168,7 @@ int main(int argc, char** argv) try {
     fixture->entry["path"] = argv[1];
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
+    startup_replies(fixture);
     prefix_replies(fixture);
     prefix_boundaries(fixture);
     slot.model = fixture;

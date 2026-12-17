@@ -216,25 +216,41 @@ struct Resident {
         child.failure_code = "execution_aborted";
         child.start({"--resident-worker", root, serialize(m.at("context"))}, vars);
         phase = "warming";
-        auto message = child.receive(Child::ReplyPhase::startup);
-        while (message.is_string() && message != "ready") {
-            if (message == "compiling") {
-                phase = "compiling";
-                message = child.receive(Child::ReplyPhase::startup);
-                continue;
+        auto receive = [&] {
+            auto reply = child.receive(Child::ReplyPhase::startup);
+            if (reply == false) {
+                child.check_device_denial();
+                child.failure_code = "worker_initialization_failed";
+                throw Error("worker initialization failed", 503, child.failure_code);
             }
-            check(message == "prefill" || message == "decode" || message == "verify", "warmup stage", 503);
-            phase = message == "prefill"  ? "warming_prefill"
-                    : message == "decode" ? "warming_decode"
-                                          : "warming_verify";
-            message = child.receive(Child::ReplyPhase::startup);
+            return reply;
+        };
+        auto message = receive();
+        if (opt.compile_mib) {
+            child.require_reply(message == "compiling");
+            phase = "compiling";
+            message = receive();
         }
-        if (message == false) {
-            child.check_device_denial();
-            child.failure_code = "worker_initialization_failed";
-            throw Error("worker initialization failed", 503, child.failure_code);
+        // Native sessions can lack a Metal graph. Draft sessions require one.
+        if (opt.warmup && (opt.mode != "native" || message != "ready")) {
+            const auto context = m.at("context").to_number<uint64_t>();
+            // Only the worker knows whether the graph supports batched prefill.
+            if (message == "prefill") {
+                child.require_reply(context > warmup_reserve(opt.mode, opt.rows));
+                phase = "warming_prefill";
+                message = receive();
+            }
+            child.require_reply(message == "decode");
+            phase = "warming_decode";
+            message = receive();
+            if (opt.mode != "native" && context >= 3) {
+                child.require_reply(message == "verify");
+                phase = "warming_verify";
+                message = receive();
+            }
         }
-        check(message == "ready" && model->unchanged(), "model changed", 503);
+        child.require_reply(message == "ready");
+        check(model->unchanged(), "model changed", 503);
     }
 };
 struct Runtime {
