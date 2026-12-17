@@ -527,9 +527,8 @@ struct Runtime {
             slot.child.cancelled = {};
             if (pinned && activated == Clock::time_point{}) {
                 try {
-                    slot.child.send("drop");
-                    // Only recycle the slot after the worker has released its private snapshot and charge.
-                    healthy = slot.child.line(1000) == "dropped";
+                    slot.child.drop_prefix();
+                    healthy = true;
                 }
                 catch (...) {
                 }

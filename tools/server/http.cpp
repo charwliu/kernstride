@@ -209,6 +209,7 @@ namespace {
         int fd = -1;
         pid_t pid = -1;
         S pending;
+        bool dropped = false;
         int slot = -1;
         // A worker may report an explicit failure before closing its transport.
         void check_device_denial() {
@@ -248,6 +249,7 @@ namespace {
             }
             fd = -1;
             pending.clear();
+            dropped = false;
             if (pid <= 0) {
                 return;
             }
@@ -311,6 +313,11 @@ namespace {
             pid = child;
         }
         void send(S s, const std::atomic<bool>* cancel = nullptr) {
+            if (dropped) {
+                // Catch unsolicited bytes that arrived while the worker was idle.
+                require_quiet();
+                dropped = false;
+            }
             s += '\n';
             // Darwin can block large AF_UNIX writes even with MSG_DONTWAIT.
             // Only the parent endpoint changes mode. Reads already poll first.
@@ -346,6 +353,11 @@ namespace {
                 i += n;
                 idle = AdmissionClock::now() + std::chrono::minutes(10);
             }
+        }
+        [[noreturn]] void worker_read_failed() {
+            check_device_denial();
+            failure_code = "worker_exit";
+            throw Error("worker read", 503, failure_code);
         }
         S line(int ms = 600000, const std::atomic<bool>* cancel = nullptr) {
             using Clock = std::chrono::steady_clock;
@@ -391,9 +403,7 @@ namespace {
                     continue;
                 }
                 if (n <= 0 && slot >= 0) {
-                    check_device_denial();
-                    failure_code = "worker_exit";
-                    throw Error("worker read", 503, failure_code);
+                    worker_read_failed();
                 }
                 check(n > 0, "worker read", 503);
                 pending.append(b, n);
@@ -444,7 +454,9 @@ namespace {
         }
         enum class ReplyPhase { startup, request };
         V receive(ReplyPhase phase = ReplyPhase::request) {
-            auto raw = line();
+            return parse_reply(line(), phase);
+        }
+        V parse_reply(const S& raw, ReplyPhase phase) {
             boost::system::error_code ec;
             auto v = j::parse(raw, ec);
             // Only containers can hide duplicate keys during Boost.JSON parsing.
@@ -470,6 +482,30 @@ namespace {
                 throw Error("worker execution failed", 503, failure_code);
             }
             return v;
+        }
+        void require_quiet() {
+            require_reply(pending.empty());
+            char extra;
+            ssize_t n;
+            do {
+                n = recv(fd, &extra, 1, MSG_DONTWAIT | MSG_PEEK);
+            } while (n < 0 && errno == EINTR);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                worker_read_failed();
+            }
+            require_reply(n < 0); // Even a partial extra line belongs to no request.
+        }
+        void drop_prefix() {
+            send("drop");
+            const auto raw = line(1000);
+            if (raw != "dropped") {
+                // Only the bare acknowledgement succeeds. Decode explicit JSON
+                // failures with the same device-denial precedence as generation.
+                parse_reply(raw, ReplyPhase::request);
+                require_reply(false);
+            }
+            require_quiet();
+            dropped = true;
         }
         V generation_part(bool prefill) {
             auto part = receive();

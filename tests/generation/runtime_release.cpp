@@ -987,6 +987,67 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     runtime.release();
 }
 
+static void drop_replies(const std::shared_ptr<Model>& fixture) {
+    auto model = std::make_shared<Model>(*fixture);
+    model->entry["id"] = "drop";
+    model->bytes = model->host = 4096;
+    auto trial = [&](const S& reply, const S& error, uint64_t denied = 0) {
+        auto& slot = runtime.slots[0];
+        {
+            auto permit = runtime.admit(model, "drop");
+            check(&permit.slot == &slot, "drop slot");
+            slot.child.start({"--drop-reply", reply}, {{"SHARED", "1"}, {"SLOT", "0"}});
+            permit.begin();
+            shared_memory.data->progress[0].store({SharedMemory::Command::pin, 0});
+            shared_memory.data->workers[0].denied = denied;
+            permit.pin(A{0, 0, "cold"}, 4);
+        }
+        check(!slot.busy, "drop retained lease");
+        if (error.empty()) {
+            check(slot.model && slot.child.pid > 0 && slot.child.pending.empty(), "drop did not recycle");
+            slot.child.send("probe");
+            check(slot.child.line(1000) == "ok", "stale reply after drop");
+            runtime.release();
+        } else {
+            check(!slot.model && slot.child.pid < 0 && slot.child.fd < 0 && slot.child.pending.empty(),
+                  "invalid drop recycled worker");
+            const auto report = runtime.report();
+            const auto& failed = report.at("sessions").at(0);
+            check(failed.at("failure") == "pin" && failed.at("command") == "cache.pin" &&
+                      failed.at("failure_code") == V(error) && failed.at("denied_bytes") == denied &&
+                      failed.at("reserved_bytes") == 0, "drop expected " + error + ", got " + slot.failure_code);
+        }
+    };
+    trial("dropped", "");
+    trial("oops", "invalid_worker_reply");
+    trial(R"("dropped")", "invalid_worker_reply");
+    trial(R"({"worker_failure":false})", "invalid_worker_reply");
+    trial(R"({"worker_failure":true,"worker_failure":true})", "invalid_worker_reply");
+    trial(R"({"worker_failure":true})", "worker_execution_failed");
+    trial(R"({"worker_failure":true})", "device_memory_limit", 4096);
+    trial("dropped\n[999,0]", "invalid_worker_reply");
+    trial("dropped\n", "invalid_worker_reply");
+    trial("dropped", "");
+
+    // Extra bytes can arrive after a clean acknowledgement and before reuse.
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "drop transport");
+    Child child, peer;
+    child.fd = pair[0];
+    peer.fd = pair[1];
+    auto ack = std::async(std::launch::async, [&] {
+        check(peer.line(1000) == "drop", "drop request");
+        peer.send("dropped");
+    });
+    child.drop_prefix();
+    ack.get();
+    check(::write(peer.fd, "[", 1) == 1, "delayed extra byte");
+    expect_error(503, "invalid_worker_reply", [&] { child.send("next"); });
+    char c;
+    check(recv(peer.fd, &c, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK),
+          "sent request to contaminated worker");
+}
+
 static void replacement_admission(const std::shared_ptr<Model>& fixture) {
     using namespace std::chrono_literals;
     auto model = std::make_shared<Model>(*fixture);
@@ -1130,6 +1191,13 @@ static void startup_replies(const std::shared_ptr<Model>& fixture) {
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if (argc == 3 && S(argv[1]) == "--drop-reply") {
+        S line;
+        if (!std::getline(std::cin, line) || line != "drop") return 1;
+        std::cout << argv[2] << std::endl;
+        if (std::getline(std::cin, line) && line == "probe") std::cout << "ok" << std::endl;
+        return 0;
+    }
     if (argc == 2 && S(argv[1]) == "--exit-now") {
         return 0;
     }
@@ -1262,6 +1330,7 @@ int main(int argc, char** argv) try {
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
     startup_replies(fixture);
+    drop_replies(fixture);
     replacement_admission(fixture);
     first_recovery_admission(fixture);
     prefix_replies(fixture);
