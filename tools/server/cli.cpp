@@ -380,7 +380,8 @@ namespace {
             // Final failures are captured after open() exits. In-flight reports
             // can sample the phase and retry counter on opposite sides of a retry.
             const bool denied = bounded("denied_bytes") != 0;
-            check(!busy && phase == "failed" && active(failure) && (failure != "loading" || !attempts) &&
+            check(!busy && phase == "failed" && active(failure) &&
+                      (failure != "loading" || (!attempts && command.empty())) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
                        (code == "device_memory_limit" && denied) ||
                        (code == "worker_write" && writes) ||
@@ -495,7 +496,17 @@ namespace {
         check(possible.q4 || possible.q8, error);
         const auto width = bounded("batch_width", UINT32_MAX);
         const auto& current = failure.empty() ? phase : failure;
-        check(mode != "native" || (current != "warming_verify" && stage != "warming_verify"), error);
+        // Stage notifications and commands are sampled separately. Even without
+        // a command, the current and previous attempts share the same capacity.
+        if (current == "warming_verify" || stage == "warming_verify") {
+            check(mode != "native" && capacity >= minimum_verify_context, error);
+        }
+        if (current == "warming_prefill" || stage == "warming_prefill") {
+            std::erase_if(candidates, [&](unsigned tree_rows) {
+                return uint64_t(capacity) <= warmup_reserve(mode.as_string(), tree_rows);
+            });
+            check(!candidates.empty(), error);
+        }
 
         using Memory = engine::runtime::WorkerMemory;
         using Command = Memory::Command;

@@ -129,7 +129,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         send(V(std::string("decode")));
         runtime::memory.executing(Command::decode, 1);
         auto token = unwrap(session.consume_selected(42, true)).token;
-        if (session.supports_verification() && request.capacity >= 3) {
+        if (session.supports_verification() && request.capacity >= ks::minimum_verify_context) {
             send(V(std::string("verify")));
             const auto steps = std::min<uint64_t>(tree_rows, request.capacity - 1);
             runtime::memory.executing(Command::adaptive, uint32_t(steps));

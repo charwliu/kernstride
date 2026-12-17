@@ -7,6 +7,9 @@ namespace ks {
 inline constexpr uint64_t minimum_snapshot_tokens = 16;
 inline constexpr uint64_t snapshot_limit = 4ULL << 30;
 
+// One seed token and at least two verification positions.
+inline constexpr int minimum_verify_context = 3;
+
 inline constexpr unsigned warmup_reserve(std::string_view mode, unsigned tree_rows) {
     return mode == "native" ? 1u : tree_rows + 1;
 }

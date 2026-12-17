@@ -437,6 +437,28 @@ with tempfile.TemporaryDirectory() as directory:
                     runtime_status(dict(report, sessions=order, mode="dflash2", device_bytes=4, device_limit_bytes=6),
                                    width == 55)
 
+            # A stage can arrive before the worker publishes its command.
+            for stage, mode, minimum in (
+                ("warming_verify", "mtp", 3), ("warming_verify", "dflash2", 3),
+                ("warming_prefill", "native", 2), ("warming_prefill", "mtp", 10),
+                ("warming_prefill", "dflash2", 6),
+            ):
+                for capacity in (minimum - 1, minimum):
+                    worker = dict(running, phase=stage, capacity=capacity, position=0)
+                    retry = dict(worker, phase="recovering", recovery_stage=stage, recovery_attempts=1,
+                                 recovery_reason="worker_exit")
+                    diagnostic = dict(failed, failure=stage, capacity=capacity)
+                    for base, entry in ((report, worker), (report, retry), (closed, diagnostic)):
+                        runtime_status(dict(base, mode=mode, sessions=[entry]), capacity == minimum)
+
+            # The peer's clipped width requires eight DFlash2 rows, even on a retry.
+            for capacity in (9, 10):
+                peer = dict(running, position=0, slot=1, capacity=capacity, recovery_attempts=1,
+                            recovery_stage="warming_prefill", recovery_reason="worker_timeout")
+                for order in ([block, peer], [peer, block]):
+                    runtime_status(dict(report, sessions=order, mode="dflash2", device_bytes=4, device_limit_bytes=6),
+                                   capacity == 10)
+
             # Warmup reserves a seed plus the entire configured speculative window.
             for mode, reserve in (("native", 1), ("mtp", 9), ("dflash2", 5)):
                 for capacity in (7 + reserve, 8 + reserve):
@@ -751,6 +773,13 @@ with tempfile.TemporaryDirectory() as directory:
                                       recovery_stage="warming" if attempts else "",
                                       recovery_reason="worker_exit" if attempts else "")
                     runtime_status(dict(closed, sessions=[diagnostic]), stage != "loading" or not attempts)
+            # Admission clears progress before the first spawn. A retry may retain a warmup command.
+            for command, width in (("", 0), ("consume_prefix", 8), ("select", 1), ("verify_adaptive", 8)):
+                diagnostic = dict(failed, failure="loading", command=command, batch_width=width)
+                runtime_status(dict(closed, mode="mtp", sessions=[diagnostic]), not command)
+                retry = dict(diagnostic, failure="recovering", recovery_attempts=1,
+                             recovery_stage="warming", recovery_reason="worker_exit")
+                runtime_status(dict(closed, mode="mtp", sessions=[retry]), True)
             # Unlike a final failure, a running snapshot can sample the phase before the retry counter.
             racing = dict(running, phase="loading", recovery_stage="loading", recovery_reason="spawn")
             runtime_status(dict(report, sessions=[racing]), True)

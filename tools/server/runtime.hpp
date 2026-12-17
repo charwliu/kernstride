@@ -243,7 +243,7 @@ struct Resident {
             child.require_reply(message == "decode");
             phase = "warming_decode";
             message = receive();
-            if (opt.mode != "native" && context >= 3) {
+            if (opt.mode != "native" && context >= minimum_verify_context) {
                 child.require_reply(message == "verify");
                 phase = "warming_verify";
                 message = receive();
