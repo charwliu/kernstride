@@ -24,6 +24,81 @@ static_assert(!DispatchPolicy::sparse(2043, 8) && DispatchPolicy::sparse(2044, 8
 #include "../../tools/server/video_plan.hpp"
 using namespace ks;
 
+#ifdef ENGINE_HAS_METAL_PROJECTION
+static void vision_preflight_test(O cfg, const O& image, const O& video, bool official) {
+    Temp root;
+    cfg["quantization"] = O{};
+    atomic(root.path / "config.json", serialize(cfg));
+    atomic(root.path / "preprocessor_config.json", serialize(image));
+    atomic(root.path / "video_preprocessor_config.json", serialize(video));
+    const O model{{"path", root.path.string()}};
+    const S prefix = official ? "model.visual." : "vision_tower.";
+    const S file = "vision.safetensors";
+    O header, weights;
+    uint64_t bytes = 0;
+    auto tensor = [&](S name, A shape) {
+        uint64_t size = 2;
+        for (const auto& d : shape) {
+            size *= d.to_number<uint64_t>();
+        }
+        header[name] = O{{"dtype", "BF16"}, {"shape", shape}, {"data_offsets", A{bytes, bytes + size}}};
+        weights[name] = file;
+        bytes += size;
+    };
+    auto layer = [&](S key, A shape) {
+        tensor(prefix + key + ".weight", shape);
+        tensor(prefix + key + ".bias", {shape.front()});
+    };
+    const S pos = prefix + "pos_embed.weight";
+    tensor(pos, {2304, 1152});
+    layer("patch_embed.proj", official ? A{1152, 3, 2, 16, 16} : A{1152, 2, 16, 16, 3});
+    layer("merger.norm", {1152});
+    layer("merger.linear_fc1", {4608, 4608});
+    layer("merger.linear_fc2", {2048, 4608});
+    for (int i = 0; i < 27; ++i) {
+        S block = "blocks." + std::to_string(i) + ".";
+        layer(block + "norm1", {1152});
+        layer(block + "norm2", {1152});
+        layer(block + "attn.qkv", {3456, 1152});
+        layer(block + "attn.proj", {1152, 1152});
+        layer(block + "mlp.linear_fc1", {4304, 1152});
+        layer(block + "mlp.linear_fc2", {1152, 4304});
+    }
+    tensor("language_model.norm.weight", {2048});
+    // Only metadata is read. Keep the 893 MB payload sparse.
+    auto probe = [&](S map, S text, size_t trailing = 0) {
+        atomic(root.path / "model.safetensors.index.json", "{\"weight_map\":" + map + "}");
+        text.append((8 - text.size() % 8) % 8, ' ');
+        const uint64_t n = text.size();
+        std::ofstream out(root.path / file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&n), sizeof(n));
+        out.write(text.data(), n);
+        out.close();
+        check(out.good(), "write vision fixture");
+        fs::resize_file(root.path / file, sizeof(n) + n + bytes + trailing);
+        return visual(model);
+    };
+    const S map = serialize(weights), text = serialize(header);
+    check(probe(map, text), "valid vision shard with language weights");
+    if (official) {
+        return;
+    }
+    check(!probe(S(map).insert(1, serialize(V(pos)) + ":\"missing.safetensors\","), text), "duplicate index key");
+    check(!probe(map, S(text).insert(1, serialize(V(pos)) + ":{},")), "duplicate header key");
+    auto bad = header;
+    bad.at(pos).at("data_offsets").as_array()[0] = 0.0;
+    check(!probe(map, serialize(bad)), "floating point offset");
+    bad = header;
+    bad.at(pos).as_object()["extra"] = true;
+    check(!probe(map, serialize(bad)), "unexpected tensor field");
+    check(!probe(map, text, 2), "unindexed shard tail");
+    weights[prefix + "extra.weight"] = "missing.safetensors";
+    check(!probe(serialize(weights), text), "dangling vision index entry");
+    tensor(prefix + "extra.weight", {1});
+    check(!probe(serialize(weights), serialize(header)), "unexpected indexed vision tensor");
+}
+#endif
+
 static void hub_cache_test() {
     Temp home;
     const auto old_home = env("HF_HOME"), old_hub = env("HF_HUB_CACHE");
@@ -1551,6 +1626,10 @@ int main(int argc, char** argv) {
           {"vision_start_token_id", 248053},
           {"vision_end_token_id", 248054}};
     check(vision_config_supported(cfg, image, video), "supported vision contract");
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    vision_preflight_test(cfg, image, video, false);
+    vision_preflight_test(cfg, image, video, true);
+#endif
     check(!vision_config_supported(cfg, video, image), "swapped processor sizes");
     cfg.at("text_config").at("rope_parameters").as_object()["mrope_section"] = A{10, 11, 11};
     check(!vision_config_supported(cfg, image, video), "unsupported M-RoPE");

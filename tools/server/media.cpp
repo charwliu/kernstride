@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <boost/beast/core/detail/base64.hpp>
+#include <cstring>
 #include <format>
 #include <mutex>
 #include <sys/utsname.h>
@@ -8,6 +9,7 @@
 #include "../../src/runtime/worker_memory.hpp"
 #include "image_grid.hpp"
 #include "native.hpp"
+#include "kernstride/container.hpp"
 
 namespace ks {
 S base64(S s, bool decode) {
@@ -88,27 +90,37 @@ bool visual(const O& model) {
                 cfg, object(root / "preprocessor_config.json"), object(root / "video_preprocessor_config.json"))) {
             return false;
         }
-        auto weights = object(root / "model.safetensors.index.json").at("weight_map").as_object();
-        bool official = weights.contains("model.visual.pos_embed.weight");
-        S prefix = official ? "model.visual." : "vision_tower.";
+        auto index = engine::read_safetensors_index(root);
+        if (!index) {
+            return false;
+        }
+        const auto& weights = index->tensors;
+        const bool official = weights.contains("model.visual.pos_embed.weight");
+        const S prefix = official ? "model.visual." : "vision_tower.";
         const S other = official ? "vision_tower." : "model.visual.";
-        for (const auto& entry : weights) {
-            if (entry.key().starts_with(other)) {
+        size_t actual = 0, expected = 0;
+        for (const auto& [name, tensor] : weights) {
+            if (name.starts_with(other)) {
                 return false;
             }
+            actual += name.starts_with(prefix);
         }
-        std::map<S, O> shards;
-        auto add = [&](S k, A shape) {
-            S name = prefix + k, file = str(weights.at(name));
-            check(P(file).filename() == file, "shard");
-            shards[file][name] = shape;
+        using Shape = std::vector<uint64_t>;
+        auto add = [&](S k, const Shape& shape) {
+            const auto& t = weights.at(prefix + k);
+            // Metal checks BF16 alignment relative to the shard payload.
+            uint64_t header;
+            std::memcpy(&header, t.owner->slice(0, sizeof(header)).data(), sizeof(header));
+            check(t.dtype == engine::DType::bf16 && t.shape == shape && (t.offset - sizeof(header) - header) % 2 == 0,
+                  "vision tensor");
+            ++expected;
         };
-        auto layer = [&](S k, A shape) {
+        auto layer = [&](S k, const Shape& shape) {
             add(k + ".weight", shape);
-            add(k + ".bias", A{shape[0]});
+            add(k + ".bias", {shape.front()});
         };
         add("pos_embed.weight", {2304, 1152});
-        layer("patch_embed.proj", official ? A{1152, 3, 2, 16, 16} : A{1152, 2, 16, 16, 3});
+        layer("patch_embed.proj", official ? Shape{1152, 3, 2, 16, 16} : Shape{1152, 2, 16, 16, 3});
         layer("merger.norm", {1152});
         layer("merger.linear_fc1", {4608, 4608});
         layer("merger.linear_fc2", {2048, 4608});
@@ -121,52 +133,7 @@ bool visual(const O& model) {
             layer(p + "mlp.linear_fc1", {4304, 1152});
             layer(p + "mlp.linear_fc2", {1152, 4304});
         }
-        for (auto& [file, tensors] : shards) {
-            std::ifstream f(root / file, std::ios::binary);
-            uint64_t n;
-            if (!f.read(reinterpret_cast<char*>(&n), 8) || !n || n > 64 * 1024 * 1024) {
-                return false;
-            }
-            S text(n, 0);
-            if (!f.read(text.data(), n)) {
-                return false;
-            }
-            auto header = j::parse(text);
-            const auto file_size = fs::file_size(root / file);
-            if (file_size < 8 + n) {
-                return false;
-            }
-            for (const auto& entry : header.as_object()) {
-                if (entry.key().starts_with(other) ||
-                    (entry.key().starts_with(prefix) && !tensors.contains(entry.key()))) {
-                    return false;
-                }
-            }
-            std::vector<std::pair<uint64_t, uint64_t>> ranges;
-            for (auto& [name, dims] : tensors) {
-                auto& t = header.at(name);
-                auto& a = t.at("data_offsets").as_array();
-                if (a.size() != 2 || t.at("dtype") != "BF16" || t.at("shape") != dims) {
-                    return false;
-                }
-                auto lo = a[0].to_number<uint64_t>(), hi = a[1].to_number<uint64_t>();
-                size_t bytes = 2;
-                for (auto& x : dims.as_array()) {
-                    bytes *= x.to_number<unsigned>();
-                }
-                if (lo % 2 || hi <= lo || hi - lo != bytes || hi > file_size - 8 - n) {
-                    return false;
-                }
-                ranges.emplace_back(lo, hi);
-            }
-            std::ranges::sort(ranges);
-            for (size_t i = 1; i < ranges.size(); ++i) {
-                if (ranges[i - 1].second > ranges[i].first) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return actual == expected;
     }
     catch (...) {
         return false;
