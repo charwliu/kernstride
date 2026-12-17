@@ -987,6 +987,47 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     runtime.release();
 }
 
+static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
+    using namespace std::chrono_literals;
+    // Preserve the executable digest but force posix_spawn to fail.
+    Temp tmp;
+    const auto executable = opt.exe;
+    auto blocked = tmp.path / "blocked";
+    fs::copy_file(executable, blocked);
+    fs::permissions(blocked, fs::perms::owner_read);
+    opt.exe = blocked;
+    auto model = std::make_shared<Model>(*fixture);
+    model->entry["id"] = "recovery";
+    auto grant = runtime.admit(model, "same-session");
+    auto& slot = grant.slot;
+    slot.child.cancelled = [] { return true; }; // Stop after the first backoff.
+    std::exception_ptr failure;
+    std::jthread worker;
+    {
+        // Hold cleanup between publication of the first retry and the counter update.
+        SharedMemory::Lease ledger(shared_memory, 0);
+        worker = std::jthread([&] {
+            try {
+                expect_error(499, "cancelled", [&] { grant.begin(); });
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        });
+        const auto until = AdmissionClock::now() + 5s;
+        while (std::string_view(slot.phase.load()) != "recovering" && AdmissionClock::now() < until) {
+            std::this_thread::sleep_for(1ms);
+        }
+        check(std::string_view(slot.phase.load()) == "recovering" && !slot.retries &&
+                  std::string_view(slot.retry.load().reason) == "spawn", "first recovery window");
+        // A duplicate named session cannot reserve memory, even on a free second slot.
+        expect_error(503, "worker_recovering", [&] { runtime.admit(model, "same-session", {}, 0, 100ms); });
+    }
+    worker.join();
+    opt.exe = executable;
+    if (failure) std::rethrow_exception(failure);
+    check(slot.retries == 1 && !runtime.queue.size(), "first recovery cleanup");
+}
+
 static void startup_replies(const std::shared_ptr<Model>& fixture) {
     const auto saved = opt;
     auto model = std::make_shared<Model>(*fixture);
@@ -1169,6 +1210,7 @@ int main(int argc, char** argv) try {
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
     startup_replies(fixture);
+    first_recovery_admission(fixture);
     prefix_replies(fixture);
     prefix_boundaries(fixture);
     slot.model = fixture;

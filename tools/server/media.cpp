@@ -407,7 +407,7 @@ void Media::append(A& segments, const Source& input, image_grid::VisionProfile p
     bytes += size_t(sw) * sh * 8 * groups;
     auto budget = profile.high();
     if (video) {
-        budget = {4, MediaLimits::videoGroupTokens};
+        budget = {MediaLimits::minVideoGroupTokens, MediaLimits::videoGroupTokens};
     } else if (adaptive) {
         const auto& n = plan.back().as_array();
         const image_grid::Statistics stats{n[0].to_number<unsigned>(),

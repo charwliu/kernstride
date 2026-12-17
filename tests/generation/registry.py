@@ -610,16 +610,24 @@ with tempfile.TemporaryDirectory() as directory:
                 for order in ([verifying, small], [small, verifying]):
                     runtime_status(dict(pair, sessions=order), width == 8)
 
-            # Missing groups need both boundary markers. Only the first start marker can be pinned.
-            for width in (1, 2, 42, 43, 127, 128, 512):
+            # Minimum prompt sizes with 16 items. Width 17 requires a video with two groups,
+            # width 23 fills that video, and width 24 requires a second video.
+            for width, tokens in ((1, 3), (2, 6), (16, 48), (17, 61), (23, 103), (24, 116), (128, 928)):
                 vision = dict(running, phase="vision", command="vision.encode", batch_width=width,
-                              capacity=128, position=0, pinned_source="cold")
-                runtime_status(dict(report, sessions=[vision]), 3 * width < 128)
-                diagnostic = dict(failed, failure="vision", command="vision.encode", capacity=128, batch_width=width)
-                runtime_status(dict(closed, sessions=[diagnostic]), 3 * width < 128)
-                for capacity in (100 + 3 * width - 1, 100 + 3 * width):
+                              position=0, pinned_source="cold")
+                diagnostic = dict(failed, failure="vision", command="vision.encode", batch_width=width)
+                for capacity in (tokens, tokens + 1):
+                    runtime_status(dict(report, sessions=[dict(vision, capacity=capacity)]), capacity > tokens)
+                    runtime_status(dict(closed, sessions=[dict(diagnostic, capacity=capacity)]), capacity > tokens)
+                # The first missing grid may follow a pinned start marker and video timestamp.
+                end = 100 + tokens - (3 if width > 16 else 1)
+                for capacity in (end, end + 1):
                     hit = dict(vision, capacity=capacity, **snapshot)
-                    runtime_status(dict(report, sessions=[hit]), capacity == 100 + 3 * width)
+                    runtime_status(dict(report, sessions=[hit]), capacity > end)
+            for width, capacity in ((17, 52), (129, 4096), (4096, 16384)):
+                for base, entry in ((report, vision), (closed, diagnostic)):
+                    invalid = dict(entry, batch_width=width, capacity=capacity)
+                    runtime_status(dict(base, sessions=[invalid]), False)
 
             # The Q4/Q8 models share a service limit, but small pools cap each independently.
             for mib, left, right, ok in (

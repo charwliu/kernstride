@@ -641,8 +641,12 @@ struct Runtime {
                 validate();
                 auto now = Clock::now();
                 for (auto& s : slots) {
-                    if (s.busy && !s.discard_on_release && s.model->digest == model->digest && s.retries &&
-                        std::string_view(s.phase.load()) != "ready") {
+                    if (!s.busy || s.discard_on_release || s.model->digest != model->digest) {
+                        continue;
+                    }
+                    // Cleanup publishes recovering before the first retry is counted.
+                    const std::string_view phase = s.phase.load();
+                    if (phase == "recovering" || (s.retries && phase != "ready")) {
                         throw Error("worker recovering", 503, "worker_recovering");
                     }
                 }

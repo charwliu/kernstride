@@ -156,6 +156,8 @@ struct MediaLimits {
     static constexpr unsigned items = 16, visualTokens = 4096, imageTokens = 1024, videoGroupTokens = 512;
     static constexpr unsigned decodedBytes = 536870912, originalPixels = 1048576;
     static constexpr unsigned videoDurationUs = 600000000, sampledFrames = 16;
+    static constexpr unsigned groupsPerVideo = (sampledFrames + 1) / 2;
+    static constexpr unsigned minVideoGroupTokens = 4;
 };
 struct MediaControl {
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();

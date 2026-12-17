@@ -605,15 +605,27 @@ namespace {
         // The first output precedes the decode loop. Warmup only consumes a seed.
         const bool selection_fits = current == "decode" ? min_prompt + 2 <= uint64_t(capacity) :
                                     current != "prefill" || at + 2 <= uint64_t(capacity);
-        // A pinned prefix may already include the first missing group's start
-        // marker. It cannot split a visual span or include any later markers.
-        const auto vision_end = (at ? at - 1 : 0) + width * min_group_tokens;
+        if (matches(Command::encode)) {
+            constexpr auto per_video = MediaLimits::groupsPerVideo;
+            check(width && width <= MediaLimits::items * per_video, error);
+            // Replacing an image with a video buys at most per_video - 1 extra groups.
+            const auto extra = width > MediaLimits::items ? width - MediaLimits::items : 0;
+            const auto videos = (extra + per_video - 2) / (per_video - 1);
+            const auto video_groups = extra + videos;
+            // Each video has two outer markers. Each group has its own markers,
+            // a nonempty timestamp and at least the minimum video grid.
+            const auto tokens = (width - video_groups) * min_group_tokens + 2 * videos +
+                                video_groups * (MediaLimits::minVideoGroupTokens + 3);
+            // The prefix can cover the first start marker, plus the outer
+            // start and timestamp for a video, but not the first missing grid.
+            const auto covered = std::min<uint64_t>(at, videos ? 3 : 1);
+            check(at + tokens - covered < uint64_t(capacity), error);
+            return;
+        }
         check((width == 0 && (matches(Command::none) ||
                               (capacity >= 2 && (matches(Command::pin) || matches(Command::resume))) ||
                               (save_end <= uint64_t(capacity) && matches(Command::save)))) ||
-                  (width == 1 && selection_fits && (matches(Command::select) || matches(Command::decode))) ||
-                  (width > 0 && width <= MediaLimits::visualTokens && vision_end < uint64_t(capacity) &&
-                   matches(Command::encode)),
+                  (width == 1 && selection_fits && (matches(Command::select) || matches(Command::decode))),
               error);
     }
 
