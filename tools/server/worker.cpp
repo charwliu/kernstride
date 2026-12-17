@@ -520,6 +520,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         bool thinking = args.size() > 4 && args.at(4).boolean();
         bool tool_body = false;
         uint64_t proposed = 0, accepted = 0, rounds = 0, verified = 0;
+        bool matched_pair_end = false;
         uint32_t physical = 0, valid = 0, depth = 0;
         const auto emit_token = [&](uint32_t token) {
             if (audit_root) {
@@ -655,6 +656,10 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     greedy = next;
                     emit_token(next);
                 }
+                // Only verify_next can accept a terminal proposal without a bonus step.
+                // Peak shapes alone cannot identify this round after a wider window.
+                matched_pair_end = stopped && mode == "mtp" && batch.physical_rows == 2 && batch.valid_rows == 2 &&
+                                   batch.draft_depth == 1 && batch.steps.size() == 1 && after.accepted > before.accepted;
                 record_boundary();
                 if (capturing) {
                     auto profile = mode + "/" + kv + "/" + std::to_string(batch.physical_rows) + "/" +
@@ -713,6 +718,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                                     {"accepted_draft_tokens", json::number(accepted)},
                                     {"rejected_draft_tokens", json::number(proposed - accepted)},
                                     {"verification_batches", json::number(rounds)},
+                                    {"matched_pair_end", V(matched_pair_end)},
                                     {"max_physical_rows", json::number(uint64_t(physical))},
                                     {"max_valid_rows", json::number(uint64_t(valid))},
                                     {"max_draft_depth", json::number(uint64_t(depth))}})}));

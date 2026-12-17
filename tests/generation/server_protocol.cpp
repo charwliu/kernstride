@@ -1669,8 +1669,8 @@ int main(int argc, char** argv) {
         for (auto bad : A{-1, 11, 1.5, nullptr, UINT64_MAX}) {
             rejects([&] { Output::cached_count(O{{"cached", bad}}, 10); });
         }
-        O details{{"draft_tokens", 4}, {"accepted_draft_tokens", 1}, {"rejected_draft_tokens", 3},
-                  {"verification_batches", 1}, {"max_physical_rows", 4}, {"max_valid_rows", 3}, {"max_draft_depth", 2}};
+        O details{{"draft_tokens", 2}, {"accepted_draft_tokens", 1}, {"rejected_draft_tokens", 1},
+                  {"verification_batches", 1}, {"max_physical_rows", 4}, {"max_valid_rows", 3}, {"max_draft_depth", 1}};
         A record{3, false, 12, 1, details};
         for (bool chat : {false, true}) {
             O input{{"model", "q"}, {"stream", true}, {"stream_options", O{{"include_usage", true}}}};
@@ -1684,9 +1684,9 @@ int main(int argc, char** argv) {
             rejects([&] { out.start(); });
             out.push("visible");
             auto before = emitted.size();
-            auto invalid = [&](A part) {
+            auto invalid = [&](A part, int budget = 3) {
                 try {
-                    out.finish_worker(part, 3, next);
+                    out.finish_worker(part, budget, next);
                     throw std::runtime_error("accepted invalid worker record");
                 } catch (const Error& e) {
                     check(e.status == 502 && e.code == "invalid_model_output", "worker error classification");
@@ -1709,9 +1709,62 @@ int main(int argc, char** argv) {
             mtp.at(4).at("max_physical_rows") = 3;
             request.media.jobs.emplace_back();
             invalid(mtp);
+            auto pair = details;
+            pair["draft_tokens"] = 1;
+            pair["rejected_draft_tokens"] = 0;
+            pair["max_draft_depth"] = 1;
+            pair["max_valid_rows"] = pair["max_physical_rows"] = 2;
+            auto visual = [&](uint64_t proposals, int physical, int rows, int depth) {
+                auto bad = pair;
+                bad["draft_tokens"] = bad["rejected_draft_tokens"] = proposals;
+                bad["accepted_draft_tokens"] = 0;
+                bad["max_physical_rows"] = physical;
+                bad["max_valid_rows"] = rows;
+                bad["max_draft_depth"] = depth;
+                invalid({3, false, 12, 0, bad});
+            };
+            visual(0, 1, 1, 0);
+            visual(0, 2, 1, 0);
+            visual(1, 2, 2, 0);
+            visual(UINT64_MAX, 2, 2, 1);
+            auto missing = pair;
+            missing["verification_batches"] = 2;
+            invalid({4, false, 13, 0, missing}, 4);
             request.media.jobs.clear();
+
+            auto siblings = details;
+            siblings["max_physical_rows"] = 3;
+            siblings["accepted_draft_tokens"] = 2;
+            siblings["rejected_draft_tokens"] = 0;
+            invalid({4, false, 13, 0, siblings}, 4);
+            auto tree = siblings;
+            tree["max_draft_depth"] = 2;
+            invalid({3, true, 12, 0, tree}, 5);
+            tree["matched_pair_end"] = true;
+            invalid({3, true, 12, 0, tree}, 5);
+            // A final pair has only one proposal and can accept at most one.
+            auto mixed_bad = tree;
+            mixed_bad["verification_batches"] = 2;
+            mixed_bad["draft_tokens"] = 4;
+            mixed_bad["rejected_draft_tokens"] = 2;
+            invalid({4, true, 13, 0, mixed_bad}, 5);
+            mixed_bad["draft_tokens"] = 2;
+            mixed_bad["rejected_draft_tokens"] = 0;
+            invalid({4, true, 13, 0, mixed_bad}, 5);
+            auto unconfirmed = pair;
+            invalid({2, true, 11, 0, unconfirmed});
+            unconfirmed["matched_pair_end"] = true;
+            invalid({3, false, 12, 0, unconfirmed});
+            invalid({3, true, 12, 0, unconfirmed});
+            unconfirmed["matched_pair_end"] = false;
+            invalid({2, true, 11, 0, unconfirmed});
+            unconfirmed["matched_pair_end"] = 1;
+            invalid({2, true, 11, 0, unconfirmed});
             opt.mode = "dflash2";
             opt.rows = 4;
+            auto false_match = pair;
+            false_match["matched_pair_end"] = true;
+            invalid({2, true, 11, 0, false_match});
             auto wide = record;
             wide.at(4).at("max_physical_rows") = 8;
             invalid(wide);
@@ -1725,10 +1778,11 @@ int main(int argc, char** argv) {
             invalid({3, false, 12, 1, tooMany});
             invalid({3, true, 12, 1, tooMany});
             tooMany["accepted_draft_tokens"] = 0;
-            tooMany["rejected_draft_tokens"] = 4;
+            tooMany["rejected_draft_tokens"] = 2;
             invalid({3, false, 12, 1, tooMany});
             auto overAccepted = details;
-            overAccepted["accepted_draft_tokens"] = overAccepted["rejected_draft_tokens"] = 2;
+            overAccepted["accepted_draft_tokens"] = 2;
+            overAccepted["rejected_draft_tokens"] = 0;
             invalid({3, false, 12, 1, overAccepted});
             invalid({3, true, 12, 1, overAccepted});
             request.temperature = 0.5;
@@ -1762,15 +1816,21 @@ int main(int argc, char** argv) {
 
             auto zero = details;
             for (auto& field : zero) field.value() = 0;
-            auto pair = details;
-            pair["draft_tokens"] = 1;
-            pair["rejected_draft_tokens"] = 0;
-            pair["max_draft_depth"] = 1;
-            pair["max_valid_rows"] = pair["max_physical_rows"] = 2;
+            opt.mode = "mtp";
+            request.media.jobs.emplace_back();
+            pair["matched_pair_end"] = true;
             Output eog{request, [](O) {}, 10, 0};
             eog.start();
-            eog.finish_worker(A{2, true, 11, 0, pair}, 3, next);
-            check(next == 11, "matched end token needs no bonus position");
+            auto ended = eog.finish_worker(A{2, true, 11, 0, pair}, 3, next);
+            check(next == 11 && !serialize(ended).contains("matched_pair_end"), "private pair match");
+            request.media.jobs.clear();
+            // A wider round can precede the final two-position match.
+            tree["verification_batches"] = 2;
+            tree["draft_tokens"] = tree["accepted_draft_tokens"] = 3;
+            Output mixed{request, [](O) {}, 10, 0};
+            mixed.start();
+            mixed.finish_worker(A{5, true, 14, 0, tree}, 6, next);
+            check(next == 14, "tree then pair match");
             opt.mode = "native";
             opt.rows = 8;
             request.temperature = 0.5;

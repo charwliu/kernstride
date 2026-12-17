@@ -1370,11 +1370,31 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     auto batches = counter(details, "verification_batches");
     require_accounting(batches < count &&
                        (batches ? rows > 0 && r.temperature == 0 && batches + 1 < uint64_t(budget) : !draft && !rows));
-    // Each verification round consumes an anchor after the initial selection.
-    // A pair matching the end token counts one acceptance without a bonus selection.
-    // Verification is entered only when at least two selections remain.
-    const bool mayMatchEnd = stopped && count < uint64_t(budget);
-    require_accounting(accepted <= count - 1 - batches + uint64_t(mayMatchEnd));
+    // A valid row other than the anchor represents one proposal. Accepted
+    // proposals follow a single path, even when the tree has many siblings.
+    // Both factors are bounded above by the checked budget and configured width.
+    if (batches) {
+        require_accounting((depth == 0) == (rows == 1));
+        require_accounting(draft >= rows - 1 && draft <= batches * (rows - 1) && accepted <= batches * depth);
+        if (opt.mode == "mtp" && !r.media.jobs.empty()) {
+            require_accounting(physical == 2 && rows == 2 && depth == 1 && draft == batches);
+        }
+    }
+
+    // Every round consumes an anchor after the first selection. A matched
+    // terminal pair is the only acceptance without an additional selection.
+    const auto* match = details.if_contains("matched_pair_end");
+    require_accounting(!match || match->is_bool());
+    if (match && match->as_bool()) {
+        require_accounting(opt.mode == "mtp" && stopped && count < uint64_t(budget) && batches && accepted &&
+                           accepted == count - batches);
+        // Reserve one pair before checking what the other rounds can explain.
+        require_accounting(rows >= 2 && (batches > 1 || physical == 2));
+        require_accounting(accepted - 1 <= (batches - 1) * depth &&
+                           draft - 1 <= (batches - 1) * (rows - 1) && (rows == 2 || draft >= rows));
+    } else {
+        require_accounting(accepted <= count - 1 - batches);
+    }
     O usage{{"draft_tokens", draft},
             {"accepted_draft_tokens", accepted},
             {"rejected_draft_tokens", draft - accepted},
