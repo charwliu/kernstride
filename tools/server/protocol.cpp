@@ -6,7 +6,7 @@
 #include "kernstride/json.hpp"
 #include "native.hpp"
 namespace ks {
-int decimal_order(std::string_view text, unsigned digit) {
+int decimal_order(std::string_view text, unsigned digit, int power) {
     const auto e = text.find_first_of("eE");
     const auto mantissa = text.substr(0, e);
     const auto first = mantissa.find_first_of("123456789");
@@ -26,7 +26,7 @@ int decimal_order(std::string_view text, unsigned digit) {
     }
     const auto dot = std::min(mantissa.find('.'), mantissa.size());
     const int64_t place = int64_t(dot) - int64_t(first) - (first < dot) + exponent;
-    if (place != 0) return place < 0 ? -1 : 1;
+    if (place != power) return place < power ? -1 : 1;
     const auto leading = unsigned(mantissa[first] - '0');
     if (leading != digit) return leading < digit ? -1 : 1;
     return mantissa.find_first_of("123456789", first + 1) == text.npos ? 0 : 1;
@@ -755,6 +755,39 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             check(numeric_order(item.at("start_index"), item.at("end_index")) <= 0, path + ".end_index");
         }
     }
+    // Keep type and shape errors in the normal history validator. Check the
+    // original decimal sign here before a tiny positive score rounds to zero.
+    void check_probability_signs(const engine::json::Value& request) {
+        using Json = engine::json::Value;
+        auto field = [](const Json& object, std::string_view key) {
+            return std::holds_alternative<Json::Object>(object.data) ? object.find(key) : nullptr;
+        };
+        auto each = [&](const Json& object, std::string_view key, auto visit) {
+            const auto* value = field(object, key);
+            if (!value || !std::holds_alternative<Json::Array>(value->data)) return;
+            size_t i = 0;
+            for (const auto& item : value->array()) visit(item, i++);
+        };
+        each(request, "input", [&](const Json& message, size_t i) {
+            each(message, "content", [&](const Json& part, size_t j) {
+                const auto* type = field(part, "type");
+                if (!type || !std::holds_alternative<S>(type->data) || type->string() != "output_text") return;
+                each(part, "logprobs", [&](const Json& token, size_t k) {
+                    auto validate = [&](const Json& item, size_t top = S::npos) {
+                        const auto* score = field(item, "logprob");
+                        const auto* number = score ? std::get_if<engine::json::Number>(&score->data) : nullptr;
+                        if (!number || decimal_order(number->text, 0) <= 0) return;
+                        S path = "input[" + std::to_string(i) + "].content[" + std::to_string(j) +
+                                 "].logprobs[" + std::to_string(k) + "]";
+                        if (top != S::npos) path += ".top_logprobs[" + std::to_string(top) + "]";
+                        throw Error(path + ".logprob");
+                    };
+                    validate(token);
+                    each(token, "top_logprobs", validate);
+                });
+            });
+        });
+    }
     void token_probability(const O& item, const S& path, bool top) {
         keys(item, top ? "token logprob bytes" : "token logprob bytes top_logprobs", path + ".");
         check(get(item, "token").is_string(), path + ".token");
@@ -842,6 +875,7 @@ O Request::parse_body(std::string_view body, const char* error) {
             check((temp ? sign >= 0 : sign > 0) && decimal_order(number->text, temp ? 2 : 1) <= 0, S(key));
             if (temp) positive_temperature = sign > 0;
         }
+        check_probability_signs(*parsed);
         if (auto it = object.find("tools"); it != object.end()) {
             tools = std::move(it->second);
         }

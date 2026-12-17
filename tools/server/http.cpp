@@ -701,7 +701,7 @@ namespace {
             }
             read_request(s, buffer, parser, false);
             if (media_request) {
-                auto input = MediaEndpoints::parse_body(boundary, req.body());
+                auto input = media.parse_body(boundary, req.body());
                 if (auto stream = input.if_contains("stream")) {
                     check(stream->is_bool(), "stream");
                     media_stream = stream->as_bool();

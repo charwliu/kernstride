@@ -201,15 +201,41 @@ struct MediaEndpoints {
               "multipart boundary");
         return boundary;
     }
-    static O parse(const S& content, const S& body) {
+    O parse(const S& content, const S& body) const {
         return parse_body(upload_boundary(content), body);
     }
-    static O parse_body(const S& boundary, const S& body) {
+    O parse_body(const S& boundary, const S& body) const {
+        bool unit_speed = true;
+        auto validate = [&](std::string_view key, const engine::json::Value& value) {
+            const auto* number = std::get_if<engine::json::Number>(&value.data);
+            check(number != nullptr, S(key));
+            const auto& text = number->text;
+            if (key == "guidance") {
+                check(decimal_order(text, 1) >= 0 && decimal_order(text, 1, 2) <= 0, "guidance");
+            } else {
+                check(decimal_order(text, 5, -1) >= 0 && decimal_order(text, 2) <= 0, "speed");
+                unit_speed = decimal_order(text, 1) == 0;
+            }
+        };
+        // Multipart fields can arrive before the model name.
+        auto check_speed = [&](const O& fields) {
+            const auto* model = fields.if_contains("model");
+            if (unit_speed || !model || !model->is_string()) return;
+            auto it = registry.find(str(*model));
+            check(it == registry.end() || it->second.architecture != "Qwen3-TTS", "speed");
+        };
         if (boundary.empty()) {
-            check(bool(engine::json::parse(body)), "JSON");
+            {
+                auto parsed = engine::json::parse(body);
+                check(parsed && std::holds_alternative<engine::json::Value::Object>(parsed->data), "JSON");
+                for (auto key : {"guidance", "speed"}) {
+                    if (auto value = parsed->find(key)) validate(key, *value);
+                }
+            }
             boost::system::error_code ec;
-            auto value = j::parse(body, ec);
+            auto value = j::parse(body, ec, {}, {.numbers = j::number_precision::precise});
             check(!ec && value.is_object(), "JSON");
+            check_speed(value.as_object());
             return std::move(value.as_object());
         }
         auto marker = "--" + boundary;
@@ -272,7 +298,12 @@ struct MediaEndpoints {
             } else if (key == "steps" || key == "seed" || key == "n" || key == "guidance" || key == "speed" ||
                        key == "stream") {
                 boost::system::error_code ec;
-                result[key] = j::parse(value, ec);
+                if (key == "guidance" || key == "speed") {
+                    auto parsed = engine::json::parse(value);
+                    check(bool(parsed), key);
+                    validate(key, *parsed);
+                }
+                result[key] = j::parse(value, ec, {}, {.numbers = j::number_precision::precise});
                 check(!ec, key);
             } else {
                 check(engine::json::valid_utf8(value), key);
@@ -280,6 +311,7 @@ struct MediaEndpoints {
             }
             pos += 2;
         }
+        check_speed(result);
         if (images.size() == 1 && imageField == "image") {
             result["image"] = std::move(images.front());
         } else if (!images.empty()) {

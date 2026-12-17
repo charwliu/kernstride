@@ -870,9 +870,10 @@ int main(int argc, char** argv) {
     tool_probe_test();
     admission_test();
     {
+        MediaEndpoints parser;
         for (const auto* body : {"[]", "null", "42", "{\"a\":1,\"a\":2}"}) {
             try {
-                MediaEndpoints::parse("application/json", body);
+                parser.parse("application/json", body);
             } catch (const Error& e) {
                 check(e.status == 400 && S(e.what()) == "JSON", "invalid media JSON");
                 continue;
@@ -881,29 +882,29 @@ int main(int argc, char** argv) {
         }
         for (S bad : {"text/plain", "application/jsonx", "application/json; key=", "application/json; x=1 junk",
                       "application/json; x=1; y", "application/json; x=\"unterminated"}) {
-            rejects([&] { MediaEndpoints::parse(bad, "{}"); });
+            rejects([&] { parser.parse(bad, "{}"); });
         }
-        check(MediaEndpoints::parse("Application/JSON;Charset=\"utf-8\"; x=a", "{}").empty(), "JSON parameters");
+        check(parser.parse("Application/JSON;Charset=\"utf-8\"; x=a", "{}").empty(), "JSON parameters");
         const S mime = "multipart/form-data; boundary=\"ks\"";
         const S part = "--ks\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../bad\"\r\n\r\n" +
                        S("a\0b", 3) + "\r\n";
         auto form = [&](S name, S value) {
-            return MediaEndpoints::parse(mime, "--ks\r\nContent-Disposition: form-data; name=" + name +
+            return parser.parse(mime, "--ks\r\nContent-Disposition: form-data; name=" + name +
                                                "\r\n\r\n" + value + "\r\n--ks--");
         };
         rejects([&] { form("input", S(1, char(255))); });
         check(field(form("file", S(1, char(255))), "file") == "/w==", "raw bytes allowed for files");
         for (S tail : {"; boundary", ";boundary=", ";charset=\"unfinished", ";charset=utf-8 junk"}) {
-            rejects([&] { MediaEndpoints::parse(mime + tail, part + "--ks--"); });
+            rejects([&] { parser.parse(mime + tail, part + "--ks--"); });
         }
         for (S bad : {"ks ", "ks\t", "ks@", "ks[1]"}) {
-            rejects([&] { MediaEndpoints::parse("multipart/form-data; boundary=\"" + bad + "\"", "--" + bad + "--"); });
+            rejects([&] { parser.parse("multipart/form-data; boundary=\"" + bad + "\"", "--" + bad + "--"); });
         }
         for (S bad : {"input; name=", "input;filename=\"unfinished", "input junk", "input\r\nBad Header: a",
                       "input\r\n: x", "input\r\nX-Test: a\x7f"}) {
             rejects([&] { form(bad, "text"); });
         }
-        auto quoted = MediaEndpoints::parse("multipart/form-data; boundary=\"a b:c\"",
+        auto quoted = parser.parse("multipart/form-data; boundary=\"a b:c\"",
             "--a b:c\r\nContent-Disposition: form-data; filename=\"a\\\";b\"; name=\"文本\"\r\n\r\nok\r\n--a b:c--");
         check(field(quoted, "文本") == "ok", "escaped multipart filename and UTF-8 field name");
         auto upload = [](S name, S bytes) {
@@ -911,28 +912,59 @@ int main(int argc, char** argv) {
                    "\"; filename=\"ignored\"\r\n\r\n" + bytes + "\r\n";
         };
         const S end = "--ks--\r\n";
+        parser.registry["voice"].architecture = "Qwen3-TTS";
+        parser.registry["apple-speech"].architecture = "system";
+        for (bool multipart : {false, true}) {
+            auto parse_number = [&](S key, S literal, S model = "missing") {
+                if (multipart) {
+                    return parser.parse(mime, upload(key, literal) + upload("model", model) + end);
+                }
+                return parser.parse("application/json",
+                    "{\"model\":\"" + model + "\",\"" + key + "\":" + literal + "}");
+            };
+            auto reject_number = [&](S key, S literal) {
+                try {
+                    parse_number(key, literal);
+                    throw std::runtime_error("accepted " + key + "=" + literal);
+                } catch (const Error& e) {
+                    check(e.status == 400 && e.param == key, "media decimal error path");
+                }
+            };
+            for (S value : {"0.99999999999999999", "100.00000000000000001", "10000000000000000001e-17"})
+                reject_number("guidance", value);
+            for (S value : {"0.499999999999999999", "499999999999999999e-18", "2.00000000000000001"})
+                reject_number("speed", value);
+            rejects([&] { parse_number("speed", "1.00000000000000001", "voice"); });
+            parse_number("speed", "0.10e1", "voice");
+            parse_number("speed", "1.00000000000000001", "apple-speech");
+            check(parse_number("guidance", "10e-1").at("guidance").to_number<double>() == 1 &&
+                  parse_number("guidance", "0.100E+3").at("guidance").to_number<double>() == 100 &&
+                  parse_number("speed", "50e-2").at("speed").to_number<double>() == 0.5 &&
+                  parse_number("speed", " 2.000 ").at("speed").to_number<double>() == 2,
+                  "media decimal endpoints");
+        }
         for (S key : {"image", "image[]"}) {
             S body = upload(key, S("\xff\0", 2));
-            auto one = MediaEndpoints::parse(mime, body + end).at("image");
+            auto one = parser.parse(mime, body + end).at("image");
             check(key == "image" ? one == "/wA=" : one == A{"/wA="}, "single image field shape");
             body += upload("prompt", "edit");
             for (int i = 1; i < 8; ++i) body += upload(key, std::to_string(i));
-            auto parsed = MediaEndpoints::parse(mime, body + end);
+            auto parsed = parser.parse(mime, body + end);
             const auto& images = parsed.at("image").as_array();
             check(images.size() == 8 && images.front() == "/wA=" && images.back() == "Nw==" &&
                   parsed.at("prompt") == "edit", "ordered multipart images");
-            rejects([&] { MediaEndpoints::parse(mime, body + upload(key, "9") + end); });
+            rejects([&] { parser.parse(mime, body + upload(key, "9") + end); });
         }
-        rejects([&] { MediaEndpoints::parse(mime, upload("image", "a") + upload("image[]", "b") + end); });
-        rejects([&] { MediaEndpoints::parse(mime, upload("image[]", "a") + upload("image", "b") + end); });
-        rejects([&] { MediaEndpoints::parse(mime, upload("input", "a") + upload("input", "b") + end); });
+        rejects([&] { parser.parse(mime, upload("image", "a") + upload("image[]", "b") + end); });
+        rejects([&] { parser.parse(mime, upload("image[]", "a") + upload("image", "b") + end); });
+        rejects([&] { parser.parse(mime, upload("input", "a") + upload("input", "b") + end); });
         {
             Temp home;
             auto previous = opt.home;
             opt.home = home.path;
             MediaEndpoints media;
             auto missing_image = [&](S fields, S expected) {
-                auto parsed = MediaEndpoints::parse(mime, upload("model", "missing") + upload("prompt", "edit") +
+                auto parsed = parser.parse(mime, upload("model", "missing") + upload("prompt", "edit") +
                                                          fields + end);
                 try {
                     media.handle("/v1/images/edits", parsed, {});
@@ -947,14 +979,14 @@ int main(int argc, char** argv) {
             missing_image(upload("image", "a") + upload("image", ""), "image[1]");
             opt.home = previous;
         }
-        auto data = MediaEndpoints::parse(mime, part + "--ks--\r\n");
+        auto data = parser.parse(mime, part + "--ks--\r\n");
         check(data.size() == 1 && field(data, "file") == "YQBi", "binary media field");
-        auto inside = MediaEndpoints::parse(mime, part + "--ks--tail\r\nb\r\n--ks--\r\n");
+        auto inside = parser.parse(mime, part + "--ks--tail\r\nb\r\n--ks--\r\n");
         check(base64(field(inside, "file"), true) == S("a\0b", 3) + "\r\n--ks--tail\r\nb", "false closing boundary");
-        auto mixed = MediaEndpoints::parse("Multipart/Form-Data; Boundary=ks; charset=utf-8",
+        auto mixed = parser.parse("Multipart/Form-Data; Boundary=ks; charset=utf-8",
             "--ks\r\ncontent-disposition: FORM-DATA;filename=\"a;name=bad\";NAME=\"input\"\r\n\r\nhello\r\n--ks--");
         check(field(mixed, "input") == "hello", "case-insensitive multipart parameters");
-        auto binary = MediaEndpoints::parse(mime, part + "--ks-extra\r\n--ks\r\nContent-Disposition: form-data; "
+        auto binary = parser.parse(mime, part + "--ks-extra\r\n--ks\r\nContent-Disposition: form-data; "
                                             "name=\"speed\"\r\n\r\n1.25\r\n--ks--");
         check(base64(field(binary, "file"), true) == S("a\0b", 3) + "\r\n--ks-extra" &&
                   binary.at("speed").to_number<double>() == 1.25, "multipart audio and speed");
@@ -963,7 +995,7 @@ int main(int argc, char** argv) {
                                 S("--ks\r\nContent-Disposition: form-data; name=a; name=b\r\n\r\nx\r\n--ks--")}) {
             bool rejected = false;
             try {
-                MediaEndpoints::parse(mime, bad);
+                parser.parse(mime, bad);
             }
             catch (const Error&) {
                 rejected = true;
@@ -1539,6 +1571,27 @@ int main(int argc, char** argv) {
                 auto invalid = history;
                 invalid.at("input").at(i).at("status") = status;
                 invalid_option(serialize(V(invalid)), "input[" + std::to_string(i) + "].status");
+            }
+        }
+        for (bool top : {false, true}) {
+            const S path = "input[1].content[1].logprobs[1]"s + (top ? ".top_logprobs[1]" : "") + ".logprob";
+            auto history = [&](S number) {
+                S score = R"({"token":"x","logprob":)"s + number + "}";
+                const S first = R"({"token":"x","logprob":0})";
+                if (top) score = R"({"token":"x","logprob":0,"top_logprobs":[)" + first + "," + score + "]}";
+                auto wire = R"({"model":"q","input":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"output_text","text":"a"},{"type":"output_text","text":"x","logprobs":[)" +
+                            first + "," + score + "]}]}]}";
+                return Request(Request::parse_body(wire, "body"), false, false);
+            };
+            history("-1e-400");
+            history("0.000e+12");
+            for (S number : {"1e-400", "0.00001e-395", "1"}) {
+                try {
+                    history(number);
+                    throw std::runtime_error("positive logprob accepted");
+                } catch (const Error& e) {
+                    check(e.status == 400 && e.param == path, "history probability path");
+                }
             }
         }
         auto annotated = j::parse(R"({"model":"q","input":[{"role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"abc","annotations":[{"type":"url_citation","url":"https://example.org","title":"a","start_index":0,"end_index":2}],"logprobs":[{"token":"a","bytes":[97],"logprob":-0.2,"top_logprobs":[]}]}]},{"role":"user","content":"ok"}]})");

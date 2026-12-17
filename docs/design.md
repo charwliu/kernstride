@@ -640,7 +640,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 ## 本地 Server 模式
 
-**已实现。多模态 HTTP 接口。** 在 `GET /v1/models` 及单模型查询中，独立语音和图像模型的 `endpoints` 数组列出当前可用的 POST 路径。查询未登记的模型返回 404 `model_not_found`，关闭的端点返回 404。各端点共用鉴权和 32 MiB 请求体上限。接受 JSON 对象或带边界的 multipart 表单。独立媒体端点省略 `Content-Type` 时按 JSON 处理。显式提供时只接受 `application/json` 或 `multipart/form-data`，在发送 `100 Continue` 前检查媒体类型、参数和表单边界。媒体类型、头名和参数名忽略大小写，允许分号后省略空格、带引号的参数值及边界后的其他参数。边界长 1–70 字节，允许内部空格，不能以空格结尾。分段头名须为合法的 HTTP token，参数须完整，同一头内重复的 `boundary` 或 `name` 参数、未闭合的引号均返回 400。含方括号或非 ASCII 字符的字段名需加双引号，例如 `name="image[]"`。JSON 文件字段传 Base64，末组未使用的位须为零。模型查找前检查 `reference_audio` 非空且编码有效，并拒绝同时指定非空 `voice`。表单字段名和文本值采用 UTF-8，文件字段传原始字节。忽略上传文件名，服务负责创建与回收私有文件。客户端断连触发取消。默认一次返回完整结果，`stream=true` 使用 SSE。`ps --json` 的 `media` 分列图像和语音的设备占用、峰值与预留。
+**已实现。多模态 HTTP 接口。** 在 `GET /v1/models` 及单模型查询中，独立语音和图像模型的 `endpoints` 数组列出当前可用的 POST 路径。查询未登记的模型返回 404 `model_not_found`，关闭的端点返回 404。各端点共用鉴权和 32 MiB 请求体上限。接受 JSON 对象或带边界的 multipart 表单。独立媒体端点省略 `Content-Type` 时按 JSON 处理。显式提供时只接受 `application/json` 或 `multipart/form-data`，在发送 `100 Continue` 前检查媒体类型、参数和表单边界。媒体类型、头名和参数名忽略大小写，允许分号后省略空格、带引号的参数值及边界后的其他参数。边界长 1–70 字节，允许内部空格，不能以空格结尾。分段头名须为合法的 HTTP token，参数须完整，同一头内重复的 `boundary` 或 `name` 参数、未闭合的引号均返回 400。含方括号或非 ASCII 字符的字段名需加双引号，例如 `name="image[]"`。JSON 文件字段传 Base64，末组未使用的位须为零。模型查找前检查 `reference_audio` 非空且编码有效，并拒绝同时指定非空 `voice`。表单字段名和文本值采用 UTF-8，文件字段传原始字节。JSON 和 multipart 均按原始十进制值检查图像 `guidance` ∈ [1, 100] 和系统语音 `speed` ∈ [0.5, 2]。Qwen3-TTS 的 `speed` 必须精确等于 1。忽略上传文件名，服务负责创建与回收私有文件。客户端断连触发取消。默认一次返回完整结果，`stream=true` 使用 SSE。`ps --json` 的 `media` 分列图像和语音的设备占用、峰值与预留。
 
 | 开关和模型 ID | POST 端点 | 输入与结果 |
 | --- | --- | --- |
@@ -723,7 +723,7 @@ kernstride stop qwen4:oq4e
 
 **推理段。** Responses 使用 `reasoning.effort`，Chat Completions 使用 `reasoning_effort`。仅支持默认的 `none` 和开启独立推理段的 `medium`。流解析器跨分片识别起止标记，推理段不进入正文和工具派发。生成达到上限时丢弃尚未闭合的推理段并报告截断，正常停止时未闭合则报告模型输出错误。按 Qwen4 的控制词元统计段内生成词元，排除分隔标记，在对应的 usage 明细和 Swift 通道报告。
 
-两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。按原始 JSON 十进制值校验 `temperature` ∈ [0, 2] 和 `top_p` ∈ (0, 1]。正数转换为双精度后若下溢为零，拒绝请求并指出对应字段，避免改变采样行为。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。嵌套选项、消息、正文段和工具历史逐层校验。未知字段即使值为 `null` 也返回 HTTP 400。已知字段按各自的可空规则处理。字段名中的 NUL 按 JSON 转义保留，后续字符不截断。`error.param` 标出对应字段，包含原始请求中的数组下标，例如 `input[0].content[1].detail`、`messages[0].content[0].image_url.detail` 和 `tools[0].parameters.properties.when.format`。
+两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。按原始 JSON 十进制值校验 `temperature` ∈ [0, 2] 和 `top_p` ∈ (0, 1]。正数转换为双精度后若下溢为零，拒绝请求并指出对应字段，避免改变采样行为。Responses 历史中 `output_text` 的 `logprobs` 及其嵌套 `top_logprobs` 的 `logprob` 必须是有限非正数，正数即使下溢为零也须拒绝。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。嵌套选项、消息、正文段和工具历史逐层校验。未知字段即使值为 `null` 也返回 HTTP 400。已知字段按各自的可空规则处理。字段名中的 NUL 按 JSON 转义保留，后续字符不截断。`error.param` 标出对应字段，包含原始请求中的数组下标，例如 `input[0].content[1].detail`、`messages[0].content[0].image_url.detail` 和 `tools[0].parameters.properties.when.format`。
 
 #### Qwen4 媒体输入协议
 

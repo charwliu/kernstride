@@ -302,6 +302,14 @@ with tempfile.TemporaryDirectory() as directory:
         try:
             wait_ready(server)
             speech = dict(model="missing", input="hello")
+            for literal in (b"0.499999999999999999", b"2.00000000000000001"):
+                body = b'{"model":"missing","input":"hello","speed":' + literal + b'}'
+                assert request("audio/speech", 400, body)["error"]["param"] == "speed"
+                form = (b'--ks\r\nContent-Disposition: form-data; name=speed\r\n\r\n' + literal +
+                        b'\r\n--ks\r\nContent-Disposition: form-data; name=model\r\n\r\nmissing'
+                        b'\r\n--ks\r\nContent-Disposition: form-data; name=input\r\n\r\nhello\r\n--ks--\r\n')
+                error = request("audio/speech", 400, form, content_type="multipart/form-data; boundary=ks")["error"]
+                assert error["param"] == "speed", error
             for reference in ("", "!!!!", "Zh=="):
                 error = request("audio/speech", 400, dict(speech, reference_audio=reference))["error"]
                 assert error["param"] == "reference_audio", error
@@ -329,6 +337,12 @@ with tempfile.TemporaryDirectory() as directory:
             assert "sessions" in management(["runtime", ""])
             report = json.loads(query("ps", "--json", ok=True))
             assert report["sessions"] == [] and report["media_models"] == {}
+            score = dict(token="x", logprob=0, top_logprobs=[dict(token="x", logprob="tiny")])
+            part = dict(type="output_text", text="x", logprobs=[score])
+            history = dict(model=model, input=[dict(role="assistant", content=[part])])
+            wire = json.dumps(history).encode().replace(b'"tiny"', b"1e-400")
+            error = request("responses", 400, wire)["error"]
+            assert error["param"] == "input[0].content[0].logprobs[0].top_logprobs[0].logprob", error
             for path, prompt in (("responses", dict(input="hi")),
                                  ("chat/completions", dict(messages=[dict(role="user", content="hi")]))):
                 for field, literal in (("temperature", b"-1e-400"), ("temperature", b"2.00000000000000001"),

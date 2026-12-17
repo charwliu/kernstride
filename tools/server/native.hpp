@@ -30,8 +30,8 @@ using O = j::object;
 using A = j::array;
 using S = std::string;
 using P = fs::path;
-// Compare a validated JSON number with a single nonnegative decimal digit.
-int decimal_order(std::string_view text, unsigned digit);
+// Compare a validated JSON number with digit * 10^power (digit in 0..9).
+int decimal_order(std::string_view text, unsigned digit, int power = 0);
 inline bool valid_media_id(std::string_view id) {
     static const std::regex pattern("[A-Za-z0-9_.:-]{1,96}");
     return std::regex_match(id.begin(), id.end(), pattern);
