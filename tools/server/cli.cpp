@@ -34,11 +34,6 @@ namespace {
         return s;
     }
 
-    bool valid_alias(const S& name) {
-        static const std::regex pattern("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}");
-        return std::regex_match(name, pattern);
-    }
-
     P tag(const S& name) {
         if (engine::is_hub_model_id(name)) {
             return opt.home / ("model-hf@" + sha(name) + ".json");

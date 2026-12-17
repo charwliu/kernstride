@@ -116,20 +116,46 @@ namespace {
         }
     }
 
-    // Validate persisted metadata before routing requests. Model::resolve checks the snapshot on load.
-    void validate_http_registration(const O& entry) {
+    // The server returns the same registration metadata in a language load acknowledgement.
+    bool valid_registration(const O& entry) {
         try {
             registration_count(entry.at("created"));
-            registration_text(entry.at("revision"));
+            const auto& revision = entry.at("revision").as_string();
+            check(revision.size() == 36 && revision.starts_with("rev_") &&
+                      revision.find_first_not_of("0123456789abcdef", 4) == j::string::npos,
+                  "revision");
             const P path(registration_text(entry.at("path")));
             check(path.is_absolute(), "path");
             const bool gguf = entry.at("descriptor").at("format") == "gguf-v3";
             validate_descriptor(entry, gguf);
             validate_manifest(entry.at("manifest").as_object(), path, gguf);
+            return true;
         }
         catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    void validate_http_registration(const O& entry) {
+        if (!valid_registration(entry)) {
             throw Error("invalid model registration", 503, "invalid_registration");
         }
+    }
+
+    // Check the snapshot before capability selection can misreport a missing model as bad media input.
+    O registration_for_load(const S& name) {
+        auto entry = registered_model(name);
+        validate_http_registration(entry);
+        const P path = field(entry, "path");
+        std::error_code ec;
+        const bool present = entry.at("bits") == "GGUF"
+                                 ? fs::is_regular_file(path, ec)
+                                 : fs::is_regular_file(path / "config.json", ec) &&
+                                       fs::is_regular_file(path / "model.safetensors.index.json", ec);
+        if (!present) {
+            throw Error("model snapshot unavailable", 503, "invalid_registration");
+        }
+        return entry;
     }
 
     static_assert(std::atomic<bool>::is_always_lock_free);
@@ -646,9 +672,7 @@ namespace {
                     result.at(id) = std::move(stopped);
                 }
             } else if (op == "load" || op == "capabilities") {
-                auto entry = registered_model(str(a.at(1)));
-                validate_http_registration(entry);
-                auto model = Model::resolve(entry);
+                auto model = Model::resolve(registration_for_load(str(a.at(1))));
                 auto permit = runtime.admit(model);
                 permit.begin();
                 permit.healthy = true;
@@ -898,8 +922,7 @@ namespace {
             auto body = Request::parse_body(req.body(), "body");
             O m;
             auto resolve = [&](const S& name, const S& first_media) {
-                m = registered_model(name);
-                validate_http_registration(m);
+                m = registration_for_load(name);
                 return request_profile(m, first_media);
             };
             auto connected = [&] {
@@ -1202,8 +1225,8 @@ namespace {
         const auto* id = object->if_contains("id");
         if (id && id->is_string()) {
             // Language load returns the registration. A media model named "id" maps to an object.
-            const auto* manifest = object->if_contains("manifest");
-            return load && *id == V(name) && manifest && manifest->is_object() && !object->contains("error");
+            return load && *id == V(name) && (valid_alias(name) || engine::is_hub_model_id(name)) &&
+                   !object->contains("error") && valid_registration(*object);
         }
         const auto* target = object->if_contains(name);
         // Only the stop target is captured under the model lock. Other entries can be loading.

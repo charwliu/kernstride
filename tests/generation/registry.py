@@ -63,6 +63,24 @@ with tempfile.TemporaryDirectory() as directory:
     last.unlink()
     first.unlink()
 
+    model = "org/fixture"
+    digest = hashlib.sha256(model.encode()).hexdigest()
+    record = home / f"model-hf@{digest}.json"
+    descriptor = dict(architecture="qwen4exp", format="sharded-safetensors", context=1048576, layers=40,
+                      hidden=2048, vocabulary=248320, bits=4, group_size=64, metal_graph=True, mtp=True,
+                      dflash2_backend=True)
+
+    def inventory(*names):
+        return [[name, 2, "a" * 64] for name in sorted(names)]
+
+    weights = ("config.json", "model.safetensors.index.json", "model-01.safetensors")
+    required = (*weights, "tiktoken.model", "tokenizer_config.json")
+    manifest = dict(files=inventory(*required), draft=[], draft_root="")
+    registration = dict(id=model, created=1, revision="rev_" + "0123456789abcdef" * 2, context=4096,
+                        path=str(home / "model"), bits=4, descriptor=descriptor, manifest=manifest)
+    bad_revisions = ("", " ", "rev_\n", "rev_" + "0" * 31, "rev_" + "A" * 32,
+                     "rev_" + "0" * 31 + "\0", "bad_" + "0" * 32, registration["revision"] + "\n")
+
     class Status(socketserver.StreamRequestHandler):
         def handle(self):
             op, name = json.loads(self.rfile.readline())
@@ -125,7 +143,18 @@ with tempfile.TemporaryDirectory() as directory:
             for key in bad_media_ids:
                 command("load", "alpha", {"alpha": loaded, key: stopped}, b"invalid management response")
                 command("stop", "alpha", {"alpha": stopped, key: loaded}, b"invalid management response")
-            command("load", "alpha", dict(entry, manifest={}, revision="r1"))
+            acknowledgement = dict(registration, id="alpha")
+            command("load", "alpha", acknowledgement)
+            command("load", "bad id", dict(acknowledgement, id="bad id"), b"invalid management response")
+            for invalid in (
+                dict(acknowledgement, id="other"), dict(acknowledgement, manifest={}),
+                dict(acknowledgement, manifest=dict(manifest, files=[])), dict(acknowledgement, bits=False),
+                dict(acknowledgement, descriptor=[]), dict(acknowledgement, context=-1),
+                dict(acknowledgement, path=False), dict(acknowledgement, created=False),
+                *(dict(acknowledgement, revision=value) for value in bad_revisions),
+                *({k: v for k, v in acknowledgement.items() if k != key} for key in acknowledgement),
+            ):
+                command("load", "alpha", invalid, b"invalid management response")
             command("stop", "alpha", None)
             command("clear", "", None)
             for op, name, reply in [
@@ -347,21 +376,6 @@ with tempfile.TemporaryDirectory() as directory:
         assert rejected.returncode and b"control socket in use" in rejected.stderr, rejected
         assert os.path.samestat(original, control.stat())
 
-    model = "org/fixture"
-    digest = hashlib.sha256(model.encode()).hexdigest()
-    record = home / f"model-hf@{digest}.json"
-    descriptor = dict(architecture="qwen4exp", format="sharded-safetensors", context=1048576, layers=40,
-                      hidden=2048, vocabulary=248320, bits=4, group_size=64, metal_graph=True, mtp=True,
-                      dflash2_backend=True)
-
-    def inventory(*names):
-        return [[name, 2, "a" * 64] for name in sorted(names)]
-
-    weights = ("config.json", "model.safetensors.index.json", "model-01.safetensors")
-    required = (*weights, "tiktoken.model", "tokenizer_config.json")
-    manifest = dict(files=inventory(*required), draft=[], draft_root="")
-    registration = dict(id=model, created=1, revision="rev_test", context=4096, path=str(home / "model"),
-                        bits=4, descriptor=descriptor, manifest=manifest)
     record.write_text(json.dumps(registration))
     copied = home / "model-copy.json"
     copied.write_text(record.read_text())
@@ -612,7 +626,8 @@ with tempfile.TemporaryDirectory() as directory:
                 *({k: v for k, v in registration.items() if k != key} for key in registration if key != "id"),
                 dict(registration, created=False), dict(registration, bits=False), dict(registration, bits=8),
                 dict(registration, context=-1), dict(registration, context=131073),
-                dict(registration, path=False), dict(registration, path="/tmp\0bad"), dict(registration, revision=""),
+                dict(registration, path=False), dict(registration, path="/tmp\0bad"),
+                *(dict(registration, revision=value) for value in bad_revisions),
                 dict(registration, descriptor=[]), dict(registration, descriptor=dict(descriptor, context=1024)),
                 dict(registration, descriptor=dict(descriptor, mtp=1)), dict(registration, manifest=False),
                 *(dict(registration, descriptor=dict(descriptor, **{key: 1}))
@@ -643,6 +658,16 @@ with tempfile.TemporaryDirectory() as directory:
                                    ("responses", dict(model=model, input="hi")),
                                    ("chat/completions", dict(model=model, messages=[dict(role="user", content="hi")]))):
                     assert request(path, 503, body)["error"]["code"] == "invalid_registration", (path, damaged)
+            # Metadata queries do not require a local snapshot. Generation and load do.
+            image = dict(type="input_image", image_url="data:image/png;base64,iVBORw0KGgo=")
+            for absent in (registration, single):
+                record.write_text(json.dumps(absent))
+                assert request("models/" + model, 200) == item
+                for path, body in (("responses", dict(model=model, input="hi")),
+                                   ("responses", dict(model=model, input=[dict(role="user", content=[image])])),
+                                   ("chat/completions", dict(model=model, messages=[dict(role="user", content="hi")]))):
+                    assert request(path, 503, body)["error"]["code"] == "invalid_registration"
+                assert "error" in management(["load", model])
             record.write_text(json.dumps(registration))
             # The inventory is structurally valid, but its digests disagree with the files on disk.
             snapshot = home / "model"

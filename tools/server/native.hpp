@@ -39,6 +39,11 @@ void validate_message_fields(const O& message, const S& path);
 void validate_probe_scores(const engine::json::Value& response);
 void validate_output_part(const O& part);
 void validate_output_part(const O& part, const engine::json::Value& raw);
+inline bool valid_alias(const S& name) {
+    static const std::regex pattern("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}");
+    return std::regex_match(name, pattern);
+}
+
 inline bool valid_media_id(std::string_view id) {
     static const std::regex pattern("[A-Za-z0-9_.:-]{1,96}");
     return std::regex_match(id.begin(), id.end(), pattern);
