@@ -318,9 +318,9 @@ namespace {
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].second);
         const auto t = track.preferredTransform;
-        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\"]\n", track.trackID, t.a, t.b, t.c, t.d,
+        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\",%zu]\n", track.trackID, t.a, t.b, t.c, t.d,
                t.tx, t.ty, static_cast<long long>(start), static_cast<long long>(end),
-               hdr ? "hdr-to-sdr-v1" : "sdr-v1");
+               hdr ? "hdr-to-sdr-v1" : "sdr-v1", samples.size());
         return 0;
     }
 } // namespace

@@ -20,6 +20,7 @@ def verify(path, dimensions, profile):
     args = [path, "video", "1100000", "3100000", "paired"]
     plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
     assert plan[:2] == dimensions and plan[9] == profile, plan
+    assert plan[5] != 0 and plan[10] == 20, plan
     assert plan[2] == [1100000, 1700000, 2400000, 3000000], plan
     decoded = run(exe, "--media-worker", "decode", *args, "6", "4")
     assert json.loads(decoded.stdout) == plan
@@ -33,6 +34,16 @@ def verify(path, dimensions, profile):
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     source = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=4"]
+    sparse = base / "sparse.mp4"
+    run(*source[:-1], "testsrc2=size=64x64:rate=1:duration=3", "-c:v", "libx264", sparse)
+    for mode, slots in [("auto", [0, 1, 1, 2, 2]), ("paired", [0, 1, 2])]:
+        # Each decode owns its patch paths and creates them exclusively.
+        clip = base / f"{mode}.mp4"
+        clip.write_bytes(sparse.read_bytes())
+        args = [clip, "video", "0", "-1", mode]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert plan[3] == (mode == "auto") and plan[4] == slots and plan[10] == 3, plan
+        assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
     sdr = base / "anamorphic.mp4"
     run(*source, "-vf", "setsar=3/2", "-c:v", "libx264", "-g", "5", "-sc_threshold", "0", sdr)
     verify(sdr, [192, 96], "sdr-v1")

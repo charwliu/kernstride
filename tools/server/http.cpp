@@ -945,9 +945,10 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
         const auto contrast = (*stats)[1].as_int64();
         return (*stats)[2].as_int64() <= contrast && contrast <= nonflat && (*stats)[3].as_int64() <= nonflat;
     }
-    if (args[3] != "video" || args.size() < 7 || plan.size() != 10 || !plan[3].is_bool() ||
+    if (args[3] != "video" || args.size() < 7 || plan.size() != 11 || !plan[3].is_bool() ||
         (plan[9] != "sdr-v1" && plan[9] != "hdr-to-sdr-v1") || !plan[4].is_array() ||
-        plan[4].as_array().size() != times.size() || !integer(plan[5], INT32_MIN, INT32_MAX) || !plan[6].is_array() ||
+        plan[4].as_array().size() != times.size() || !integer(plan[5], INT32_MIN, INT32_MAX) ||
+        plan[5].as_int64() == 0 || !integer(plan[10], 1, 72000) || !plan[6].is_array() ||
         plan[6].as_array().size() != 6 ||
         !std::ranges::all_of(plan[6].as_array(),
                              [](const V& n) { return n.is_number() && std::isfinite(n.to_number<double>()); }) ||
@@ -966,24 +967,30 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
     const auto& frames = plan[4].as_array();
     const bool overlap = plan[3].as_bool();
     const auto samples = overlap ? (times.size() + 1) / 2 : times.size();
-    if (start >= end || samples > video_sample_limit(end - start) || args[4] != std::to_string(start) ||
+    const auto source = size_t(plan[10].as_int64());
+    const auto max_groups = size_t(33554432 / (w * h));
+    if (start >= end || samples != std::min(source, video_sample_limit(end - start)) ||
+        args[4] != std::to_string(start) ||
         (args[5] != "-1" && args[5] != std::to_string(end)) ||
-        (overlap && (args[6] == "paired" || times.size() < 3 || times.size() % 2 == 0)) ||
-        w * h * int64_t((times.size() + 1) / 2) > 33554432) {
+        (overlap && (samples != source || times.size() < 3 || times.size() % 2 == 0)) ||
+        (times.size() + 1) / 2 > max_groups) {
         return false;
     }
+    std::vector<int64_t> pts;
     for (size_t i = 0; i < times.size(); ++i) {
         if (!integer(times[i], start, end - 1) || !integer(frames[i], 0, 71999) ||
             (i && times[i].as_int64() < times[i - 1].as_int64())) {
             return false;
         }
-        if (overlap && i &&
-            (i % 2 ? times[i].as_int64() - times[i - 1].as_int64() <= 500000
-                   : times[i] != times[i - 1] || frames[i] != frames[i - 1])) {
-            return false;
+        if (overlap && i && i % 2 == 0) {
+            if (times[i] != times[i - 1] || frames[i] != frames[i - 1]) return false;
+        } else {
+            pts.push_back(times[i].as_int64());
         }
     }
-    return true;
+    // Only an interval with all frames selected can use overlapping windows. Reapply the
+    // worker's exact spacing and raster rules to the unexpanded timestamps.
+    return samples < source || video_slots(pts, end - start, args[6] == "paired", max_groups).size() == times.size();
 }
 A media_plan(const std::vector<S>& args, const MediaControl& control) {
     Child p;

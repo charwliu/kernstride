@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <boost/beast/core/detail/base64.hpp>
 #include <format>
 #include <mutex>
@@ -501,8 +502,9 @@ namespace {
         const S version = video ? "patch-v4" : image_grid::version;
         auto raster = job.plan;
         // Keep actual sample times, frame indices, track and transform. Only the
-        // requested interval is redundant once the video worker selected frames.
+        // requested interval and its total frame count are redundant after selection.
         if (video) {
+            raster.pop_back();
             raster.erase(raster.begin() + 7, raster.begin() + 9);
         }
         return sha(serialize(A{version,
@@ -586,12 +588,22 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
             args.push_back(std::to_string(job.w * 2));
             args.push_back(std::to_string(job.h * 2));
             std::vector<S> verified;
+            auto patch_file = [&](size_t i) {
+                return args[2] + ".patches" + (args[3] == "video" ? "." + std::to_string(i) : "");
+            };
             try {
+                // A prepared request can be admitted again after a failed decode.
+                // Every group must come from this invocation, even after cancellation.
+                for (size_t i = 0; i < groups; ++i) {
+                    if (unlink(patch_file(i).c_str()) != 0 && errno != ENOENT) {
+                        throw Error("media patch cleanup", 503, "media_worker_failed");
+                    }
+                }
                 if (media_plan(args, control) != job.plan) {
                     throw Error("media plan changed", 503, "media_worker_failed");
                 }
                 for (size_t i = 0; i < groups; ++i) {
-                    auto file = args[2] + ".patches" + (args[3] == "video" ? "." + std::to_string(i) : "");
+                    auto file = patch_file(i);
                     // PatchMapping pads the file to a VM page for Metal NoCopy.
                     // Match the worker's logical BF16 span, excluding padding.
                     const uint64_t logical = uint64_t(job.w) * job.h * 4 * 1536 * 2;

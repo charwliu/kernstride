@@ -1087,12 +1087,13 @@ int main(int argc, char** argv) {
         }
         if (decode) {
             for (int i = 0; i < (S(argv[7]) == "paired" ? 2 : 3); ++i) {
+                if (i == 1 && fs::exists(S(argv[3]) + ".skip")) continue;
                 atomic(S(argv[3]) + ".patches." + std::to_string(i), S(14 * 6 * 4 * 1536 * 2, char(i)));
             }
         }
         std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,"
                                              : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[1,0,0,1,0,0],0,")
-                  << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << R"(,"sdr-v1"])" << std::endl;
+                  << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << R"(,"sdr-v1",3])" << std::endl;
         return 0;
     }
     engine::cli::PrefixCacheTest::run();
@@ -1131,16 +1132,30 @@ int main(int argc, char** argv) {
         bad_plan("[32,32,[0],1,[" + counts + "]]", "image", "statistics");
     media_plan({"--media-worker", "fixture", "[32,32,[0],1,[153,18,18,18,135]]", "image", "0", "-1", "statistics"});
     media_plan({"--media-worker", "fixture", "[32,32,[0],1,[8,0,0,8,0]]", "image", "0", "-1", "statistics"});
-    bad_plan("[32,32,[0,1,2,3,4],false,[0,1,2,3,4],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]", "video", "paired");
+    bad_plan("[32,32,[0,1,2,3,4],false,[0,1,2,3,4],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",5]", "video", "paired");
     bad_plan("[32,32,[0,600000,600000,1200000,1200000,1800000,1800000,2400000,2400000],true,"
-             "[0,1,1,2,2,3,3,4,4],1,[1,0,0,1,0,0],0,2499999,\"sdr-v1\"]", "video", "auto");
-    for (S data : {"[32,32,[0],false,[0],1,[],0,10,\"sdr-v1\"]", "[32,32,[0,1],false,[0],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]",
-                   "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]",
-                   "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]"}) bad_plan(data, "video", "auto");
-    bad_plan(R"([32,32,[0],false,[0],1,[1,0,0,1,0,0],0,10,"unknown"])", "video", "auto");
+             "[0,1,1,2,2,3,3,4,4],1,[1,0,0,1,0,0],0,2499999,\"sdr-v1\",5]", "video", "auto");
+    for (S data : {"[32,32,[0],false,[0],1,[],0,10,\"sdr-v1\",1]", "[32,32,[0,1],false,[0],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2]",
+                   "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2]",
+                   "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2]"}) bad_plan(data, "video", "auto");
+    bad_plan(R"([32,32,[0],false,[0],1,[1,0,0,1,0,0],0,10,"unknown",1])", "video", "auto");
     auto video_plan = [](S matrix) {
-        return "[32,32,[0],false,[0],1,[" + matrix + R"(],0,10,"sdr-v1"])";
+        return "[32,32,[0],false,[0],1,[" + matrix + R"(],0,10,"sdr-v1",1])";
     };
+    bad_plan(R"([32,32,[0],false,[0],0,[1,0,0,1,0,0],0,10,"sdr-v1",1])", "video", "auto");
+    const S sparsePlan = R"([32,32,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,3000000,"sdr-v1",3])";
+    bad_plan(sparsePlan, "video", "auto");
+    auto accept_video = [](S data, S mode = "auto") {
+        media_plan({"--media-worker", "fixture", data, "video", "0", "-1", mode});
+    };
+    accept_video(sparsePlan, "paired");
+    accept_video(R"([4096,4096,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,3000000,"sdr-v1",3])");
+    accept_video(R"([32,32,[0,500000],false,[0,1],1,[1,0,0,1,0,0],0,2000000,"sdr-v1",2])");
+    const S capped = R"([32,32,[0,600000,1200000,1800000],false,[0,1,3,4],1,[1,0,0,1,0,0],0,2000000,"sdr-v1",)";
+    accept_video(capped + "5]");
+    for (S count : {"0", "3", "4", "72001", "5.0"}) bad_plan(capped + count + "]", "video", "auto");
+    bad_plan(R"([32,32,[0,600000,600000,1200000,1200000,1800000,1800000],true,[0,1,1,3,3,4,4],1,)"
+             R"([1,0,0,1,0,0],0,2000000,"sdr-v1",5])", "video", "auto");
     for (S matrix : {"0,0,0,0,0,0", "1,2,2,4,7,8", "0,1,0,2,0,0", "0.1,0.1,0.1,0.1,0,0",
                      "0.1,0.2,0.2,0.4,0,0", "1e200,0,0,1e200,0,0"})
         bad_plan(video_plan(matrix), "video", "auto");
@@ -1339,6 +1354,11 @@ int main(int argc, char** argv) {
         check(retry.pin("warm").digests == pinned.digests, "cancelled retry lost digest");
         expect_control([&] { retry.resolve("warm", &needed); }, 503, "media_worker_failed");
         check(retry.jobs.front().patches.empty() && !retry.jobs.front().decoded, "failed retry retained digest");
+        if (fault == "digest") {
+            atomic(retry.jobs.front().args[2] + ".fault", "missing");
+            expect_control([&] { retry.resolve("warm"); }, 503, "media_worker_failed");
+            check(retry.pin("warm").digests.front().empty(), "stale patch republished");
+        }
         pinned.verify("warm");
         image_job(fresh, fault + "-warm");
         check(fresh.pin("warm").digests.front().empty(), "failed retry left shared mapping");
@@ -1363,6 +1383,18 @@ int main(int argc, char** argv) {
     rejects([&] { probe_video("mp4", "qt  "); });
     rejects([&] { probe_video("quicktime", "isom"); });
     O video_part = video_fixture("mp4", "isom");
+    {
+        Media retry;
+        A parts;
+        retry.append(parts, video_part, false, true);
+        const auto file = retry.jobs.front().args[2];
+        atomic(file + ".patches.1", S(14 * 6 * 4 * 1536 * 2, 'X'));
+        atomic(file + ".skip", "1");
+        expect_control([&] { retry.resolve("partial"); }, 503, "media_worker_failed");
+        check(retry.pin("partial").digests.front().empty(), "partial video published");
+        fs::remove(file + ".skip");
+        check(retry.resolve("partial").size() == 3, "clean video retry");
+    }
     Media automatic, paired;
     A expanded, standard;
     automatic.append(expanded, video_part, false, true);
