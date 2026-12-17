@@ -669,6 +669,8 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 **登记记录校验。** 按名称查询、装载和运行模型时只读取对应的登记文件。文件必须是普通文件，JSON 各层的键必须唯一，内部 `id` 必须与标签文件名或仓库名摘要对应。CLI 的 `show`、`list` 和 `ls` 在输出前将已登记快照的模型描述、量化标记和上下文上限与实际模型核对。完整列表发现错配时报告错误，避免把错放的记录显示为其他模型。HTTP 单项查询对缺失模型返回 404 和 `model_not_found`。模型列表、单项查询和生成请求在使用语言模型登记前检查创建时间、修订号、绝对路径、上下文、量化标记、描述字段及清单结构，损坏时返回 503 和 `invalid_registration`。实际快照及文件摘要在装载时核验。使用 `python3 tests/generation/registry.py build` 可在隔离目录验证这些行为，无需模型权重。
 
+查询时按 Qwen4 固定配置核对描述中的层数、隐藏宽度、词表大小和最大上下文，并区分模型最大上下文与登记窗口。仿射量化的位宽、分组大小须符合加载器约束，`metal_graph` 和 `dflash2_backend` 均须与量化状态一致。BF16 和 GGUF 不使用仿射分组。GGUF 清单只含与登记路径同名的单个文件。分片 Safetensors 清单须包含根目录的 `config.json`、`model.safetensors.index.json` 和权重分片。存在 `tiktoken.model` 时必须配套 `tokenizer_config.json`，否则必须有 `tokenizer-compat/tokenizer.json`。清单只接受登记时扫描的目录和文件类型，`dflash2/` 文件单独列入草稿清单。查询不读取分片索引正文，具体分片对应关系及文件内容在装载时核验。
+
 沿用 [Ollama CLI](https://docs.ollama.com/cli) 的命令名和参数顺序，程序名为 `kernstride`。以下命令展示目标用法。第一个终端运行服务，其余命令在另一个终端执行。
 
 ```sh

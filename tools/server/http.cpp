@@ -33,57 +33,99 @@ namespace http = boost::beast::http;
 using Socket = net::ip::tcp::socket;
 using Local = net::local::stream_protocol;
 namespace {
+    uint64_t registration_count(const V& value) {
+        check(value.is_uint64() || (value.is_int64() && value.as_int64() >= 0), "count");
+        return value.to_number<uint64_t>();
+    }
+
+    S registration_text(const V& value) {
+        const auto& text = value.as_string();
+        check(!text.empty() && text.find('\0') == j::string::npos, "text");
+        return S(text);
+    }
+
+    void validate_descriptor(const O& entry, bool gguf) {
+        const auto& desc = entry.at("descriptor").as_object();
+        constexpr engine::Qwen4MoeConfig config{};
+        check(desc.at("architecture") == "qwen4exp" && registration_count(desc.at("context")) == config.context &&
+                  registration_count(desc.at("layers")) == config.layers &&
+                  registration_count(desc.at("hidden")) == config.hidden &&
+                  registration_count(desc.at("vocabulary")) == config.vocab &&
+                  registration_count(entry.at("context")) <= 131072 && matches_descriptor(entry, desc),
+              "descriptor");
+        const auto bits = registration_count(desc.at("bits"));
+        const auto group = registration_count(desc.at("group_size"));
+        const bool affine = !gguf && bits != 16;
+        check(desc.at("mtp").is_bool() && desc.at("metal_graph").as_bool() == affine &&
+                  desc.at("dflash2_backend").as_bool() == affine,
+              "capabilities");
+        if (gguf) {
+            check(!bits && !group && !desc.at("mtp").as_bool(), "GGUF");
+        } else {
+            check(desc.at("format") == "sharded-safetensors", "format");
+            check(affine ? (bits == 4 || bits == 5 || bits == 6 || bits == 8) &&
+                               (group == 32 || group == 64 || group == 128)
+                         : group == 0,
+                  "quantization");
+        }
+    }
+
+    void validate_manifest(const O& manifest, const P& path, bool gguf) {
+        const auto& files = manifest.at("files").as_array();
+        const auto& draft = manifest.at("draft").as_array();
+        const auto& root = manifest.at("draft_root");
+        check(draft.empty() ? root == "" : P(registration_text(root)).is_absolute(), "draft root");
+        check(!files.empty(), "files");
+        auto present = [&](const char* name, bool allow_empty = false) {
+            return std::ranges::any_of(files, [&](const V& row) {
+                return row.at(0) == name && (allow_empty || registration_count(row.at(1)) > 0);
+            });
+        };
+        const auto dirs = engine::cli::artifact_directories(present("model_index.json", true));
+        bool shard = false;
+        for (const auto* list : {&files, &draft}) {
+            S previous;
+            for (const auto& file : *list) {
+                const auto& row = file.as_array();
+                check(row.size() == 3, "artifact");
+                const auto name = registration_text(row[0]);
+                const P relative(name);
+                check(previous < name && relative.is_relative() && relative.lexically_normal().string() == name &&
+                          name != "." && name != ".." && relative.has_filename(),
+                      "artifact name");
+                previous = name;
+                const auto bytes = registration_count(row[1]);
+                const auto& hash = row[2].as_string();
+                check(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == j::string::npos, "digest");
+                if (gguf) {
+                    check(files.size() == 1 && draft.empty() && relative == path.filename() && bytes, "GGUF file");
+                } else {
+                    const auto dir = relative.parent_path().string();
+                    check(std::ranges::find(dirs, dir) != dirs.end() && (dir == "dflash2") == (list == &draft) &&
+                              engine::cli::is_model_artifact(relative),
+                          "artifact path");
+                    shard |= dir.empty() && relative.extension() == ".safetensors" && bytes;
+                }
+            }
+        }
+        if (!gguf) {
+            check(shard && present("config.json") && present("model.safetensors.index.json"), "weights");
+            check(present("tiktoken.model", true) ? present("tiktoken.model") && present("tokenizer_config.json")
+                                                  : present("tokenizer-compat/tokenizer.json"),
+                  "tokenizer");
+        }
+    }
+
     // Validate persisted metadata before routing requests. Model::resolve checks the snapshot on load.
     void validate_http_registration(const O& entry) {
         try {
-            auto count = [](const V& v) {
-                check(v.is_uint64() || (v.is_int64() && v.as_int64() >= 0), "count");
-                return v.to_number<uint64_t>();
-            };
-            auto text = [](const V& v) {
-                const auto& value = v.as_string();
-                check(!value.empty() && value.find('\0') == j::string::npos, "text");
-                return S(value);
-            };
-            count(entry.at("created"));
-            text(entry.at("revision"));
-            check(P(text(entry.at("path"))).is_absolute(), "path");
-            const auto& desc = entry.at("descriptor").as_object();
-            for (auto key : {"context", "layers", "hidden", "vocabulary"}) {
-                check(count(desc.at(key)) > 0, key);
-            }
-            for (auto key : {"metal_graph", "mtp", "dflash2_backend"}) {
-                check(desc.at(key).is_bool(), key);
-            }
-            count(desc.at("group_size"));
-            const auto bits = count(desc.at("bits"));
-            const auto& format = desc.at("format");
-            check(desc.at("architecture") == "qwen4exp" &&
-                      (format == "gguf-v3" ? bits == 0 : format == "sharded-safetensors" && bits > 0) &&
-                      count(entry.at("context")) <= 131072 && matches_descriptor(entry, desc),
-                  "descriptor");
-            const auto& manifest = entry.at("manifest").as_object();
-            check(!manifest.at("files").as_array().empty(), "files");
-            const bool draft = !manifest.at("draft").as_array().empty();
-            const auto& root = manifest.at("draft_root");
-            check(draft ? P(text(root)).is_absolute() : root == "", "draft root");
-            for (auto key : {"files", "draft"}) {
-                S previous;
-                for (const auto& file : manifest.at(key).as_array()) {
-                    const auto& row = file.as_array();
-                    check(row.size() == 3, "artifact");
-                    const auto name = text(row[0]);
-                    const P path(name);
-                    check(previous < name && path.is_relative() && path.lexically_normal().string() == name &&
-                              path.begin()->string() != ".." && name != "." && path.has_filename() &&
-                              name.starts_with("dflash2/") == (std::string_view(key) == "draft"),
-                          "artifact name");
-                    previous = name;
-                    count(row[1]);
-                    const auto& hash = row[2].as_string();
-                    check(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == j::string::npos, "digest");
-                }
-            }
+            registration_count(entry.at("created"));
+            registration_text(entry.at("revision"));
+            const P path(registration_text(entry.at("path")));
+            check(path.is_absolute(), "path");
+            const bool gguf = entry.at("descriptor").at("format") == "gguf-v3";
+            validate_descriptor(entry, gguf);
+            validate_manifest(entry.at("manifest").as_object(), path, gguf);
         }
         catch (const std::exception&) {
             throw Error("invalid model registration", 503, "invalid_registration");

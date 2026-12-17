@@ -37,7 +37,9 @@ inline O seal(const P& root, const Files& files, const O* expected = nullptr) {
         list.emplace_back(A{name, stamp.at(0), hash_file(file)});
         if (expected) {
             auto& known = expected->at(external ? "draft" : "files").as_array();
-            check(known.size() >= list.size() && known[list.size() - 1] == list.back(), "artifact identity", 503);
+            if (known.size() < list.size() || known[list.size() - 1] != list.back()) {
+                throw Error("artifact identity", 503, "invalid_registration");
+            }
         }
     }
     check(inventory(root) == files, "artifact changed", 503);
@@ -269,9 +271,13 @@ struct Model {
                   effective_ram_bytes() + sizeof(engine::runtime::WorkerMemory::Header) <= maximum - bytes,
               "memory budget",
               503);
-        check(seal(root, files, &manifest) == manifest, "artifact identity", 503);
+        if (seal(root, files, &manifest) != manifest) {
+            throw Error("artifact identity", 503, "invalid_registration");
+        }
         auto description = describe(root);
-        check(matches_descriptor(m, description), "model descriptor", 503);
+        if (!matches_descriptor(m, description)) {
+            throw Error("model descriptor", 503, "invalid_registration");
+        }
         check(opt.mode != "mtp" || description.at("mtp").as_bool(), "MTP unavailable");
         check(opt.mode != "dflash2" || description.at("dflash2_backend").as_bool(), "DFlash2 unavailable");
         auto tokenizer = engine::QwenTokenizer::load(root);

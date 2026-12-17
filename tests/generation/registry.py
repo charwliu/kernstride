@@ -353,7 +353,13 @@ with tempfile.TemporaryDirectory() as directory:
     descriptor = dict(architecture="qwen4exp", format="sharded-safetensors", context=1048576, layers=40,
                       hidden=2048, vocabulary=248320, bits=4, group_size=64, metal_graph=True, mtp=True,
                       dflash2_backend=True)
-    manifest = dict(files=[["config.json", 2, "a" * 64]], draft=[], draft_root="")
+
+    def inventory(*names):
+        return [[name, 2, "a" * 64] for name in sorted(names)]
+
+    weights = ("config.json", "model.safetensors.index.json", "model-01.safetensors")
+    required = (*weights, "tiktoken.model", "tokenizer_config.json")
+    manifest = dict(files=inventory(*required), draft=[], draft_root="")
     registration = dict(id=model, created=1, revision="rev_test", context=4096, path=str(home / "model"),
                         bits=4, descriptor=descriptor, manifest=manifest)
     record.write_text(json.dumps(registration))
@@ -589,8 +595,19 @@ with tempfile.TemporaryDirectory() as directory:
             assert request("models", 200)["data"] == [item]
             gguf = dict(descriptor, format="gguf-v3", bits=0, group_size=0, metal_graph=False,
                         mtp=False, dflash2_backend=False)
-            record.write_text(json.dumps(dict(registration, bits="GGUF", descriptor=gguf)))
-            assert request("models/" + model, 200) == item
+            single = dict(registration, bits="GGUF", descriptor=gguf, path=str(home / "model.gguf"),
+                          manifest=dict(manifest, files=inventory("model.gguf")))
+            bf16 = dict(descriptor, bits=16, group_size=0, metal_graph=False, dflash2_backend=False)
+            compat = dict(manifest, files=inventory(*weights, "tokenizer-compat/tokenizer.json"))
+            draft = dict(manifest, draft=inventory("dflash2/config.json", "dflash2/model.safetensors"),
+                         draft_root=str(home / "draft"))
+            for valid in (single, dict(registration, bits=16, descriptor=bf16),
+                          dict(registration, manifest=compat), dict(registration, manifest=draft),
+                          *(dict(registration, bits=bits, descriptor=dict(descriptor, bits=bits, group_size=group))
+                            for bits, group in ((4, 32), (5, 64), (6, 128), (8, 64)))):
+                record.write_text(json.dumps(valid))
+                assert request("models/" + model, 200) == item
+                assert request("models", 200)["data"] == [item]
             for damaged in (
                 *({k: v for k, v in registration.items() if k != key} for key in registration if key != "id"),
                 dict(registration, created=False), dict(registration, bits=False), dict(registration, bits=8),
@@ -598,6 +615,25 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(registration, path=False), dict(registration, path="/tmp\0bad"), dict(registration, revision=""),
                 dict(registration, descriptor=[]), dict(registration, descriptor=dict(descriptor, context=1024)),
                 dict(registration, descriptor=dict(descriptor, mtp=1)), dict(registration, manifest=False),
+                *(dict(registration, descriptor=dict(descriptor, **{key: 1}))
+                  for key in ("layers", "hidden", "vocabulary", "group_size")),
+                dict(registration, descriptor=dict(descriptor, context=65536)),
+                dict(registration, descriptor=dict(descriptor, metal_graph=False)),
+                dict(registration, descriptor=dict(descriptor, dflash2_backend=False)),
+                dict(registration, descriptor=dict(descriptor, group_size=0)),
+                dict(registration, bits=7, descriptor=dict(descriptor, bits=7)),
+                dict(registration, bits=16, descriptor=dict(bf16, metal_graph=True)),
+                dict(registration, bits=16, descriptor=dict(bf16, group_size=64)),
+                dict(single, descriptor=dict(gguf, mtp=True)), dict(single, manifest=manifest),
+                dict(single, path=str(home / "other.gguf")),
+                *(dict(registration, manifest=dict(manifest, files=inventory(*(n for n in required if n != missing))))
+                  for missing in required),
+                *(dict(registration, manifest=dict(manifest, files=inventory(*required, extra)))
+                  for extra in ("a/b/c.json", "bad/config.json", "a.bin", "dflash2/config.json")),
+                dict(registration, manifest=dict(draft, draft=inventory("dflash2/sub/config.json"))),
+                dict(registration, manifest=dict(compat, files=inventory(*weights, "tokenizer-compat/tokenizer.json",
+                                                                          "tiktoken.model"))),
+                dict(registration, manifest=dict(manifest, files=[["config.json", 0, "a" * 64], *manifest["files"][1:]])),
                 dict(registration, manifest=dict(manifest, files=[])),
                 dict(registration, manifest=dict(manifest, files=[["../config.json", 2, "a" * 64]])),
                 dict(registration, manifest=dict(manifest, files=[["config.json", 2, "bad"]])),
@@ -608,6 +644,14 @@ with tempfile.TemporaryDirectory() as directory:
                                    ("chat/completions", dict(model=model, messages=[dict(role="user", content="hi")]))):
                     assert request(path, 503, body)["error"]["code"] == "invalid_registration", (path, damaged)
             record.write_text(json.dumps(registration))
+            # The inventory is structurally valid, but its digests disagree with the files on disk.
+            snapshot = home / "model"
+            snapshot.mkdir()
+            for name in required:
+                (snapshot / name).write_bytes(b"{}")
+            assert request("models/" + model, 200) == item
+            error = request("responses", 503, dict(model=model, input="hi"))["error"]
+            assert error["code"] == "invalid_registration" and error["message"] == "artifact identity", error
             # Both protocols must drain against the same deadline, even with partial input.
             with socket.create_connection(("127.0.0.1", port), timeout=8) as upload, \
                     socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as admin_client:
