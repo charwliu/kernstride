@@ -112,6 +112,7 @@ int speech_command(int argc, char** argv) {
 #include "../src/runtime/worker_memory.hpp"
 #include "server/native.hpp"
 #include "server/speech_text.hpp"
+#include "kernstride/json.hpp"
 #include "speech.hpp"
 #include <cmath>
 // The Swift worker has exited. Validate the exact samples handed to Metal.
@@ -122,7 +123,9 @@ static bool read_reference_pcm(const ks::O& request, std::vector<float>& samples
     const auto hz = rate.as_int64(), count = frames.as_int64();
     if (hz < 8000 || hz > 96000 || count < hz || count > 30 * hz) return false;
 
-    const auto path = field(request, "reference") + ".pcm";
+    const auto reference = get(request, "reference");
+    if (!reference.is_string() || !valid_speech_text(str(reference))) return false;
+    const auto path = str(reference) + ".pcm";
     std::error_code ec;
     if (!fs::is_regular_file(fs::symlink_status(path, ec))) return false;
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -145,13 +148,52 @@ static bool read_reference_pcm(const ks::O& request, std::vector<float>& samples
     return audible;
 }
 
+// Validate the request before opening the snapshot or reading reference PCM.
+// Boost.JSON and Swift decoders may otherwise collapse conflicting duplicate keys.
+static bool speech_request(const ks::S& line, ks::O& q) {
+    using namespace ks;
+    auto raw = engine::json::parse(line);
+    if (!raw || !std::holds_alternative<engine::json::Value::Object>(raw->data)) return false;
+    if (auto speed = raw->find("speed")) {
+        auto number = std::get_if<engine::json::Number>(&speed->data);
+        if (!number || decimal_order(number->text, 1) != 0) return false;
+    }
+    boost::system::error_code ec;
+    auto parsed = j::parse(line, ec);
+    if (ec || !parsed.is_object()) return false;
+    q = std::move(parsed.as_object());
+    auto valid = [&](const char* key, size_t limit) {
+        const auto* v = q.if_contains(key);
+        return v && v->is_string() && v->as_string().size() <= limit && valid_speech_text(str(*v));
+    };
+    if (!valid("model", line.size()) || !valid("text", 8192) || !valid("voice", 256) ||
+        (q.contains("task") && get(q, "task") != "synthesize") || q.contains("path")) return false;
+    const auto language = get(q, "language");
+    if (const auto* locale = q.if_contains("locale")) {
+        if (!locale->is_string()) return false;
+        const auto& tag = locale->as_string();
+        if (!ks_speech_locale(tag.data(), tag.size())) return false;
+        const auto* name = ks_speech_language(tag.c_str());
+        return name && language == name;
+    }
+    for (const auto& entry : ks_speech_languages)
+        if (language == entry.name) return true;
+    return false;
+}
+
+static int invalid_speech_request() {
+    std::cout << R"({"type":"speech.error","code":"invalid_speech_event"})" << std::endl;
+    return 1;
+}
+
 int qwen_tts_worker() {
     using namespace ks;
     try {
         engine::runtime::memory.attach(true);
         uint64_t generation = 0;
         for (S line; std::getline(std::cin, line);) {
-            auto q = j::parse(line).as_object();
+            O q;
+            if (!speech_request(line, q)) return invalid_speech_request();
             P root = field(q, "model");
             auto config = object(root / "config.json");
             const auto& cfg = config.at("talker_config").as_object();
@@ -160,7 +202,9 @@ int qwen_tts_worker() {
             unsigned id = 0;
             std::vector<float> ref;
             const bool clone = field(config, "tts_model_type") == "base";
-            check(clone == (voice == "clone"), "voice");
+            if (clone != (voice == "clone") ||
+                (!clone && (q.contains("reference") || q.contains("reference_frames") ||
+                            q.contains("reference_sample_rate")))) return invalid_speech_request();
             // The two transcript sources are mutually exclusive. Derive the
             // completion mode from the same inputs that drive generation.
             const bool automatic = q.contains("auto_transcript");
@@ -170,8 +214,7 @@ int qwen_tts_worker() {
             if (!text.is_string() || (automatic && (!hasText || q.contains("transcript"))) ||
                 (hasText && (!clone || text.as_string().size() > 8192 || !valid_speech_text(str(text)))) ||
                 get(q, "mode") != V(mode)) {
-                std::cout << serialize(O{{"type", "speech.error"}, {"code", "invalid_speech_event"}}) << std::endl;
-                return 1;
+                return invalid_speech_request();
             }
             if (clone) {
                 if (!read_reference_pcm(q, ref)) {

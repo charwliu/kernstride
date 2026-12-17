@@ -416,7 +416,7 @@ struct MediaEndpoints {
             }
         };
         auto locale = field(body, "language", "zh-CN");
-        check(locale.size() <= 64 && valid_speech_text(locale), "language");
+        check(ks_speech_locale(locale.data(), locale.size()), "language");
         if (path == "/v1/audio/transcriptions") {
             keys(body, "model stream file language response_format");
 

@@ -9,8 +9,9 @@ find_program(KS_SWIFTC swiftc REQUIRED)
 set(KS_SPEECH_WORKER "${PROJECT_BINARY_DIR}/ks_speech_worker")
 add_custom_command(OUTPUT "${KS_SPEECH_WORKER}"
     COMMAND "${KS_SWIFTC}" -parse-as-library -O -target "arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}"
+            -import-objc-header "${CMAKE_CURRENT_SOURCE_DIR}/server/speech_locale.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/SpeechWorker.swift" "${CMAKE_CURRENT_SOURCE_DIR}/QwenSpeech.swift" -o "${KS_SPEECH_WORKER}"
-    DEPENDS SpeechWorker.swift QwenSpeech.swift VERBATIM)
+    DEPENDS SpeechWorker.swift QwenSpeech.swift server/speech_locale.h VERBATIM)
 add_custom_target(ks_speech_backend DEPENDS "${KS_SPEECH_WORKER}")
 add_dependencies(kernstride ks_speech_backend)
 target_sources(kernstride PRIVATE speech.cpp)

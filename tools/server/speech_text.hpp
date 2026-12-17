@@ -2,6 +2,7 @@
 #include <CoreFoundation/CFCharacterSet.h>
 #include <boost/locale/utf.hpp>
 #include <string_view>
+#include "speech_locale.h"
 
 namespace ks {
 // Validate the entire field, including bytes after the first non-space character.

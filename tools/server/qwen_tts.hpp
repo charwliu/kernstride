@@ -31,16 +31,6 @@ struct QwenSpeechOptions {
                    n != speech_codec_eos && n != speech_codec_think && n != speech_codec_nothink &&
                    n != speech_codec_think_bos && n != speech_codec_think_eos;
         };
-        static const std::map<S, S> supported{{"zh", "chinese"},
-                                              {"en", "english"},
-                                              {"ja", "japanese"},
-                                              {"ko", "korean"},
-                                              {"fr", "french"},
-                                              {"de", "german"},
-                                              {"es", "spanish"},
-                                              {"pt", "portuguese"},
-                                              {"it", "italian"},
-                                              {"ru", "russian"}};
         const auto* codes = talker.if_contains("codec_language_id");
         check(codes && codes->is_object(), "missing Qwen3-TTS languages");
         // Language and speaker IDs index the same Talker embedding table.
@@ -49,7 +39,7 @@ struct QwenSpeechOptions {
             check(valid_speech_text(name) && valid_id(id) && assigned.insert(id.to_number<unsigned>()).second,
                   "invalid language id");
         }
-        for (const auto& [code, name] : supported) {
+        for (const auto& [code, name] : ks_speech_languages) {
             if (codes->as_object().contains(name)) languages.emplace(code, name);
         }
         check(!languages.empty(), "no supported Qwen3-TTS languages");
@@ -83,6 +73,7 @@ struct QwenSpeechOptions {
     }
 
     const S& language(std::string_view locale) const {
+        check(ks_speech_locale(locale.data(), locale.size()), "language");
         auto it = languages.find(lowercase(S(locale.substr(0, locale.find_first_of("-_")))));
         check(it != languages.end(), "language");
         return it->second;

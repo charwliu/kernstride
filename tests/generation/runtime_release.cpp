@@ -426,10 +426,32 @@ static void image_failures(const KSModel& model) {
 
 static void qwen_speech_options() {
     using embedded::QwenSpeechOptions;
+    for (S tag : {"zh", "ZH_hans_CN", "es-419", "sl-rozaj-biske-1994", "de-CH-1901", "zh-cmn-Hans-CN",
+                  "en-US-u-ca-gregory-x-test", "zh-a-12-b-34", "x-private", "en-GB-oed", "i-klingon"}) {
+        check(ks_speech_locale(tag.data(), tag.size()), "valid speech locale " + tag);
+    }
+    MediaEndpoints endpoints;
+    for (const auto& [code, name] : ks_speech_languages) {
+        for (auto suffix : {"-", "_", "__CN", "--CN", "-!!!", "-😀", "-a", "-123456789", "-CN CN",
+                            "-x", "-a-b", "-a-foo-A-bar", "-abcde-ABCDE", "-US-CN", "-1234-1234"}) {
+            const auto tag = S(code) + suffix;
+            check(!ks_speech_locale(tag.data(), tag.size()), "invalid locale accepted " + tag);
+            for (auto path : {"/v1/audio/speech", "/v1/audio/transcriptions"}) {
+                try {
+                    endpoints.handle(path, O{{"model", "missing"}, {"language", tag}}, {});
+                    throw std::runtime_error("invalid HTTP locale accepted");
+                } catch (const Error& e) {
+                    check(e.status == 400 && e.param == "language", "speech locale error field");
+                }
+            }
+        }
+    }
     O talker{{"codec_language_id", O{{"chinese", 2055}}}, {"spk_id", O{{"Serena", 3066}, {"Vivian", 3065}}}};
     for (bool base : {false, true}) {
         QwenSpeechOptions options(talker, base);
-        check(options.language("ZH-CN") == "chinese", "configured TTS language");
+        check(options.language("ZH-CN") == "chinese" && options.language("zh_Hans_CN") == "chinese",
+              "configured TTS language");
+        expect_error(400, "invalid_request", [&] { options.language("zh--CN"); });
         expect_error(400, "invalid_request", [&] { options.language("en-US"); });
         if (base) {
             check(options.voices.empty(), "Base advertised preset voices");

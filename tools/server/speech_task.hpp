@@ -112,8 +112,8 @@ struct SpeechPlan {
     SpeechPlan(S binary, KSTask task, const char* input, const char* locale, S voice, double speed, S destination,
                std::shared_ptr<const QwenSpeech> model, S reference = {}, S transcript = {}) :
         worker(std::move(binary)), recognize(task == KS_SPEECH_RECOGNIZE), qwen(std::move(model)) {
-        check(input && *input && locale && *locale && std::strlen(locale) <= 64, "speech input and locale");
-        check(valid_speech_text(locale), "language");
+        check(input && *input, "speech input");
+        check(locale && ks_speech_locale(locale, std::strlen(locale)), "language");
         if (!recognize) {
             check(std::strlen(input) <= 8192 && valid_speech_text(input), "input");
             check(voice.size() <= 256 && (voice.empty() || valid_speech_text(voice)), "voice");

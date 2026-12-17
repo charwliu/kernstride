@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import wave
 
 
 build, base, *custom = (Path(arg).resolve() for arg in sys.argv[1:])
@@ -62,6 +63,43 @@ def check_worker_modes(snapshot):
                                 text=True, capture_output=True, timeout=60)
         assert result.returncode == 1, (result.returncode, result.stderr)
         assert json.loads(result.stdout) == {"type": "speech.error", "code": "invalid_speech_event"}, fields
+
+
+def check_worker_requests():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "reference.wav"
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 24000, 0, "NONE", ""))
+            audio.writeframes(struct.pack("<h", 1000) * 24000)
+        common = dict(task="synthesize", text='他说："a:b" \\ :', speed=1, locale="zh_CN",
+                      language="chinese", model=str(base), voice="clone", reference=str(path))
+        for swift in (False, True):
+            command = [build / "ks_speech_worker"] if swift else [exe, "--qwen-tts-worker"]
+            request = common | (dict(transcript="参考") if swift else dict(mode="icl", transcript="参考"))
+            cases = [dict(task="recognize"), dict(voice="vivian"), dict(speed=2), dict(locale="zh--CN"),
+                     dict(path="file"), dict(speed=None)]
+            for key in ("text", "transcript"):
+                cases.extend({key: bad} for bad in ("　", "a\0b", "你" * 2731))
+            cases += [dict(text=""), dict(transcript=None)]
+            cases += [dict(locale="en-US"), dict(language="unknown")]
+            lines = [json.dumps(request | change) for change in cases]
+            for key in ("task", "transcript", "mode" if not swift else "voice"):
+                escaped = r"\u%04x" % ord(key[0]) + key[1:]
+                lines.append('{"' + escaped + '":"other",' + json.dumps(request)[1:])
+            if swift:
+                probe = subprocess.run(command, input=json.dumps(request) + "\n", text=True,
+                                       capture_output=True, timeout=30)
+                assert probe.returncode == 0 and json.loads(probe.stdout)["type"] == "ready", probe
+            elif custom:
+                preset = dict(model=str(custom[0]), voice="vivian", text="你好", language="chinese",
+                              mode="custom_voice", transcript="")
+                for key in ("reference", "reference_frames", "reference_sample_rate"):
+                    lines.append(json.dumps(preset | {key: "unexpected"}))
+            for line in lines:
+                result = subprocess.run(command, input=line + "\n", text=True, capture_output=True, timeout=30)
+                assert result.returncode == 1 and json.loads(result.stdout) == {
+                    "type": "speech.error", "code": "invalid_speech_event"}, (command, line[:200], result.stdout[:200])
+                assert not Path(str(path) + ".pcm").exists()
 
 
 def reference_checks(root, key):
@@ -152,7 +190,7 @@ def check_sample_rates():
                 if task == "recognize":
                     request["path"] = str(path)
                 else:
-                    request.update(model="base", voice="clone", reference=str(path), transcript="参考")
+                    request.update(model="base", voice="clone", reference=str(path), transcript="参考", text="你好")
                 result = subprocess.run([build / "ks_speech_worker"], input=json.dumps(request) + "\n",
                                         text=True, capture_output=True, timeout=30)
                 event = json.loads(result.stdout)
@@ -338,6 +376,7 @@ def check_generation(snapshot):
                 reject_snapshot(root, key)
 
 
+check_worker_requests()
 check_sample_rates()
 check_ignored_metadata()
 main = Path("config.json")

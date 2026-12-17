@@ -26,10 +26,61 @@ struct Request: Decodable {
     let reference: String?
     let transcript: String?
     let locale: String
+    let language: String?
     let path: String?
     let text: String?
     let voice: String?
     let speed: Double?
+
+    // IPC requests are flat. Count member separators outside quoted strings
+    // before trusting Foundation's dictionary, which coalesces duplicate keys.
+    static func read() throws -> Request {
+        var buffer: UnsafeMutablePointer<CChar>?
+        var capacity = 0
+        defer { free(buffer) }
+        let count = getline(&buffer, &capacity, stdin)
+        guard count > 0, let buffer else { throw Failure("Missing request") }
+        let data = Data(bytes: buffer, count: count)
+        var quoted = false, escaped = false, members = 0
+        for byte in data {
+            if escaped { escaped = false; continue }
+            if quoted && byte == 92 { escaped = true }
+            else if byte == 34 { quoted.toggle() }
+            else if !quoted && byte == 58 { members += 1 }
+        }
+        guard String(data: data, encoding: .utf8) != nil,
+              let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              fields.count == members, fields.values.allSatisfy({ $0 is String || $0 is NSNumber })
+        else { throw Failure("Invalid request fields") }
+        let q = try JSONDecoder().decode(Request.self, from: data)
+        guard q.locale.withCString({ ks_speech_locale($0, q.locale.utf8.count) }) else {
+            throw Failure("Invalid locale")
+        }
+        func valid(_ value: String, limit: Int = 8192) -> Bool {
+            value.utf8.count <= limit && !value.utf8.contains(0) &&
+                value.unicodeScalars.contains { !$0.properties.isWhitespace }
+        }
+        if let path = q.path {
+            guard q.task == "recognize", valid(path, limit: Int.max), q.model == nil, q.language == nil,
+                  q.reference == nil, q.transcript == nil, q.text == nil, q.voice == nil, q.speed == nil
+            else { throw Failure("Invalid recognition request") }
+        } else {
+            guard q.task == "synthesize", valid(q.text ?? "") else { throw Failure("Invalid synthesis request") }
+            if let model = q.model {
+                guard let language = q.locale.withCString({ ks_speech_language($0) }),
+                      q.language.map({ $0 == String(cString: language) }) ?? true,
+                      valid(model, limit: Int.max), valid(q.reference ?? "", limit: Int.max),
+                      q.voice == "clone", (q.speed ?? 1) == 1,
+                      q.transcript.map({ valid($0) }) ?? true
+                else { throw Failure("Invalid clone request") }
+            } else {
+                guard q.reference == nil, q.transcript == nil, q.language == nil, (0.5...2).contains(q.speed ?? 1),
+                      q.voice.map({ $0.isEmpty || valid($0, limit: 256) }) ?? true
+                else { throw Failure("Invalid system voice request") }
+            }
+        }
+        return q
+    }
 
     func matchesLocale(_ tag: String) -> Bool {
         let requested = locale.replacingOccurrences(of: "_", with: "-")
@@ -174,15 +225,18 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
     static func main() async {
         var parameter: String?
         do {
-            guard let line = readLine() else { throw Failure("Missing request") }
-            let q = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
+            let q: Request
+            do { q = try Request.read() }
+            catch {
+                try emit(["type": "speech.error", "code": "invalid_speech_event"])
+                exit(1)
+            }
             if q.model != nil {
                 parameter = "reference_audio"
                 try await qwenSpeech(q)
                 return
             }
             if let path = q.path {
-                guard q.task == "recognize" else { throw Failure("Expected recognition request") }
                 parameter = "file"
                 let file = try audio(path)
                 parameter = "language"
@@ -197,7 +251,6 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
                     try emit(["type": "speech.completed", "text": transcript])
                 }
             } else {
-                guard q.task == "synthesize" else { throw Failure("Expected synthesis request") }
                 let voices = AVSpeechSynthesisVoice.speechVoices().filter { q.matchesLocale($0.language) }
                 let name = q.voice ?? ""
                 let chosen = name.isEmpty ? voices.first.flatMap { AVSpeechSynthesisVoice(language: $0.language) } :
