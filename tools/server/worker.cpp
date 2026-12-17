@@ -497,7 +497,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 }
             }
             // Leave the last input outside the snapshot. It must feed the head on every hit.
-            if (committed.size() == final_safe && final_safe >= 16 && final_safe > restored_position) {
+            if (committed.size() == final_safe && final_safe >= ks::minimum_snapshot_tokens &&
+                final_safe > restored_position) {
                 runtime::memory.executing(Command::save);
                 cache.save(session, committed, writes, PrefixCache::Snapshot::final);
             }

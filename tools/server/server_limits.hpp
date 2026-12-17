@@ -3,6 +3,7 @@
 #include <string_view>
 
 namespace ks {
+inline constexpr uint64_t minimum_snapshot_tokens = 16;
 inline constexpr uint64_t snapshot_limit = 4ULL << 30;
 
 inline constexpr unsigned verification_rows(std::string_view mode, unsigned configured, bool visual) {

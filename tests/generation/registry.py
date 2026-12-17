@@ -340,6 +340,45 @@ with tempfile.TemporaryDirectory() as directory:
                     worker["pinned_source"] = "cold"
                 runtime_status(dict(report, mode=mode, sessions=[worker]), ok)
 
+            # Only a full live hit can skip consuming the final prompt token.
+            for phase, command in (("pin", "cache.pin"), ("restore", "cache.resume")):
+                for source in ("live", "ram", "ssd"):
+                    for at in (126, 127, 128):
+                        lease = dict(running, capacity=128, phase=phase, command=command, pinned_source=source,
+                                     position=at if source == "live" else 0, pinned_position=at,
+                                     pinned_bytes=0 if source == "live" else 1024)
+                        runtime_status(dict(report, sessions=[lease]), at <= (127 if source == "live" else 126))
+
+            for phase, command, width in (("restore", "cache.resume", 0), ("prefill", "select", 1)):
+                for capacity in (1, 2):
+                    cold = dict(running, phase=phase, command=command, batch_width=width, capacity=capacity,
+                                position=0, pinned_source="cold")
+                    diagnostic = dict(failed, failure=phase, command=command, batch_width=width, capacity=capacity)
+                    runtime_status(dict(report, sessions=[cold]), capacity == 2)
+                    runtime_status(dict(closed, sessions=[diagnostic]), capacity == 2)
+            for at in (126, 127):
+                head = dict(running, phase="prefill", command="select", batch_width=1, capacity=128,
+                            pinned_source="live", position=at, pinned_position=at)
+                runtime_status(dict(report, sessions=[head]), at == 126)
+
+            # A save advances the restored prefix and leaves the head token and one output.
+            # A decode follows first-token selection and needs a second output.
+            for phase, command, width, minimum in (("prefill", "cache.save", 0, 18), ("decode", "select", 1, 3)):
+                for capacity in (minimum - 1, minimum):
+                    step = dict(running, phase=phase, command=command, batch_width=width, capacity=capacity,
+                                position=0, pinned_source="cold")
+                    diagnostic = dict(failed, failure=phase, command=command, batch_width=width, capacity=capacity)
+                    runtime_status(dict(report, sessions=[step]), capacity == minimum)
+                    runtime_status(dict(closed, sessions=[diagnostic]), capacity == minimum)
+                for source in ("live", "ram", "ssd"):
+                    needed = 2 if phase == "decode" and source == "live" else 3
+                    for remaining in (needed - 1, needed):
+                        hit = dict(step, capacity=100 + remaining, pinned_source=source, pinned_position=100,
+                                   position=100 if source == "live" else 0, pinned_bytes=0 if source == "live" else 1024)
+                        runtime_status(dict(report, sessions=[hit]), remaining == needed)
+            seed = dict(running, phase="warming_decode", command="select", batch_width=1, capacity=1, position=0)
+            runtime_status(dict(report, sessions=[seed]), True)
+
             # Generation keeps one input token for selection and at least one output token.
             prefix = dict(running, phase="prefill", command="consume_prefix", capacity=128, position=0,
                           pinned_source="cold")
@@ -583,9 +622,10 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(running, phase="unloading"),
                 dict(running, phase="recovering", recovery_stage="loading", recovery_reason="spawn"),
                 dict(session, recovery_attempts=1, recovery_stage="compiling", recovery_reason="worker_exit"),
-                dict(pinning, pinned_source="cold"), dict(pinning, pinned_source="live", pinned_position=4096),
+                dict(pinning, pinned_source="cold"),
+                dict(pinning, pinned_source="live", position=4095, pinned_position=4095),
                 dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=MiB),
-                dict(pinning, pinned_source="ssd", pinned_position=4095, pinned_bytes=4 << 30),
+                dict(pinning, pinned_source="ssd", pinned_position=4094, pinned_bytes=4 << 30),
             ):
                 runtime_status(dict(report, sessions=[valid], device_bytes=2 + valid["device_bytes"]), True)
             runtime_status(dict(closed, mode="mtp", sessions=[exhausted]), True)

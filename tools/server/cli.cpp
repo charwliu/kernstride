@@ -400,9 +400,12 @@ namespace {
         if (busy && phase != "pin" && phase != "unloading") {
             check(source.empty() == (startup(phase) || phase == "ready"), error);
         }
+        // Only a full live hit can reuse the selection at the pinned cursor.
+        const auto min_prompt = at + (source == "live" ? 0 : 1);
+        check(source.empty() || min_prompt < uint64_t(capacity), error);
         check((source.empty() && !at && !bytes) ||
                   (busy && ((source == "cold" && !at && !bytes) || (source == "live" && at && at == position && !bytes) ||
-                            ((source == "ssd" || (source == "ram" && bytes <= ram)) && at && at < uint64_t(capacity) &&
+                            ((source == "ssd" || (source == "ram" && bytes <= ram)) && at &&
                              bytes > at * sizeof(uint32_t)))),
               error);
 
@@ -508,9 +511,15 @@ namespace {
         // Startup and teardown can still expose the warmup request before graph dispatch.
         const auto adaptive_limit = mode == "mtp" && current != "verify" ? default_verify_rows :
                                     verification_rows(mode.as_string(), 16, false);
-        check((width == 0 && (matches(Command::none) || matches(Command::pin) || matches(Command::resume) ||
-                              matches(Command::save))) ||
-                  (width == 1 && (matches(Command::select) || matches(Command::decode))) ||
+        // Saving advances the prefix and leaves the final input and one output.
+        const auto save_end = std::max(minimum_snapshot_tokens, at + 1) + 2;
+        // The first output precedes the decode loop. Warmup only consumes a seed.
+        const bool selection_fits = current == "decode" ? min_prompt + 2 <= uint64_t(capacity) :
+                                    current != "prefill" || at + 2 <= uint64_t(capacity);
+        check((width == 0 && (matches(Command::none) || matches(Command::pin) ||
+                              (capacity >= 2 && matches(Command::resume)) ||
+                              (save_end <= uint64_t(capacity) && matches(Command::save)))) ||
+                  (width == 1 && selection_fits && (matches(Command::select) || matches(Command::decode))) ||
                   (verify_end <= uint64_t(capacity) &&
                    ((mode == "mtp" && width == 2 && matches(Command::pair)) ||
                     (width > 0 && width <= adaptive_limit && matches(Command::adaptive)))) ||

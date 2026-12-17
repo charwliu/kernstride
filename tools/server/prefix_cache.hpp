@@ -752,7 +752,7 @@ public:
         final
     };
     static Snapshot snapshot_at(size_t position, size_t target, size_t total, size_t final_safe) {
-        if (position < 16) {
+        if (position < ks::minimum_snapshot_tokens) {
             return Snapshot::skip;
         }
         if (position == final_safe) {
