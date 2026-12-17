@@ -24,8 +24,12 @@ struct QwenSpeechOptions {
 
     QwenSpeechOptions(const O& talker, bool base) {
         auto valid_id = [](const V& id) {
-            return (id.is_int64() && id.as_int64() >= 0 && id.as_int64() < engine::gpu::speech_talker_vocab_size) ||
-                   (id.is_uint64() && id.as_uint64() < engine::gpu::speech_talker_vocab_size);
+            using namespace engine::gpu;
+            if (!id.is_uint64() && !(id.is_int64() && id.as_int64() >= 0)) return false;
+            const auto n = id.to_number<uint64_t>();
+            return n < speech_talker_vocab_size && n != speech_codec_pad && n != speech_codec_bos &&
+                   n != speech_codec_eos && n != speech_codec_think && n != speech_codec_nothink &&
+                   n != speech_codec_think_bos && n != speech_codec_think_eos;
         };
         static const std::map<S, S> supported{{"zh", "chinese"},
                                               {"en", "english"},
@@ -40,7 +44,7 @@ struct QwenSpeechOptions {
         const auto* codes = talker.if_contains("codec_language_id");
         check(codes && codes->is_object(), "missing Qwen3-TTS languages");
         for (const auto& [name, id] : codes->as_object()) {
-            check(valid_id(id), "invalid language id");
+            check(valid_speech_text(name) && valid_id(id), "invalid language id");
         }
         for (const auto& [code, name] : supported) {
             if (codes->as_object().contains(name)) languages.emplace(code, name);
@@ -56,6 +60,18 @@ struct QwenSpeechOptions {
             check(key != "clone", "reserved Qwen3-TTS voice");
             check(voice_names.emplace(key, name).second, "ambiguous Qwen3-TTS voice");
             voices.emplace_back(name);
+        }
+        // A snapshot may expose only a subset of the original voices.
+        if (const auto* dialects = talker.if_contains("spk_is_dialect")) {
+            check(dialects->is_object(), "invalid spk_is_dialect");
+            std::set<S> seen;
+            for (const auto& [name, dialect] : dialects->as_object()) {
+                auto key = lowercase(S(name));
+                if (!voice_names.contains(key)) continue;
+                check(seen.insert(key).second &&
+                          (dialect == false || (dialect.is_string() && codes->as_object().contains(str(dialect)))),
+                      "invalid spk_is_dialect");
+            }
         }
     }
 
@@ -148,6 +164,54 @@ struct QwenSpeech {
         return value->as_object();
     }
 
+    static void require_number(const O& cfg, const char* key, double expected) {
+        const auto* value = cfg.if_contains(key);
+        check(value && value->is_number() && value->to_number<double>() == expected, "unsupported Qwen3-TTS "s + key);
+    }
+
+    static void check_generation(const O& cfg) {
+        // Omitted sampling options inherit the native worker's fixed defaults.
+        using namespace engine::gpu;
+        for (auto key : {"do_sample", "subtalker_dosample"}) {
+            if (cfg.contains(key)) require_value(cfg, key, true);
+        }
+        for (auto key : {"top_k", "subtalker_top_k"}) {
+            if (cfg.contains(key)) require_value(cfg, key, speech_top_k);
+        }
+        for (auto key : {"top_p", "subtalker_top_p"}) {
+            if (cfg.contains(key)) require_number(cfg, key, 1);
+        }
+        for (auto key : {"temperature", "subtalker_temperature"}) {
+            if (cfg.contains(key)) require_number(cfg, key, speech_temperature);
+        }
+        if (cfg.contains("repetition_penalty")) require_number(cfg, "repetition_penalty", speech_repetition_penalty);
+        if (cfg.contains("max_new_tokens")) require_value(cfg, "max_new_tokens", speech_step_limit);
+    }
+
+    static void check_merges(const P& root) {
+        // The native tokenizer derives BPE ranks from vocab.json. Verify that the
+        // explicit merge table defines the same ordered vocabulary.
+        const auto vocab = config_object(root / "vocab.json");
+        std::ifstream input(root / "merges.txt");
+        S line;
+        size_t rank = 256;
+        bool first = true;
+        while (std::getline(input, line)) {
+            if (line.ends_with('\r')) line.pop_back();
+            if (std::exchange(first, false) && line == "#version: 0.2") continue;
+            const auto split = line.find(' ');
+            check(split != S::npos && split && split + 1 < line.size(), "invalid Qwen3-TTS merges.txt");
+            const auto left = vocab.if_contains(line.substr(0, split));
+            const auto right = vocab.if_contains(line.substr(split + 1));
+            line.erase(split, 1);
+            // load_qwen3_vl has already verified the integer IDs and alphabet.
+            check(left && right && left->to_number<uint64_t>() < rank && right->to_number<uint64_t>() < rank &&
+                      get(vocab, line) == rank, "inconsistent Qwen3-TTS merges.txt");
+            ++rank;
+        }
+        check(input.eof() && !input.bad() && rank == vocab.size(), "incomplete Qwen3-TTS merges.txt");
+    }
+
     static void check_tokenizer(const P& root) {
         const auto cfg = config_object(root / "tokenizer_config.json");
         require_value(cfg, "tokenizer_class", "Qwen2Tokenizer");
@@ -156,6 +220,9 @@ struct QwenSpeech {
         require_value(cfg, "split_special_tokens", false);
         require_value(cfg, "eos_token", "<|im_end|>");
         require_value(cfg, "pad_token", "<|endoftext|>");
+        for (auto key : {"bos_token", "unk_token"}) {
+            check(get(cfg, key).is_null(), "unsupported Qwen3-TTS "s + key);
+        }
         const auto& added = section(cfg, "added_tokens_decoder");
         // Added tokens must not shadow the two ordinary pieces of the prompt.
         std::set<S> contents{"assistant", "\n"};
@@ -184,11 +251,31 @@ struct QwenSpeech {
         special(engine::gpu::speech_tts_bos, "<tts_text_bos>");
         special(engine::gpu::speech_tts_eos, "<tts_text_eod>");
 
+        special(151674, "<tts_text_bos_single>");
+        const auto* extra = cfg.if_contains("additional_special_tokens");
+        check(extra && extra->is_array(), "invalid additional_special_tokens");
+        std::set<S> listed;
+        for (const auto& name : extra->as_array()) {
+            check(name.is_string() && listed.insert(str(name)).second, "invalid additional_special_tokens");
+        }
+        for (const auto& [_, entry] : added) {
+            const auto& token = entry.as_object();
+            const auto name = field(token, "content");
+            const auto flag = get(token, "special");
+            check(flag.is_bool(), "invalid added token special flag");
+            if (listed.erase(name)) {
+                check(flag.as_bool(), "invalid additional_special_tokens");
+            } else if (flag.as_bool()) {
+                check(name == "<|endoftext|>" || name == "<tts_text_eod>", "incomplete additional_special_tokens");
+            }
+        }
+        check(listed.empty(), "unknown additional_special_tokens");
         const auto tokenizer = engine::QwenTokenizer::load_qwen3_vl(root);
         check(bool(tokenizer), "invalid Qwen3-TTS vocabulary");
         const auto prompt = tokenizer->encode("assistant\n");
         check(prompt && *prompt == std::vector<uint32_t>{engine::gpu::speech_assistant, engine::gpu::speech_newline},
               "invalid Qwen3-TTS assistant or newline vocabulary mapping");
+        check_merges(root);
     }
 
     static void require_rates(const O& cfg, const char* key, std::span<const unsigned> expected) {
@@ -208,10 +295,7 @@ struct QwenSpeech {
         require_value(cfg, "num_attention_heads", spec.heads);
         require_value(cfg, "num_key_value_heads", spec.kv_heads);
         require_value(cfg, "head_dim", spec.head_dim);
-        // The official encoder serializes its RoPE base as 10000.0.
-        const auto theta = get(cfg, "rope_theta");
-        check(theta == spec.rope_theta || (theta.is_double() && theta.as_double() == spec.rope_theta),
-              "unsupported Qwen3-TTS rope_theta");
+        require_number(cfg, "rope_theta", spec.rope_theta);
     }
 
     static bool is_base(const O& config) {
@@ -232,6 +316,12 @@ struct QwenSpeech {
         require_value(config, "tts_bos_token_id", engine::gpu::speech_tts_bos);
         require_value(config, "tts_eos_token_id", engine::gpu::speech_tts_eos);
         check_transformer(cfg, engine::gpu::speech_talker, "silu");
+        const auto& rope = section(cfg, "rope_scaling");
+        require_value(rope, "rope_type", "default");
+        require_value(rope, "type", "default");
+        require_value(rope, "interleaved", true);
+        require_value(rope, "mrope_section", A{24, 20, 20});
+        require_value(cfg, "codec_nothink_id", engine::gpu::speech_codec_nothink);
         require_value(cfg, "text_vocab_size", engine::gpu::speech_text_vocab_size);
         require_value(cfg, "text_hidden_size", engine::gpu::speech_talker.hidden);
         require_value(cfg, "vocab_size", engine::gpu::speech_talker_vocab_size);
@@ -246,6 +336,22 @@ struct QwenSpeech {
         require_value(predictor, "model_type", "qwen3_tts_talker_code_predictor");
         check_transformer(predictor, engine::gpu::speech_predictor, "silu");
         require_value(predictor, "vocab_size", engine::gpu::speech_codebook_size);
+        check(get(predictor, "rope_scaling").is_null(), "unsupported predictor rope_scaling");
+        for (const O* part : {&cfg, &predictor}) {
+            require_number(*part, "rms_norm_eps", engine::gpu::speech_language_eps);
+            require_value(*part, "use_sliding_window", false);
+            check(get(*part, "sliding_window").is_null(), "unsupported sliding_window");
+            const auto capacity = get(*part, "max_position_embeddings");
+            const auto limit = part == &cfg ? engine::gpu::speech_context : engine::gpu::speech_code_groups;
+            check((capacity.is_uint64() && capacity.as_uint64() >= limit) ||
+                      (capacity.is_int64() && capacity.as_int64() >= limit), "insufficient max_position_embeddings");
+            if (part == &predictor || part->contains("layer_types")) {
+                const auto types = get(*part, "layer_types");
+                check(types.is_array() && types.as_array().size() == part->at("num_hidden_layers").to_number<size_t>() &&
+                          std::ranges::all_of(types.as_array(), [](const V& v) { return v == "full_attention"; }),
+                      "unsupported Qwen3-TTS layer_types");
+            }
+        }
         check(get(predictor, "num_code_groups") == engine::gpu::speech_code_groups,
               "unsupported Qwen3-TTS code_predictor_config.num_code_groups");
         return cfg;
@@ -262,6 +368,28 @@ struct QwenSpeech {
         require_value(cfg, "encoder_valid_num_quantizers", engine::gpu::speech_code_groups);
         const auto& encoder = section(cfg, "encoder_config");
         const auto& decoder = section(cfg, "decoder_config");
+        require_number(encoder, "norm_eps", engine::gpu::speech_codec_eps);
+        require_number(decoder, "rms_norm_eps", engine::gpu::speech_codec_eps);
+        require_value(encoder, "audio_channels", 1);
+        require_value(encoder, "normalize", false);
+        require_value(encoder, "use_causal_conv", true);
+        require_value(encoder, "pad_mode", "constant");
+        require_value(encoder, "use_conv_shortcut", false);
+        require_value(encoder, "dtype", "float32");
+        require_number(encoder, "_frame_rate",
+                       double(engine::gpu::speech_sample_rate) / engine::gpu::speech_samples_per_frame);
+        require_value(encoder, "kernel_size", 7);
+        require_value(encoder, "last_kernel_size", 3);
+        require_value(encoder, "residual_kernel_size", 3);
+        require_value(encoder, "num_filters", 64);
+        require_value(encoder, "num_residual_layers", 1);
+        require_value(encoder, "compress", 2);
+        require_value(encoder, "codebook_dim", 256);
+        require_value(encoder, "vector_quantization_hidden_dimension", 256);
+        require_value(decoder, "latent_dim", 1024);
+        require_value(decoder, "decoder_dim", 1536);
+        require_value(decoder, "codebook_dim", 512);
+        require_value(decoder, "vector_quantization_hidden_dimension", 512);
         require_value(encoder, "sampling_rate", engine::gpu::speech_sample_rate);
         require_value(encoder, "codebook_size", engine::gpu::speech_codebook_size);
         require_value(decoder, "codebook_size", engine::gpu::speech_codebook_size);
@@ -293,6 +421,9 @@ struct QwenSpeech {
         check(codecFiles.contains("model.safetensors") && codecFiles.contains("config.json"),
               "missing speech tokenizer");
         check_codec(config_object(codec / "config.json"));
+        if (mainFiles.contains("generation_config.json")) {
+            check_generation(config_object(root / "generation_config.json"));
+        }
         auto inspect = [](const P& directory, const Files& files, engine::DType dtype) {
             for (const auto& [name, _] : files) {
                 check(!name.ends_with(".safetensors") || name == "model.safetensors",
@@ -321,7 +452,7 @@ struct QwenSpeech {
             auto bytes = t.bytes * (t.shape.size() == 2 ? 1 : 2);
             deviceBytes += (bytes + page - 1) / page * page;
             if (key.starts_with("talker.model.layers.") && key.ends_with("self_attn.k_proj.weight")) {
-                deviceBytes += 2 * 2 * 8704 * t.shape[1] * sizeof(float);
+                deviceBytes += 2 * 2 * engine::gpu::speech_context * t.shape[1] * sizeof(float);
             }
         }
         for (auto& [key, t] : tokenizer.tensors) {

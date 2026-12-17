@@ -141,7 +141,7 @@ namespace {
                             vector(key + ".weight", width),
                             ln ? vector(key + ".bias", width) : Buffer{},
                             width,
-                            key.starts_with("talker.") ? 1e-6f : 1e-5f);
+                            key.starts_with("talker.") ? float(speech_language_eps) : float(speech_codec_eps));
         }
         X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit) {
             bool lang = prefix.starts_with("talker."), enc = prefix.starts_with("encoder.");
@@ -198,18 +198,19 @@ namespace {
                     ids.push_back(speech_codec_eos);
                 }
                 for (auto j : *history) {
-                    v[j] *= v[j] < 0 ? 1.05f : 1 / 1.05f;
+                    v[j] *= v[j] < 0 ? float(speech_repetition_penalty) : 1 / float(speech_repetition_penalty);
                 }
             }
             for (auto j : ids) {
                 ensure(std::isfinite(v[j]), "Nonfinite speech logits");
             }
-            std::partial_sort(ids.begin(), ids.begin() + 50, ids.end(), [&](auto a, auto b) { return v[a] > v[b]; });
-            float w[50];
-            for (unsigned i = 0; i < 50; i++) {
-                w[i] = std::exp((v[ids[i]] - v[ids[0]]) / 0.9f);
+            std::partial_sort(ids.begin(), ids.begin() + speech_top_k, ids.end(),
+                              [&](auto a, auto b) { return v[a] > v[b]; });
+            float w[speech_top_k];
+            for (unsigned i = 0; i < speech_top_k; i++) {
+                w[i] = std::exp((v[ids[i]] - v[ids[0]]) / float(speech_temperature));
             }
-            return ids[std::discrete_distribution<unsigned>(w, w + 50)(random)];
+            return ids[std::discrete_distribution<unsigned>(w, w + speech_top_k)(random)];
         }
         F predict(Frame& frame, X hidden) {
             ensure(hidden.c == 2048, "Speech hidden extent");
@@ -288,7 +289,7 @@ namespace {
                 x = fresh;
             }
             x = fc(x, p + "pre_transformer.input_proj", true);
-            x = transformer(x, p + "pre_transformer", state.kv, state.position, 8704);
+            x = transformer(x, p + "pre_transformer", state.kv, state.position, speech_context);
             state.position += x.n;
             x = fc(x, p + "pre_transformer.output_proj", true);
             // The first chunk can contain hundreds of reference frames. Never
@@ -513,7 +514,7 @@ namespace {
         };
         for (unsigned step = 0; step < speech_step_limit; step++) {
             m.start();
-            auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, 8704);
+            auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, speech_context);
             pos += x.n;
             auto logits = m.fc(x, "talker.codec_head");
             m.sync();

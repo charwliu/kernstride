@@ -309,8 +309,14 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
         check(kv && (S(kv) == "bf16" || (context && S(kv) == "int8")), "KV format");
         const auto root = checkpoint_path(checkpoint);
         if (!context && fs::is_regular_file(root / "config.json")) {
-            auto cfg = object(root / "config.json");
-            if (get(cfg, "model_type") == "qwen3_tts") {
+            const auto raw = read(root / "config.json");
+            boost::system::error_code ec;
+            auto parsed = j::parse(raw, ec);
+            check(!ec && parsed.is_object(), "invalid config.json");
+            const auto& cfg = parsed.as_object();
+            if (get(cfg, "model_type") == "qwen3_tts" || cfg.contains("tts_model_type")) {
+                check(get(cfg, "model_type") == "qwen3_tts", "invalid Qwen3-TTS model_type");
+                check(bool(engine::json::parse(raw)), "invalid Qwen3-TTS config.json");
                 check(executable && fs::is_regular_file(executable) && mode && S(mode) == "native",
                       "Qwen3-TTS configuration");
                 auto worker = fs::canonical(executable).parent_path() / "ks_speech_worker";

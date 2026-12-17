@@ -14,6 +14,7 @@ exe = build / "kernstride"
 api = ctypes.CDLL(str(build / "libks_inference.dylib"))
 api.ks_model_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p]
 api.ks_model_open.restype = ctypes.c_void_p
+api.ks_model_close.argtypes = [ctypes.c_void_p]
 api.ks_error_message.restype = ctypes.c_char_p
 
 
@@ -104,7 +105,7 @@ def check_config(snapshot, component, section, key, expected, wrong):
                 malformed = (expected[:-1], expected + [1], [float(expected[0]), *expected[1:]], expected[0])
             elif expected is dict:
                 malformed = (0,)
-            elif key == "rope_theta":
+            elif key == "rope_theta" or isinstance(expected, float):
                 malformed = (expected + 0.5,)
             else:
                 malformed = (float(expected),)
@@ -137,7 +138,7 @@ def check_token_mappings(snapshot):
         link_snapshot(root, component, snapshot)
         config = json.loads((snapshot / component).read_text())
         added = config["added_tokens_decoder"]
-        for key in ("151643", "151644", "151645", "151671", "151672", "151673"):
+        for key in ("151643", "151644", "151645", "151671", "151672", "151673", "151674"):
             token = added.pop(key)
             for replacement in (None, dict(token, content="<invalid>"), dict(token, special=False),
                                 dict(token, normalized=True), dict(token, single_word=True),
@@ -162,6 +163,58 @@ def check_token_mappings(snapshot):
             reject_snapshot(root, "tokenizer_config.json")
 
 
+def check_mutations(snapshot, component, cases):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, component, snapshot)
+        original = (snapshot / component).read_text()
+        for path, wrong, error in cases:
+            cfg = json.loads(original)
+            parts = path.split(".")
+            obj = cfg
+            for key in parts[:-1]:
+                obj = obj[key]
+            obj[parts[-1]] = wrong
+            (root / component).write_text(json.dumps(cfg))
+            reject_snapshot(root, error)
+        duplicate = '{"x":1,"x":2,' + original.lstrip()[1:]
+        for invalid in ("[]", "{", duplicate):
+            (root / component).write_text(invalid)
+            reject_snapshot(root, component.name)
+
+
+def check_merges(snapshot):
+    component = Path("merges.txt")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, component, snapshot)
+        path = root / component
+        lines = (snapshot / component).read_text().splitlines(keepends=True)
+        for data in ("broken", "#version: 0.2\n" * 2 + "".join(lines), "".join(lines[:-1]), "".join([lines[1], lines[0], *lines[2:]]),
+                     "".join(lines) + "\nx y\n"):
+            path.write_text(data)
+            reject_snapshot(root, "merges.txt")
+
+
+def check_generation(snapshot):
+    component = Path("generation_config.json")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, component, snapshot)
+        path = root / component
+        # A missing file and a partial declaration both inherit native defaults.
+        for defaults in (None, {"top_p": 1, "temperature": 0.9}):
+            if defaults is not None:
+                path.write_text(json.dumps(defaults))
+            model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
+            assert model, api.ks_error_message()
+            api.ks_model_close(model)
+        for key, value in json.loads((snapshot / component).read_text()).items():
+            for bad in (False if isinstance(value, bool) else value / 2, str(value), None):
+                path.write_text(json.dumps({key: bad}))
+                reject_snapshot(root, key)
+
+
 main = Path("config.json")
 codec = Path("speech_tokenizer/config.json")
 talker = ("talker_config",)
@@ -172,10 +225,43 @@ check_config(base, main, ("speaker_encoder_config",), "sample_rate", 24000, 1600
 
 for snapshot in (base, *custom):
     check_token_mappings(snapshot)
+    check_merges(snapshot)
+    check_generation(snapshot)
+    changes = [
+        ("talker_config.sliding_window", 72, "sliding_window"),
+        ("talker_config.code_predictor_config.sliding_window", 72, "sliding_window"),
+        ("talker_config.code_predictor_config.rope_scaling", {}, "rope_scaling"),
+        ("talker_config.layer_types", ["full_attention"] * 27 + ["sliding_attention"], "layer_types"),
+    ]
+    for control in (2148, 2149, 2150, 2154, 2155, 2156, 2157):
+        changes.append(("talker_config.codec_language_id.english", control, "language id"))
+        if snapshot != base:
+            changes.append(("talker_config.spk_id.vivian", control, "speaker id"))
+    if snapshot != base:
+        for bad in ("unknown", True, None, 42):
+            changes.append(("talker_config.spk_is_dialect.eric", bad, "spk_is_dialect"))
+    check_mutations(snapshot, main, changes)
+    check_mutations(snapshot, Path("tokenizer_config.json"), [
+        ("bos_token", "<invalid>", "bos_token"),
+        ("unk_token", "<invalid>", "unk_token"),
+        ("additional_special_tokens", [], "additional_special_tokens"),
+        ("additional_special_tokens", ["<tts_pad>", "<tts_pad>"], "additional_special_tokens"),
+    ])
     tokenizer = Path("tokenizer_config.json")
     predictor = talker + ("code_predictor_config",)
     for component, section, key, expected, wrong in (
+        (main, talker, "codec_nothink_id", 2155, 2150),
+        (main, talker, "max_position_embeddings", 32768, 8703),
+        (main, predictor, "max_position_embeddings", 65536, 15),
+        (main, talker, "use_sliding_window", False, True),
+        (main, predictor, "use_sliding_window", False, True),
+        (main, predictor, "layer_types", ["full_attention"] * 5, ["sliding_attention"] * 5),
+        (main, talker + ("rope_scaling",), "type", "default", "linear"),
+        (main, talker + ("rope_scaling",), "rope_type", "default", "linear"),
+        (main, talker + ("rope_scaling",), "interleaved", True, False),
+        (main, talker + ("rope_scaling",), "mrope_section", [24, 20, 20], [20, 24, 20]),
         (main, (), "architectures", ["Qwen3TTSForConditionalGeneration"], ["wrong"]),
+        (main, (), "model_type", "qwen3_tts", "wrong"),
         (main, (), "tokenizer_type", "qwen3_tts_tokenizer_12hz", "wrong"),
         (main, (), "tts_model_type", "base" if snapshot == base else "custom_voice", "wrong"),
         (main, (), "tts_model_size", "1b7", "wrong"),
@@ -212,6 +298,25 @@ for snapshot in (base, *custom):
         (codec, (), "encode_downsample_rate", 1920, 960),
         (codec, (), "decode_upsample_rate", 1920, 960),
         (codec, (), "encoder_valid_num_quantizers", 16, 8),
+        (codec, ("encoder_config",), "audio_channels", 1, 2),
+        (codec, ("encoder_config",), "normalize", False, True),
+        (codec, ("encoder_config",), "use_causal_conv", True, False),
+        (codec, ("encoder_config",), "pad_mode", "constant", "reflect"),
+        (codec, ("encoder_config",), "use_conv_shortcut", False, True),
+        (codec, ("encoder_config",), "dtype", "float32", "float16"),
+        (codec, ("encoder_config",), "_frame_rate", 12.5, 25),
+        (codec, ("encoder_config",), "kernel_size", 7, 9),
+        (codec, ("encoder_config",), "last_kernel_size", 3, 5),
+        (codec, ("encoder_config",), "residual_kernel_size", 3, 5),
+        (codec, ("encoder_config",), "num_filters", 64, 32),
+        (codec, ("encoder_config",), "num_residual_layers", 1, 2),
+        (codec, ("encoder_config",), "compress", 2, 4),
+        (codec, ("encoder_config",), "codebook_dim", 256, 128),
+        (codec, ("encoder_config",), "vector_quantization_hidden_dimension", 256, 128),
+        (codec, ("decoder_config",), "latent_dim", 1024, 512),
+        (codec, ("decoder_config",), "decoder_dim", 1536, 768),
+        (codec, ("decoder_config",), "codebook_dim", 512, 256),
+        (codec, ("decoder_config",), "vector_quantization_hidden_dimension", 512, 256),
         (codec, ("encoder_config",), "sampling_rate", 24000, 16000),
         (codec, ("encoder_config",), "codebook_size", 2048, 1024),
         (codec, ("decoder_config",), "codebook_size", 2048, 1024),
@@ -234,6 +339,8 @@ for snapshot in (base, *custom):
         (codec, ("decoder_config",), (512, 1024, 8, 16, 16, 64, 10000)),
     ):
         activation = "gelu" if section == ("encoder_config",) else "silu"
+        eps = "norm_eps" if section == ("encoder_config",) else "rms_norm_eps"
+        check_config(snapshot, component, section, eps, 1e-6 if component == main else 1e-5, 0.01)
         check_config(snapshot, component, section, "hidden_act", activation, "relu")
         check_config(snapshot, component, section, "attention_bias", False, True)
         for key, expected in zip(fields, dimensions, strict=True):
