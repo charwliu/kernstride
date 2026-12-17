@@ -141,6 +141,7 @@ inline uint64_t streamed_savings(const P& root, const O& entry) {
 struct PreparedRequest {
     struct VisualSpan {
         uint64_t start, end;
+        S feature;
     };
     S payload;
     int tokens, budget;
@@ -162,8 +163,12 @@ struct Model {
                 auto& v = segment.at(1);
                 if (v.is_array()) {
                     const auto start = count;
-                    count += v.at(1).to_number<int>() * v.at(2).to_number<int>();
-                    visual.push_back({uint64_t(start), uint64_t(count)});
+                    const int h = v.at(1).to_number<int>(), w = v.at(2).to_number<int>();
+                    count += h * w;
+                    visual.push_back({uint64_t(start), uint64_t(count),
+                                      image_grid::feature_prefix(str(v.at(8)), v.at(5) == 248057, v.at(6).as_bool(),
+                                                                 v.at(3).to_number<unsigned>(),
+                                                                 v.at(4).to_number<unsigned>(), h, w)});
                     parts.emplace_back(segment);
                 } else {
                     auto ids = tokenizer.encode(str(v), segment.at(0).as_bool());

@@ -192,6 +192,12 @@ static void worker_errors() {
         worker.pending = S(raw) + "\n";
         expect_error(503, "invalid_worker_reply", [&] { worker.generation_part(false); });
     }
+    for (bool prefill : {true, false}) {
+        worker.pending = "\"\"\n";
+        expect_error(503, "invalid_worker_reply", [&] { worker.generation_part(prefill); });
+    }
+    worker.pending = "\" \"\n";
+    check(worker.generation_part(true) == " ", "whitespace is a valid text fragment");
     worker.pending = "null\n\"ok\"\n";
     check(worker.generation_part(true).is_null() && worker.generation_part(false) == "ok", "prefill handshake");
     worker.slot = 9;
@@ -745,8 +751,19 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
             expect_error(503, "invalid_worker_reply", [&] { permit.pin(bad, 512); });
         }
         for (auto source : {"ram", "ssd"}) {
-            expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, 1024, source}, 512); });
+            expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, 2048, source}, 512); });
         }
+        opt.disk = 1;
+        auto& capacity = shared_memory.data->capacity;
+        const auto saved = capacity;
+        capacity = 1 << 20;
+        for (auto source : {"ram", "ssd"}) {
+            for (int bytes : {1, 511, 512}) {
+                expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{128, bytes, source}, 512); });
+            }
+            permit.pin(A{128, 1024, source}, 512);
+        }
+        capacity = saved;
         opt.disk = 8192;
         expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, snapshot_limit + 1, "ssd"}, 512); });
         opt.disk = 1;
@@ -755,7 +772,7 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         permit.pin(A{128, 0, "live"}, 512);
         permit.live_floor = 0;
         permit.pin(A{0, 0, "cold"}, 512);
-        permit.pin(A{256, 1024, "ssd"}, 512);
+        permit.pin(A{256, 2048, "ssd"}, 512);
         auto activate = [&](const S& lines) {
             slot.child.pending = lines + "\n";
             return prepare_prefix(permit, request, *model);
@@ -767,18 +784,18 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
                          R"({"cached":256,"source":"ssd","restore_ms":-1})",
                          R"({"cached":256,"source":"ssd","restore_ms":-1e-400})",
                          R"({"cached":256,"source":"ssd","restore_ms":1e400})",
-                         R"([256,1024,"ssd"])", R"([256,0,"live"])"}) {
+                         R"([256,2048,"ssd"])", R"([256,0,"live"])"}) {
             expect_error(503, "invalid_worker_reply", [&] { activate(bad); });
-            permit.pin(A{256, 1024, "ssd"}, 512);
+            permit.pin(A{256, 2048, "ssd"}, 512);
         }
         auto invalid_decode = [&](A indices) {
             expect_error(503, "invalid_worker_reply", [&] {
                 activate(serialize(O{{"decode", indices}}) + "\n" + R"({"cached":256,"source":"ssd","restore_ms":0})");
             });
-            permit.pin(A{256, 1024, "ssd"}, 512);
+            permit.pin(A{256, 2048, "ssd"}, 512);
         };
         invalid_decode({0}); // No media in the request.
-        permit.visual = {{260, 264}, {270, 274}};
+        permit.visual = {{260, 264, "first"}, {270, 274, "second"}};
         for (const auto& bad : {A{}, A{-1}, A{1.5}, A{"1"}, A{2}, A{1, 1}, A{1, 0}}) {
             invalid_decode(bad);
         }
@@ -791,7 +808,7 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
             activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0})");
         });
         permit.live_floor = 0;
-        permit.pin(A{256, 1024, "ssd"}, 258); // Only the fallback has room for continuations.
+        permit.pin(A{256, 2048, "ssd"}, 258); // Only the fallback has room for continuations.
         result = activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0.125})");
         check(Output::cached_count(result, 512) == 0, "snapshot fallback to cold");
         slot.child.pending = "null\nnull\n\"ok\"\nnull\n";
@@ -799,7 +816,7 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
                   permit.generation_part() == "ok", "prefill after fallback");
         expect_error(503, "invalid_worker_reply", [&] { permit.generation_part(); });
         for (int remaining : {1, 2, 3}) {
-            permit.pin(A{256, 1024, "ssd"}, 256 + remaining);
+            permit.pin(A{256, 2048, "ssd"}, 256 + remaining);
             activate(R"({"cached":256,"source":"ssd","restore_ms":0})");
             slot.child.pending = "null\nnull\n";
             if (remaining == 3) check(permit.generation_part().is_null(), "one prefill continuation");
@@ -886,9 +903,10 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
         if (valid) run();
         else expect_error(503, "invalid_worker_reply", run);
     };
-    auto ssd = [](int at) { return A{at, 1024, "ssd"}; };
+    auto ssd = [](int at) { return A{at, 4096, "ssd"}; };
     trial(0, {128, 0, "live"}, {}, {}, false);
     trial(0, ssd(192), {128, 0, "live"}, {}, false);
+    trial(0, ssd(192), {64, 256, "ssd"}, {}, false);
     trial(0, ssd(192), ssd(64), {}, true);
     trial(128, {0, 0, "cold"}, {}, {}, false);
     trial(128, ssd(64), {}, {}, false);
@@ -920,6 +938,24 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     trial(0, ssd(start + 4), {}, {1}, true);
     trial(0, ssd(second + 4), {}, {1}, false);
     trial(0, ssd(second + 4), ssd(second), {1}, true);
+
+    check(image_grid::feature_prefix("decoder", false, false, 64, 96, 2, 3) ==
+              "decoder/image-grid-v2/00/64/96/2/3/" &&
+              image_grid::feature_prefix("decoder", true, true, 64, 96, 2, 3) ==
+              "decoder/patch1/11/64/96/2/3/", "visual cache key compatibility");
+    // The first uncovered occurrence owns the feature, even when the worker
+    // requests only the later copy. A covered occurrence is not a candidate.
+    auto& jobs = request.media.jobs;
+    jobs[1].patches = jobs[0].patches;
+    trial(0, ssd(start), {}, {0, 1}, false);
+    trial(0, ssd(start), {}, {1}, false);
+    trial(0, ssd(start), {}, {0}, true);
+    trial(0, ssd(start + 4), {}, {1}, true);
+    trial(0, ssd(second), ssd(start), {1}, false);
+    // The same digest on a different source raster is a different feature.
+    request.segments.at(jobs[1].offset + 1).at(1).at(3) = 128;
+    prepared = model->prepare(request);
+    trial(0, ssd(start), {}, {0, 1}, true);
     opt.disk = 0;
     runtime.release();
 }

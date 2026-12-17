@@ -339,7 +339,8 @@ namespace {
         }
         V generation_part(bool prefill) {
             auto part = receive();
-            require_reply(part.is_string() || part.is_array() || (prefill && part.is_null()));
+            require_reply((part.is_string() && !part.as_string().empty()) || part.is_array() ||
+                          (prefill && part.is_null()));
             return part;
         }
     };
@@ -410,6 +411,10 @@ namespace {
                     pinned = r.media.jobs.at(i).patches;
                 }
             }
+            check(patches.size() == permit.visual.size(), "visual group count", 503);
+            for (size_t i = 0; i < patches.size(); ++i) {
+                permit.visual[i].feature += str(patches[i]);
+            }
             child.send(serialize(patches));
         }
         permit.pin(child.receive(), prepared.tokens);
@@ -429,10 +434,17 @@ namespace {
             const auto& groups = permit.visual;
             const auto& indices = needed->as_array();
             child.require_reply(!indices.empty() && indices.size() <= groups.size());
-            uint64_t next = 0;
+            // Match the worker's first occurrence per feature in the unrestored suffix.
+            // A later copy is invalid even when its earlier index was not requested.
+            std::set<std::string_view> seen;
+            size_t next = 0;
             for (const auto& index : indices) {
                 const auto i = child.reply_count(index);
                 child.require_reply(i >= next && i < groups.size() && groups[i].start >= permit.slot.pinned_position);
+                for (; next < i; ++next) {
+                    if (groups[next].start >= permit.slot.pinned_position) seen.insert(groups[next].feature);
+                }
+                child.require_reply(seen.insert(groups[i].feature).second);
                 next = i + 1;
             }
             r.media.resolve(scope, &needed->as_array(), {child.deadline, child.cancelled});

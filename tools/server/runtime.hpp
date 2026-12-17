@@ -460,11 +460,13 @@ struct Runtime {
             child.require_reply(std::ranges::none_of(visual, [at](const auto& span) {
                 return span.start < at && at < span.end;
             }));
+            // Snapshots contain one uint32_t per token and nonempty state blocks.
+            const bool fits_snapshot = bytes && at <= (bytes - 1) / sizeof(uint32_t) &&
+                                       bytes <= std::min(capacity, snapshot_limit);
             child.require_reply((source == "cold" && !live_floor && !at && !bytes) ||
                                 (source == "live" && !bytes && valid_live(at, limit) &&
                                  (at == live_floor || !visual.empty())) ||
-                                ((source == "ram" || source == "ssd") && at > live_floor && at < limit && bytes &&
-                                 bytes <= std::min(capacity, snapshot_limit)));
+                                ((source == "ram" || source == "ssd") && at > live_floor && at < limit && fits_snapshot));
             std::lock_guard lock(owner.mutex);
             check(generation == slot.generation && slot.committed == position, "stale prefix lease", 409);
             if (!replacement) prompt_tokens = limit;

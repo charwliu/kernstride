@@ -209,9 +209,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             require(bytes && bytes <= 4096 * 1536 * 2, ErrorCode::resource_limit, "Patch extent");
             const auto& digest = digests.array()[media_index++].string();
             require(digest.size() == 64, ErrorCode::invalid_argument, "Visual digest");
-            v.key = v.decoder + "/" + std::string(v.video ? "patch1" : ks::image_grid::version) + "/" +
-                    std::to_string(v.video) + std::to_string(v.padded) + "/" + std::to_string(v.sh) + "/" +
-                    std::to_string(v.sw) + "/" + std::to_string(v.h) + "/" + std::to_string(v.w) + "/" + digest;
+            v.key = ks::image_grid::feature_prefix(v.decoder, v.video, v.padded, v.sh, v.sw, v.h, v.w) + digest;
             // Timestamp text affects language history only. The tower sees the
             // same ordered patch pair even if the requested time range changes.
             cache.add_media(v.start, v.h, v.w, v.key + "/" + v.sampling);

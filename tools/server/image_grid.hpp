@@ -1,11 +1,20 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <string_view>
 #include <utility>
 
 namespace ks::image_grid {
 inline constexpr char version[] = "image-grid-v2";
+
+// Shared by the worker cache and the receiver's decode-index validation.
+// Append the verified patch digest after the media handshake.
+inline std::string feature_prefix(const std::string& decoder, bool video, bool padded,
+                                  unsigned sh, unsigned sw, unsigned h, unsigned w) {
+    return decoder + "/" + (video ? "patch1" : version) + "/" + std::to_string(video) + std::to_string(padded) +
+           "/" + std::to_string(sh) + "/" + std::to_string(sw) + "/" + std::to_string(h) + "/" + std::to_string(w) + "/";
+}
 
 struct Statistics {
     unsigned pixels, contrast, edges, fine, flat;
