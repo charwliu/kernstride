@@ -112,11 +112,14 @@ struct QwenSpeechAudit {
             repeated.append(try Data(contentsOf: output))
         }
         precondition(repeated[0] == repeated[1])
-        for (mode, transcript) in [("icl", phrase), ("icl-auto", "")] {
-            let out = dir.appendingPathComponent(mode + ".wav")
+        var automatic: Data?
+        for (mode, transcript, locale) in [("icl", phrase, "zh-cn"), ("icl-auto", "", "zh-CN"),
+                                           ("icl-auto", "", "zh"), ("icl-auto", "", "zh_CN"),
+                                           ("icl-auto", "", "zh-Hans-CN")] {
+            let out = dir.appendingPathComponent(mode + "-" + locale + ".wav")
             var completed = 0
             let request = InferenceRequest.cloneVoice(text: target, referenceAudio: reference,
-                                                       referenceText: transcript, locale: "zh-cn", output: out)
+                                                       referenceText: transcript, locale: locale, output: out)
             for try await event in base.events(request) {
                 let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
                 precondition(item["type"] as? String == "speech.completed" && item["mode"] as? String == mode)
@@ -124,6 +127,14 @@ struct QwenSpeechAudit {
                 completed += 1
             }
             precondition(completed == 1)
+            if mode == "icl-auto" {
+                let bytes = try Data(contentsOf: out)
+                if let automatic {
+                    precondition(automatic == bytes, "Equivalent locales selected different reference audio")
+                    continue
+                }
+                automatic = bytes
+            }
             var result = ""
             for try await event in system.events(.recognize(audio: out)) {
                 let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]

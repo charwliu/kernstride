@@ -83,7 +83,7 @@ struct QwenSpeechOptions {
     }
 
     const S& language(std::string_view locale) const {
-        auto it = languages.find(lowercase(S(locale.substr(0, locale.find('-')))));
+        auto it = languages.find(lowercase(S(locale.substr(0, locale.find_first_of("-_")))));
         check(it != languages.end(), "language");
         return it->second;
     }
@@ -219,6 +219,13 @@ struct QwenSpeech {
             if (id < alphabet.size()) alphabet[id] = piece;
         }
         check(std::ranges::is_sorted(alphabet), "invalid Qwen3-TTS byte alphabet");
+        // Both native 1.7B snapshots use the same embedding row order. Hash
+        // NUL-delimited ByteLevel glyphs in ID order, independent of JSON layout.
+        S ranked;
+        for (const auto piece : alphabet) {
+            ranked.append(piece);
+            ranked.push_back('\0');
+        }
         std::ifstream input(root / "merges.txt");
         S line;
         size_t rank = alphabet.size();
@@ -234,9 +241,24 @@ struct QwenSpeech {
             // load_qwen3_vl has already verified the integer IDs and alphabet.
             check(left && right && left->to_number<uint64_t>() < rank && right->to_number<uint64_t>() < rank &&
                       get(vocab, line) == rank, "inconsistent Qwen3-TTS merges.txt");
+            ranked.append(line);
+            ranked.push_back('\0');
             ++rank;
         }
         check(input.eof() && !input.bad() && rank == vocab.size(), "incomplete Qwen3-TTS merges.txt");
+        check(sha(ranked) == "60a117084c8d00c323d318ca390e52dd455fafda25c730b974583abe39cfabad",
+              "unsupported Qwen3-TTS vocabulary ranks");
+    }
+
+    static void check_preprocessor(const P& path, bool audio) {
+        const auto cfg = config_object(path);
+        if (audio) {
+            if (cfg.contains("feature_extractor_type")) require_value(cfg, "feature_extractor_type", "EncodecFeatureExtractor");
+            if (cfg.contains("sampling_rate")) require_value(cfg, "sampling_rate", engine::gpu::speech_sample_rate);
+            if (cfg.contains("feature_size")) require_value(cfg, "feature_size", 1);
+        } else if (cfg.contains("processor_class")) {
+            require_value(cfg, "processor_class", "Qwen3TTSProcessor");
+        }
     }
 
     static void check_tokenizer(const P& root) {
@@ -471,6 +493,8 @@ struct QwenSpeech {
         check(codecFiles.contains("model.safetensors") && codecFiles.contains("config.json"),
               "missing speech tokenizer");
         check_codec(config_object(codec / "config.json"));
+        if (mainFiles.contains("preprocessor_config.json")) check_preprocessor(root / "preprocessor_config.json", false);
+        if (codecFiles.contains("preprocessor_config.json")) check_preprocessor(codec / "preprocessor_config.json", true);
         if (mainFiles.contains("generation_config.json")) {
             check_generation(config_object(root / "generation_config.json"));
         }

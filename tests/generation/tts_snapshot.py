@@ -18,12 +18,12 @@ api.ks_model_close.argtypes = [ctypes.c_void_p]
 api.ks_error_message.restype = ctypes.c_char_p
 
 
-def link_snapshot(root, component, snapshot=base):
+def link_snapshot(root, component, snapshot=base, *other_private):
     # Only metadata is needed for the rejected component. Never modify the source.
     for folder in ("", "speech_tokenizer"):
         (root / folder).mkdir(exist_ok=True)
         for source in (snapshot / folder).iterdir():
-            if source.name == "speech_tokenizer" or source.relative_to(snapshot) == component:
+            if source.name == "speech_tokenizer" or source.relative_to(snapshot) in (component, *other_private):
                 continue
             (root / folder / source.name).symlink_to(source)
 
@@ -232,6 +232,46 @@ def accept_snapshot(root):
     api.ks_model_close(model)
 
 
+def check_rank_identity(snapshot):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, Path("vocab.json"), snapshot, Path("merges.txt"))
+        vocab = json.loads((snapshot / "vocab.json").read_text())
+        lines = (snapshot / "merges.txt").read_text().splitlines()
+        # The row order, not serialization details, binds tokens to embeddings.
+        (root / "vocab.json").write_text(json.dumps(vocab, sort_keys=True, ensure_ascii=False))
+        (root / "merges.txt").write_text("#version: 0.2\r\n" + "\r\n".join(lines))
+        accept_snapshot(root)
+        # Both files still agree after swapping adjacent merge ranks.
+        index = vocab["hello"] - 256
+        assert lines[index:index + 2] == ["h ello", "ĠN ick"]
+        lines[index], lines[index + 1] = lines[index + 1], lines[index]
+        vocab["hello"], vocab["ĠNick"] = vocab["ĠNick"], vocab["hello"]
+        (root / "vocab.json").write_text(json.dumps(vocab))
+        (root / "merges.txt").write_text("\n".join(lines))
+        reject_snapshot(root, "vocabulary ranks")
+
+
+def check_preprocessors(snapshot):
+    main = Path("preprocessor_config.json")
+    audio = Path("speech_tokenizer/preprocessor_config.json")
+    check_mutations(snapshot, main, [("processor_class", "wrong", "processor_class")])
+    check_mutations(snapshot, audio, [
+        ("feature_extractor_type", "wrong", "feature_extractor_type"),
+        ("feature_size", 2, "feature_size"),
+        ("sampling_rate", 16000, "sampling_rate"),
+        ("sampling_rate", 24000.0, "sampling_rate"),
+        ("sampling_rate", None, "sampling_rate"),
+    ])
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, main, snapshot, audio, Path("speech_tokenizer/configuration.json"))
+        accept_snapshot(root)
+        (root / main).write_text('{"padding_side":"right"}')
+        (root / audio).write_text('{"sampling_rate":24000,"chunk_length_s":1,"overlap":1}')
+        accept_snapshot(root)
+
+
 def check_ignored_metadata():
     # Native text limits and codec KV allocation are independent of these
     # upstream defaults. The reference encoder does not perform upsampling.
@@ -293,6 +333,8 @@ check_config(base, main, ("speaker_encoder_config",), "sample_rate", 24000, 1600
 for snapshot in (base, *custom):
     check_token_mappings(snapshot)
     check_merges(snapshot)
+    check_rank_identity(snapshot)
+    check_preprocessors(snapshot)
     check_generation(snapshot)
     changes = [
         ("talker_config.sliding_window", 72, "sliding_window"),

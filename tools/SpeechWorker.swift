@@ -32,7 +32,8 @@ struct Request: Decodable {
     let speed: Double?
 
     func matchesLocale(_ tag: String) -> Bool {
-        tag.replacingOccurrences(of: "_", with: "-").caseInsensitiveCompare(locale) == .orderedSame
+        let requested = locale.replacingOccurrences(of: "_", with: "-")
+        return tag.replacingOccurrences(of: "_", with: "-").caseInsensitiveCompare(requested) == .orderedSame
     }
 }
 

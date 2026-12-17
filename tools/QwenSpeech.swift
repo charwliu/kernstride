@@ -2,6 +2,24 @@ import Foundation
 import AVFoundation
 import Speech
 
+// Cloning selects a language, unlike an explicit system voice or ASR request.
+// Prefer an exact tag, then the same likely script and region. Resolve ties
+// deterministically instead of relying on the order of installed assets.
+private func referenceLocale(_ q: Request, _ installed: [Locale]) -> Locale? {
+    let requested = Locale(identifier: q.locale).language
+    guard let code = requested.languageCode else { return nil }
+    func rank(_ candidate: Locale) -> Int {
+        if q.matchesLocale(candidate.identifier) { return 0 }
+        let language = candidate.language
+        if language.maximalIdentifier == requested.maximalIdentifier { return 1 }
+        if language.script == requested.script { return 2 }
+        return 3
+    }
+    return installed.filter { $0.language.languageCode == code }.min {
+        (rank($0), $0.identifier) < (rank($1), $1.identifier)
+    }
+}
+
 func qwenSpeech(_ q: Request) async throws {
     guard let path = q.reference else { throw Failure("Missing reference audio") }
     var format: [String:Any] = ["type":"ready", "voice":q.voice ?? ""]
@@ -19,9 +37,7 @@ func qwenSpeech(_ q: Request) async throws {
     guard (24000...720000).contains(signal.count), signal.allSatisfy(\.isFinite),
           signal.contains(where: { abs($0) > 0.0001 }) else { throw Failure("Empty or invalid voice reference") }
     try signal.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: path + ".pcm"), options: .withoutOverwriting) }
-    if referenceText == nil, let locale = await SpeechTranscriber.installedLocales.first(where: {
-        q.matchesLocale($0.identifier)
-    }) {
+    if referenceText == nil, let locale = referenceLocale(q, await SpeechTranscriber.installedLocales) {
         let decoded = try await recognize(audio(path), locale, segments: false)
         let text = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 8192 else {
