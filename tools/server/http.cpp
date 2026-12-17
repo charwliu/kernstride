@@ -554,7 +554,7 @@ namespace {
                 result = model->entry;
                 if (op == "capabilities") {
                     auto& m = model->entry;
-                    result = capability_profile(m, model->digest, opt.mode, opt.kv, opt.rows, visual(m), opt.video);
+                    result = capability_profile(m, model->digest, opt.mode, opt.kv, opt.rows, vision_artifacts_supported(m), opt.video);
                 }
             } else if (op == "clear") {
                 runtime.release({}, true);

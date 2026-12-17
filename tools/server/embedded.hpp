@@ -386,7 +386,7 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
         descriptor["context"] = context;
         descriptor["mode"] = mode;
         descriptor["kv_format"] = opt.kv;
-        const bool vision = visual(m->entry);
+        const bool vision = vision_artifacts_supported(m->entry);
         descriptor["visual"] = vision;
         descriptor["tasks"] = A{"chat"};
         descriptor["inputs"] = vision ? A{"text", "image", "video"} : A{"text"};

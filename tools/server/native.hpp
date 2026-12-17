@@ -206,9 +206,11 @@ struct Media {
     static void clear();
 };
 bool visual(const O&);
+// Server requests validate the tokenizer separately in Model::resolve.
+bool vision_artifacts_supported(const O&);
 inline image_grid::VisionProfile request_profile(const O& entry, const S& first_media) {
     if (!first_media.empty()) {
-        check(visual(entry), first_media + ".type");
+        check(vision_artifacts_supported(entry), first_media + ".type");
     }
     return vision_profile(entry);
 }

@@ -111,7 +111,12 @@ S frame_identity(const A& times, size_t group, int64_t start, int64_t end) {
           "frame group");
     return sha(serialize(A{"video-us-v1", start, end, times, group}));
 }
+// Standalone CLI queries have no resolved Model to guarantee a usable tokenizer.
 bool visual(const O& model) {
+    return vision_artifacts_supported(model) && engine::QwenTokenizer::load(field(model, "path")).has_value();
+}
+
+bool vision_artifacts_supported(const O& model) {
 #ifndef ENGINE_HAS_METAL_PROJECTION
     return false;
 #else

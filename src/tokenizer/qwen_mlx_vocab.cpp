@@ -59,6 +59,7 @@ namespace {
         std::string token;
         uint32_t buffer = 0, bits = 0;
         require(!encoded.empty() && encoded.size() % 4 == 0, ErrorCode::invalid_format, "Qwen4 base64 token");
+        require(!encoded.ends_with("==="), ErrorCode::invalid_format, "Qwen4 base64 padding");
         while (!encoded.empty() && encoded.back() == '=') {
             encoded.remove_suffix(1);
         }
@@ -85,6 +86,7 @@ namespace {
     }
 
     uint32_t token_id(std::string_view text) {
+        require(text.size() <= 1 || text.front() != '0', ErrorCode::invalid_format, "Noncanonical Qwen4 token ID");
         uint32_t id;
         const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
         require(error == std::errc{} && end == text.data() + text.size(), ErrorCode::invalid_format, "Qwen4 token ID");
@@ -157,16 +159,33 @@ namespace {
             const auto& model = tokenizer->at("model");
             const auto& pre = tokenizer->at("pre_tokenizer");
             const auto& steps = pre.at("pretokenizers").array();
-            const auto& normalizer = tokenizer->at("normalizer");
-            const bool valid_normalizer = std::holds_alternative<std::nullptr_t>(normalizer.data);
+            auto unset = [](const V* v) { return !v || std::holds_alternative<std::nullptr_t>(v->data); };
+            auto byte_level = [](const V& step) {
+                return step.at("type").string() == "ByteLevel" && !step.at("add_prefix_space").boolean() &&
+                       !step.at("use_regex").boolean() && !step.at("trim_offsets").boolean();
+            };
+            const auto* dropout = model.find("dropout");
+            const auto* post = tokenizer->find("post_processor");
+            require(unset(tokenizer->find("truncation")) && unset(tokenizer->find("padding")) &&
+                        (unset(post) || byte_level(*post)) && byte_level(tokenizer->at("decoder")),
+                    ErrorCode::unsupported,
+                    "Unsupported Qwen tokenizer output policy");
+            require((unset(dropout) || dropout->real() == 0) && unset(model.find("unk_token")) &&
+                        (!model.find("fuse_unk") || !model.at("fuse_unk").boolean()),
+                    ErrorCode::unsupported,
+                    "Unsupported Qwen BPE policy");
+            for (auto key : {"continuing_subword_prefix", "end_of_word_suffix"}) {
+                const auto* affix = model.find(key);
+                require(unset(affix) || affix->string().empty(), ErrorCode::unsupported, "Unsupported Qwen BPE affix");
+            }
             require(
                 model.at("type").string() == "BPE" && !model.at("byte_fallback").boolean() &&
-                    model.at("ignore_merges").boolean() && valid_normalizer && pre.at("type").string() == "Sequence" &&
+                    model.at("ignore_merges").boolean() && unset(&tokenizer->at("normalizer")) &&
+                    pre.at("type").string() == "Sequence" &&
                     steps.size() == 2 && steps[0].at("type").string() == "Split" &&
                     steps[0].at("pattern").at("Regex").string() == pattern &&
                     steps[0].at("behavior").string() == "Isolated" && !steps[0].at("invert").boolean() &&
-                    steps[1].at("type").string() == "ByteLevel" && !steps[1].at("add_prefix_space").boolean() &&
-                    !steps[1].at("use_regex").boolean() && tokenizer->at("decoder").at("type").string() == "ByteLevel",
+                    byte_level(steps[1]),
                 ErrorCode::unsupported,
                 "Unsupported Qwen directory tokenizer");
             const auto& base = model.at("vocab").object();

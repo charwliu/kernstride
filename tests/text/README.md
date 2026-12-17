@@ -10,6 +10,7 @@
 - `text-utf8-reference`：142,853 个 Python 3.14.7 增量参考，包括全部单字节/双字节、三四字节边界、固定随机输入；比较逐字节输出时机、最终收尾及全部二分块位置。
 - `text-retained-reference`：既有 18 个固定显示样本；其原始参考为 tokenizers 0.21.0 / Python 3.11.11，不将新的参考版本冒充旧版本。
 - `ks_qwen_tokenizer_tests --qwen4 MODEL` 检查正文编码、显式控制标记、聊天模板、结束词元和全词表的两种显示规则。
+- `python3 tests/tokenizer/registration.py BUILD QUANTIZED_SNAPSHOT OFFICIAL_SNAPSHOT` 使用 Qwen4 量化快照与官方兼容词表，在独立临时目录检查本地注册、失败后原记录保留及视觉能力展示。
 - `text-qwen4-vocabulary` 使用独立的 QPIECE01 参考逐字节比较 248,320 个词元。配置 `ENGINE_QWEN4_PIECE_MODEL`、`ENGINE_QWEN4_PIECE_REFERENCE` 和独立取得的 `ENGINE_QWEN4_PIECE_SHA256` 后启用。仅检查显示规则无法替代这一比较。
 
 可选的增量 UTF-8 参考及显示样本由 `ENGINE_UTF8_REFERENCE_FIXTURE` 和 `ENGINE_DETOKENIZER_CASES` 指定。

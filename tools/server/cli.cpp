@@ -111,8 +111,8 @@ namespace {
             for (const auto& file : files | std::views::keys) {
                 check(checksums->contains(file), "unlisted artifact: " + file);
             }
-            check(static_cast<bool>(engine::QwenTokenizer::load(path)), "invalid tokenizer");
         }
+        check(static_cast<bool>(engine::QwenTokenizer::load(path)), "invalid tokenizer");
         auto descriptor = describe(path);
         check(uint64_t(cap) <= descriptor.at("context").to_number<uint64_t>(), "capacity");
         V bits = fs::is_directory(path) ? descriptor.at("bits") : V("GGUF");

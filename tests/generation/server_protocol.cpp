@@ -76,10 +76,11 @@ static void vision_preflight_test(O cfg, const O& image, const O& video, bool of
         out.close();
         check(out.good(), "write vision fixture");
         fs::resize_file(root.path / file, sizeof(n) + n + bytes + trailing);
-        return visual(model);
+        return vision_artifacts_supported(model);
     };
     const S map = serialize(weights), text = serialize(header);
     check(probe(map, text), "valid vision shard with language weights");
+    check(!visual(model), "standalone vision capability without a tokenizer");
     if (official) {
         return;
     }
@@ -87,25 +88,25 @@ static void vision_preflight_test(O cfg, const O& image, const O& video, bool of
         const auto path = root.path / file;
         const S raw = read(path);
         atomic(path, S(raw).insert(1, serialize(V(key)) + ":0,"));
-        check(!visual(model), "duplicate vision configuration key");
+        check(!vision_artifacts_supported(model), "duplicate vision configuration key");
         atomic(path, raw);
     };
     auto text_only = cfg;
     text_only["language_model_only"] = true;
     atomic(root.path / "config.json", serialize(text_only));
-    check(!visual(model), "language-only checkpoint with complete vision weights");
+    check(!vision_artifacts_supported(model), "language-only checkpoint with complete vision weights");
     atomic(root.path / "config.json", serialize(cfg));
     const auto processor = root.path / "processor_config.json";
     atomic(processor, R"({"processor_class":"CLIPProcessor"})");
-    check(!visual(model), "incompatible shared processor");
+    check(!vision_artifacts_supported(model), "incompatible shared processor");
     atomic(processor, R"({"processor_class":"Qwen4VLProcessor","auto_map":{"AutoProcessor":"other.Processor"}})");
-    check(!visual(model), "conflicting processor auto map");
+    check(!vision_artifacts_supported(model), "conflicting processor auto map");
     atomic(processor, R"({"processor_class":"Qwen4VLProcessor"})");
     duplicate("processor_config.json", "processor_class");
     duplicate("config.json", "image_token_id");
     duplicate("preprocessor_config.json", "patch_size");
     duplicate("video_preprocessor_config.json", "merge_size");
-    check(visual(model), "restored vision configuration");
+    check(vision_artifacts_supported(model), "restored vision configuration");
     check(!probe(S(map).insert(1, serialize(V(pos)) + ":\"missing.safetensors\","), text), "duplicate index key");
     check(!probe(map, S(text).insert(1, serialize(V(pos)) + ":{},")), "duplicate header key");
     auto bad = header;
