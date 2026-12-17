@@ -751,7 +751,7 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, snapshot_limit + 1, "ssd"}, 512); });
         opt.disk = 1;
         expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, 1048577, "ssd"}, 512); });
-        permit.pin(A{128, 0, "live"}, 128);
+        permit.pin(A{128, 0, "live"}, 512);
         permit.pin(A{0, 0, "cold"}, 512);
         permit.pin(A{256, 1024, "ssd"}, 512);
         auto activate = [&](const S& lines) {
@@ -761,6 +761,9 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         for (auto bad : {R"({"cached":123,"source":"ssd","restore_ms":0})",
                          R"({"cached":256,"source":"ram","restore_ms":0})",
                          R"({"cached":256.0,"source":"ssd","restore_ms":0})",
+                         R"({"cached":256,"source":"ssd","restore_ms":-1})",
+                         R"({"cached":256,"source":"ssd","restore_ms":-1e-400})",
+                         R"({"cached":256,"source":"ssd","restore_ms":1e400})",
                          R"([256,1024,"ssd"])", R"([256,0,"live"])"}) {
             expect_error(503, "invalid_worker_reply", [&] { activate(bad); });
             permit.pin(A{256, 1024, "ssd"}, 512);
@@ -779,10 +782,55 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         request.media.jobs.clear();
         auto result = activate(R"([128,0,"live"])" "\n" R"({"cached":128,"source":"live","restore_ms":0})");
         check(Output::cached_count(result, 512) == 128 && slot.pinned_source == "live", "shorter lease");
+        permit.pin(A{128, 0, "live"}, 512);
+        expect_error(503, "invalid_worker_reply", [&] {
+            activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0})");
+        });
+        permit.pin(A{256, 1024, "ssd"}, 512);
+        result = activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0.125})");
+        check(Output::cached_count(result, 512) == 0, "snapshot fallback to cold");
         opt.disk = 0;
         permit.healthy = true;
     }
     slot.child.close();
+    runtime.release();
+
+    // Keep the process alive while supplying synthetic replies through the read buffer.
+    auto live = [&](double temperature, int tokens, int ready, bool valid) {
+        if (!slot.model) {
+            slot.model = model;
+            slot.child.start({"--slow-release"});
+        }
+        slot.busy = true;
+        request.temperature = temperature;
+        const auto at = slot.committed;
+        slot.child.pending = serialize(A{tokens, ready}) + "\n" +
+                             serialize(A{at, 0, at ? "live" : "cold"}) + "\n" +
+                             serialize(O{{"cached", at}, {"source", at ? "live" : "cold"}, {"restore_ms", 0}}) + "\n";
+        Runtime::Permit permit(runtime, slot, 0, "live-audit");
+        auto pin = [&] { pin_prefix(permit, request, PreparedRequest{"[]", tokens, 1}, *model); };
+        if (!valid) {
+            expect_error(503, "invalid_worker_reply", pin);
+            return;
+        }
+        pin();
+        auto result = prepare_prefix(permit, request, *model);
+        check(Output::cached_count(result, tokens) == int(at), "live cached count");
+        permit.next = tokens;
+        permit.healthy = true;
+    };
+    live(0, 128, 0, true);
+    const bool audit = std::getenv("KS_VISION_AUDIT") != nullptr;
+    live(0, 128, 128, !audit);
+    if (audit) live(0, 128, 0, true);
+    live(0.9, 128, 0, false); // Even if the early reply hides the full hit.
+    live(0, 128, 0, true);
+    live(0.9, 256, 128, true);
+    live(0, 256, 0, false); // The previous selection was sampled.
+    live(0, 128, 0, true);
+    live(0.9, 128, 128, false);
+    live(0, 128, 0, true);
+    live(0, 256, 64, false); // A live cursor cannot claim a partial match below its committed position.
     runtime.release();
 }
 

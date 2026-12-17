@@ -30,6 +30,7 @@ struct Resident {
     S identity{}, label{};
     uint64_t capacity = 0;
     uint64_t committed = 0, pinned_position = 0, pinned_bytes = 0;
+    bool has_greedy_selection = false;
     S pinned_source{};
     double queue_ms = 0, memory_ms = 0, execution_ms = 0;
     uint64_t generation = 0;
@@ -54,6 +55,7 @@ struct Resident {
         model.reset();
         target.clear();
         committed = 0;
+        has_greedy_selection = false;
         phase = "idle";
         ++generation;
     }
@@ -434,6 +436,13 @@ struct Runtime {
             return slot.child;
         }
         bool pinned = false, extra_restore = false;
+        bool greedy_request = false;
+        bool valid_live(uint64_t at, uint64_t limit) const {
+            // A full hit skips the last prompt token and needs its saved greedy selection.
+            return at && at == next &&
+                   (at < limit || (at == limit && greedy_request && slot.has_greedy_selection &&
+                                   !std::getenv("KS_VISION_AUDIT")));
+        }
         void pin(const V& reply, uint64_t limit, bool replacement = false) {
             auto& child = slot.child;
             child.require_reply(reply.is_array() && reply.as_array().size() == 3 && reply.at(2).is_string());
@@ -441,12 +450,13 @@ struct Runtime {
             auto source = str(reply.at(2));
             const auto capacity =
                 source == "ram" ? effective_ram_bytes() : uint64_t(std::min(opt.disk, opt.global)) << 20;
-            // Only a live cursor with a retained greedy selection can cover the entire prompt.
-            child.require_reply((!replacement || at < limit) &&
-                                ((source == "cold" && !at && !bytes) ||
-                                 (source == "live" && at && at == next && at <= limit && !bytes) ||
-                                 ((source == "ram" || source == "ssd") && at && at < limit && bytes &&
-                                  bytes <= std::min(capacity, snapshot_limit))));
+            if (replacement) {
+                child.require_reply((slot.pinned_source == "ram" || slot.pinned_source == "ssd") && at < limit);
+            }
+            child.require_reply((source == "cold" && !at && !bytes) ||
+                                (source == "live" && !bytes && valid_live(at, limit)) ||
+                                ((source == "ram" || source == "ssd") && at && at < limit && bytes &&
+                                 bytes <= std::min(capacity, snapshot_limit)));
             std::lock_guard lock(owner.mutex);
             check(generation == slot.generation && slot.committed == position, "stale prefix lease", 409);
             // The worker has already reserved the payload before copying it.
@@ -514,6 +524,10 @@ struct Runtime {
                 slot.phase = "failed";
             } else if (healthy) {
                 slot.committed = next;
+                // Dropping an unactivated permit leaves the resident selection intact.
+                if (!next || activated != Clock::time_point{}) {
+                    slot.has_greedy_selection = next && greedy_request;
+                }
                 slot.denied = 0;
                 {
                     SharedMemory::Lease ledger(shared_memory, 0);

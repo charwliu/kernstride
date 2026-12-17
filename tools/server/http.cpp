@@ -316,7 +316,19 @@ namespace {
             boost::system::error_code ec;
             auto v = j::parse(raw, ec);
             // Only containers can hide duplicate keys during Boost.JSON parsing.
-            require_reply(!ec && (!(v.is_object() || v.is_array()) || engine::json::parse(raw)));
+            require_reply(!ec);
+            if (v.is_object() || v.is_array()) {
+                auto parsed = engine::json::parse(raw);
+                require_reply(bool(parsed));
+                if (v.is_object() && v.as_object().contains("restore_ms")) {
+                    // A negative duration can underflow to zero during binary64 conversion.
+                    const auto& duration = v.at("restore_ms");
+                    const auto* exact = parsed->find("restore_ms");
+                    const auto* number = exact ? std::get_if<engine::json::Number>(&exact->data) : nullptr;
+                    require_reply(number && decimal_order(number->text, 0) >= 0 && duration.is_number() &&
+                                  std::isfinite(duration.to_number<double>()));
+                }
+            }
             if (v.is_object() && v.as_object().contains("worker_failure")) {
                 require_reply(v.as_object().size() == 1 && v.at("worker_failure") == true);
                 check_device_denial();
@@ -376,11 +388,13 @@ namespace {
 #include "runtime.hpp"
     void pin_prefix(Runtime::Permit& permit, Request& r, const PreparedRequest& prepared, const Model& model) {
         auto& child = permit.begin();
+        permit.greedy_request = r.temperature == 0;
         child.send(prepared.payload);
         const auto ready = child.receive();
         child.require_reply(ready.is_array() && ready.as_array().size() == 2 &&
-                            child.reply_count(ready.at(0)) == uint64_t(prepared.tokens) &&
-                            child.reply_count(ready.at(1)) <= std::min<uint64_t>(prepared.tokens, permit.next));
+                            child.reply_count(ready.at(0)) == uint64_t(prepared.tokens));
+        const auto live = child.reply_count(ready.at(1));
+        child.require_reply(!live || (r.media.jobs.empty() && permit.valid_live(live, prepared.tokens)));
         const auto& scope = model.digest;
         if (r.media.jobs.empty()) {
             child.send("go");
