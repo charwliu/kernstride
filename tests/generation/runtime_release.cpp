@@ -424,6 +424,38 @@ static void image_failures(const KSModel& model) {
 }
 #endif
 
+static void qwen_speech_options() {
+    using embedded::QwenSpeechOptions;
+    O talker{{"codec_language_id", O{{"chinese", 2055}}}, {"spk_id", O{{"Serena", 3066}, {"Vivian", 3065}}}};
+    for (bool base : {false, true}) {
+        QwenSpeechOptions options(talker, base);
+        check(options.language("ZH-CN") == "chinese", "configured TTS language");
+        expect_error(400, "invalid_request", [&] { options.language("en-US"); });
+        if (base) {
+            check(options.voices.empty(), "Base advertised preset voices");
+        } else {
+            check(options.voices == A{"Serena", "Vivian"} && options.voice("Serena") == "Serena" &&
+                      options.voice("sERENA") == "Serena" && options.voice("") == "Vivian",
+                  "lost configured TTS voice spelling");
+        }
+    }
+    for (auto name : {"clone", "ClOnE", "serena", "\u3000"}) {
+        auto bad = talker;
+        bad.at("spk_id").as_object()[name] = 1;
+        expect_error(400, "invalid_request", [&] { QwenSpeechOptions options(bad, false); });
+    }
+    expect_error(400, "invalid_request", [] { embedded::QwenSpeech::talker_config({}); });
+    for (const auto& codes : A{nullptr, O{}, O{{"unknown", 2050}}}) {
+        expect_error(400, "invalid_request", [&] {
+            QwenSpeechOptions options(O{{"codec_language_id", codes}}, true);
+        });
+    }
+    for (const auto& id : A{-1, 3072, 1.5, false, "2055"}) {
+        talker.at("codec_language_id").as_object()["english"] = id;
+        expect_error(400, "invalid_request", [&] { QwenSpeechOptions options(talker, true); });
+    }
+}
+
 static void speech_formats() {
     auto invalid = [](const O& event, bool recognize = true, bool clone = false) {
         expect_error(503, "invalid_speech_event", [&] { embedded::speech_ready(event, recognize, clone); });
@@ -1434,6 +1466,7 @@ int main(int argc, char** argv) try {
     transport_limits();
     worker_errors();
     speech_formats();
+    qwen_speech_options();
     stopping = true;
     const auto end = shutdown_deadline();
     check_drain(end - 1ms);

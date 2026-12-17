@@ -120,12 +120,15 @@ int qwen_tts_worker() {
         for (S line; std::getline(std::cin, line);) {
             auto q = j::parse(line).as_object();
             P root = field(q, "model");
-            auto cfg = object(root / "config.json").at("talker_config").as_object();
+            auto config = object(root / "config.json");
+            const auto& cfg = config.at("talker_config").as_object();
             auto language = cfg.at("codec_language_id").as_object().at(field(q, "language")).to_number<unsigned>();
             S voice = field(q, "voice");
             unsigned id = 0;
             std::vector<float> ref;
-            if (voice == "clone") {
+            const bool clone = field(config, "tts_model_type") == "base";
+            check(clone == (voice == "clone"), "voice");
+            if (clone) {
                 auto path = field(q, "reference") + ".pcm";
                 auto size = fs::file_size(path);
                 check(size >= 96000 && size <= 2880000 && size % 4 == 0, "reference PCM length");

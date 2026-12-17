@@ -399,7 +399,7 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 
 #### Qwen3-TTS 预设音色与声音克隆
 
-**已实现。** 选择本地 Qwen3-TTS 12Hz 1.7B 快照时，C++ 通过 `Model::open(executable, checkpoint)` 打开模型，Swift 使用 `KernstrideRuntime(executable:checkpoint:)`。模型描述列出变体、音色和克隆模式。主模型 BF16，内置 `speech_tokenizer/` 编解码器 FP32。校验两组 Safetensors 的张量、位宽和组件清单，并行计算摘要，按主模型、编解码器的固定次序绑定身份。准备、接纳、激活、启动和完成时复核文件身份。接纳阶段在驱逐和预留前复核，回收空闲进程后再次复核。CustomVoice 由 C++ 直接校验语言和音色并启动模型进程。只有 Base 克隆额外依赖 Swift 音频工作进程。缺少所需组件时明确失败。
+**已实现。** 选择本地 Qwen3-TTS 12Hz 1.7B 快照时，C++ 通过 `Model::open(executable, checkpoint)` 打开模型，Swift 使用 `KernstrideRuntime(executable:checkpoint:)`。模型描述列出变体、音色和克隆模式。主模型 BF16，内置 `speech_tokenizer/` 编解码器 FP32。校验两组 Safetensors 的张量、位宽和组件清单，并行计算摘要，按主模型、编解码器的固定次序绑定身份。准备、接纳、激活、启动和完成时复核文件身份。接纳阶段在驱逐和预留前复核，回收空闲进程后再次复核。CustomVoice 由 C++ 直接校验语言和音色并启动模型进程。两个变体均要求快照至少提供一种受支持的语言。准备阶段检查语言映射，快照未提供请求语言时返回 400（字段 `language`）。语言和音色 ID 必须是 0–3071 的整数。预设音色按 ASCII 大小写不敏感匹配，执行和完成事件使用配置原名。加载时拒绝忽略大小写后重名的预设音色及保留名称 `clone`。只有 Base 克隆额外依赖 Swift 音频工作进程。缺少所需组件时明确失败。
 
 | 任务 | 调用方式 | 处理流程 |
 | --- | --- | --- |

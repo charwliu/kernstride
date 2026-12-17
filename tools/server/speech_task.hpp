@@ -124,28 +124,11 @@ struct SpeechPlan {
                     request["transcript"] = transcript;
                 }
             } else {
-                if (voice.empty()) {
-                    voice = "vivian";
-                }
-                std::ranges::transform(voice, voice.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-                check(std::ranges::any_of(qwen->voices, [&](const V& v) { return str(v) == voice; }), "voice");
+                voice = qwen->options.voice(voice);
             }
             qwen->verify();
             request["model"] = qwen->root.string();
-            static const std::map<S, S> languages{{"zh", "chinese"},
-                                                  {"en", "english"},
-                                                  {"ja", "japanese"},
-                                                  {"ko", "korean"},
-                                                  {"fr", "french"},
-                                                  {"de", "german"},
-                                                  {"es", "spanish"},
-                                                  {"pt", "portuguese"},
-                                                  {"it", "italian"},
-                                                  {"ru", "russian"}};
-            S code(locale, std::strcspn(locale, "-"));
-            std::ranges::transform(code, code.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-            check(languages.contains(code), "language");
-            request["language"] = languages.at(code);
+            request["language"] = qwen->options.language(locale);
         } else {
             check(reference.empty() && transcript.empty(), "voice cloning requires Qwen3-TTS Base");
         }

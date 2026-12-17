@@ -5,6 +5,48 @@ import KernStrideInference
 
 @main
 struct QwenSpeechAudit {
+    // Reuse the real weights, changing only a private copy of the configuration.
+    static func checkOptions(_ exe: URL, _ source: URL, _ dir: URL) async throws {
+        let snapshot = dir.appendingPathComponent("custom")
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: false)
+        for file in try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
+            where file.lastPathComponent != "config.json" {
+            try FileManager.default.createSymbolicLink(at: snapshot.appendingPathComponent(file.lastPathComponent),
+                                                      withDestinationURL: file)
+        }
+        let data = try Data(contentsOf: source.appendingPathComponent("config.json"))
+        var config = try JSONSerialization.jsonObject(with: data) as! [String:Any]
+        var talker = config["talker_config"] as! [String:Any]
+        var languages = talker["codec_language_id"] as! [String:Int]
+        languages.removeValue(forKey: "english")
+        talker["codec_language_id"] = languages
+        let voices = talker["spk_id"] as! [String:Int]
+        func open(_ voice: String) throws -> KernstrideRuntime {
+            talker["spk_id"] = [voice: voices["vivian"]!]
+            config["talker_config"] = talker
+            try JSONSerialization.data(withJSONObject: config).write(to: snapshot.appendingPathComponent("config.json"))
+            return try KernstrideRuntime(executable: exe, checkpoint: snapshot)
+        }
+        do {
+            _ = try open("clone")
+            fatalError("Accepted reserved preset voice")
+        } catch is InferenceError {}
+        let model = try open("Vivian")
+        do {
+            _ = try model.resources(.synthesize(text: "hello", locale: "en-US", voice: "Vivian"))
+            fatalError("Accepted missing language")
+        } catch is InferenceError {}
+        var completed = false
+        for try await event in model.events(.synthesize(text: "你好", locale: "zh-CN", voice: "VIVIAN")) {
+            let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
+            if item["type"] as? String == "speech.completed" {
+                precondition(item["voice"] as? String == "Vivian")
+                completed = true
+            }
+        }
+        precondition(completed)
+    }
+
     static func main() async throws {
         let argv = CommandLine.arguments
         precondition(argv.count == 4)
@@ -19,6 +61,7 @@ struct QwenSpeechAudit {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
+        try await checkOptions(exe, URL(fileURLWithPath: argv[2]), dir)
         let reference = dir.appendingPathComponent("voice.wav")
         let phrase = "你好，欢迎使用语音识别。"
         let target = "今天的天气很好，我们一起去公园。"
