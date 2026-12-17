@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "kernstride/qwen_tokenizer.hpp"
+#include "../decimal_order.hpp"
 #include "../output_parser.hpp"
 #include "image_grid.hpp"
 #include "server_limits.hpp"
@@ -31,8 +32,6 @@ using O = j::object;
 using A = j::array;
 using S = std::string;
 using P = fs::path;
-// Compare a validated JSON number with digit * 10^power (digit in 0..9).
-int decimal_order(std::string_view text, unsigned digit, int power = 0);
 bool same_json_value(const engine::json::Value& a, const engine::json::Value& b);
 inline constexpr char response_call_fields[] = "id type status call_id name namespace arguments";
 void validate_message_fields(const O& message, const S& path);

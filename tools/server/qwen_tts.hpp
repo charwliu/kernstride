@@ -146,7 +146,7 @@ struct QwenSpeech {
     static O config_object(const P& path) {
         const auto data = read(path);
         boost::system::error_code ec;
-        auto value = j::parse(data, ec);
+        auto value = j::parse(data, ec, {}, {.numbers = j::number_precision::precise});
         // Reject duplicate keys before using the mapping selected by Boost.JSON.
         check(!ec && value.is_object() && engine::json::parse(data), "invalid Qwen3-TTS " + path.filename().string());
         return std::move(value.as_object());

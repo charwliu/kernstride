@@ -57,6 +57,19 @@ def test(cli, model, root):
             assert not output.exists()
         return output
 
+    # Exercise both parsers before checkpoint loading. A missing edit reference
+    # must not mask an accepted out-of-range decimal.
+    for command in (generate, edit):
+        for flag, values, expected in [
+            ("--guidance", ("0.999999999", "100.000001", "10000000000000000001e-17", "nan"), b"Expected guidance"),
+            ("--sigmas", ("1.000000001,0", "100000000000000001e-17,0", "1,-0.1,0", "1,nan,0"), b"Expected sigma"),
+        ]:
+            for value in values:
+                result = subprocess.run([*command, flag, value, "--output", root / "range"],
+                                        capture_output=True, timeout=30)
+                assert result.returncode == 1 and expected in result.stderr, (flag, value, result.stderr)
+                assert not (root / "range").exists()
+
     run([*generate, "--sigmas", "1,1,0"], "schedule", False)
     run([*generate, "--vae", "fast"], "invalid-vae", False)
     run(edit, "empty", False)
@@ -65,7 +78,7 @@ def test(cli, model, root):
     run([cli, "image", "generate", root, *prompt], "invalid", False)
     noise = root / "input.f32"
     noise.write_bytes(struct.pack("<f", 0.25) * (128 * 160 // 4))
-    a = run([*generate, "--noise-f32", noise], "a")
+    a = run([*generate, "--guidance", "0.10e1", "--noise-f32", noise], "a")
     report = validate(a, 128, 160, 3, 2)
     assert report["references"] == []
     config = json.loads((model / "transformer/config.json").read_text())

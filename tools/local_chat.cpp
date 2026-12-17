@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <unistd.h>
 #include "artifact_inventory.hpp"
+#include "decimal_order.hpp"
 #include "generation_entrypoints.hpp"
 #include "generation_request.hpp"
 #include "kernstride/comparison_fixture.hpp"
@@ -102,9 +103,13 @@ extern "C" int ks_chat_run_v1(void** handle, const char* input, void* context, E
         GenerationRequest r;
         r.model = path_field(body.at("path"));
         r.capacity = 65536;
-        const double temperature = body.at("temperature").real(), top = body.at("topP").real();
+        const auto& temp = body.at("temperature");
+        const auto& probability = body.at("topP");
+        const double temperature = temp.real(), top = probability.real();
         const auto limit = body.at("limit").u64();
-        require(limit && limit < r.capacity && temperature >= 0 && temperature <= 2 && top > 0 && top <= 1,
+        require(limit && limit < r.capacity && temperature >= 0 && top > 0 &&
+                    ks::decimal_order(std::get<json::Number>(temp.data).text, 2) <= 0 &&
+                    ks::decimal_order(std::get<json::Number>(probability.data).text, 1) <= 0,
                 ErrorCode::invalid_argument,
                 "Invalid output budget or sampling options");
         r.mtp = body.at("mtp").boolean() && !temperature;

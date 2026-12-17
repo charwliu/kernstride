@@ -311,7 +311,7 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
         if (!context && fs::is_regular_file(root / "config.json")) {
             const auto raw = read(root / "config.json");
             boost::system::error_code ec;
-            auto parsed = j::parse(raw, ec);
+            auto parsed = j::parse(raw, ec, {}, {.numbers = j::number_precision::precise});
             check(!ec && parsed.is_object(), "invalid config.json");
             const auto& cfg = parsed.as_object();
             if (get(cfg, "model_type") == "qwen3_tts" || cfg.contains("tts_model_type")) {

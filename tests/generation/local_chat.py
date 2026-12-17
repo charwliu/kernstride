@@ -74,6 +74,21 @@ def exercise(build, model, mode, image):
             chat(prompt)
             tokens = stats[0]
             assert tokens > 0
+            # Empty history is checked immediately after sampling, before any
+            # inference. Preserve the live session on either validation error.
+            for key, boundary in (("temperature", 2), ("topP", 1)):
+                request = dict(path=model, messages=[], limit=1, reuse=True, mtp=False,
+                               temperature=0, topP=1, reasoning=False)
+                request[key] = "@literal@"
+                for literal, valid in [(f"{boundary}.00000000000000001", False),
+                                       (f"{boundary}00000000000000001e-17", False),
+                                       (f"{boundary}0.00e-1", True), ("1e-310", True)]:
+                    raw = json.dumps(request).replace('"@literal@"', literal)
+                    old = handle.value
+                    result = run(c.byref(handle), raw.encode(), None, receive, stats, error, len(error))
+                    expected = b"Empty chat history" if valid else b"Invalid output budget or sampling options"
+                    assert result == -1 and error.value == expected, (key, literal, error.value)
+                    assert handle.value == old and not any(stats)
             for bad in ([], [dict(role="invalid", content="x")], [dict(role="tool", content="x")],
                         [dict(prompt[0], extra=True)], [dict(picture, role="assistant")],
                         [picture, dict(picture, image=image + ".missing")]):

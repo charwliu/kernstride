@@ -1,6 +1,7 @@
 """Check Qwen3-TTS configuration, tensor manifests and a failed Metal batch independently."""
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -197,6 +198,10 @@ def reject_snapshot(root, field):
     assert api.ks_error_code() == 400 and field.encode() in api.ks_error_message(), api.ks_error_message()
 
 
+def neighbors(value):
+    return math.nextafter(value, -math.inf), math.nextafter(value, math.inf)
+
+
 def check_config(snapshot, component, section, key, expected, wrong):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -217,7 +222,7 @@ def check_config(snapshot, component, section, key, expected, wrong):
             elif expected is dict:
                 malformed = (0,)
             elif key == "rope_theta" or isinstance(expected, float):
-                malformed = (expected + 0.5,)
+                malformed = (expected + 0.5, *neighbors(expected))
             else:
                 malformed = (float(expected),)
             invalid = (wrong, str(expected), *malformed, True, None)
@@ -418,6 +423,9 @@ def check_generation(snapshot):
             if defaults is not None:
                 path.write_text(json.dumps(defaults))
             accept_snapshot(root)
+        # Distinct spellings rounding to the native double are compatible.
+        path.write_text('{"top_p":1.000000000000000001,"temperature":0.900000000000000001}')
+        accept_snapshot(root)
         for key, value in (("min_new_tokens", 8192), ("min_new_tokens", 3), ("min_new_tokens", -1),
                            ("min_new_tokens", 2.0), ("min_new_tokens", True), ("num_beams", 4),
                            ("num_beam_groups", 2), ("num_return_sequences", 2), ("eos_token_id", 2151),
@@ -426,7 +434,9 @@ def check_generation(snapshot):
             path.write_text(json.dumps({key: value}))
             reject_snapshot(root, key)
         for key, value in json.loads((snapshot / component).read_text()).items():
-            for bad in (False if isinstance(value, bool) else value / 2, str(value), None):
+            adjacent = neighbors(value) if key in ("top_p", "subtalker_top_p", "temperature",
+                                                    "subtalker_temperature", "repetition_penalty") else ()
+            for bad in (False if isinstance(value, bool) else value / 2, str(value), None, *adjacent):
                 path.write_text(json.dumps({key: bad}))
                 reject_snapshot(root, key)
 

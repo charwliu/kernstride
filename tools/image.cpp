@@ -1,5 +1,6 @@
 #include <charconv>
 #include <csignal>
+#include <cmath>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -7,6 +8,7 @@
 
 #include <boost/json.hpp>
 
+#include "decimal_order.hpp"
 #include "image_interrupt.hpp"
 #include "kernstride/inference.hpp"
 
@@ -59,6 +61,9 @@ int image_command(int argc, char** argv) {
                 q.negative_prompt = v;
             } else if (key == "--guidance") {
                 q.guidance = number<float>(v);
+                if (!std::isfinite(q.guidance) || ks::decimal_order(v, 1) < 0 || ks::decimal_order(v, 1, 2) > 0) {
+                    throw std::invalid_argument("Expected guidance in [1, 100]");
+                }
             } else if (key == "--output") {
                 q.output = v;
             } else if (key == "--image" && edit) {
@@ -78,7 +83,13 @@ int image_command(int argc, char** argv) {
             } else if (key == "--sigmas") {
                 for (;;) {
                     auto j = v.find(',');
-                    q.sigmas.push_back(number<float>(v.substr(0, j)));
+                    const auto literal = v.substr(0, j);
+                    const auto sigma = number<float>(literal);
+                    if (!std::isfinite(sigma) || ks::decimal_order(literal, 0) < 0 ||
+                        ks::decimal_order(literal, 1) > 0) {
+                        throw std::invalid_argument("Expected sigma in [0, 1]");
+                    }
+                    q.sigmas.push_back(sigma);
                     if (j == std::string_view::npos) {
                         break;
                     }

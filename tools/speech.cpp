@@ -7,7 +7,7 @@
 #include <set>
 #include <thread>
 #include "kernstride/inference.hpp"
-#include "server/native.hpp"
+#include "decimal_order.hpp"
 
 namespace {
 volatile std::sig_atomic_t interrupted = 0;
@@ -127,6 +127,7 @@ int speech_command(int argc, char** argv) {
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #include <sys/resource.h>
 #include "../src/runtime/worker_memory.hpp"
+#include "server/native.hpp"
 #include "server/speech_text.hpp"
 #include "kernstride/json.hpp"
 #include "speech.hpp"
