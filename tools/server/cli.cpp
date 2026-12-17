@@ -1,9 +1,9 @@
 #include <CommonCrypto/CommonDigest.h>
-#include <boost/beast/core/string.hpp>
 #include <array>
+#include <boost/beast/core/string.hpp>
 #include <cerrno>
-#include <cmath>
 #include <charconv>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <curl/curl.h>
@@ -63,8 +63,8 @@ namespace {
             return std::nullopt;
         }
         S bytes(size_t(st.st_size), '\0');
-        if (fread(bytes.data(), 1, bytes.size(), input.get()) != bytes.size() ||
-            fgetc(input.get()) != EOF || ferror(input.get())) {
+        if (fread(bytes.data(), 1, bytes.size(), input.get()) != bytes.size() || fgetc(input.get()) != EOF ||
+            ferror(input.get())) {
             return std::nullopt;
         }
         return bytes;
@@ -90,7 +90,10 @@ namespace {
         return std::move(entry);
     }
 
-    enum class RegistrationPolicy { replace, if_missing };
+    enum class RegistrationPolicy {
+        replace,
+        if_missing
+    };
     void reg(S name, const P& source, int cap, const O* checksums = nullptr,
              RegistrationPolicy policy = RegistrationPolicy::replace) {
         check(cap > 0 && cap <= 131072 && !source.empty(), "model context");
@@ -241,9 +244,9 @@ namespace {
         const auto bits = entry.if_contains("bits");
         const auto path = entry.if_contains("path");
         const auto descriptor = entry.if_contains("descriptor");
-        check(bits && (positive_integer(*bits) || (bits->is_string() && bits->as_string() == "GGUF")) &&
-                  path && path->is_string() && !path->as_string().empty() &&
-                  path->as_string().find('\0') == j::string::npos && (!show || (descriptor && descriptor->is_object())),
+        check(bits && (positive_integer(*bits) || (bits->is_string() && bits->as_string() == "GGUF")) && path &&
+                  path->is_string() && !path->as_string().empty() && path->as_string().find('\0') == j::string::npos &&
+                  (!show || (descriptor && descriptor->is_object())),
               error);
         checked_context(get(entry, "context"), error);
     }
@@ -256,7 +259,8 @@ namespace {
         const S error = "invalid model status";
         const auto id = entry.if_contains(id_key);
         check(id && id->is_string() && (valid_alias(str(*id)) || engine::is_hub_model_id(str(*id))), error);
-        check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")), error);
+        check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")),
+              error);
         const auto idle = entry.if_contains("idle_unload_seconds");
         constexpr auto max_idle = uint64_t(language_idle_timeout.count());
         check(idle && (idle->is_null() || (valid_count(idle) && idle->to_number<uint64_t>() <= max_idle)), error);
@@ -272,14 +276,16 @@ namespace {
     }
 
     bool valid_duration(const V* value) {
-        return value && value->is_number() && std::isfinite(value->to_number<double>()) && value->to_number<double>() >= 0;
+        return value && value->is_number() && std::isfinite(value->to_number<double>()) &&
+               value->to_number<double>() >= 0;
     }
 
     void validate_runtime(const O& report) {
         const S error = "invalid model status";
         auto validate_resources = [&](const O& entry) {
-            check(valid_count(entry.if_contains("device_peak_bytes")) && valid_count(entry.if_contains("denied_bytes")) &&
-                      valid_duration(entry.if_contains("queue_ms")) && valid_duration(entry.if_contains("memory_wait_ms")),
+            check(valid_count(entry.if_contains("device_peak_bytes")) &&
+                      valid_count(entry.if_contains("denied_bytes")) && valid_duration(entry.if_contains("queue_ms")) &&
+                      valid_duration(entry.if_contains("memory_wait_ms")),
                   error);
         };
         std::array<bool, max_language_sessions> seen{};
@@ -297,24 +303,25 @@ namespace {
             const auto busy = entry.if_contains("busy");
             const auto failure = entry.if_contains("failure");
             check(busy && busy->is_bool() && failure && failure->is_string() &&
-                      valid_duration(entry.if_contains("execution_ms")), error);
-            check(entry.at("idle_unload_seconds").is_null() == (busy->as_bool() || !failure->as_string().empty()), error);
+                      valid_duration(entry.if_contains("execution_ms")),
+                  error);
+            check(entry.at("idle_unload_seconds").is_null() == (busy->as_bool() || !failure->as_string().empty()),
+                  error);
         }
         const auto& media = report.at("media").as_object();
         for (auto key : {"image", "speech"}) {
             const auto worker = media.if_contains(key);
             check(worker && worker->is_object(), error);
             const auto& entry = worker->as_object();
-            check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")), error);
+            check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")),
+                  error);
             validate_resources(entry);
         }
     }
 
     S display_path(const V& path) {
         const auto& text = path.as_string();
-        return std::ranges::any_of(text, [](unsigned char c) { return c < 0x20; })
-                   ? serialize(path)
-                   : S(text);
+        return std::ranges::any_of(text, [](unsigned char c) { return c < 0x20; }) ? serialize(path) : S(text);
     }
 
     void pull(const S& name) {
@@ -444,7 +451,8 @@ namespace {
         auto result = probe_response(O{{"model", name},
                                        {"input", A{O{{"role", "user"}, {"content", content}}}},
                                        {"max_output_tokens", 16},
-                                       {"temperature", 0}}, socket);
+                                       {"temperature", 0}},
+                                     socket);
         return accepts_red_probe(result, name);
     }
 
@@ -484,7 +492,8 @@ namespace {
         const auto identity = sha(serialize(A{entry.at("manifest"), engine_identity()}));
         check(get(profile, "identity") == V(identity), "model changed");
         const int width = mode == "dflash2" ? rows.to_number<int>() : 0;
-        check(profile == capability_profile(entry, identity, str(mode), str(kv), width, image.as_bool(), video.as_bool()),
+        check(profile ==
+                  capability_profile(entry, identity, str(mode), str(kv), width, image.as_bool(), video.as_bool()),
               error);
     }
 
@@ -519,7 +528,8 @@ namespace {
         S profileID = "offline";
         const auto socket = ControlSocket::current();
         const bool online = socket.has_value();
-        check(online || (config && !fs::exists(fs::symlink_status(opt.admin))), "No matching KernStride control socket");
+        check(online || (config && !fs::exists(fs::symlink_status(opt.admin))),
+              "No matching KernStride control socket");
         if (online) {
             auto send = [&](const O& request) { return probe_response(request, *socket); };
             auto profile = control("capabilities", name);
@@ -603,7 +613,9 @@ stream_idle_timeout_ms = 600000
         struct DirectoryLock {
             int fd;
             ~DirectoryLock() {
-                if (fd >= 0) close(fd);
+                if (fd >= 0) {
+                    close(fd);
+                }
             }
         } lock{open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         check(lock.fd >= 0 && flock(lock.fd, LOCK_EX | LOCK_NB) == 0, "Codex profile busy");
@@ -697,8 +709,7 @@ stream_idle_timeout_ms = 600000
 
         S chat(const O& frame) {
             check(!frame.contains("type") && !frame.contains("response") && !frame.contains("sequence_number") &&
-                      get(frame, "object") == "chat.completion.chunk" &&
-                      field(frame, "model") == model,
+                      get(frame, "object") == "chat.completion.chunk" && field(frame, "model") == model,
                   "unexpected chat response");
             // run_remote never requests stream_options.include_usage.
             check(get(frame, "usage").is_null(), "unexpected chat usage");
@@ -1030,9 +1041,12 @@ stream_idle_timeout_ms = 600000
             for (auto& c : ext) {
                 c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
             }
-            static const std::map<S, S> types{{".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"},
-                                              {".png", "image/png"},  {".webp", "image/webp"},
-                                              {".mov", "video/quicktime"}, {".mp4", "video/mp4"}};
+            static const std::map<S, S> types{{".jpg", "image/jpeg"},
+                                              {".jpeg", "image/jpeg"},
+                                              {".png", "image/png"},
+                                              {".webp", "image/webp"},
+                                              {".mov", "video/quicktime"},
+                                              {".mp4", "video/mp4"}};
             check(++media_count <= MediaLimits::items, "too many media items", 413);
             auto type = types.find(ext);
             check(type != types.end() && type->second.starts_with(vid ? "video/" : "image/"), arg + " format");
@@ -1050,9 +1064,9 @@ stream_idle_timeout_ms = 600000
             check(input.read(raw.data(), length) && input.peek() == std::char_traits<char>::eof() && !input.bad(),
                   arg + " file");
             check(Media::matches_signature(raw, mime, vid), arg + " signature");
-            parts.emplace_back(O{{"type", vid ? "input_video" : "input_image"},
-                                 {vid ? "video_data" : "image_url",
-                                  "data:" + mime + ";base64," + base64(std::move(raw), false)}});
+            parts.emplace_back(
+                O{{"type", vid ? "input_video" : "input_image"},
+                  {vid ? "video_data" : "image_url", "data:" + mime + ";base64," + base64(std::move(raw), false)}});
         }
         const bool media = !parts.empty(), interactive = !request.single_turn;
         using engine::cli::ChatInterrupt;
@@ -1341,9 +1355,9 @@ int main_cli(int argc, char** argv) {
         if (opt.expert_mib) {
             check(opt.expert_mib >= 14 && opt.expert_mib <= 32640, "expert cache");
         }
-        check(opt.sessions >= 1 && opt.sessions <= max_language_sessions && opt.ram <= 65536 && opt.disk <= opt.global &&
-                  opt.global <= 1048576 && opt.write_mib <= 1048576 &&
-                  opt.features <= 4096 && opt.visual_disk <= 1048576,
+        check(opt.sessions >= 1 && opt.sessions <= max_language_sessions && opt.ram <= 65536 &&
+                  opt.disk <= opt.global && opt.global <= 1048576 && opt.write_mib <= 1048576 && opt.features <= 4096 &&
+                  opt.visual_disk <= 1048576,
               "budget");
         check(!rows || (opt.mode == "dflash2" && (opt.rows == 4 || opt.rows == 8 || opt.rows == 16)), "verify rows");
         check(opt.capture.empty() || opt.kv == "bf16", "verification capture requires BF16 KV");
@@ -1493,8 +1507,8 @@ int main_cli(int argc, char** argv) {
                 check(entry.is_object(), "invalid model status");
                 validate_slot(key, entry.as_object());
             }
-            validate_display(entry.as_object(), cmd == "show",
-                             cmd == "ps" ? "invalid model status" : "invalid model registration");
+            validate_display(
+                entry.as_object(), cmd == "show", cmd == "ps" ? "invalid model status" : "invalid model registration");
         }
         for (auto& [k, v] : all) {
             auto& entry = v.as_object();
@@ -1502,8 +1516,7 @@ int main_cli(int argc, char** argv) {
                       << (v.at("bits").is_string() ? str(v.at("bits")) : serialize(v.at("bits"))) << '\t'
                       << v.at("context") << '\t' << display_path(v.at("path"));
             if (cmd == "show") {
-                std::cout << "\tvisual=" << std::boolalpha << visual(entry)
-                          << "\tdescriptor=" << v.at("descriptor");
+                std::cout << "\tvisual=" << std::boolalpha << visual(entry) << "\tdescriptor=" << v.at("descriptor");
             } else if (cmd == "ps") {
                 auto& idle = v.at("idle_unload_seconds");
                 std::cout << "\tslot=" << k << "\treserved_bytes=" << v.at("reserved_bytes")

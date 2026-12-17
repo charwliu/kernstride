@@ -1,5 +1,4 @@
 #pragma once
-#include "server_limits.hpp"
 #include <boost/json.hpp>
 #include <chrono>
 #include <filesystem>
@@ -15,6 +14,7 @@
 #include <unistd.h>
 #include "../output_parser.hpp"
 #include "image_grid.hpp"
+#include "server_limits.hpp"
 namespace engine::cli {
 int media_command(int, char**);
 int serve_worker(const char*, const char*);
@@ -100,7 +100,8 @@ inline S join(const std::vector<S>& a, S sep) {
 inline void keys(const O& o, S list, const S& prefix = {}, bool ignore_null = true) {
     const S allowed = " " + list + " ";
     for (auto& [k, v] : o) {
-        check((ignore_null && v.is_null()) || (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")),
+        check((ignore_null && v.is_null()) ||
+                  (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")),
               prefix + S(k));
     }
 }

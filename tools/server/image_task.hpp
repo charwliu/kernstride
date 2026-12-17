@@ -41,7 +41,11 @@ struct ImageTask {
 
     std::shared_ptr<const engine::image::Plan> plan;
     AdmissionClock::time_point service_end = AdmissionClock::time_point::max();
-    enum class State { running, cancelled, publishing };
+    enum class State {
+        running,
+        cancelled,
+        publishing
+    };
     std::atomic<State> state{State::running};
     bool cancelled() const {
         return state.load() == State::cancelled || engine::cli::image_interrupted;
@@ -54,8 +58,7 @@ struct ImageTask {
     std::jthread worker;
     template <class Verify, class Evict>
     ImageTask(std::shared_ptr<const engine::image::Plan> p, const std::function<void()>& validate,
-              const Verify& verify_model, const Evict& evict) :
-        plan(std::move(p)) {
+              const Verify& verify_model, const Evict& evict) : plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         for (;;) {
             // Waiting for a slot or evicting a worker can invalidate the snapshot.
@@ -138,7 +141,8 @@ struct ImageTask {
                                    auto expected = State::running;
                                    check(state.compare_exchange_strong(expected, State::publishing) &&
                                              !engine::cli::image_interrupted,
-                                         "cancelled", 499);
+                                         "cancelled",
+                                         499);
                                }});
             event = serialize(O{{"type", "image.completed"},
                                 {"png", result.png.string()},

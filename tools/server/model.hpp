@@ -56,8 +56,8 @@ inline S engine_identity() {
     return digest;
 }
 // Use one field order for the server's digest and the launcher's independent reconstruction.
-inline O capability_profile(const O& entry, const S& identity, const S& mode, const S& kv, int rows,
-                            bool image, bool video) {
+inline O
+capability_profile(const O& entry, const S& identity, const S& mode, const S& kv, int rows, bool image, bool video) {
     O profile{{"identity", identity},
               {"mode", mode},
               {"kv_format", kv},

@@ -412,19 +412,18 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         unwrap(session.set_visual_inputs(std::move(spans)));
         const auto& metrics = cache.metrics;
         const auto restore_ms = metrics.pin_ms + retries_ms + elapsed_ms(begin);
-        std::fprintf(
-            stderr,
-            "cache pin_ms=%.3f ssd_read_bytes=%llu ssd_read_ms=%.3f ssd_verify_ms=%.3f upload_ms=%.3f "
-            "feature_ssd_read_bytes=%llu feature_ssd_read_ms=%.3f feature_ssd_verify_ms=%.3f request_id=%s\n",
-            metrics.pin_ms,
-            static_cast<unsigned long long>(metrics.read_bytes),
-            metrics.read_ms,
-            metrics.verify_ms,
-            metrics.upload_ms,
-            static_cast<unsigned long long>(metrics.feature_read_bytes),
-            metrics.feature_read_ms,
-            metrics.feature_verify_ms,
-            request_id.c_str());
+        std::fprintf(stderr,
+                     "cache pin_ms=%.3f ssd_read_bytes=%llu ssd_read_ms=%.3f ssd_verify_ms=%.3f upload_ms=%.3f "
+                     "feature_ssd_read_bytes=%llu feature_ssd_read_ms=%.3f feature_ssd_verify_ms=%.3f request_id=%s\n",
+                     metrics.pin_ms,
+                     static_cast<unsigned long long>(metrics.read_bytes),
+                     metrics.read_ms,
+                     metrics.verify_ms,
+                     metrics.upload_ms,
+                     static_cast<unsigned long long>(metrics.feature_read_bytes),
+                     metrics.feature_read_ms,
+                     metrics.feature_verify_ms,
+                     request_id.c_str());
         send(V(V::Object{{"cached", json::number(uint64_t(committed.size()))},
                          {"source", V(source)},
                          {"restore_ms", json::number(restore_ms)}}));

@@ -5,7 +5,10 @@
 using SharedMemory = engine::runtime::WorkerMemory;
 auto& shared_memory = engine::runtime::memory;
 void reap_idle_speech();
-enum class Eviction { language, speech };
+enum class Eviction {
+    language,
+    speech
+};
 bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {});
 struct Resident {
     size_t index = 0;
@@ -36,7 +39,9 @@ struct Resident {
             return nullptr;
         }
         return std::max<int64_t>(
-            0, std::chrono::ceil<std::chrono::seconds>(last + language_idle_timeout - std::chrono::steady_clock::now()).count());
+            0,
+            std::chrono::ceil<std::chrono::seconds>(last + language_idle_timeout - std::chrono::steady_clock::now())
+                .count());
     }
     void close() {
         child.close();
@@ -284,7 +289,8 @@ struct Runtime {
             std::exception_ptr failure;
             try {
                 verify();
-            } catch (...) {
+            }
+            catch (...) {
                 failure = std::current_exception();
             }
             lock.lock();
@@ -433,7 +439,8 @@ struct Runtime {
             child.require_reply(reply.is_array() && reply.as_array().size() == 3 && reply.at(2).is_string());
             const auto at = child.reply_count(reply.at(0)), bytes = child.reply_count(reply.at(1));
             auto source = str(reply.at(2));
-            const auto capacity = source == "ram" ? effective_ram_bytes() : uint64_t(std::min(opt.disk, opt.global)) << 20;
+            const auto capacity =
+                source == "ram" ? effective_ram_bytes() : uint64_t(std::min(opt.disk, opt.global)) << 20;
             // Only a live cursor with a retained greedy selection can cover the entire prompt.
             child.require_reply((!replacement || at < limit) &&
                                 ((source == "cold" && !at && !bytes) ||

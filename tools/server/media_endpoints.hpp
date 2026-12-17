@@ -2,12 +2,12 @@
 #include <algorithm>
 #include <atomic>
 #include <boost/beast/core/string.hpp>
-#include <string_view>
 #include <mutex>
+#include <string_view>
 #include <thread>
+#include "admission.hpp"
 #include "kernstride/inference_bridge.h"
 #include "kernstride/json.hpp"
-#include "admission.hpp"
 #include "registry.hpp"
 
 namespace ks {
@@ -88,8 +88,8 @@ struct MediaEndpoints {
         }
         return result;
     }
-    static constexpr std::array paths{"/v1/audio/speech", "/v1/audio/transcriptions",
-                                      "/v1/images/generations", "/v1/images/edits"};
+    static constexpr std::array paths{
+        "/v1/audio/speech", "/v1/audio/transcriptions", "/v1/images/generations", "/v1/images/edits"};
     static bool matches(const S& path) {
         return std::ranges::find(paths, path) != paths.end();
     }
@@ -140,11 +140,15 @@ struct MediaEndpoints {
         auto pos = header.find(';');
         check(pos != S::npos, error);
         auto space = [&] {
-            while (pos < header.size() && (header[pos] == ' ' || header[pos] == '\t')) ++pos;
+            while (pos < header.size() && (header[pos] == ' ' || header[pos] == '\t')) {
+                ++pos;
+            }
         };
         auto token = [&] {
             auto first = pos;
-            while (pos < header.size() && tokenChar(header[pos])) ++pos;
+            while (pos < header.size() && tokenChar(header[pos])) {
+                ++pos;
+            }
             check(pos > first, error);
             return header.substr(first, pos - first);
         };
@@ -160,7 +164,9 @@ struct MediaEndpoints {
             if (pos < header.size() && header[pos] == '"') {
                 ++pos;
                 while (pos < header.size() && header[pos] != '"') {
-                    if (header[pos] == '\\') ++pos;
+                    if (header[pos] == '\\') {
+                        ++pos;
+                    }
                     check(pos < header.size() && headerChar(header[pos]), error);
                     text += header[pos++];
                 }
@@ -212,7 +218,8 @@ struct MediaEndpoints {
                 auto header = body.substr(line, next - line);
                 auto colon = header.find(':');
                 check(colon != S::npos && colon > 0 && std::all_of(header.begin(), header.begin() + colon, tokenChar) &&
-                          std::all_of(header.begin() + colon + 1, header.end(), headerChar), "multipart header");
+                          std::all_of(header.begin() + colon + 1, header.end(), headerChar),
+                      "multipart header");
                 if (boost::beast::iequals(header.substr(0, colon), "Content-Disposition")) {
                     auto disposition = header.substr(colon + 1);
                     check(key.empty() &&

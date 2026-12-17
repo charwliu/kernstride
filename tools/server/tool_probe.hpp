@@ -1,6 +1,6 @@
 #pragma once
-#include <algorithm>
 #include <CoreFoundation/CFCharacterSet.h>
+#include <algorithm>
 #include <boost/locale/utf.hpp>
 #include "kernstride/json.hpp"
 #include "native.hpp"
@@ -21,9 +21,9 @@ inline bool no_response_errors(const O& object) {
 }
 
 inline bool response_envelope(const O& object, const S& model) {
-    return get(object, "object") == "response" && get(object, "model") == V(model) &&
-           valid_response_id(object, "id") && !object.contains("choices") && !object.contains("sequence_number") &&
-           !object.contains("response") && !object.contains("type");
+    return get(object, "object") == "response" && get(object, "model") == V(model) && valid_response_id(object, "id") &&
+           !object.contains("choices") && !object.contains("sequence_number") && !object.contains("response") &&
+           !object.contains("type");
 }
 
 inline const A* completed_probe(const V& result, const S& model) {
@@ -52,8 +52,8 @@ inline const A* completed_probe(const V& result, const S& model) {
 
 inline const V* probe_text(const O& message) {
     auto content = message.if_contains("content");
-    if (get(message, "type") != "message" || get(message, "role") != "assistant" || !content ||
-        !content->is_array() || content->as_array().size() != 1) {
+    if (get(message, "type") != "message" || get(message, "role") != "assistant" || !content || !content->is_array() ||
+        content->as_array().size() != 1) {
         return nullptr;
     }
     auto part = content->as_array().front().if_object();
@@ -89,8 +89,8 @@ inline bool contains_challenge(std::string_view text, std::string_view value) {
         auto first = text.begin() + offset;
         auto c = boost::locale::utf::utf_traits<char>::decode(first, text.end());
         return CFCharacterSetIsLongCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetAlphaNumeric), c) ||
-               c == '_' || c == 0x200c || c == 0x200d || c == 0x203f || c == 0x2040 || c == 0x2054 ||
-               c == 0xfe33 || c == 0xfe34 || (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f;
+               c == '_' || c == 0x200c || c == 0x200d || c == 0x203f || c == 0x2040 || c == 0x2054 || c == 0xfe33 ||
+               c == 0xfe34 || (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f;
     };
     for (size_t i = text.find(value); i != text.npos; i = text.find(value, i + 1)) {
         auto end = i + value.size();

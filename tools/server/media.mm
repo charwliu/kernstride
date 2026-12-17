@@ -8,9 +8,9 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include "image_grid.hpp"
 #include "video_plan.hpp"
 #include "vision.hpp"
-#include "image_grid.hpp"
 
 #include <vector>
 namespace engine::cli {
@@ -58,17 +58,17 @@ namespace {
             ensure(image, "Missing raster");
             const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
             // Rotated tracks can retain the clean aperture's original pixel spacing.
-            ensure((width == w && height == h) ||
-                       (width == std::round(std::abs(unscaled.width)) && height == std::round(std::abs(unscaled.height))),
+            ensure((width == w && height == h) || (width == std::round(std::abs(unscaled.width)) &&
+                                                   height == std::round(std::abs(unscaled.height))),
                    "Raster extent");
             auto f = std::make_shared<Frame>();
             NSDictionary* props = @{
                 (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
                 (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES
             };
-            require_resource(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)props,
-                                       &f->pixels) == kCVReturnSuccess,
-                   "Pixel allocation");
+            require_resource(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA,
+                                                 (__bridge CFDictionaryRef)props, &f->pixels) == kCVReturnSuccess,
+                             "Pixel allocation");
             auto pixels = f->pixels;
             require_resource(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel lock");
             auto stride = CVPixelBufferGetBytesPerRow(pixels);
@@ -101,15 +101,16 @@ namespace {
                                                                            mipmapped:NO];
                 desc.storageMode = MTLStorageModeShared;
                 f->texture = [device newTextureWithDescriptor:desc];
-                require_resource(f->texture &&
-                           CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
-                       "Pixel upload");
+                require_resource(f->texture && CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) ==
+                                                   kCVReturnSuccess,
+                                 "Pixel upload");
                 [f->texture replaceRegion:MTLRegionMake2D(0, 0, w, h)
                               mipmapLevel:0
                                 withBytes:CVPixelBufferGetBaseAddress(pixels)
                               bytesPerRow:stride];
-                require_resource(CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
-                       "Upload unlock");
+                require_resource(CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) ==
+                                     kCVReturnSuccess,
+                                 "Upload unlock");
                 uploaded += size_t(w) * h * 4;
             }
             return f;
@@ -122,14 +123,15 @@ namespace {
     struct MediaLimit {};
     void bounds(double width, double height) {
         ensure(std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0, "Invalid media dimensions");
-        if (width * height > 16777216 || width > 8192 || height > 8192) throw MediaLimit{};
+        if (width * height > 16777216 || width > 8192 || height > 8192)
+            throw MediaLimit{};
         ensure(std::max(width, height) <= 64 * std::min(width, height), "Unsupported media aspect ratio");
     }
     int media(bool decode, NSString* path, bool video, int64_t start, int64_t end, bool paired, unsigned gw,
               unsigned gh, bool analyze, gpu::VisionInput* local = nullptr) {
         auto url = [NSURL fileURLWithPath:path];
-        auto file = local ? [NSString stringWithUTF8String:local->file.c_str()]
-                          : [path stringByAppendingString:@".patches"];
+        auto file =
+            local ? [NSString stringWithUTF8String:local->file.c_str()] : [path stringByAppendingString:@".patches"];
         if (!video) {
             std::unique_ptr<CGImageSource, decltype(&CFRelease)> src(
                 CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr), CFRelease);
@@ -205,7 +207,8 @@ namespace {
         int64_t duration = micros(asset.duration);
         if (end < 0)
             end = duration;
-        if (duration > 600000000) throw MediaLimit{};
+        if (duration > 600000000)
+            throw MediaLimit{};
         ensure(start >= 0 && start < end && end <= duration, "Video interval");
         auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
         ensure(cursor != nil, "Video has no sample cursor");
@@ -214,7 +217,8 @@ namespace {
         size_t count = 0;
         do {
             auto t = cursor.presentationTimeStamp;
-            if (++count > 72000) throw MediaLimit{};
+            if (++count > 72000)
+                throw MediaLimit{};
             ensure(CMTIME_IS_NUMERIC(t), "Invalid video time");
             for (AVAssetTrackSegment* segment in track.segments) {
                 const auto mapping = segment.timeMapping;
@@ -223,11 +227,13 @@ namespace {
                 auto pts = CMTimeMapTimeFromRangeToRange(t, mapping.source, mapping.target);
                 ensure(CMTIME_IS_NUMERIC(pts), "Invalid mapped video time");
                 if (cursor.currentSampleSyncInfo.sampleIsFullSync) {
-                    if (sync.size() >= 72000) throw MediaLimit{};
+                    if (sync.size() >= 72000)
+                        throw MediaLimit{};
                     sync.push_back(pts);
                 }
                 if (micros(pts) >= start && micros(pts) < end) {
-                    if (samples.size() >= 72000) throw MediaLimit{};
+                    if (samples.size() >= 72000)
+                        throw MediaLimit{};
                     samples.emplace_back(pts, count - 1);
                 }
             }
@@ -241,7 +247,8 @@ namespace {
             pts.push_back(micros(sample.first));
         const auto slots = ks::video_slots(pts, end - start, paired, 33554432ull / (uint64_t(w) * h));
         const unsigned frames = unsigned(slots.size());
-        if (uint64_t(w) * h * ((frames + 1) & ~1u) > 67108864) throw MediaLimit{};
+        if (uint64_t(w) * h * ((frames + 1) & ~1u) > 67108864)
+            throw MediaLimit{};
         // Select only the sync intervals containing requested frames. Preserve
         // presentation times across gaps so the exact-time check remains valid.
         const auto earlier = [](CMTime a, CMTime b) { return CMTimeCompare(a, b) < 0; };
@@ -311,9 +318,9 @@ namespace {
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].second);
         const auto t = track.preferredTransform;
-        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\"]\n",
-               track.trackID, t.a, t.b, t.c, t.d, t.tx, t.ty,
-               static_cast<long long>(start), static_cast<long long>(end), hdr ? "hdr-to-sdr-v1" : "sdr-v1");
+        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\"]\n", track.trackID, t.a, t.b, t.c, t.d,
+               t.tx, t.ty, static_cast<long long>(start), static_cast<long long>(end),
+               hdr ? "hdr-to-sdr-v1" : "sdr-v1");
         return 0;
     }
 } // namespace
@@ -322,7 +329,8 @@ gpu::VisionInput prepare_local_image(const std::string& path, const std::string&
         gpu::VisionInput input{output, 0, 0};
         try {
             media(true, [NSString stringWithUTF8String:path.c_str()], false, 0, 0, false, 0, 0, false, &input);
-        } catch (const MediaLimit&) {
+        }
+        catch (const MediaLimit&) {
             throw std::runtime_error("Image exceeds decoder limits");
         }
         return input;

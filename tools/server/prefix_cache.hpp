@@ -1,5 +1,4 @@
 #pragma once
-#include "server_limits.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -19,6 +18,7 @@
 #include "kernstride/comparison_fixture.hpp"
 #include "kernstride/json.hpp"
 #include "kernstride/qwen4_model.hpp"
+#include "server_limits.hpp"
 
 namespace engine::cli {
 
@@ -380,8 +380,8 @@ private:
             return {};
         }
         struct stat st{};
-        if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
-            (st.st_mode & 077) || st.st_nlink != 1) {
+        if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) ||
+            st.st_nlink != 1) {
             return {};
         }
         return File{path, uint64_t(st.st_size), std::filesystem::last_write_time(path)};
@@ -746,7 +746,11 @@ public:
         }
         return row;
     }
-    enum class Snapshot { skip, periodic, final };
+    enum class Snapshot {
+        skip,
+        periodic,
+        final
+    };
     static Snapshot snapshot_at(size_t position, size_t target, size_t total, size_t final_safe) {
         if (position < 16) {
             return Snapshot::skip;
@@ -773,8 +777,7 @@ public:
             writer.wait();
         }
     }
-    void save(Qwen4Session& session, const std::vector<uint32_t>& ids, const WriteLog& log,
-              Snapshot kind) noexcept {
+    void save(Qwen4Session& session, const std::vector<uint32_t>& ids, const WriteLog& log, Snapshot kind) noexcept {
         if (kind == Snapshot::skip || !session.uses_metal_graph() || ids.empty() || (!memory && !log) ||
             session.prefill_position() != ids.size()) {
             return;

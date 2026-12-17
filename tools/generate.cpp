@@ -193,7 +193,9 @@ int main(int argc, char** argv) {
                     }
                     separate = false;
                     request.prompt.append(chunk.data(), static_cast<size_t>(std::cin.gcount()));
-                    require(request.prompt.size() <= prompt_byte_limit, ErrorCode::invalid_argument, "Prompt exceeds 16 MiB");
+                    require(request.prompt.size() <= prompt_byte_limit,
+                            ErrorCode::invalid_argument,
+                            "Prompt exceeds 16 MiB");
                 }
                 require(std::cin.eof() && !std::cin.bad(), ErrorCode::io, "Cannot read prompt");
                 request.single_turn = true;

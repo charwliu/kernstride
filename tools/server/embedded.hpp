@@ -49,9 +49,8 @@ struct Input {
     std::atomic<bool> leased{false};
     Input(std::shared_ptr<const Model> m, const O& o) :
         model(std::move(m)),
-        request(o, false, true, {}, {}, [this](const S&, const S& first_media) {
-            return request_profile(model->entry, first_media);
-        }),
+        request(o, false, true, {}, {},
+                [this](const S&, const S& first_media) { return request_profile(model->entry, first_media); }),
         prepared(model->prepare(request)) {
     }
 };
@@ -199,17 +198,18 @@ static std::pair<KSPermit*, ks::AdmissionClock::time_point>
 media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const std::function<void()>& probe,
              std::chrono::milliseconds service = {}) {
     auto ticket = std::make_unique<KSPermit>();
-    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate, const auto& verify_model, const auto& evict) {
-        if (p->speech) {
-            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate, verify_model, evict);
-        }
+    ks::runtime.admit_media(
+        bool(p->speech), wait, probe, [&](const auto& validate, const auto& verify_model, const auto& evict) {
+            if (p->speech) {
+                ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate, verify_model, evict);
+            }
 #ifdef ENGINE_HAS_METAL_PROJECTION
-        else if (p->image)
-            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate, verify_model, evict);
+            else if (p->image)
+                ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate, verify_model, evict);
 #endif
-        else
-            throw ks::Error("media plan");
-    });
+            else
+                throw ks::Error("media plan");
+        });
     const auto start = ks::AdmissionClock::now();
     const auto end = service.count() ? start + service : ks::AdmissionClock::time_point::max();
     if (ticket->speech) {
@@ -225,11 +225,13 @@ media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const s
 }
 
 ks::Error ks::MediaEndpoints::last_error() {
-    return Error(ks_error_message(), ks_error_code() ? ks_error_code() : 500,
+    return Error(ks_error_message(),
+                 ks_error_code() ? ks_error_code() : 500,
                  embedded::error_name.empty() ? "invalid_request" : embedded::error_name);
 }
 
-std::pair<KSPermit*, ks::AdmissionClock::time_point> ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
+std::pair<KSPermit*, ks::AdmissionClock::time_point>
+ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
     return media_permit(p, 60000, transfer.wait, transfer.connected, transfer.service);
 }
 
@@ -620,7 +622,8 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
             consume.unlock();
             try {
                 verify();
-            } catch (...) {
+            }
+            catch (...) {
                 check(!*input->cancelled, "cancelled", 499);
                 throw;
             }

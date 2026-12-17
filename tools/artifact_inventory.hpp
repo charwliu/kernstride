@@ -13,8 +13,8 @@ using ArtifactFiles = std::map<std::string, ArtifactStamp>;
 
 inline bool is_model_artifact(const std::filesystem::path& path) {
     const auto ext = path.extension();
-    return ext == ".json" || ext == ".safetensors" || ext == ".jinja" || ext == ".model" ||
-           ext == ".tiktoken" || ext == ".txt" || ext == ".tmpl";
+    return ext == ".json" || ext == ".safetensors" || ext == ".jinja" || ext == ".model" || ext == ".tiktoken" ||
+           ext == ".txt" || ext == ".tmpl";
 }
 
 inline std::vector<std::string> artifact_directories(bool image) {
