@@ -358,14 +358,8 @@ namespace {
         const auto attempts = bounded("recovery_attempts", 2);
         const auto& stage = text("recovery_stage");
         const auto& reason = text("recovery_reason");
-        auto spawning = [](const j::string& name) { return name == "loading" || name == "recovering"; };
-        auto initializing = [](const j::string& name) {
-            return name == "compiling" || name == "warming" || name == "warming_prefill" ||
-                   name == "warming_decode" || name == "warming_verify";
-        };
-        auto startup = [&](const j::string& name) { return spawning(name) || initializing(name); };
         auto active = [&](const j::string& name) {
-            return startup(name) || name == "ready" || name == "pin" || name == "restore" || name == "vision" ||
+            return worker_startup(name) || name == "ready" || name == "pin" || name == "restore" || name == "vision" ||
                    name == "prefill" || name == "decode" || name == "verify";
         };
         check(entry.at("idle_unload_seconds").is_null() == (busy || !failure.empty()), error);
@@ -380,7 +374,7 @@ namespace {
             // Final failures are captured after open() exits. In-flight reports
             // can sample the phase and retry counter on opposite sides of a retry.
             const bool denied = bounded("denied_bytes") != 0;
-            if (spawning(failure)) {
+            if (worker_spawning(failure)) {
                 check(!denied, error);
             }
             if (failure == "recovering") {
@@ -395,19 +389,14 @@ namespace {
                       (failure != "loading" || (!attempts && command.empty())) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
                        (code == "device_memory_limit" && denied) ||
-                       (code == "invalid_worker_reply" && !spawning(failure)) ||
+                       (code == "invalid_worker_reply" && !worker_spawning(failure)) ||
                        (code == "worker_write" && writes) ||
                        (failure != "loading" && (code == "worker_timeout" || (code == "worker_exit" && !denied))) ||
-                       (code == "worker_execution_failed" && !startup(failure) && !denied) ||
-                       (code == "worker_initialization_failed" && initializing(failure) && !denied) ||
+                       (code == "worker_execution_failed" && !worker_startup(failure) && !denied) ||
+                       (code == "worker_initialization_failed" && worker_initializing(failure) && !denied) ||
                        (code == "worker_recovery_exhausted" && attempts == 2 &&
-                        ((failure == "recovering" && command.empty()) || initializing(failure)))),
+                        ((failure == "recovering" && command.empty()) || worker_initializing(failure)))),
                   error);
-        }
-        // Admission resets the timer. Unloading an idle child can retain its last
-        // duration, and a replacement pin can fail after activation.
-        if ((busy && phase != "unloading") || startup(failure) || failure == "ready") {
-            check(entry.at("execution_ms").to_number<double>() == 0, error);
         }
         // The event can precede the retry count only while open() is running.
         if (stage.empty() && reason.empty()) {
@@ -415,9 +404,9 @@ namespace {
         } else {
             // The second event is published before the count reaches two.
             // Only the first spawn can have been attempted in loading.
-            check((attempts || (busy && startup(phase))) && (stage != "loading" || attempts < 2) &&
-                      ((reason == "spawn" && spawning(stage)) ||
-                       ((reason == "worker_exit" || reason == "worker_timeout") && initializing(stage))),
+            check((attempts || (busy && worker_startup(phase))) && (stage != "loading" || attempts < 2) &&
+                      ((reason == "spawn" && worker_spawning(stage)) ||
+                       ((reason == "worker_exit" || reason == "worker_timeout") && worker_initializing(stage))),
                   error);
         }
 
@@ -430,7 +419,7 @@ namespace {
         const auto ram = report.at("shared_ram_bytes").to_number<uint64_t>();
         // Pinning and teardown can expose either side of the lease transition.
         if (busy && phase != "pin" && phase != "unloading") {
-            check(source.empty() == (startup(phase) || phase == "ready"), error);
+            check(source.empty() == (worker_startup(phase) || phase == "ready"), error);
         }
         // Only a full live hit can reuse the selection at the pinned cursor.
         const auto min_prompt = at + (source == "live" ? 0 : 1);
@@ -528,7 +517,7 @@ namespace {
             }
             // Warmup notifications and progress travel separately. During retries the
             // previous warmup command may remain visible until the next child starts.
-            if (startup(current)) {
+            if (worker_startup(current)) {
                 return op == Command::none || op == Command::prefix || op == Command::decode || op == Command::adaptive;
             }
             if (current == "unloading") {
@@ -537,7 +526,7 @@ namespace {
             return op == Command::none ? current == "ready" || current == "idle" : current == progress.stage();
         };
         // During teardown a pinned lease distinguishes generation from warmup.
-        const bool warming = startup(current) || (current == "unloading" && source.empty());
+        const bool warming = worker_startup(current) || (current == "unloading" && source.empty());
         // A visual handoff can contain two full graph chunks before dispatch
         // publishes the individual widths. A smaller explicit limit disables this.
         constexpr auto chunk = engine::Qwen4GraphBackend::prefill_chunk_width;

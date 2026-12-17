@@ -304,6 +304,13 @@ with tempfile.TemporaryDirectory() as directory:
             runtime_status(dict(large, media_models={"alpha": loaded}), False)
             runtime_status(dict(large, media_models={"Alpha": loaded}), True)
             # Keep extreme exponents on the wire instead of rounding them in Python.
+            def duration_status(wire, literal, ok):
+                admin.reply = wire.replace(b'"duration"', literal)
+                result = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
+                assert result.returncode == (0 if ok else 1), (wire, literal, result)
+                if not ok:
+                    assert not result.stdout and result.stderr.strip() == b"invalid model status"
+
             for target in (session, media["image"], media["speech"]):
                 fields = ["queue_ms", "memory_wait_ms"]
                 if target is session:
@@ -314,11 +321,21 @@ with tempfile.TemporaryDirectory() as directory:
                     wire = json.dumps(balanced).encode()
                     target[field] = original
                     for literal, ok in ((b"-0.0e12", True), (b"1e-300", True), (b"-1e-400", False)):
-                        admin.reply = wire.replace(b'"duration"', literal)
-                        result = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
-                        assert result.returncode == (0 if ok else 1), (field, literal, result)
-                        if not ok:
-                            assert not result.stdout and result.stderr.strip() == b"invalid model status"
+                        duration_status(wire, literal, ok)
+
+            # Check exact zero before binary64 rounds a tiny positive duration to zero.
+            for base, entry, zero_only in (
+                (report, running, True), (closed, dict(failed, failure="loading"), True),
+                (closed, failed, True), (closed, dict(failed, failure="ready"), True),
+                (report, session, False), (report, dict(running, phase="unloading"), False),
+                (closed, dict(failed, failure="pin", command="cache.pin"), False),
+            ):
+                probe = dict(base, sessions=[dict(entry, execution_ms="duration")])
+                probe["reserved_bytes"] = reservation(probe)
+                wire = json.dumps(probe).encode()
+                for literal, ok in ((b"-0.0e-400", True), (b"1e-400", not zero_only), (b"-1e-400", False)):
+                    duration_status(wire, literal, ok)
+
             for phase in ("loading", "ready", "unloading"):
                 resident = dict(running, phase=phase, device_bytes=0)
                 runtime_status(dict(report, sessions=[resident], device_bytes=2), True)

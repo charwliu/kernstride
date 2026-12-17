@@ -16,6 +16,9 @@ struct Resident {
     Child child{};
     std::shared_ptr<const Model> model{};
     bool busy = false;
+    // A resident can die between admission and begin(). Its replacement may
+    // be warming with no retry event. Accessed under the admission mutex.
+    bool resident_on_admission = false;
     // A reset can race with startup before the lease is published. Keep the
     // slot exclusive until its owner unwinds, but never restore its target.
     bool discard_on_release = false;
@@ -646,7 +649,7 @@ struct Runtime {
                     }
                     // Cleanup publishes recovering before the first retry is counted.
                     const std::string_view phase = s.phase.load();
-                    if (phase == "recovering" || (s.retries && phase != "ready")) {
+                    if (phase != "ready" && (s.resident_on_admission || phase == "recovering" || s.retries)) {
                         throw Error("worker recovering", 503, "worker_recovering");
                     }
                 }
@@ -763,7 +766,8 @@ struct Runtime {
                         selected->retries = 0;
                         selected->retry.store({});
                         selected->failed_command = {};
-                        selected->phase = selected->child.pid > 0 ? "ready" : "loading";
+                        selected->resident_on_admission = selected->child.pid > 0;
+                        selected->phase = selected->resident_on_admission ? "ready" : "loading";
                         selected->busy = true;
                         selected->pinned_bytes = selected->pinned_position = 0;
                         selected->pinned_source.clear();

@@ -987,6 +987,53 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     runtime.release();
 }
 
+static void replacement_admission(const std::shared_ptr<Model>& fixture) {
+    using namespace std::chrono_literals;
+    auto model = std::make_shared<Model>(*fixture);
+    model->entry["id"] = "replacement";
+    model->bytes = model->host = 4096;
+    auto other = std::make_shared<Model>(*model);
+    other->digest = "independent";
+    other->entry["id"] = "independent";
+    check(setenv("KS_TEST_STARTUP_REPLY", "\"ready\"", 1) == 0, "replacement fixture");
+    check(setenv("KS_TEST_HOLD_RESIDENT", "1", 1) == 0, "resident fixture");
+    for (bool replace : {false, true}) {
+        auto grant = runtime.admit(model, "first");
+        auto& slot = grant.slot;
+        if (replace) {
+            // The previous process dies after admission, before begin checks its status.
+            check(slot.child.pid > 0 && kill(slot.child.pid, SIGKILL) == 0, "missing resident");
+            siginfo_t info{};
+            check(waitid(P_PID, slot.child.pid, &info, WEXITED | WNOWAIT) == 0, "resident exit");
+        }
+        bool sampled = false;
+        slot.child.cancelled = [&] {
+            if (!sampled && std::string_view(slot.phase.load()) == "warming") {
+                sampled = true;
+                check(!slot.retries, "unexpected startup retry");
+                // Pause the owner before reading ready, with the second slot free.
+                std::async(std::launch::async, [&] {
+                    auto same = [&] { runtime.admit(model, "second", {}, 0, 200ms); };
+                    if (replace) {
+                        expect_error(503, "worker_recovering", same);
+                    } else {
+                        same();
+                    }
+                    runtime.admit(other, "independent", {}, 0, 200ms);
+                }).get();
+            }
+            return false;
+        };
+        grant.begin();
+        check(sampled && !slot.retries, "missed startup window");
+        runtime.admit(model, "second", {}, 0, 200ms);
+        grant.healthy = true;
+    }
+    unsetenv("KS_TEST_STARTUP_REPLY");
+    unsetenv("KS_TEST_HOLD_RESIDENT");
+    runtime.release();
+}
+
 static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
     using namespace std::chrono_literals;
     // Preserve the executable digest but force posix_spawn to fail.
@@ -1095,6 +1142,11 @@ int main(int argc, char** argv) try {
     if (argc == 4 && S(argv[1]) == "--resident-worker") {
         if (const auto* lines = std::getenv("KS_TEST_STARTUP_REPLY")) {
             std::puts(lines);
+            std::fflush(stdout);
+            if (std::getenv("KS_TEST_HOLD_RESIDENT")) {
+                char c;
+                while (::read(STDIN_FILENO, &c, 1) > 0) {}
+            }
             return 0;
         }
         return 1; // Simulate a worker exiting before the ready handshake.
@@ -1210,6 +1262,7 @@ int main(int argc, char** argv) try {
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
     startup_replies(fixture);
+    replacement_admission(fixture);
     first_recovery_admission(fixture);
     prefix_replies(fixture);
     prefix_boundaries(fixture);

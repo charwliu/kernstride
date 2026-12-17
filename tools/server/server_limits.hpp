@@ -4,6 +4,19 @@
 #include <string_view>
 
 namespace ks {
+inline constexpr bool worker_spawning(std::string_view phase) {
+    return phase == "loading" || phase == "recovering";
+}
+
+inline constexpr bool worker_initializing(std::string_view phase) {
+    return phase == "compiling" || phase == "warming" || phase == "warming_prefill" ||
+           phase == "warming_decode" || phase == "warming_verify";
+}
+
+inline constexpr bool worker_startup(std::string_view phase) {
+    return worker_spawning(phase) || worker_initializing(phase);
+}
+
 inline constexpr uint64_t minimum_snapshot_tokens = 16;
 inline constexpr uint64_t snapshot_limit = 4ULL << 30;
 

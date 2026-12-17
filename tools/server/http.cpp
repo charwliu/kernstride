@@ -1179,9 +1179,9 @@ A media_plan(const std::vector<S>& args, const MediaControl& control) {
     return std::move(plan.as_array());
 }
 namespace {
-    // Check signs before binary64 conversion can erase a negative duration.
+    // Check signs and exact zero before binary64 conversion can erase a nonzero duration.
     // The CLI checks the complete report shape, types and finite values.
-    void check_duration_signs(const engine::json::Value& report, const S& error) {
+    void check_runtime_durations(const engine::json::Value& report, const S& error) {
         using Json = engine::json::Value;
         auto resource = [&](const Json& entry, bool language) {
             if (!std::holds_alternative<Json::Object>(entry.data)) return;
@@ -1189,7 +1189,22 @@ namespace {
                 if (!language && key == "execution_ms") continue;
                 const auto* value = entry.find(key);
                 const auto* number = value ? std::get_if<engine::json::Number>(&value->data) : nullptr;
-                if (number) check(decimal_order(number->text, 0) >= 0, error);
+                if (!number) continue;
+                const auto sign = decimal_order(number->text, 0);
+                check(sign >= 0, error);
+                if (key != "execution_ms" || !sign) continue;
+                // Admission resets the timer. Unloading can retain the last duration,
+                // and a replacement pin can fail after activation.
+                auto text = [&](std::string_view field) -> std::string_view {
+                    const auto* v = entry.find(field);
+                    check(v && std::holds_alternative<S>(v->data), error);
+                    return v->string();
+                };
+                const auto* busy = entry.find("busy");
+                const auto failure = text("failure");
+                check(busy && std::holds_alternative<bool>(busy->data) &&
+                          (!busy->boolean() || text("phase") == "unloading") &&
+                          !worker_startup(failure) && failure != "ready", error);
             }
         };
         if (!std::holds_alternative<Json::Object>(report.data)) return;
@@ -1260,7 +1275,7 @@ V control(S op, S name) {
     {
         auto parsed = engine::json::parse(line);
         check(bool(parsed), error);
-        if (op == "runtime") check_duration_signs(*parsed, error);
+        if (op == "runtime") check_runtime_durations(*parsed, error);
     }
     boost::system::error_code ec;
     auto v = j::parse(line, ec);
