@@ -416,6 +416,7 @@ void Media::Job::render(A& segments) const {
     const auto& file = args[2];
     const bool video = args[3] == "video";
     const auto start = std::stoll(args[4]), end = std::stoll(args[5]);
+    const auto decoder = video ? sha(serialize(A{decoder_identity(), plan.at(9)})) : decoder_identity();
     // The Qwen4 template wraps a single video pad. The processor replaces
     // only that pad with timestamped, individually wrapped temporal groups.
     if (video) {
@@ -437,7 +438,7 @@ void Media::Job::render(A& segments) const {
                 video ? 248057 : 248056,
                 video && i * 2 + 1 == times.size(),
                 sha(serialize(A{digest, plan, i, video ? frame_identity(times, i, start, end) : S{}})),
-                decoder_identity()}});
+                decoder}});
         segments.emplace_back(A{true, "<|vision_end|>"});
     }
     if (video) {
@@ -497,12 +498,12 @@ void Media::clear() {
 namespace {
     S mapping_key(const Media::Job& job, const S& scope) {
         const bool video = job.args[3] == "video";
-        const S version = video ? "patch-v3" : image_grid::version;
+        const S version = video ? "patch-v4" : image_grid::version;
         auto raster = job.plan;
         // Keep actual sample times, frame indices, track and transform. Only the
         // requested interval is redundant once the video worker selected frames.
-        if (video && raster.size() == 9) {
-            raster.resize(7);
+        if (video) {
+            raster.erase(raster.begin() + 7, raster.begin() + 9);
         }
         return sha(serialize(A{version,
                                decoder_identity(),
@@ -605,9 +606,15 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
                 // Match the worker's logical BF16 span, excluding padding.
                 const uint64_t logical = uint64_t(job.w) * job.h * 4 * 1536 * 2;
                 const uint64_t page = getpagesize();
-                check(fs::file_size(file) == (logical + page - 1) / page * page, "media patch size");
-                auto data = read(file);
-                check(data.size() >= logical, "truncated patch");
+                const auto padded = (logical + page - 1) / page * page;
+                std::ifstream input(file, std::ios::binary | std::ios::ate);
+                if (!input || input.tellg() != std::streamoff(padded)) {
+                    throw Error("media patch size", 503, "media_worker_failed");
+                }
+                S data(padded, '\0');
+                if (!input.seekg(0).read(data.data(), data.size()) || input.peek() != EOF || input.bad()) {
+                    throw Error("media patch read", 503, "media_worker_failed");
+                }
                 data.resize(logical);
                 verified.push_back(sha(data));
             }

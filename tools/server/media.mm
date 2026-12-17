@@ -54,8 +54,13 @@ namespace {
             if (std::getenv("KS_VISION_AUDIT") || uploaded)
                 fprintf(stderr, "vision uploaded_bytes=%zu\n", uploaded);
         }
-        std::shared_ptr<Frame> raster(CGImageRef image, unsigned w, unsigned h) {
-            ensure(image && CGImageGetWidth(image) == w && CGImageGetHeight(image) == h, "Raster extent");
+        std::shared_ptr<Frame> raster(CGImageRef image, unsigned w, unsigned h, CGSize unscaled = {}) {
+            ensure(image, "Missing raster");
+            const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+            // Rotated tracks can retain the clean aperture's original pixel spacing.
+            ensure((width == w && height == h) ||
+                       (width == std::round(std::abs(unscaled.width)) && height == std::round(std::abs(unscaled.height))),
+                   "Raster extent");
             auto f = std::make_shared<Frame>();
             NSDictionary* props = @{
                 (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
@@ -172,7 +177,27 @@ namespace {
         auto asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
         AVAssetTrack* track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         ensure(track && !asset.hasProtectedContent, "Video track unavailable");
-        auto size = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+        // Match the generator's clean aperture and pixel aspect correction before rotation.
+        ensure(track.formatDescriptions.count > 0, "Missing video format");
+        CGSize display = CGSizeZero, unscaled = CGSizeZero;
+        for (id item in track.formatDescriptions) {
+            auto format = (__bridge CMVideoFormatDescriptionRef)item;
+            auto coded = CMVideoFormatDescriptionGetDimensions(format);
+            bounds(coded.width, coded.height);
+            auto dimensions = CMVideoFormatDescriptionGetPresentationDimensions(format, true, true);
+            bounds(dimensions.width, dimensions.height);
+            ensure(CGSizeEqualToSize(display, CGSizeZero) || CGSizeEqualToSize(display, dimensions),
+                   "Variable presentation dimensions");
+            auto clean = CMVideoFormatDescriptionGetPresentationDimensions(format, false, true);
+            bounds(clean.width, clean.height);
+            ensure(CGSizeEqualToSize(unscaled, CGSizeZero) || CGSizeEqualToSize(unscaled, clean),
+                   "Variable video aperture");
+            unscaled = clean;
+            display = dimensions;
+        }
+        unscaled = CGSizeApplyAffineTransform(unscaled, track.preferredTransform);
+        const bool hdr = [track hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
+        auto size = CGSizeApplyAffineTransform(display, track.preferredTransform);
         bounds(std::abs(size.width), std::abs(size.height));
         auto w = unsigned(std::round(std::abs(size.width))), h = unsigned(std::round(std::abs(size.height)));
         ensure(w && h, "Empty video raster");
@@ -185,6 +210,7 @@ namespace {
         auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
         ensure(cursor != nil, "Video has no sample cursor");
         std::vector<std::pair<CMTime, size_t>> samples;
+        std::vector<CMTime> sync;
         size_t count = 0;
         do {
             auto t = cursor.presentationTimeStamp;
@@ -195,8 +221,15 @@ namespace {
                 if (segment.empty || !CMTimeRangeContainsTime(mapping.source, t))
                     continue;
                 auto pts = CMTimeMapTimeFromRangeToRange(t, mapping.source, mapping.target);
-                if (micros(pts) >= start && micros(pts) < end)
+                ensure(CMTIME_IS_NUMERIC(pts), "Invalid mapped video time");
+                if (cursor.currentSampleSyncInfo.sampleIsFullSync) {
+                    if (sync.size() >= 72000) throw MediaLimit{};
+                    sync.push_back(pts);
+                }
+                if (micros(pts) >= start && micros(pts) < end) {
+                    if (samples.size() >= 72000) throw MediaLimit{};
                     samples.emplace_back(pts, count - 1);
+                }
             }
         }
         while ([cursor stepInPresentationOrderByCount:1] == 1);
@@ -209,9 +242,45 @@ namespace {
         const auto slots = ks::video_slots(pts, end - start, paired, 33554432ull / (uint64_t(w) * h));
         const unsigned frames = unsigned(slots.size());
         if (uint64_t(w) * h * ((frames + 1) & ~1u) > 67108864) throw MediaLimit{};
-        auto gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
-        gen.appliesPreferredTrackTransform = YES;
-        gen.requestedTimeToleranceBefore = gen.requestedTimeToleranceAfter = kCMTimeZero;
+        // Select only the sync intervals containing requested frames. Preserve
+        // presentation times across gaps so the exact-time check remains valid.
+        const auto earlier = [](CMTime a, CMTime b) { return CMTimeCompare(a, b) < 0; };
+        std::sort(sync.begin(), sync.end(), earlier);
+        std::vector<CMTimeRange> ranges;
+        for (auto slot : slots) {
+            auto t = samples[slot].first;
+            auto next = std::upper_bound(sync.begin(), sync.end(), t, earlier);
+            auto begin = next == sync.begin() ? track.timeRange.start : *std::prev(next);
+            auto stop = next == sync.end() ? CMTimeRangeGetEnd(track.timeRange) : *next;
+            ensure(!earlier(t, begin) && earlier(t, stop), "Invalid sync interval");
+            if (ranges.empty() || earlier(CMTimeRangeGetEnd(ranges.back()), begin)) {
+                ranges.push_back(CMTimeRangeFromTimeToTime(begin, stop));
+            } else {
+                ranges.back() = CMTimeRangeGetUnion(ranges.back(), CMTimeRangeFromTimeToTime(begin, stop));
+            }
+        }
+        AVAssetImageGenerator* gen = nil;
+        if (decode) {
+            auto selection = [AVMutableComposition composition];
+            auto videoTrack = [selection addMutableTrackWithMediaType:AVMediaTypeVideo
+                                                     preferredTrackID:kCMPersistentTrackID_Invalid];
+            for (auto range : ranges) {
+                ensure([videoTrack insertTimeRange:range ofTrack:track atTime:range.start error:nil],
+                       "Video sync range");
+                if (std::getenv("KS_VISION_AUDIT"))
+                    fprintf(stderr, "video range_us=%lld..%lld\n", (long long)micros(range.start),
+                            (long long)micros(CMTimeRangeGetEnd(range)));
+            }
+            videoTrack.preferredTransform = track.preferredTransform;
+            gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:selection];
+            gen.appliesPreferredTrackTransform = YES;
+            gen.apertureMode = AVAssetImageGeneratorApertureModeCleanAperture;
+            if (@available(macOS 15.0, *)) {
+                gen.dynamicRangePolicy = hdr ? AVAssetImageGeneratorDynamicRangePolicyForceSDR
+                                             : AVAssetImageGeneratorDynamicRangePolicyMatchSource;
+            }
+            gen.requestedTimeToleranceBefore = gen.requestedTimeToleranceAfter = kCMTimeZero;
+        }
         auto converter = decode ? std::make_unique<Converter>() : nullptr;
         std::shared_ptr<Frame> previous, current;
         for (unsigned i = 0; i < frames; ++i) {
@@ -221,8 +290,11 @@ namespace {
                     CMTime actual;
                     std::unique_ptr<CGImage, decltype(&CGImageRelease)> img(
                         [gen copyCGImageAtTime:t actualTime:&actual error:nil], CGImageRelease);
+                    if (img && std::getenv("KS_VISION_AUDIT"))
+                        fprintf(stderr, "video raster=%zux%zu pts_us=%lld\n", CGImageGetWidth(img.get()),
+                                CGImageGetHeight(img.get()), (long long)micros(actual));
                     ensure(img && CMTimeCompare(actual, t) == 0, "Sample time mismatch");
-                    current = converter->raster(img.get(), w, h);
+                    current = converter->raster(img.get(), w, h, unscaled);
                 }
                 if (i % 2 == 0)
                     previous = current;
@@ -239,9 +311,9 @@ namespace {
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].second);
         const auto t = track.preferredTransform;
-        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld]\n",
+        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\"]\n",
                track.trackID, t.a, t.b, t.c, t.d, t.tx, t.ty,
-               static_cast<long long>(start), static_cast<long long>(end));
+               static_cast<long long>(start), static_cast<long long>(end), hdr ? "hdr-to-sdr-v1" : "sdr-v1");
         return 0;
     }
 } // namespace

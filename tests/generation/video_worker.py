@@ -1,0 +1,52 @@
+"""Run with a Metal build directory and ffmpeg with libx264 and libx265."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+exe = Path(sys.argv[1]).resolve() / "kernstride"
+
+
+def run(*args):
+    result = subprocess.run(args, env=dict(os.environ, KS_VISION_AUDIT="1"),
+                            capture_output=True, text=True, timeout=45)
+    assert not result.returncode, (args, result.stdout, result.stderr)
+    return result
+
+
+def verify(path, dimensions, profile):
+    args = [path, "video", "1100000", "3100000", "paired"]
+    plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+    assert plan[:2] == dimensions and plan[9] == profile, plan
+    assert plan[2] == [1100000, 1700000, 2400000, 3000000], plan
+    decoded = run(exe, "--media-worker", "decode", *args, "6", "4")
+    assert json.loads(decoded.stdout) == plan
+    ranges = [line for line in decoded.stderr.splitlines() if line.startswith("video range_us=")]
+    assert ranges == ["video range_us=1000000..2500000", "video range_us=3000000..3500000"], ranges
+    groups = [Path(f"{path}.patches.{i}").read_bytes() for i in range(2)]
+    assert all(groups) and groups[0] != groups[1]
+    return groups
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp)
+    source = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=4"]
+    sdr = base / "anamorphic.mp4"
+    run(*source, "-vf", "setsar=3/2", "-c:v", "libx264", "-g", "5", "-sc_threshold", "0", sdr)
+    verify(sdr, [192, 96], "sdr-v1")
+    rotated = base / "rotated.mov"
+    run("ffmpeg", "-loglevel", "error", "-display_rotation", "90", "-i", sdr, "-c", "copy", rotated)
+    verify(rotated, [96, 192], "sdr-v1")
+    hdr = base / "pq.mp4"
+    run(*source, "-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le",
+        "-x265-params", "keyint=5:scenecut=0:open-gop=0:colorprim=9:transfer=16:colormatrix=9", hdr)
+    mapped = verify(hdr, [128, 96], "hdr-to-sdr-v1")
+    # Keep coded samples fixed and change only the transfer and color metadata.
+    control = base / "bt709.mp4"
+    run("ffmpeg", "-loglevel", "error", "-i", hdr, "-c", "copy", "-tag:v", "hvc1",
+        "-bsf:v", "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", control)
+    assert mapped != verify(control, [128, 96], "sdr-v1")
+print("Video worker checks passed")

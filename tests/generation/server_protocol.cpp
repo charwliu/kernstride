@@ -1,4 +1,5 @@
 #include <sys/wait.h>
+#include "../../tools/server/response_write.hpp"
 #include "../../src/metal/dispatch_policy.hpp"
 using engine::gpu::detail::DispatchPolicy;
 constexpr DispatchPolicy maxGPU{"Apple M4 Max", 40};
@@ -984,7 +985,10 @@ int main(int argc, char** argv) {
                 const size_t n = 9 * 9 * 4 * 1536 * 2, page = getpagesize();
                 S data(n, 'A');
                 data.resize((n + page - 1) / page * page, 'B');
-                atomic(S(argv[3]) + ".patches", data);
+                auto source = read(argv[3]);
+                if (source.ends_with("short")) data.resize(n - 1);
+                if (source.ends_with("long")) data.push_back('x');
+                if (!source.ends_with("missing")) atomic(S(argv[3]) + ".patches", data);
             }
             std::cout << (!decode && argc == 8 ? "[288,288,[0],1,[1000,0,0,0,1000]]" : "[288,288,[0],1]")
                       << std::endl;
@@ -1001,7 +1005,7 @@ int main(int argc, char** argv) {
         }
         std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,"
                                              : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[1,0,0,1,0,0],0,")
-                  << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << "]" << std::endl;
+                  << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << R"(,"sdr-v1"])" << std::endl;
         return 0;
     }
     engine::cli::PrefixCacheTest::run();
@@ -1033,12 +1037,37 @@ int main(int argc, char** argv) {
                    "[32,32,[0],9]", "[8192,8192,[0],1]", "[32,32,[0],1,[]]"}) bad_plan(data);
     bad_plan("[32,32,[0],1,[8,9,0,0,0]]", "image", "statistics");
     bad_plan("[32,32,[0],1,[1025,0,0,0,0]]", "image", "statistics");
-    bad_plan("[32,32,[0,1,2,3,4],false,[0,1,2,3,4],1,[1,0,0,1,0,0],0,10]", "video", "paired");
+    bad_plan("[32,32,[0,1,2,3,4],false,[0,1,2,3,4],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]", "video", "paired");
     bad_plan("[32,32,[0,600000,600000,1200000,1200000,1800000,1800000,2400000,2400000],true,"
-             "[0,1,1,2,2,3,3,4,4],1,[1,0,0,1,0,0],0,2499999]", "video", "auto");
-    for (S data : {"[32,32,[0],false,[0],1,[],0,10]", "[32,32,[0,1],false,[0],1,[1,0,0,1,0,0],0,10]",
-                   "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10]",
-                   "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10]"}) bad_plan(data, "video", "auto");
+             "[0,1,1,2,2,3,3,4,4],1,[1,0,0,1,0,0],0,2499999,\"sdr-v1\"]", "video", "auto");
+    for (S data : {"[32,32,[0],false,[0],1,[],0,10,\"sdr-v1\"]", "[32,32,[0,1],false,[0],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]",
+                   "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]",
+                   "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]"}) bad_plan(data, "video", "auto");
+    bad_plan(R"([32,32,[0],false,[0],1,[1,0,0,1,0,0],0,10,"unknown"])", "video", "auto");
+    {
+        int pair[2];
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "response pair");
+        timeval limit{3, 0};
+        check(setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) == 0, "response watchdog");
+        int size = 4096;
+        check(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0, "response buffer");
+        auto started = std::chrono::steady_clock::now();
+        bool expired = false;
+        try {
+            write_response(pair[0], S(1 << 20, 'x'), [&] {
+                if (std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(150)) {
+                    expired = true;
+                    throw ResponseClosed{};
+                }
+            });
+        } catch (const ResponseClosed&) {
+            check(expired, "response failed before drain");
+        }
+        close(pair[0]);
+        close(pair[1]);
+        check(expired && std::chrono::steady_clock::now() - started < std::chrono::seconds(2),
+              "blocked response outlived drain deadline");
+    }
     MediaControl slow;
     slow.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
     worker_error("wait", slow, 504, "service_timeout");
@@ -1170,6 +1199,14 @@ int main(int argc, char** argv) {
             }
         }
     }
+    for (S suffix : {"short", "long", "missing"}) {
+        Media invalid;
+        A parts;
+        auto url = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\n" + suffix, false);
+        invalid.append(parts, O{{"type", "input_image"}, {"image_url", url}}, false, false);
+        expect_control([&] { invalid.resolve("invalid"); }, 503, "media_worker_failed");
+        check(invalid.pin("invalid").digests.front().empty(), "bad patch published");
+    }
     Media padded;
     A imageSegments;
     padded.append(imageSegments,
@@ -1241,6 +1278,13 @@ int main(int argc, char** argv) {
         rejects([&] { lease.verify("a"); });
         job.args.at(5) = "2900000";
         lease.verify("a");
+        job.plan.at(9) = "hdr-to-sdr-v1";
+        A hdr;
+        job.render(hdr);
+        check(hdr.at(3).at(1).at(8) != parts.at(3).at(1).at(8), "HDR visual cache identity");
+        job.patches.clear();
+        check(shorter.pin("a").digests.front().empty(), "HDR profile reused SDR mapping");
+        job.plan.at(9) = "sdr-v1";
         job.plan.at(4).as_array().at(2) = 3;
         job.patches.clear();
         check(shorter.pin("a").keys != lease.keys && job.patches.empty(), "different source frames cannot alias");

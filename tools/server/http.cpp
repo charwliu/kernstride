@@ -24,6 +24,7 @@
 #include "model.hpp"
 #include "native.hpp"
 #include "video_plan.hpp"
+#include "response_write.hpp"
 namespace ks {
 namespace net = boost::asio;
 namespace http = boost::beast::http;
@@ -40,6 +41,11 @@ namespace {
         if (stopping && now >= shutdown_deadline()) {
             throw Error("shutdown", 503, "shutdown");
         }
+    }
+    void send_response(int fd, std::string_view data) {
+        write_response(fd, data, [] {
+            if (stopping && AdmissionClock::now() >= shutdown_deadline()) throw ResponseClosed{};
+        });
     }
     struct Child {
         const char* failure_code = "execution_aborted";
@@ -481,7 +487,7 @@ namespace {
         catch (...) {
             result = O{{"error", "model not available"}};
         }
-        net::write(s, net::buffer(serialize(result) + "\n"));
+        send_response(s.native_handle(), serialize(result) + "\n");
     }
     bool local_host(std::string_view authority) {
         const auto colon = authority.find(':');
@@ -537,7 +543,7 @@ namespace {
         const auto request_header = "X-Request-ID: " + request_id + "\r\n";
         timeout(s.native_handle(), 30);
         bool streaming = false, chat = false, media_stream = false;
-        auto write = [&](const S& x) { net::write(s, net::buffer(x)); };
+        auto write = [&](const S& x) { send_response(s.native_handle(), x); };
         auto reply = [&](O data, int status = 200) {
             auto body = serialize(data);
             write("HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error") + "\r\n" + request_header +
@@ -813,6 +819,9 @@ namespace {
                 }
             }
         }
+        catch (const ResponseClosed&) {
+            return;
+        }
         catch (const Error& e) {
             fail(e);
         }
@@ -856,7 +865,8 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
         return stats && stats->size() == 5 && integer(stats->front(), 1, extent * extent) &&
                std::ranges::all_of(*stats, [&](const V& n) { return integer(n, 0, stats->front().as_int64()); });
     }
-    if (args[3] != "video" || args.size() < 7 || plan.size() != 9 || !plan[3].is_bool() ||
+    if (args[3] != "video" || args.size() < 7 || plan.size() != 10 || !plan[3].is_bool() ||
+        (plan[9] != "sdr-v1" && plan[9] != "hdr-to-sdr-v1") ||
         !plan[4].is_array() || plan[4].as_array().size() != times.size() ||
         !integer(plan[5], INT32_MIN, INT32_MAX) || !plan[6].is_array() || plan[6].as_array().size() != 6 ||
         !std::ranges::all_of(plan[6].as_array(), [](const V& n) {
@@ -1036,15 +1046,14 @@ int serve() {
             if (p[0].revents & POLLIN) {
                 auto socket = http.accept();
                 if (!slots.try_acquire()) {
-                    boost::system::error_code ec;
                     const auto id = uid("req_");
                     diagnostic(id, "request failed status=429 code=queue_full");
-                    net::write(
-                        socket,
-                        net::buffer(
-                            "HTTP/1.0 429 Busy\r\nX-Request-ID: " + id +
-                            "\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"queue_full\",\"message\":\"queue full\",\"type\":\"server_error\",\"param\":null}}"s),
-                        ec);
+                    const auto busy = "HTTP/1.0 429 Busy\r\nX-Request-ID: " + id +
+                            "\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"queue_full\",\"message\":\"queue full\",\"type\":\"server_error\",\"param\":null}}"s;
+                    // The accept loop must never wait for a rejected client.
+                    boost::system::error_code ec;
+                    socket.non_blocking(true, ec);
+                    if (!ec) socket.write_some(net::buffer(busy), ec);
                 } else {
                     net::post(pool, [x = std::move(socket), &slots, &media]() mutable {
                         try {
@@ -1067,7 +1076,7 @@ int serve() {
                         boost::system::error_code ec;
                         auto args = j::parse(management_line(x), ec);
                         if (ec || !valid_management_request(args)) {
-                            net::write(x, net::buffer(serialize(O{{"error", "invalid management request"}}) + "\n"));
+                            send_response(x.native_handle(), serialize(O{{"error", "invalid management request"}}) + "\n");
                             return;
                         }
                         auto op = str(args.at(0));
