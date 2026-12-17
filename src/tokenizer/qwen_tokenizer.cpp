@@ -141,13 +141,6 @@ namespace {
         }
         return out;
     }
-    /** @brief ByteLevel字母表标量编码。 @param cp 小于324。 @return UTF-8字母表字符。 */
-    std::string glyph(uint32_t cp) {
-        if (cp < 128) {
-            return std::string(1, char(cp));
-        }
-        return {char(0xc0 | (cp >> 6)), char(0x80 | (cp & 63))};
-    }
 } // namespace
 /** @brief 不可变字节词表、BPE合并和特殊标记字节树。 */
 struct QwenTokenizer::Impl {
@@ -330,16 +323,16 @@ Result<QwenTokenizer> QwenTokenizer::from_metadata(const json::Value& metadata) 
         auto impl = std::make_shared<Impl>();
         impl->byte_pieces.resize(tokens.size());
         impl->ranks.reserve(248044);
-        std::unordered_map<std::string_view, uint32_t> vocab;
-        vocab.reserve(248044);
         std::vector<std::string_view> special;
         for (uint32_t id = 0; id < tokens.size(); ++id) {
             const auto& text = tokens[id].string();
             const auto type = types[id].u64();
             if (type == 1) {
-                vocab.emplace(text, id);
                 auto& piece = impl->byte_pieces[id];
-                piece = take(decode_bytelevel_piece(text));
+                piece = std::move(decoder.pieces_[id].bytes);
+                if (piece.size() == 1) {
+                    impl->byte_ids[static_cast<uint8_t>(piece.front())] = id;
+                }
                 impl->ranks.emplace(piece, id);
             }
             if (type != 3) {
@@ -379,13 +372,6 @@ Result<QwenTokenizer> QwenTokenizer::from_metadata(const json::Value& metadata) 
                             "Overlapping Qwen special suffix/prefix");
                 }
             }
-        }
-        uint32_t extra = 256;
-        for (uint32_t byte = 0; byte < 256; ++byte) {
-            const bool direct = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174;
-            auto it = vocab.find(glyph(direct ? byte : extra++));
-            require(it != vocab.end(), ErrorCode::invalid_format, "Missing Qwen byte token");
-            impl->byte_ids[byte] = it->second;
         }
         impl->index_output();
         return QwenTokenizer(std::move(impl));

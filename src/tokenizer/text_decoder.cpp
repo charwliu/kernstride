@@ -79,6 +79,7 @@ Result<QwenPieceDecoder> QwenPieceDecoder::from_metadata(const json::Value& meta
         result.pieces_.reserve(tokens.size());
         std::set<std::string_view> unique;
         std::array<size_t, 6> counts{};
+        std::array<bool, 256> alphabet{};
         for (size_t i = 0; i < tokens.size(); ++i) {
             const auto& text = tokens[i].string();
             const auto type = types[i].u64();
@@ -91,7 +92,14 @@ Result<QwenPieceDecoder> QwenPieceDecoder::from_metadata(const json::Value& meta
                                       : type == 5 ? std::string{}
                                                   : text,
                                       static_cast<uint32_t>(type)});
+            const auto& bytes = result.pieces_.back().bytes;
+            if (type == 1 && bytes.size() == 1) {
+                alphabet[static_cast<uint8_t>(bytes.front())] = true;
+            }
         }
+        require(std::ranges::all_of(alphabet, [](bool found) { return found; }),
+                ErrorCode::invalid_format,
+                "Missing Qwen byte token");
         require(counts[1] == 248044 && counts[3] == 33u && counts[5] == 243,
                 ErrorCode::unsupported,
                 "Unsupported Qwen token type distribution");

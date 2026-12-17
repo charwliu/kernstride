@@ -50,6 +50,15 @@ inline O describe(const P& path) {
     check(bool(model), "invalid model structure", 503);
     return j::parse(engine::json::dump(engine::describe_model(*model).describe())).as_object();
 }
+inline V registration_bits(const O& descriptor) {
+    return descriptor.at("format") == "gguf-v3" ? V("GGUF") : descriptor.at("bits");
+}
+inline bool matches_descriptor(const O& entry, const O& actual) {
+    const auto& context = entry.at("context");
+    return entry.at("descriptor") == actual && entry.at("bits") == registration_bits(actual) &&
+           ((context.is_int64() && context.as_int64() > 0) || (context.is_uint64() && context.as_uint64() > 0)) &&
+           context.to_number<uint64_t>() <= actual.at("context").to_number<uint64_t>();
+}
 inline S engine_identity() {
     // The prompt renderer and Metal library are embedded in the executable.
     static const S digest = hash_file(opt.exe);
@@ -262,8 +271,7 @@ struct Model {
               503);
         check(seal(root, files, &manifest) == manifest, "artifact identity", 503);
         auto description = describe(root);
-        check(m.contains("descriptor") && m.at("descriptor") == description, "model descriptor", 503);
-        check(m.at("context").to_number<uint64_t>() <= description.at("context").to_number<uint64_t>(), "capacity");
+        check(matches_descriptor(m, description), "model descriptor", 503);
         check(opt.mode != "mtp" || description.at("mtp").as_bool(), "MTP unavailable");
         check(opt.mode != "dflash2" || description.at("dflash2_backend").as_bool(), "DFlash2 unavailable");
         auto tokenizer = engine::QwenTokenizer::load(root);

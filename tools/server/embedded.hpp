@@ -330,8 +330,8 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
             }
         }
 #ifdef ENGINE_HAS_METAL_PROJECTION
-        if (fs::is_regular_file(root / "model_index.json")) {
-            check(mode && S(mode) == "native" && !context, "image model requires native mode and context 0");
+        if (!context && fs::is_regular_file(root / "model_index.json")) {
+            check(mode && S(mode) == "native", "image model requires native mode and context 0");
             embedded::initialize_memory();
             const auto start = std::chrono::steady_clock::now();
             auto files = inventory(root);
@@ -381,7 +381,7 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
                                   {"context", context},
                                   {"path", root.string()},
                                   {"id", "embedded"},
-                                  {"bits", get(descriptor, "bits", "GGUF")}});
+                                  {"bits", registration_bits(descriptor)}});
         descriptor["identity"] = m->digest;
         descriptor["context"] = context;
         descriptor["mode"] = mode;

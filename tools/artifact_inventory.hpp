@@ -18,10 +18,13 @@ inline bool is_model_artifact(const std::filesystem::path& path) {
 }
 
 inline std::vector<std::string> artifact_directories(bool image) {
+    // A model_index.json may coexist with a language checkpoint. Never let
+    // its presence hide the selected tokenizer or external draft.
+    std::vector<std::string> dirs{"", "dflash2", "tokenizer-compat"};
     if (image) {
-        return {"", "processor", "text_encoder", "transformer", "vae", "scheduler"};
+        dirs.insert(dirs.end(), {"processor", "text_encoder", "transformer", "vae", "scheduler"});
     }
-    return {"", "dflash2", "tokenizer-compat"};
+    return dirs;
 }
 
 // Use lexical names in the manifest. HF snapshots may symlink into a blob store.

@@ -123,6 +123,31 @@ static void vision_preflight_test(O cfg, const O& image, const O& video, bool of
 }
 #endif
 
+static void mixed_inventory_test() {
+    Temp root;
+    for (auto dir : {"tokenizer-compat", "dflash2", "processor"}) {
+        fs::create_directory(root.path / dir);
+    }
+    atomic(root.path / "model_index.json", "{}");
+    atomic(root.path / "processor/config.json", "{}");
+    atomic(root.path / "tokenizer-compat/tokenizer.json", "abc");
+    atomic(root.path / "dflash2/model.safetensors", "xyz");
+    const auto files = inventory(root.path);
+    check(files.size() == 4 && files.contains("processor/config.json") &&
+              files.contains("tokenizer-compat/tokenizer.json") && files.contains("dflash2/model.safetensors"),
+          "mixed snapshot inventory");
+    const auto manifest = seal(root.path, files);
+    check(manifest.at("files").as_array().size() == 3 && manifest.at("draft").as_array().size() == 1,
+          "mixed snapshot draft partition");
+    for (auto name : {"tokenizer-compat/tokenizer.json", "dflash2/model.safetensors"}) {
+        const auto path = root.path / name;
+        const auto old = read(path);
+        atomic(path, "bad");
+        check(seal(root.path, inventory(root.path)) != manifest, "mixed snapshot identity unchanged");
+        atomic(path, old);
+    }
+}
+
 static void hub_cache_test() {
     Temp home;
     const auto old_home = env("HF_HOME"), old_hub = env("HF_HUB_CACHE");
@@ -978,6 +1003,19 @@ int main(int argc, char** argv) {
         invalid_image({{"seed", UINT64_MAX}, {"steps", 1000}}, "model", false, 404);
         opt.home = previous;
     }
+    {
+        const O descriptor{{"format", "gguf-v3"}, {"bits", 0}, {"context", 8192}};
+        O registration{{"bits", "GGUF"}, {"context", 4096}, {"descriptor", descriptor}};
+        check(matches_descriptor(registration, descriptor), "GGUF registration marker");
+        registration["context"] = 8193;
+        check(!matches_descriptor(registration, descriptor), "oversized registration context");
+        registration["context"] = 4096.0;
+        check(!matches_descriptor(registration, descriptor), "floating registration context");
+        registration["context"] = 4096;
+        registration["bits"] = 0;
+        check(!matches_descriptor(registration, descriptor), "GGUF physical bits used as marker");
+    }
+    mixed_inventory_test();
     hub_cache_test();
     tool_probe_test();
     admission_test();

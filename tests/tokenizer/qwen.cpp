@@ -88,6 +88,20 @@ void tokenizer_config_regressions(const std::filesystem::path& source) {
             std::get<O>(config.at("extra_special_tokens").data)["image_token"] = V(std::string("<|video_pad|>"));
         });
     }
+    // Keep every rank but replace byte 0x21 with a unique multi-byte piece.
+    const auto vocab = temp.path / "tiktoken.model";
+    fs::remove(vocab);
+    std::ifstream input(source / "tiktoken.model");
+    std::ofstream output(vocab);
+    for (std::string line; std::getline(input, line);) {
+        if (line.starts_with("IQ== ")) {
+            line.replace(0, 4, "bm90LWEtdmFsaWQtc2luZ2xlLWJ5dGU=");
+        }
+        output << line << '\n';
+    }
+    output.close();
+    require(input.eof() && output.good(), ErrorCode::io, "Writing incomplete byte alphabet");
+    probe(original, false, "Missing byte accepted by encoder or decoder");
 }
 
 /** @brief 对照官方 Qwen4 tokenizer 示例中的正文词元和非思考模板。 */

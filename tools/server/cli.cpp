@@ -115,7 +115,7 @@ namespace {
         check(static_cast<bool>(engine::QwenTokenizer::load(path)), "invalid tokenizer");
         auto descriptor = describe(path);
         check(uint64_t(cap) <= descriptor.at("context").to_number<uint64_t>(), "capacity");
-        V bits = fs::is_directory(path) ? descriptor.at("bits") : V("GGUF");
+        V bits = registration_bits(descriptor);
         auto manifest = seal(path, files);
         if (checksums) {
             for (auto group : {"files", "draft"}) {
@@ -241,15 +241,30 @@ namespace {
         return value.to_number<int>();
     }
 
-    void validate_display(const O& entry, bool show, const S& error) {
+    void validate_display(const O& entry, const S& cmd) {
+        const S error = cmd == "ps" ? "invalid model status" : "invalid model registration";
         const auto bits = entry.if_contains("bits");
         const auto path = entry.if_contains("path");
         const auto descriptor = entry.if_contains("descriptor");
         check(bits && (positive_integer(*bits) || (bits->is_string() && bits->as_string() == "GGUF")) && path &&
                   path->is_string() && !path->as_string().empty() && path->as_string().find('\0') == j::string::npos &&
-                  (!show || (descriptor && descriptor->is_object())),
+                  (cmd != "show" || (descriptor && descriptor->is_object())),
               error);
         checked_context(get(entry, "context"), error);
+        // ps describes running slots. Legacy records without a local snapshot
+        // can still be listed, but cannot advertise a verified capability.
+        if (cmd != "ps") {
+            try {
+                const P root = str(*path);
+                if (!entry.contains("manifest") && !fs::exists(root)) {
+                    return;
+                }
+                check(checkpoint_path(root) == root && matches_descriptor(entry, describe(root)), error);
+            }
+            catch (const std::exception&) {
+                throw Error(error);
+            }
+        }
     }
 
     bool valid_count(const V* value) {
@@ -370,15 +385,8 @@ namespace {
         };
         validate_dir(dest.parent_path());
         std::vector<P> artifact_dirs;
-        for (const auto& subdir : engine::cli::artifact_directories(false)) {
+        for (const auto& subdir : engine::cli::artifact_directories(checksums.contains("model_index.json"))) {
             artifact_dirs.push_back(subdir.empty() ? dest : dest / subdir);
-        }
-        if (checksums.contains("model_index.json")) {
-            for (const auto& subdir : engine::cli::artifact_directories(true)) {
-                if (!subdir.empty()) {
-                    artifact_dirs.push_back(dest / subdir);
-                }
-            }
         }
         for (const auto& dir : artifact_dirs) {
             validate_dir(dir);
@@ -1288,7 +1296,7 @@ bool run_on_server(engine::cli::GenerationRequest& request) {
             check(checkpoint_path(request.model) == request.model, "registered checkpoint changed");
             auto files = inventory(request.model);
             check(seal(request.model, files, &manifest) == manifest, "artifact identity");
-            check(entry.contains("descriptor") && entry.at("descriptor") == describe(request.model) &&
+            check(matches_descriptor(entry, describe(request.model)) &&
                       files == inventory(request.model),
                   "model descriptor");
         } else {
@@ -1556,8 +1564,7 @@ int main_cli(int argc, char** argv) {
                 check(entry.is_object(), "invalid model status");
                 validate_slot(key, entry.as_object());
             }
-            validate_display(
-                entry.as_object(), cmd == "show", cmd == "ps" ? "invalid model status" : "invalid model registration");
+            validate_display(entry.as_object(), cmd);
         }
         for (auto& [k, v] : all) {
             auto& entry = v.as_object();
