@@ -390,7 +390,7 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 
 ### 本机语音识别与合成
 
-`kernstride speech --help`、`kernstride speech transcribe --help` 和 `kernstride speech synthesize --help` 显示语音帮助。任务选项按名称和值成对解析，值位置的 `--help` 按对应选项的规则处理。
+`kernstride speech --help`、`kernstride speech transcribe --help` 和 `kernstride speech synthesize --help` 显示语音帮助。任务选项按名称和值成对解析，值位置的 `--help` 按对应选项的规则处理。CLI、HTTP 和语音工作进程按原始十进制值检查语速。系统语音允许 0.5–2 倍，Qwen3-TTS 只接受精确等于 1 的值。指数和尾零写法等价。C++ 和 Swift 类型化接口按调用方传入的浮点值检查。
 
 **已实现。** C++ 以 `Model::openSpeech(executable)` 打开本地语音后端，传入 KernStride 可执行文件的路径。同目录的 `ks_speech_worker` 是独立的 Swift 进程，使用 Speech 和 AVFoundation，不请求麦克风权限，不下载语音资源。语言用 BCP 47 标记，默认 `zh-CN`。HTTP 和嵌入式接口在查找语音资源前校验完整标签的语法，长度上限为 64 字节，兼容用下划线分隔。拒绝空子标签、非法字符、重复变体、重复扩展单字母及缺少内容的扩展或私用段，返回 400，字段为 `language`。语法检查不查询子标签注册表，支持范围由本机资源或模型决定。Apple 合成、离线识别与 Qwen3-TTS 克隆的参考音频自动转录匹配语言标签时忽略大小写，指定音色的名称和 ID 仍精确匹配。缺少对应资源或指定音色时返回错误。HTTP 服务须显式开启语音端点，文件由服务接收后写入私有临时目录。
 
@@ -672,7 +672,7 @@ python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-e
 
 ## 本地 Server 模式
 
-**已实现。多模态 HTTP 接口。** 在 `GET /v1/models` 及单模型查询中，独立语音和图像模型的 `endpoints` 数组列出当前可用的 POST 路径。查询未登记的模型返回 404 `model_not_found`，关闭的端点返回 404。各端点共用鉴权和 32 MiB 请求体上限。接受 JSON 对象或带边界的 multipart 表单。独立媒体端点省略 `Content-Type` 时按 JSON 处理。显式提供时只接受 `application/json` 或 `multipart/form-data`，在发送 `100 Continue` 前检查媒体类型、参数和表单边界。媒体类型、头名和参数名忽略大小写，允许分号后省略空格、带引号的参数值及边界后的其他参数。边界长 1–70 字节，允许内部空格，不能以空格结尾。分段头名须为合法的 HTTP token，分段的 `Content-Type` 须包含合法的类型和子类型。顶层及分段的媒体类型参数、分段的 `Content-Disposition` 参数须完整，同一头内重复的 `boundary` 或 `name` 参数、未闭合的引号均返回 400。含方括号或非 ASCII 字符的字段名需加双引号，例如 `name="image[]"`。JSON 文件字段传 Base64，末组未使用的位须为零。模型查找前检查 `reference_audio` 非空且编码有效，并拒绝同时指定非空 `voice`。表单字段名和文本值采用 UTF-8，文件字段传原始字节。JSON 和 multipart 均按原始十进制值检查图像 `guidance` ∈ [1, 100] 和系统语音 `speed` ∈ [0.5, 2]。Qwen3-TTS 的 `speed` 必须精确等于 1。忽略上传文件名，服务负责创建与回收私有文件。客户端断连触发取消。默认一次返回完整结果，`stream=true` 使用 SSE。`ps --json` 的 `media` 分列图像和语音的设备占用、峰值与预留。
+**已实现。多模态 HTTP 接口。** 在 `GET /v1/models` 及单模型查询中，独立语音和图像模型的 `endpoints` 数组列出当前可用的 POST 路径。媒体请求的 `model` 必须是非空字符串，不含 NUL。空字符串返回 400。模型名按原文查找，不去除空白。纯空白名称与其他未登记名称都返回 404 `model_not_found`，关闭的端点返回 404。各端点共用鉴权和 32 MiB 请求体上限。接受 JSON 对象或带边界的 multipart 表单。独立媒体端点省略 `Content-Type` 时按 JSON 处理。显式提供时只接受 `application/json` 或 `multipart/form-data`，在发送 `100 Continue` 前检查媒体类型、参数和表单边界。媒体类型、头名和参数名忽略大小写，允许分号后省略空格、带引号的参数值及边界后的其他参数。边界长 1–70 字节，允许内部空格，不能以空格结尾。分段头名须为合法的 HTTP token，分段的 `Content-Type` 须包含合法的类型和子类型。顶层及分段的媒体类型参数、分段的 `Content-Disposition` 参数须完整，同一头内重复的 `boundary` 或 `name` 参数、未闭合的引号均返回 400。含方括号或非 ASCII 字符的字段名需加双引号，例如 `name="image[]"`。JSON 文件字段传 Base64，末组未使用的位须为零。模型查找前检查 `reference_audio` 非空且编码有效，并拒绝同时指定非空 `voice`。表单字段名和文本值采用 UTF-8，文件字段传原始字节。JSON 和 multipart 均按原始十进制值检查图像 `guidance` ∈ [1, 100] 和系统语音 `speed` ∈ [0.5, 2]。Qwen3-TTS 的 `speed` 必须精确等于 1。忽略上传文件名，服务负责创建与回收私有文件。客户端断连触发取消。默认一次返回完整结果，`stream=true` 使用 SSE。`ps --json` 的 `media` 分列图像和语音的设备占用、峰值与预留。
 
 | 开关和模型 ID | POST 端点 | 输入与结果 |
 | --- | --- | --- |

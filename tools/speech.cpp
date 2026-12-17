@@ -1,11 +1,13 @@
 #include <boost/json.hpp>
 #include <charconv>
+#include <cmath>
 #include <csignal>
 #include <iostream>
 #include <mach-o/dyld.h>
 #include <set>
 #include <thread>
 #include "kernstride/inference.hpp"
+#include "server/native.hpp"
 
 namespace {
 volatile std::sig_atomic_t interrupted = 0;
@@ -43,6 +45,7 @@ int speech_command(int argc, char** argv) {
         SpeechRecognitionRequest asr;
         SpeechSynthesisRequest tts;
         std::string checkpoint;
+        std::string_view speed = "1";
         std::set<std::string_view> seen;
         for (int i = 3; i < argc; i += 2) {
             std::string_view key = argv[i];
@@ -69,12 +72,21 @@ int speech_command(int argc, char** argv) {
                 tts.referenceText = val;
             } else if (!recognize && key == "--speed") {
                 auto [end, ec] = std::from_chars(val.begin(), val.end(), tts.speed);
-                if (ec != std::errc{} || end != val.end()) {
+                if (ec != std::errc{} || end != val.end() || !std::isfinite(tts.speed)) {
                     throw std::invalid_argument(usage);
                 }
+                speed = val;
             } else {
                 throw std::invalid_argument(usage);
             }
+        }
+        // --model may follow --speed. Check the original decimal before passing
+        // the rounded value to the typed API.
+        const bool valid_speed = checkpoint.empty()
+            ? ks::decimal_order(speed, 5, -1) >= 0 && ks::decimal_order(speed, 2) <= 0
+            : ks::decimal_order(speed, 1) == 0;
+        if (!valid_speed) {
+            throw std::invalid_argument("Invalid speech speed");
         }
         uint32_t size = 0;
         _NSGetExecutablePath(nullptr, &size);
@@ -115,11 +127,9 @@ int speech_command(int argc, char** argv) {
 #ifdef ENGINE_HAS_METAL_PROJECTION
 #include <sys/resource.h>
 #include "../src/runtime/worker_memory.hpp"
-#include "server/native.hpp"
 #include "server/speech_text.hpp"
 #include "kernstride/json.hpp"
 #include "speech.hpp"
-#include <cmath>
 // The Swift worker has exited. Validate the exact samples handed to Metal.
 static bool read_reference_pcm(const ks::O& request, std::vector<float>& samples) {
     using namespace ks;

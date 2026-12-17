@@ -32,8 +32,25 @@ struct Request: Decodable {
     let voice: String?
     let speed: Double?
 
-    // IPC requests are flat. Count member separators outside quoted strings
-    // before trusting Foundation's dictionary, which coalesces duplicate keys.
+    // The rounded value settles the range except at its exact boundaries.
+    // There, compare significant digits without truncating a long decimal tail.
+    private func checkSpeed(_ literal: Data) throws {
+        guard let speed, (0.5...2).contains(speed) else { throw Failure("Invalid speech speed") }
+        if model == nil && speed > 0.5 && speed < 2 { return }
+        let digits = String(decoding: literal, as: UTF8.self)
+            .prefix { $0 != "e" && $0 != "E" }.filter { $0.isNumber }.drop { $0 == "0" }
+        let exact = digits.dropFirst().allSatisfy { $0 == "0" }
+        if model != nil {
+            guard speed == 1, digits.first == "1", exact else { throw Failure("Invalid clone speed") }
+        } else if speed == 0.5 {
+            guard digits.first == "5" else { throw Failure("Speech speed below 0.5") }
+        } else {
+            guard digits.first == "1" || (digits.first == "2" && exact) else { throw Failure("Speech speed above 2") }
+        }
+    }
+
+    // IPC requests are flat. Track separators outside strings to preserve
+    // the speed literal and detect keys coalesced by Foundation.
     static func read() throws -> Request {
         var buffer: UnsafeMutablePointer<CChar>?
         var capacity = 0
@@ -42,17 +59,33 @@ struct Request: Decodable {
         guard count > 0, let buffer else { throw Failure("Missing request") }
         let data = Data(bytes: buffer, count: count)
         var quoted = false, escaped = false, members = 0
-        for byte in data {
+        var keyStart = 0, colon = 0
+        var speedLiteral: Data?
+        for (index, byte) in data.enumerated() {
             if escaped { escaped = false; continue }
-            if quoted && byte == 92 { escaped = true }
-            else if byte == 34 { quoted.toggle() }
-            else if !quoted && byte == 58 { members += 1 }
+            if quoted && byte == UInt8(ascii: "\\") { escaped = true }
+            else if byte == UInt8(ascii: "\"") { quoted.toggle() }
+            else if !quoted && byte == UInt8(ascii: ":") {
+                members += 1
+                colon = index
+            } else if !quoted && (byte == UInt8(ascii: "{") || byte == UInt8(ascii: ",") ||
+                                   byte == UInt8(ascii: "}")) {
+                if keyStart < colon && colon < index {
+                    let key = try JSONDecoder().decode(String.self, from: data[keyStart..<colon])
+                    if key == "speed" { speedLiteral = data[(colon + 1)..<index] }
+                }
+                keyStart = index + 1
+            }
         }
         guard String(data: data, encoding: .utf8) != nil,
               let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               fields.count == members, fields.values.allSatisfy({ $0 is String || $0 is NSNumber })
         else { throw Failure("Invalid request fields") }
         let q = try JSONDecoder().decode(Request.self, from: data)
+        if q.speed != nil {
+            guard let speedLiteral else { throw Failure("Missing speed literal") }
+            try q.checkSpeed(speedLiteral)
+        }
         guard q.locale.withCString({ ks_speech_locale($0, q.locale.utf8.count) }) else {
             throw Failure("Invalid locale")
         }
@@ -70,11 +103,11 @@ struct Request: Decodable {
                 guard let language = q.locale.withCString({ ks_speech_language($0) }),
                       q.language.map({ $0 == String(cString: language) }) ?? true,
                       valid(model, limit: Int.max), valid(q.reference ?? "", limit: Int.max),
-                      q.voice == "clone", (q.speed ?? 1) == 1,
+                      q.voice == "clone",
                       q.transcript.map({ valid($0) }) ?? true
                 else { throw Failure("Invalid clone request") }
             } else {
-                guard q.reference == nil, q.transcript == nil, q.language == nil, (0.5...2).contains(q.speed ?? 1),
+                guard q.reference == nil, q.transcript == nil, q.language == nil,
                       q.voice.map({ $0.isEmpty || valid($0, limit: 256) }) ?? true
                 else { throw Failure("Invalid system voice request") }
             }

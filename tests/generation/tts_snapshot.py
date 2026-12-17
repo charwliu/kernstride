@@ -66,13 +66,22 @@ def check_speech_cli():
         for option in ("--model", "--speed", "--voice", "--reference-text", "--reference-audio", "--locale"):
             run("synthesize", "--text", "hello", option, "--help", ok=False)
         run("transcribe", "--input", "missing", "--locale", "--help", ok=False)
+        for speed in ("0.499999999999999999", "2.00000000000000001", "nan", "inf"):
+            run("synthesize", "--text", "你好", "--speed", speed, ok=False)
+        for speed in ("50e-2", "2.00", "1.999999999999999999", ".50000000000000001"):
+            assert "speech.completed" in run("synthesize", "--text", "你好", "--speed", speed)
         phrase = "你好，今天的天气很好，我们一起去公园。"
         # --help is a real filename in both option-value positions.
         run("synthesize", "--text", phrase, "--voice", "", "--reference-text", "", "--output", "--help")
         assert (Path(directory) / "--help").read_bytes().startswith(b"RIFF")
         assert "speech.completed" in run("transcribe", "--input", "--help")
         run("synthesize", "--output", "--help", "--text", "--help", ok=False)  # existing output
-        result = run("synthesize", "--model", base, "--text", "你好", "--reference-audio", "--help",
+        for snapshot in (base, *custom):
+            reference = ["--reference-audio", "--help"] if snapshot == base else []
+            for speed in ("0.999999999999999999", "1.00000000000000001"):
+                run("synthesize", "--speed", speed, "--model", snapshot, "--text", "你好", *reference, ok=False)
+                run("synthesize", "--model", snapshot, "--text", "你好", *reference, "--speed", speed, ok=False)
+        result = run("synthesize", "--model", base, "--speed", "0.10e1", "--text", "你好", "--reference-audio", "--help",
                      "--output", "clone.wav", "--reference-text", "")
         assert json.loads(result)["mode"] == "icl-auto", result
 
@@ -103,6 +112,22 @@ def check_worker_requests():
             audio.writeframes(struct.pack("<h", 1000) * 24000)
         common = dict(task="synthesize", text='他说："a:b" \\ :', speed=1, locale="zh_CN",
                       language="chinese", model=str(base), voice="clone", reference=str(path))
+        # Check raw decimals even when a key is escaped and text contains JSON punctuation.
+        for clone in (False, True):
+            body = common if clone else dict(task="synthesize", locale="zh-CN", text='",}: "speed": 2')
+            good = ("10e-1", "1.00") if clone else ("0.5", "20e-1", "1.999999999999999999", "0.50000000000000001")
+            bad = ("0.999999999999999999", "1." + "0" * 80 + "1") if clone else (
+                "0.499999999999999999", "2.00000000000000001", "200000000000000001e-17")
+            for value in good + bad:
+                fields = {k: v for k, v in body.items() if k != "speed"}
+                line = json.dumps(fields)[:-1] + r', "sp\u0065ed" : ' + value + ' }'
+                result = subprocess.run([build / "ks_speech_worker"], input=line + "\n",
+                                        text=True, capture_output=True, timeout=30)
+                event = json.loads(result.stdout)
+                if value in good:
+                    assert result.returncode == 0 and event["type"] == "ready", (value, event)
+                else:
+                    assert result.returncode == 1 and event.get("code") == "invalid_speech_event", (value, event)
         for swift in (False, True):
             command = [build / "ks_speech_worker"] if swift else [exe, "--qwen-tts-worker"]
             request = common | (dict(transcript="参考") if swift else dict(mode="icl", transcript="参考"))

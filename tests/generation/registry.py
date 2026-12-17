@@ -1090,6 +1090,17 @@ with tempfile.TemporaryDirectory() as directory:
         try:
             wait_ready(server)
             speech = dict(model="missing", input="hello")
+            # Lookup preserves the supplied ID, including Unicode whitespace.
+            for name in ("", " ", "\t", "\u00a0", "\u3000", " apple-speech "):
+                status = 404 if name else 400
+                for endpoint, key, value in (("speech", "input", "hi"), ("transcriptions", "file", "Zg==")):
+                    form = (f'--ks\r\nContent-Disposition: form-data; name=model\r\n\r\n{name}\r\n'
+                            f'--ks\r\nContent-Disposition: form-data; name={key}\r\n\r\n{value}\r\n--ks--\r\n')
+                    for payload, mime in (({"model": name, key: value}, "application/json"),
+                                          (form.encode(), "multipart/form-data; boundary=ks")):
+                        error = request("audio/" + endpoint, status, payload, content_type=mime)["error"]
+                        assert error["param"] == "model", error
+                        assert error["code"] == ("model_not_found" if name else "invalid_request"), error
             # Empty optional fields must reach the same model lookup as an omitted field.
             for text, status in (("", 404), ("words", 400)):
                 body = dict(speech, voice="", reference_text=text)
