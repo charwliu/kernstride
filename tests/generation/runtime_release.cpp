@@ -978,6 +978,13 @@ int main(int argc, char** argv) try {
     auto tokenizer = engine::QwenTokenizer::load(argv[1]);
     check(bool(tokenizer), "tokenizer");
     output_minimum(*tokenizer);
+    // Exercise byte-level alignment here. CLI reports only allow whole MiB of RAM.
+    const auto page = uint64_t(getpagesize());
+    for (const auto capacity : {uint64_t(1), page - 1, page}) {
+        const auto size = sizeof(SharedMemory::Header) + capacity;
+        const auto aligned = (size + page - 1) / page * page;
+        check(SharedMemory::expert_padding(capacity) == aligned - size, "expert pool alignment");
+    }
     opt.expert_mib = 0;
     shared_memory.create(fs::temp_directory_path().string(), 16ULL << 30, 16ULL << 30, 0);
     for (size_t i = 0; i < runtime.slots.size(); ++i) {

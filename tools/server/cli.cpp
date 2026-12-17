@@ -318,6 +318,8 @@ namespace {
         return (mode == "native" || mode == "mtp" || mode == "dflash2") && (kv == "bf16" || kv == "int8");
     }
 
+    constexpr int max_ram_mib = 65536;
+
     bool valid_expert_mib(uint64_t mib) {
         return mib >= 14 && mib <= 32640;
     }
@@ -419,10 +421,12 @@ namespace {
         // A failed slot may keep statistics after releasing its model. The pool is service-wide.
         const uint64_t maximum = pool ? UINT64_MAX : 0;
         bounded("expert_cross_session_hits", bounded("expert_hits", maximum));
-        bounded("expert_evictions", bounded("expert_misses", maximum));
+        const auto misses = bounded("expert_misses", maximum);
+        bounded("expert_evictions", misses);
+        // Each miss can hit one packed plane for each of gate, up and down.
+        bounded("expert_packed_planes", misses > UINT64_MAX / 3 ? UINT64_MAX : 3 * misses);
         bounded("expert_overlap_ns", bounded("expert_independent_gpu_ns", maximum));
         for (auto key : {"expert_read_bytes",
-                         "expert_packed_planes",
                          "expert_load_ns",
                          "expert_worker_disk_bytes",
                          "expert_disk_unavailable",
@@ -475,7 +479,7 @@ namespace {
             return value->to_number<uint64_t>();
         };
         count("queued");
-        count("ram_hits");
+        const auto hits = count("ram_hits");
         count("preview_denials");
         const auto budget = count("budget_bytes");
         const auto limit = count("device_limit_bytes");
@@ -492,12 +496,13 @@ namespace {
         auto remaining_reserved = reserved;
         auto available = limit;
         using Memory = engine::runtime::WorkerMemory;
+        constexpr uint64_t mib = 1ULL << 20;
         const auto ram = count("shared_ram_bytes");
+        check(ram % mib == 0 && ram / mib <= max_ram_mib && (ram || !hits), error);
         deduct(remaining_reserved, sizeof(Memory::Header));
         deduct(remaining_reserved, ram);
         const auto pool = count("shared_expert_bytes");
         if (pool) {
-            constexpr uint64_t mib = 1ULL << 20;
             check(pool % mib == 0 && valid_expert_mib(pool / mib), error);
             deduct(remaining_reserved, Memory::expert_padding(ram));
             deduct(remaining_reserved, Memory::expert_directory_bytes());
@@ -1635,7 +1640,7 @@ int main_cli(int argc, char** argv) {
         if (opt.expert_mib) {
             check(valid_expert_mib(opt.expert_mib), "expert cache");
         }
-        check(opt.sessions >= 1 && opt.sessions <= max_language_sessions && opt.ram <= 65536 &&
+        check(opt.sessions >= 1 && opt.sessions <= max_language_sessions && opt.ram <= max_ram_mib &&
                   opt.disk <= opt.global && opt.global <= 1048576 && opt.write_mib <= 1048576 && opt.features <= 4096 &&
                   opt.visual_disk <= 1048576,
               "budget");

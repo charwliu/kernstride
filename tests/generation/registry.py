@@ -208,9 +208,10 @@ with tempfile.TemporaryDirectory() as directory:
                            idle_unload_seconds=300, execution_ms=1.5, position=4096, pinned_position=0,
                            pinned_bytes=0, command="", phase="idle", failure_code="", batch_width=0,
                            recovery_attempts=0, recovery_stage="", recovery_reason="")
+            MiB = 1 << 20
             totals = dict(queued=0, ram_hits=0, preview_denials=0, preview_host_bytes=7, preview_device_bytes=2,
-                          shared_ram_bytes=128, shared_expert_bytes=0, device_limit_bytes=5, device_bytes=3,
-                          reserved_bytes=8192, budget_bytes=8192)
+                          shared_ram_bytes=MiB, shared_expert_bytes=0, device_limit_bytes=5, device_bytes=3,
+                          reserved_bytes=2 * MiB, budget_bytes=2 * MiB)
             report = dict(totals, sessions=[session], media=media, media_models={}, mode="native", kv_format="bf16",
                           admission_policy="session_round_robin")
 
@@ -226,6 +227,12 @@ with tempfile.TemporaryDirectory() as directory:
             for mode in ("native", "mtp", "dflash2"):
                 for kv in ("bf16", "int8"):
                     runtime_status(dict(report, mode=mode, kv_format=kv, ram_hits=2**64 - 1), True)
+            # Keep the ledger large enough to isolate capacity and hit-count validation.
+            for ram, hits, ok in ((0, 0, True), (0, 1, False), (1, 0, False), (MiB + 1, 0, False),
+                                  (MiB, 1, True), (65536 * MiB, 1, True), (65537 * MiB, 0, False)):
+                total = ram + MiB
+                runtime_status(dict(report, sessions=[], device_bytes=2, shared_ram_bytes=ram, ram_hits=hits,
+                                    reserved_bytes=total, budget_bytes=total), ok)
             # A rejected sample remains visible until the failed worker closes.
             runtime_status(dict(report, sessions=[dict(session, denied_bytes=1)], device_limit_bytes=4), True)
             for key in (*totals, "mode", "kv_format", "admission_policy"):
@@ -235,9 +242,9 @@ with tempfile.TemporaryDirectory() as directory:
                     runtime_status(dict(report, **{key: value}), False)
             for patch in (
                 dict(mode=False), dict(mode="unknown"), dict(kv_format="fp32"), dict(admission_policy="fifo"),
-                dict(device_bytes=2), dict(device_bytes=4), dict(device_limit_bytes=8193),
+                dict(device_bytes=2), dict(device_bytes=4), dict(device_limit_bytes=2 * MiB + 1),
                 dict(device_limit_bytes=4), dict(device_limit_bytes=0), dict(reserved_bytes=0),
-                dict(reserved_bytes=3 * 123 + 7 + 2 + 128 + 1), dict(reserved_bytes=8193),
+                dict(reserved_bytes=3 * 123 + 7 + 2 + MiB + 1), dict(reserved_bytes=2 * MiB + 1),
                 dict(shared_ram_bytes=2**64 - 1), dict(preview_device_bytes=2**64 - 1),
                 dict(sessions=[dict(session, device_bytes=2**64 - 1, reserved_bytes=2**64 - 1,
                                     device_peak_bytes=2**64 - 1)], device_bytes=1),
@@ -336,7 +343,7 @@ with tempfile.TemporaryDirectory() as directory:
             # Validate pool geometry even before any language worker has been admitted.
             for pool, ok in ((0, True), (1, False), (13 << 20, False), (14 << 20, True),
                              ((14 << 20) + 1, False), (32640 << 20, True), (32641 << 20, False)):
-                total = pool + (1 << 20)
+                total = pool + 2 * MiB
                 runtime_status(dict(report, sessions=[], device_bytes=2, shared_expert_bytes=pool,
                                     reserved_bytes=total, budget_bytes=total, device_limit_bytes=total), ok)
             runtime_status(dict(report, sessions=[dict(session, prefill_row_limit=32)]), True)
@@ -348,7 +355,7 @@ with tempfile.TemporaryDirectory() as directory:
             def expert_report(worker, mib, mode="native"):
                 pool = mib << 20
                 return dict(report, sessions=[worker], mode=mode, shared_expert_bytes=pool,
-                            device_limit_bytes=pool + 5, reserved_bytes=pool + (1 << 20), budget_bytes=pool + (1 << 20))
+                            device_limit_bytes=pool + 5, reserved_bytes=pool + 2 * MiB, budget_bytes=pool + 2 * MiB)
 
             for patch in (dict(expert_cross_session_hits=1), dict(expert_evictions=1), dict(expert_overlap_ns=1)):
                 runtime_status(expert_report(dict(session, expert_slots=256, **patch), 432), False)
@@ -363,12 +370,18 @@ with tempfile.TemporaryDirectory() as directory:
             worker = dict(session, expert_slots=128, prefill_row_limit=16, expert_hits=2, expert_cross_session_hits=2,
                           expert_evictions=1, expert_misses=1, expert_independent_gpu_ns=100, expert_overlap_ns=100)
             runtime_status(expert_report(worker, 216), True)
-            # The header occupies one 16 KiB page or two 4 KiB pages. Non-page-sized
-            # RAM tests that the header and RAM are aligned together, not separately.
+            # A miss can hit at most three packed projections. Do not wrap the uint64 limit.
+            maximum = 2**64 - 1
+            for misses, packed, ok in ((0, 1, False), (1, 3, True), (1, 4, False), (2, 6, True), (2, 7, False),
+                                       (maximum // 3 - 1, maximum, False), (maximum // 3, maximum, True),
+                                       (maximum // 3 + 1, maximum, True), (maximum, maximum, True)):
+                stats = dict(session, expert_slots=256, expert_misses=misses, expert_packed_planes=packed)
+                runtime_status(expert_report(stats, 432), ok)
+            # The header occupies one 16 KiB page or two 4 KiB pages.
             page = os.sysconf("SC_PAGE_SIZE")
             aligned_header = max(page, 8192)
-            for ram, extra in ((1, 0), (page - 1, page)):
-                exact = (216 << 20) + aligned_header + extra + 40 * page + 3 * 123 + 7 + 2
+            for ram in (0, MiB):
+                exact = (216 << 20) + aligned_header + ram + 40 * page + 3 * 123 + 7 + 2
                 pool_report = dict(expert_report(worker, 216), shared_ram_bytes=ram)
                 for missing in (0, 1, 40 * page):
                     runtime_status(dict(pool_report, reserved_bytes=exact - missing), missing == 0)
@@ -409,7 +422,7 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(running, phase="recovering", recovery_stage="loading", recovery_reason="spawn"),
                 dict(session, recovery_attempts=1, recovery_stage="compiling", recovery_reason="worker_exit"),
                 dict(pinning, pinned_source="cold"), dict(pinning, pinned_source="live", pinned_position=4096),
-                dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=128),
+                dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=MiB),
                 dict(pinning, pinned_source="ssd", pinned_position=4095, pinned_bytes=4 << 30),
             ):
                 runtime_status(dict(report, sessions=[valid], device_bytes=2 + valid["device_bytes"]), True)
@@ -427,7 +440,7 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(pinning, pinned_position=1), dict(pinning, pinned_source="cold", pinned_position=1),
                 dict(pinning, pinned_source="live"), dict(pinning, pinned_source="live", pinned_position=2, pinned_bytes=1),
                 dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=1),
-                dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=129),
+                dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=MiB + 1),
                 dict(pinning, pinned_source="ssd", pinned_position=2, pinned_bytes=8),
                 dict(pinning, pinned_source="ssd", pinned_position=4096, pinned_bytes=20000),
                 dict(pinning, pinned_source="ssd", pinned_position=1, pinned_bytes=(4 << 30) + 1),
