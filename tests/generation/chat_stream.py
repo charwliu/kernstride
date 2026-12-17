@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tty
 
 started = threading.Event()
 requests = []
@@ -239,6 +240,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("output_text.delta", delta="late", **identity)
             return
         done = b"data: [DONE]\n\n"
+        if text in ("tight_done", "space_done", "tab_done", "double_done"):
+            done = {"tight_done": b"data:[DONE]\r\n\r\n", "space_done": b"data: [DONE] \n\n",
+                    "tab_done": b"data:\t[DONE]\n\n", "double_done": b"data:  [DONE]\n\n"}[text]
+            text = "next"
         if text == "mixed_error":
             event({"sequence_number": 0, "response": {}, "error": error})
             return
@@ -405,6 +410,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
     ]:
         result = subprocess.run(cli + args, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert result.returncode and reason in result.stderr and not result.stdout and not requests, (args, result)
+        assert not server.lookups, (args, server.lookups)
     # Exercise cumulative Base64 size and the final JSON overhead separately.
     for size, count in [(12 * 1024 * 1024, 2), (24 * 1024 * 1024 - 3, 1)]:
         with large.open("r+b") as out:
@@ -412,6 +418,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         result = subprocess.run(cli + ["--image", str(large)] * count, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
         assert result.returncode and b"request body too large" in result.stderr and not requests, result
+        assert not server.lookups, server.lookups
     result = subprocess.run(cli + ["--text", "a"] + ["--image", str(fixture)] * 16,
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     assert not result.returncode and server.last_path == "/v1/responses", result
@@ -442,6 +449,10 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         assert result.stdout == (b"visible" if args == ["hi"] else b"")
     result = subprocess.run(cli + ["crlf"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     assert not result.returncode and result.stdout == b"visible\n", result
+    for text in ("tight_done", "space_done", "tab_done", "double_done"):
+        result = subprocess.run(cli + [text], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        assert (result.returncode == 0) == (text == "tight_done"), (text, result)
+        assert result.stdout == (b"visible\n" if text == "tight_done" else b"visible"), result
     for text in ("blank_chat_id", "control_chat_id", "partial_http_error", "oversize_http_error",
                  "wrong_mime", "missing_mime", "prefix_mime", "bare_cr", "mixed_error", "duplicate_http_error",
                  "oversize", "spaces", "indent", "mixed", "duplicate_key", "usage", "duplicate_usage", "wrong_model", "wrong_object", "partial",
@@ -510,6 +521,33 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
                 proc.kill()
             os.close(master)
             os.close(slave)
+    requests.clear()
+    # The prompt fits 16 MiB, but each control byte takes six bytes in JSON.
+    master, slave = pty.openpty()
+    tty.setraw(slave)
+    try:
+        with subprocess.Popen(cli, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            def feed():
+                data = memoryview(b"next\n" + b"\x01" * 5_600_000 + b"\nnext\n/exit\n")
+                while data:
+                    data = data[os.write(master, data):]
+
+            writer = threading.Thread(target=feed, daemon=True)
+            writer.start()
+            try:
+                out, err = proc.communicate(timeout=20)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            writer.join(timeout=2)
+            assert not writer.is_alive() and not proc.returncode and out == b"visible\nvisible\n", (out, err)
+            assert err.count(b"request body too large") == 1 and len(requests) == 2, err
+            assert requests[-1]["messages"] == [{"role": "user", "content": "next"},
+                                               {"role": "assistant", "content": "visible"},
+                                               {"role": "user", "content": "next"}]
+    finally:
+        os.close(master)
+        os.close(slave)
     requests.clear()
     server.lookup = "stop_after_turn"
     master, slave = pty.openpty()

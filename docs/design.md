@@ -91,7 +91,7 @@ KernStride 的张量层用 C++23 描述形状、存储和算子，Metal 后端�
 
 1. 已有路径优先。显式模型路径或任一进程内执行选项直接选择当前进程，包括显式指定默认值。执行选项包括 `--backend`、`--capacity`、`--max-tokens`、`--kv-format`、`--mtp`、`--draft-model`、`--verify-rows` 和 `--learn-lookup`。
 2. 对别名或仓库名，若 `KERNSTRIDE_HOME` 下存在对应端口的控制套接字，先向本机服务请求 `GET /v1/models/{id}`，按配置携带密钥。控制套接字缺失或路径本身是符号链接时只匿名探测 `GET /v1/models`，不向该服务发送推理请求。CLI 记录控制套接字的设备号和 inode，在收到模型查询响应后、Hub 登记复查前和每轮发送生成请求前核对。套接字消失或被替换时终止本次运行，避免向重启后的服务发送既有会话历史。单模型查询须返回 HTTP 200 和键唯一的 JSON 模型对象，ID 与请求一致，且无错误或独立媒体端点。仅当仓库名首次查询返回 404 `model_not_found` 时才尝试从本机缓存登记，再查询一次。别名未找到、登记后复查失败或响应不匹配时，不发送提示词或媒体。只有初次连接明确被拒绝时才直接打开登记路径或缓存快照。别名进入进程内模式时，先核对登记路径、文件清单、SHA-256 和模型描述。缺少清单或产物已变更时拒绝加载，需重新登记。鉴权、超时、模型加载、内存接纳及请求执行失败均直接返回错误，不重放请求。
-3. 媒体输入沿用[本地 Server](#本地-server-模式)的有序内容接口，要求服务可用。单独的文本输入支持位置参数和管道，管道内容保留内部换行，和位置提示合并为一轮。每轮提示文本合计最多 16 MiB，包含位置参数之间的空格及拼接管道输入时添加的换行。每个 `--text` 段须独立满足 UTF-8 编码要求，与媒体交错时也累计文本字节。单次输入不合法时在查找模型前报错。交互输入不合法时仅丢弃该轮并重新提示，不写入对话历史。
+3. 媒体输入沿用[本地 Server](#本地-server-模式)的有序内容接口，要求服务可用。单独的文本输入支持位置参数和管道，管道内容保留内部换行，和位置提示合并为一轮。每轮提示文本合计最多 16 MiB，包含位置参数之间的空格及拼接管道输入时添加的换行。每个 `--text` 段须独立满足 UTF-8 编码要求，与媒体交错时也累计文本字节。单次输入不合法时在查找模型前报错。交互输入不合法时仅丢弃该轮并重新提示，不写入对话历史。服务模式下，历史与本轮输入序列化后的请求体超过 32 MiB 时也按此规则处理，保留已完成的轮次。
 
 | 入口 | 草稿模型与验证宽度 | 输入与诊断 |
 | --- | --- | --- |
@@ -734,7 +734,7 @@ kernstride stop qwen4:oq4e
 | [Responses](https://developers.openai.com/api/docs/guides/images-vision) | 用户 `content` 交错使用 `input_text` 与 `input_image`，图像地址放在字符串 `image_url`。 |
 | [Chat Completions](https://platform.openai.com/docs/api-reference/chat/create) | 用户 `content` 交错使用 `text` 与 `image_url`，图像地址放在对象字段 `image_url.url`。 |
 | KernStride 原生视频扩展 | 仅在显式启用的 `POST /kernstride/v1/responses` 接收有序 `input[].content` 中的 `input_video`，使用 `video_data` 内联媒体、可选的 `temporal_mode`（`auto` 或 `paired`）及可选的成对整数 `start_us`、`end_us`。区间沿用[媒体输入与事件](#媒体输入与事件)。文本与图像沿用 Responses 的段格式，输出、SSE、用量和错误沿用 Responses。两个 OpenAI 兼容端点拒绝该扩展。 |
-| CLI 与 Swift | `kernstride run MODEL` 按出现顺序接收可重复的 `--text`、`--image`、`--video`。本地路径由 CLI 在调用者权限下读取。发送前核对选项、扩展名和文件签名，图像支持 JPEG、PNG、WebP，视频支持 MP4、MOV。图像和视频合计最多 16 项，文本段不计入。CLI 先累计 Base64 长度，再核对完整 JSON 请求体是否超过 32 MiB。格式或大小检查失败时不发送生成请求。实际解码仍由服务端完成。仅含图像与文本时发送 Responses，请求中含视频时发送原生扩展。扩展未启用时明确失败，禁止自动转为多图。Swift 传入有序、持有租约的媒体引用。客户端抽帧后提交的图片始终按多图处理。 |
+| CLI 与 Swift | `kernstride run MODEL` 按出现顺序接收可重复的 `--text`、`--image`、`--video`。本地路径由 CLI 在调用者权限下读取。发送前核对选项、扩展名和文件签名，图像支持 JPEG、PNG、WebP，视频支持 MP4、MOV。图像和视频合计最多 16 项，文本段不计入。CLI 在查询模型前完成媒体校验、累计 Base64 长度并核对完整 JSON 请求体是否超过 32 MiB。格式或大小检查失败时不查询模型，也不发送生成请求。实际解码仍由服务端完成。仅含图像与文本时发送 Responses，请求中含视频时发送原生扩展。扩展未启用时明确失败，禁止自动转为多图。Swift 传入有序、持有租约的媒体引用。客户端抽帧后提交的图片始终按多图处理。 |
 
 **图像细节与网格。** Responses 使用 `input_image.detail`，Chat Completions 使用 `image_url.detail`。每个视觉词元对应 32×32 像素。按显示方向取最近的原图网格，越过预算时按原宽高比缩放并将两个轴对齐到整数网格。预算按实际网格面积计入上下文，单图最多 1024 个词元，单请求媒体最多 4096 个。超出总预算时拒绝请求，不静默降低图片精度。原生视频的采样与空间预算独立。
 
@@ -777,7 +777,7 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。省略 `detail` 或 `te
 
 CLI 仅在 HTTP 200 且媒体类型为 `text/event-stream` 时解析事件。媒体类型忽略大小写，允许附带参数。接受 LF 和 CRLF，拒绝孤立的 CR，只有空行才能结束事件。单行最多 64 MiB，不计行尾的 LF 或 CRLF。事件及 HTTP 错误正文的 JSON 各层键必须唯一。HTTP 错误正文无效、传输中断或超过 64 KiB 时仅报告 HTTP 状态。Chat 块和错误帧不能夹带 Responses 事件类型、响应对象或序号，Responses 事件不能夹带 Chat 的 `choices` 或顶层 `error`、`incomplete_details`。输出项添加和完成事件若附带 `item_id`，须与 `item.id` 一致。只有起始和终态事件携带 `response` 对象。
 
-CLI 核对 Responses 的正文增量和完成事件。解析 SSE 的 `event:` 时只移除冒号后至多一个 ASCII 空格，其余字符须与 JSON 的 `type` 完全一致。消息沿用历史回放的字段白名单和 `phase` 规则，正文段沿用注解、词元概率和字节校验。正文段完成、输出项完成和终态之间按原始十进制数值核对嵌套字段，允许等价的指数和尾零写法，整数专用字段仍须使用整数。无正文时输出数组为空。有正文时，完成的消息必须保留已确认的完整内容段。失败时，已显示的文本应原样包含在同一条 `incomplete` 助手消息中。若失败响应与已显示内容不一致，或失败消息及正文段中出现非空的 `error` 或 `incomplete_details`，CLI 在原错误详情后追加提示。
+CLI 核对 Responses 的正文增量和完成事件。解析 SSE 的 `event:` 和 `data:` 时只移除冒号后至多一个 ASCII 空格。事件名须与 JSON 的 `type` 完全一致，Chat 结束标记须精确匹配 `[DONE]`。消息沿用历史回放的字段白名单和 `phase` 规则，正文段沿用注解、词元概率和字节校验。正文段完成、输出项完成和终态之间按原始十进制数值核对嵌套字段，允许等价的指数和尾零写法，整数专用字段仍须使用整数。无正文时输出数组为空。有正文时，完成的消息必须保留已确认的完整内容段。失败时，已显示的文本应原样包含在同一条 `incomplete` 助手消息中。若失败响应与已显示内容不一致，或失败消息及正文段中出现非空的 `error` 或 `incomplete_details`，CLI 在原错误详情后追加提示。
 
 - **Chat Completions。** 消息数组中的文本段使用 `text`，不接受 Responses 的 `input_text` 或 `output_text`。SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。没有工具调用且没有可见正文时，助手消息返回空字符串，也接受旧版返回的显式 `content: null`。助手历史省略 `content` 时须提供非空的 `tool_calls` 数组。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。CLI 要求两个起始帧均为 `in_progress`，输出为空且无错误或截断详情。终态与响应 ID、输出项状态一致，仅截断时允许 `incomplete_details`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。

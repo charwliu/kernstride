@@ -906,7 +906,7 @@ stream_idle_timeout_ms = 600000
                     check(!event.empty(), "empty stream event");
                 } else {
                     check(data.starts_with("data:"), "invalid stream field");
-                    data_line = trim(data.substr(5));
+                    data_line = data.substr(data.starts_with("data: ") ? 6 : 5);
                     check(!data_line.empty(), "empty stream data");
                 }
                 return;
@@ -1050,9 +1050,15 @@ stream_idle_timeout_ms = 600000
             return managed;
         }
     }
-    void run_remote(const S& name, const engine::cli::GenerationRequest& request, const ControlSocket& socket) {
-        A parts, messages;
+    // Prepare the exact upload before lookup, which may register a cached Hub model.
+    struct MediaUpload {
+        S body;
         bool video = false;
+    };
+    MediaUpload prepare_upload(const S& name, const engine::cli::GenerationRequest& request) {
+        if (request.parts.empty()) return {};
+        bool video = false;
+        A parts;
         size_t media_count = 0, encoded_bytes = 0;
         for (const auto& [arg, x] : request.parts) {
             if (arg == "--text") {
@@ -1093,7 +1099,16 @@ stream_idle_timeout_ms = 600000
                 O{{"type", vid ? "input_video" : "input_image"},
                   {vid ? "video_data" : "image_url", "data:" + mime + ";base64," + base64(std::move(raw), false)}});
         }
-        const bool media = !parts.empty(), interactive = !request.single_turn;
+        A input{O{{"role", "user"}, {"content", std::move(parts)}}};
+        auto body = serialize(O{{"model", name}, {"input", std::move(input)}, {"stream", true}});
+        check(body.size() <= httpBodyLimit, "request body too large", 413);
+        return {std::move(body), video};
+    }
+
+    void run_remote(const S& name, const engine::cli::GenerationRequest& request, const ControlSocket& socket,
+                    MediaUpload upload) {
+        const bool media = !request.parts.empty(), interactive = !request.single_turn;
+        A messages;
         using engine::cli::ChatInterrupt;
         ChatInterrupt interrupt(interactive);
         do {
@@ -1114,9 +1129,19 @@ stream_idle_timeout_ms = 600000
                     continue;
                 }
             }
-            messages.emplace_back(O{{"role", "user"}, {"content", media ? V(parts) : V(line)}});
-            S body = serialize(O{{"model", name}, {media ? "input" : "messages", messages}, {"stream", true}});
-            check(body.size() <= httpBodyLimit, "request body too large", 413);
+            S body;
+            if (media) {
+                body = std::move(upload.body);
+            } else {
+                messages.emplace_back(O{{"role", "user"}, {"content", std::move(line)}});
+                body = serialize(O{{"model", name}, {"messages", messages}, {"stream", true}});
+                if (body.size() > httpBodyLimit) {
+                    if (!interactive) throw Error("request body too large", 413);
+                    messages.pop_back();
+                    std::cerr << "request body too large\n";
+                    continue;
+                }
+            }
             Curl curl;
             Stream stream{curl.p, media, name};
             curl_easy_setopt(curl.p, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -1139,7 +1164,7 @@ stream_idle_timeout_ms = 600000
             socket.verify();
             try {
                 curl.go("http://" + opt.host +
-                        (media ? video ? "/kernstride/v1/responses" : "/v1/responses" : "/v1/chat/completions"));
+                        (media ? upload.video ? "/kernstride/v1/responses" : "/v1/responses" : "/v1/chat/completions"));
             }
             catch (const Error&) {
                 if (stream.status >= 400 && curl.transfer_complete) {
@@ -1157,7 +1182,7 @@ stream_idle_timeout_ms = 600000
             }
             check(stream.done && stream.pending.empty(), "incomplete stream");
             write_chat_output("\n");
-            messages.emplace_back(O{{"role", "assistant"}, {"content", stream.text}});
+            if (interactive) messages.emplace_back(O{{"role", "assistant"}, {"content", std::move(stream.text)}});
         }
         while (interactive);
     }
@@ -1239,9 +1264,10 @@ bool run_on_server(engine::cli::GenerationRequest& request) {
         fs::exists(request.model) || fs::is_symlink(request.model) || (!hub && request.model.has_parent_path());
     if (!path && !request.local_options) {
         configure_endpoint();
+        auto upload = prepare_upload(name, request);
         if (auto socket = lookup_server(name)) {
             umask(077);
-            run_remote(name, request, *socket);
+            run_remote(name, request, *socket, std::move(upload));
             return true;
         }
     }
