@@ -16,7 +16,20 @@ struct OutputParser {
     // Keep only lengths, never a copy of hidden text. The opening marker
     // supplied by the prompt is outside the generated token budget.
     std::size_t reasoning_bytes = 0, reasoning_markers = 0;
-    bool saw_reasoning = thinking;
+    std::size_t text_segments = 0, reasoning_segments = 0;
+    bool saw_reasoning = thinking, segment_started = false;
+
+    // A marker separates token runs. Transport boundaries and literal '<'
+    // characters within one run do not start new segments.
+    void content(std::size_t bytes) {
+        if (!segment_started) {
+            ++(thinking ? reasoning_segments : text_segments);
+            segment_started = true;
+        }
+        if (thinking) {
+            reasoning_bytes += bytes;
+        }
+    }
 
     void push(std::string_view piece, auto&& append) {
         if (!raw.empty()) {
@@ -28,21 +41,22 @@ struct OutputParser {
         while (!pending.empty()) {
             auto i = pending.find('<');
             if (i != 0) {
+                content(i == std::string::npos ? pending.size() : i);
                 if (!thinking) {
                     append(pending.substr(0, i));
-                } else {
-                    reasoning_bytes += i == std::string::npos ? pending.size() : i;
                 }
                 pending.erase(0, i);
             } else if (pending.starts_with(begin)) {
                 if (thinking) {
                     throw Invalid{"Nested reasoning marker"};
                 }
+                segment_started = false;
                 ++reasoning_markers;
                 saw_reasoning = true;
                 thinking = true;
                 pending.erase(0, begin.size());
             } else if (pending.starts_with(end)) {
+                segment_started = false;
                 ++reasoning_markers;
                 thinking = false;
                 pending.erase(0, end.size());
@@ -54,10 +68,9 @@ struct OutputParser {
             } else if (!thinking && tool.starts_with(pending)) {
                 return;
             } else {
+                content(1);
                 if (!thinking) {
                     append("<");
-                } else {
-                    ++reasoning_bytes;
                 }
                 pending.erase(0, 1);
             }

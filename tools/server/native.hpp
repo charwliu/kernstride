@@ -234,7 +234,7 @@ struct Output {
     void start();
     void push(S);
     void append(S);
-    O finish(int, bool, int reasoningTokens = 0, O diagnostics = {});
+    O finish(int, bool, int reasoningTokens = 0, O diagnostics = {}, size_t max_calls = SIZE_MAX);
     O response(S, V = nullptr, V = nullptr);
     O chat(A, V = nullptr, bool = true);
     void chunk(O, V = nullptr);

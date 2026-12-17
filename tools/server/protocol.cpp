@@ -1387,9 +1387,16 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     const auto nonempty = reasoning - empty_count;
     // A truncated marker belongs to the current segment until complete.
     const auto hidden = parser.reasoning_bytes + (parser.thinking ? parser.pending.size() : 0);
-    const bool ordinary = !text.empty() || !parser.raw.empty() || (!parser.thinking && !parser.pending.empty());
-    require_accounting((nonempty != 0) == (hidden != 0) && nonempty <= hidden);
-    require_accounting(parser.reasoning_markers + uint64_t(ordinary) <= count - uint64_t(stopped) - reasoning);
+    const bool pending_segment = !parser.pending.empty() && !parser.segment_started;
+    const auto reasoning_segments = parser.reasoning_segments + (pending_segment && parser.thinking);
+    const auto text_segments = parser.text_segments + (pending_segment && !parser.thinking);
+    require_accounting(reasoning_segments <= nonempty && nonempty <= hidden);
+    const auto ordinary = count - uint64_t(stopped) - reasoning;
+    const auto reserved = parser.reasoning_markers + text_segments;
+    require_accounting(reserved + !parser.raw.empty() <= ordinary);
+    // Each complete call needs an opening token, a nonempty function body,
+    // and a closing token. Check the entire parsed group before publication.
+    const auto max_calls = (ordinary - reserved) / 3;
     auto draft = counter(details, "draft_tokens"), accepted = counter(details, "accepted_draft_tokens");
     const auto rejected = counter(details, "rejected_draft_tokens");
     require_accounting(accepted <= draft && accepted < count && rejected == draft - accepted);
@@ -1453,7 +1460,7 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
             {"max_valid_rows", rows},
             {"max_physical_rows", physical},
             {"max_draft_depth", depth}};
-    auto result = finish(int(count), stopped, int(reasoning), std::move(usage));
+    auto result = finish(int(count), stopped, int(reasoning), std::move(usage), max_calls);
     next = position;
     return result;
 }
@@ -1512,7 +1519,7 @@ void Output::push(S piece) {
         throw Error(e.message, 502, e.code);
     }
 }
-O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics) {
+O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t max_calls) {
     check(started && !terminal, "output not active", 500);
     diagnostics["reasoning_tokens"] = reasoningTokens;
     if (reasoningTokens < 0 || reasoningTokens > n) {
@@ -1533,6 +1540,7 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics) {
     catch (...) {
         throw Error("Invalid generated tool call", 502, "invalid_tool_call");
     }
+    require_accounting(calls.size() <= max_calls);
     O usage{{"total_tokens", tokens + n}}, details{{"cached_tokens", cached}};
     if (r.chat) {
         usage["prompt_tokens"] = tokens;
