@@ -6,10 +6,10 @@ func qwenSpeech(_ q: Request) async throws {
     guard let path = q.reference else { throw Failure("Missing reference audio") }
     var format: [String:Any] = ["type":"ready", "voice":q.voice ?? ""]
     let file = try audio(path)
-    let hz = file.processingFormat.sampleRate
-    let duration = Double(file.length) / hz
+    let hz = try speechSampleRate(file.processingFormat)
+    let duration = Double(file.length) / Double(hz)
     guard (1...30).contains(duration) else { throw Failure("Expected 1 to 30 seconds of reference speech") }
-    format["sample_rate"] = Int(hz)
+    format["sample_rate"] = hz
     format["channels"] = file.processingFormat.channelCount
     format["frames"] = file.length
     try emit(format)

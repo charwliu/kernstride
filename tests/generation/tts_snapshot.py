@@ -119,18 +119,48 @@ def check_config(snapshot, component, section, key, expected, wrong):
             reject_snapshot(root, key)
 
 
+def check_sample_rates():
+    # CAF stores the sample rate as Float64. WAV fixtures with integer Hz
+    # cannot expose truncation when publishing ready.sample_rate.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "source.caf"
+        samples = struct.pack("<h", 1000) * 240000
+        for rate in (8000, 24000, 96000, 8000.5, 24000.75, 44100.5, 95999.75):
+            desc = struct.pack(">d4sIIIII", rate, b"lpcm", 2, 2, 1, 1, 16)
+            path.write_bytes(b"caff\0\1\0\0desc" + struct.pack(">Q", len(desc)) + desc +
+                             b"data" + struct.pack(">QI", len(samples) + 4, 0) + samples)
+            for task, param in (("recognize", "file"), ("synthesize", "reference_audio")):
+                request = dict(task=task, locale="zh-CN")
+                if task == "recognize":
+                    request["path"] = str(path)
+                else:
+                    request.update(model="base", voice="clone", reference=str(path), transcript="参考")
+                result = subprocess.run([build / "ks_speech_worker"], input=json.dumps(request) + "\n",
+                                        text=True, capture_output=True, timeout=30)
+                event = json.loads(result.stdout)
+                if rate == int(rate):
+                    assert result.returncode == 0 and event["type"] == "ready", (rate, event)
+                    assert event["sample_rate"] == rate and event["frames"] == 240000, event
+                else:
+                    assert result.returncode == 1 and event["type"] == "speech.error", (rate, event)
+                    assert event["param"] == param and "integer sample rate" in event["message"], event
+                assert not Path(str(path) + ".pcm").exists()
+
+
 def check_token_mappings(snapshot):
     component = Path("vocab.json")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         link_snapshot(root, component, snapshot)
         vocab = json.loads((snapshot / component).read_text())
-        # Keep a complete, bijective BPE table while breaking just one prompt ID.
-        for name in ("assistant", "Ċ"):
-            vocab[name], vocab["x"] = vocab["x"], vocab[name]
+        # Preserve bijectivity and every merge while swapping base-byte IDs.
+        for left, right, error in (("assistant", "x", "vocabulary mapping"), ("Ċ", "x", "vocabulary mapping"),
+                                   ("a", "b", "byte alphabet"), ("!", "Ń", "byte alphabet"),
+                                   ("ÿ", "Ā", "byte alphabet")):
+            vocab[left], vocab[right] = vocab[right], vocab[left]
             (root / component).write_text(json.dumps(vocab))
-            reject_snapshot(root, "vocabulary mapping")
-            vocab[name], vocab["x"] = vocab["x"], vocab[name]
+            reject_snapshot(root, error)
+            vocab[left], vocab[right] = vocab[right], vocab[left]
 
     component = Path("tokenizer_config.json")
     with tempfile.TemporaryDirectory() as directory:
@@ -196,6 +226,35 @@ def check_merges(snapshot):
             reject_snapshot(root, "merges.txt")
 
 
+def accept_snapshot(root):
+    model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
+    assert model, api.ks_error_message()
+    api.ks_model_close(model)
+
+
+def check_ignored_metadata():
+    # Native text limits and codec KV allocation are independent of these
+    # upstream defaults. The reference encoder does not perform upsampling.
+    for component, changes in (
+        (Path("tokenizer_config.json"), ("model_max_length",)),
+        (Path("speech_tokenizer/config.json"), ("encoder_config.upsample_groups",
+                                                "encoder_config.max_position_embeddings",
+                                                "decoder_config.max_position_embeddings")),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            link_snapshot(root, component)
+            config = json.loads((base / component).read_text())
+            for path in changes:
+                parts = path.split(".")
+                target = config
+                for key in parts[:-1]:
+                    target = target[key]
+                target[parts[-1]] = 1
+            (root / component).write_text(json.dumps(config))
+            accept_snapshot(root)
+
+
 def check_generation(snapshot):
     component = Path("generation_config.json")
     with tempfile.TemporaryDirectory() as directory:
@@ -203,18 +262,26 @@ def check_generation(snapshot):
         link_snapshot(root, component, snapshot)
         path = root / component
         # A missing file and a partial declaration both inherit native defaults.
-        for defaults in (None, {"top_p": 1, "temperature": 0.9}):
+        for defaults in (None, {"top_p": 1, "temperature": 0.9, "min_new_tokens": 2, "num_beams": 1,
+                                "eos_token_id": [2150], "no_repeat_ngram_size": 0, "transformers_version": "test"}):
             if defaults is not None:
                 path.write_text(json.dumps(defaults))
-            model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
-            assert model, api.ks_error_message()
-            api.ks_model_close(model)
+            accept_snapshot(root)
+        for key, value in (("min_new_tokens", 8192), ("min_new_tokens", 3), ("min_new_tokens", -1),
+                           ("min_new_tokens", 2.0), ("min_new_tokens", True), ("num_beams", 4),
+                           ("num_beam_groups", 2), ("num_return_sequences", 2), ("eos_token_id", 2151),
+                           ("eos_token_id", [2150, 2151]), ("no_repeat_ngram_size", 2),
+                           ("bad_words_ids", [[123]]), ("forced_eos_token_id", 2151), ("unknown_option", 1)):
+            path.write_text(json.dumps({key: value}))
+            reject_snapshot(root, key)
         for key, value in json.loads((snapshot / component).read_text()).items():
             for bad in (False if isinstance(value, bool) else value / 2, str(value), None):
                 path.write_text(json.dumps({key: bad}))
                 reject_snapshot(root, key)
 
 
+check_sample_rates()
+check_ignored_metadata()
 main = Path("config.json")
 codec = Path("speech_tokenizer/config.json")
 talker = ("talker_config",)
@@ -233,12 +300,25 @@ for snapshot in (base, *custom):
         ("talker_config.code_predictor_config.rope_scaling", {}, "rope_scaling"),
         ("talker_config.layer_types", ["full_attention"] * 27 + ["sliding_attention"], "layer_types"),
     ]
+    changes.append(("talker_config.codec_language_id.chinese", 2050, "language id"))
+    for prefix in ("talker_config.", "talker_config.code_predictor_config."):
+        for key in ("add_cross_attention", "tie_word_embeddings", "tie_encoder_decoder", "is_encoder_decoder"):
+            changes.append((prefix + key, True, key))
+        changes.append((prefix + "pruned_heads", {"0": [0]}, "pruned_heads"))
+    for prefix in ("", "talker_config.", "talker_config.code_predictor_config."):
+        for key in ("dtype", "torch_dtype"):
+            changes.append((prefix + key, "float16", key))
+    check_mutations(snapshot, codec, [(prefix + key, "float16", key)
+                                    for prefix in ("", "encoder_config.", "decoder_config.")
+                                    for key in ("dtype", "torch_dtype")])
     for control in (2148, 2149, 2150, 2154, 2155, 2156, 2157):
         changes.append(("talker_config.codec_language_id.english", control, "language id"))
         if snapshot != base:
             changes.append(("talker_config.spk_id.vivian", control, "speaker id"))
     if snapshot != base:
-        for bad in ("unknown", True, None, 42):
+        for collision in (2050, 3066):
+            changes.append(("talker_config.spk_id.vivian", collision, "speaker id"))
+        for bad in ("unknown", "english", True, None, 42):
             changes.append(("talker_config.spk_is_dialect.eric", bad, "spk_is_dialect"))
     check_mutations(snapshot, main, changes)
     check_mutations(snapshot, Path("tokenizer_config.json"), [
@@ -246,7 +326,10 @@ for snapshot in (base, *custom):
         ("unk_token", "<invalid>", "unk_token"),
         ("additional_special_tokens", [], "additional_special_tokens"),
         ("additional_special_tokens", ["<tts_pad>", "<tts_pad>"], "additional_special_tokens"),
-    ])
+        ("extra_special_tokens", [], "extra_special_tokens"),
+    ] + [(prefix + key, "<invalid>", key) for prefix in ("", "extra_special_tokens.")
+         for key in ("audio_token", "audio_bos_token", "audio_eos_token", "image_token", "video_token",
+                     "vision_bos_token", "vision_eos_token")])
     tokenizer = Path("tokenizer_config.json")
     predictor = talker + ("code_predictor_config",)
     for component, section, key, expected, wrong in (

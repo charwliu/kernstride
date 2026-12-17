@@ -36,11 +36,20 @@ struct Request: Decodable {
     }
 }
 
+// The wire format and frame-count conversion both require exact integer Hz.
+func speechSampleRate(_ format: AVAudioFormat) throws -> Int {
+    guard let hz = Int(exactly: format.sampleRate), (8000...96000).contains(hz) else {
+        throw Failure("Expected an integer sample rate of 8–96 kHz")
+    }
+    return hz
+}
+
 func audio(_ path: String) throws -> AVAudioFile {
     let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
     let f = file.processingFormat
-    guard (1...2).contains(f.channelCount), (8000...96000).contains(f.sampleRate),
-          file.length > 0, Double(file.length) <= 600 * f.sampleRate else {
+    let hz = try speechSampleRate(f)
+    guard (1...2).contains(f.channelCount),
+          file.length > 0, Double(file.length) <= Double(600 * hz) else {
         throw Failure("Expected up to 10 minutes, mono or stereo, 8–96 kHz")
     }
     return file
@@ -114,8 +123,8 @@ final class Sink: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
                 completion.resume()
                 return
             }
-            let hz = Int(pcm.format.sampleRate)
-            guard pcm.format.channelCount == 1, (8000...96000).contains(hz), rate == 0 || rate == hz else {
+            let hz = try speechSampleRate(pcm.format)
+            guard pcm.format.channelCount == 1, rate == 0 || rate == hz else {
                 throw Failure("Unexpected voice format")
             }
             rate = hz
@@ -180,7 +189,7 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
                     q.matchesLocale($0.identifier)
                 }) else { throw Failure("No installed offline recognizer for " + q.locale) }
                 parameter = nil
-                try emit(["type": "ready", "sample_rate": Int(file.processingFormat.sampleRate),
+                try emit(["type": "ready", "sample_rate": speechSampleRate(file.processingFormat),
                           "channels": file.processingFormat.channelCount, "frames": file.length])
                 if readLine() == "begin" {
                     let transcript = try await recognize(file, selected, segments: true)

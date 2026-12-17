@@ -43,8 +43,11 @@ struct QwenSpeechOptions {
                                               {"ru", "russian"}};
         const auto* codes = talker.if_contains("codec_language_id");
         check(codes && codes->is_object(), "missing Qwen3-TTS languages");
+        // Language and speaker IDs index the same Talker embedding table.
+        std::set<unsigned> assigned;
         for (const auto& [name, id] : codes->as_object()) {
-            check(valid_speech_text(name) && valid_id(id), "invalid language id");
+            check(valid_speech_text(name) && valid_id(id) && assigned.insert(id.to_number<unsigned>()).second,
+                  "invalid language id");
         }
         for (const auto& [code, name] : supported) {
             if (codes->as_object().contains(name)) languages.emplace(code, name);
@@ -54,7 +57,7 @@ struct QwenSpeechOptions {
         const auto* speakers = talker.if_contains("spk_id");
         check(speakers && speakers->is_object() && !speakers->as_object().empty(), "missing Qwen3-TTS voices");
         for (const auto& [name, id] : speakers->as_object()) {
-            check(valid_id(id), "invalid speaker id");
+            check(valid_id(id) && assigned.insert(id.to_number<unsigned>()).second, "invalid speaker id");
             check(name.size() <= 256 && valid_speech_text(name), "invalid Qwen3-TTS voice");
             auto key = lowercase(S(name));
             check(key != "clone", "reserved Qwen3-TTS voice");
@@ -68,8 +71,12 @@ struct QwenSpeechOptions {
             for (const auto& [name, dialect] : dialects->as_object()) {
                 auto key = lowercase(S(name));
                 if (!voice_names.contains(key)) continue;
-                check(seen.insert(key).second &&
-                          (dialect == false || (dialect.is_string() && codes->as_object().contains(str(dialect)))),
+                check(seen.insert(key).second, "ambiguous spk_is_dialect");
+                if (dialect == false) continue;
+                check(dialect.is_string(), "invalid spk_is_dialect");
+                const auto target = str(dialect);
+                check(codes->as_object().contains(target) &&
+                          std::ranges::none_of(languages, [&](const auto& entry) { return entry.second == target; }),
                       "invalid spk_is_dialect");
             }
         }
@@ -169,32 +176,52 @@ struct QwenSpeech {
         check(value && value->is_number() && value->to_number<double>() == expected, "unsupported Qwen3-TTS "s + key);
     }
 
+    static void check_precision(const O& cfg, const char* expected) {
+        for (auto key : {"dtype", "torch_dtype"}) {
+            if (!get(cfg, key).is_null()) require_value(cfg, key, expected);
+        }
+    }
+
     static void check_generation(const O& cfg) {
         // Omitted sampling options inherit the native worker's fixed defaults.
         using namespace engine::gpu;
-        for (auto key : {"do_sample", "subtalker_dosample"}) {
-            if (cfg.contains(key)) require_value(cfg, key, true);
+        for (const auto& [key, value] : cfg) {
+            if (key == "transformers_version" || key == "_from_model_config") continue;
+            bool valid = false;
+            if (key == "do_sample" || key == "subtalker_dosample") valid = value == true;
+            else if (key == "top_k" || key == "subtalker_top_k") valid = value == speech_top_k;
+            else if (key == "top_p" || key == "subtalker_top_p") valid = value.is_number() && value.to_number<double>() == 1;
+            else if (key == "temperature" || key == "subtalker_temperature") valid = value == speech_temperature;
+            else if (key == "repetition_penalty") valid = value == speech_repetition_penalty;
+            else if (key == "max_new_tokens") valid = value == speech_step_limit;
+            else if (key == "min_new_tokens") {
+                valid = (value.is_int64() && value.as_int64() >= 0 && value.as_int64() <= speech_min_frames) ||
+                        (value.is_uint64() && value.as_uint64() <= speech_min_frames);
+            } else if (key == "num_beams" || key == "num_beam_groups" || key == "num_return_sequences") valid = value == 1;
+            else if (key == "no_repeat_ngram_size") valid = value == 0;
+            else if (key == "eos_token_id") valid = value == speech_codec_eos || value == A{speech_codec_eos};
+            // The worker has no generic generation-options interpreter. Never silently
+            // accept an unknown decoding constraint.
+            check(valid, "unsupported Qwen3-TTS generation option "s + S(key));
         }
-        for (auto key : {"top_k", "subtalker_top_k"}) {
-            if (cfg.contains(key)) require_value(cfg, key, speech_top_k);
-        }
-        for (auto key : {"top_p", "subtalker_top_p"}) {
-            if (cfg.contains(key)) require_number(cfg, key, 1);
-        }
-        for (auto key : {"temperature", "subtalker_temperature"}) {
-            if (cfg.contains(key)) require_number(cfg, key, speech_temperature);
-        }
-        if (cfg.contains("repetition_penalty")) require_number(cfg, "repetition_penalty", speech_repetition_penalty);
-        if (cfg.contains("max_new_tokens")) require_value(cfg, "max_new_tokens", speech_step_limit);
     }
 
     static void check_merges(const P& root) {
         // The native tokenizer derives BPE ranks from vocab.json. Verify that the
         // explicit merge table defines the same ordered vocabulary.
         const auto vocab = config_object(root / "vocab.json");
+        // All ByteLevel glyphs are present and unique after load_qwen3_vl.
+        // Qwen ranks the 256 single-byte pieces in Unicode scalar order, which
+        // UTF-8 preserves. Merges alone cannot detect swaps within this prefix.
+        std::array<std::string_view, 256> alphabet{};
+        for (const auto& [piece, value] : vocab) {
+            const auto id = value.to_number<uint64_t>();
+            if (id < alphabet.size()) alphabet[id] = piece;
+        }
+        check(std::ranges::is_sorted(alphabet), "invalid Qwen3-TTS byte alphabet");
         std::ifstream input(root / "merges.txt");
         S line;
-        size_t rank = 256;
+        size_t rank = alphabet.size();
         bool first = true;
         while (std::getline(input, line)) {
             if (line.ends_with('\r')) line.pop_back();
@@ -252,6 +279,21 @@ struct QwenSpeech {
         special(engine::gpu::speech_tts_eos, "<tts_text_eod>");
 
         special(151674, "<tts_text_bos_single>");
+        // Optional multimodal aliases must agree with their registered tokens.
+        const auto* aliases = cfg.if_contains("extra_special_tokens");
+        check(!aliases || aliases->is_object(), "invalid extra_special_tokens");
+        auto alias = [&](const char* name, unsigned id, const char* text) {
+            if (cfg.contains(name)) require_value(cfg, name, text);
+            if (aliases && aliases->as_object().contains(name)) require_value(aliases->as_object(), name, text);
+            if (cfg.contains(name) || (aliases && aliases->as_object().contains(name))) special(id, text);
+        };
+        alias("audio_bos_token", 151669, "<|audio_start|>");
+        alias("audio_eos_token", 151670, "<|audio_end|>");
+        alias("audio_token", 151675, "<|audio_pad|>");
+        alias("vision_bos_token", 151652, "<|vision_start|>");
+        alias("vision_eos_token", 151653, "<|vision_end|>");
+        alias("image_token", 151655, "<|image_pad|>");
+        alias("video_token", 151656, "<|video_pad|>");
         const auto* extra = cfg.if_contains("additional_special_tokens");
         check(extra && extra->is_array(), "invalid additional_special_tokens");
         std::set<S> listed;
@@ -289,6 +331,10 @@ struct QwenSpeech {
                                   const char* activation) {
         require_value(cfg, "hidden_act", activation);
         require_value(cfg, "attention_bias", false);
+        for (auto key : {"add_cross_attention", "tie_word_embeddings", "tie_encoder_decoder", "is_encoder_decoder"}) {
+            if (cfg.contains(key)) require_value(cfg, key, false);
+        }
+        if (cfg.contains("pruned_heads")) require_value(cfg, "pruned_heads", O{});
         require_value(cfg, "hidden_size", spec.hidden);
         require_value(cfg, "intermediate_size", spec.intermediate);
         require_value(cfg, "num_hidden_layers", spec.layers);
@@ -306,6 +352,7 @@ struct QwenSpeech {
 
     static const O& talker_config(const O& config) {
         const auto& cfg = section(config, "talker_config");
+        check_precision(config, "bfloat16");
         require_value(config, "architectures", A{"Qwen3TTSForConditionalGeneration"});
         require_value(config, "tokenizer_type", "qwen3_tts_tokenizer_12hz");
         require_value(cfg, "model_type", "qwen3_tts_talker");
@@ -338,6 +385,7 @@ struct QwenSpeech {
         require_value(predictor, "vocab_size", engine::gpu::speech_codebook_size);
         check(get(predictor, "rope_scaling").is_null(), "unsupported predictor rope_scaling");
         for (const O* part : {&cfg, &predictor}) {
+            check_precision(*part, "bfloat16");
             require_number(*part, "rms_norm_eps", engine::gpu::speech_language_eps);
             require_value(*part, "use_sliding_window", false);
             check(get(*part, "sliding_window").is_null(), "unsupported sliding_window");
@@ -368,6 +416,7 @@ struct QwenSpeech {
         require_value(cfg, "encoder_valid_num_quantizers", engine::gpu::speech_code_groups);
         const auto& encoder = section(cfg, "encoder_config");
         const auto& decoder = section(cfg, "decoder_config");
+        for (const O* part : {&cfg, &encoder, &decoder}) check_precision(*part, "float32");
         require_number(encoder, "norm_eps", engine::gpu::speech_codec_eps);
         require_number(decoder, "rms_norm_eps", engine::gpu::speech_codec_eps);
         require_value(encoder, "audio_channels", 1);
@@ -412,6 +461,7 @@ struct QwenSpeech {
         require_value(config, "tts_model_size", "1b7");
         if (base) {
             const auto& speaker = section(config, "speaker_encoder_config");
+            check_precision(speaker, "bfloat16");
             require_value(speaker, "enc_dim", engine::gpu::speech_talker.hidden);
             require_value(speaker, "sample_rate", engine::gpu::speech_sample_rate);
         }
