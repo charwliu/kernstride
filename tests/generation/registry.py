@@ -137,15 +137,48 @@ with tempfile.TemporaryDirectory() as directory:
                            idle_unload_seconds=300, execution_ms=1.5, position=4096, pinned_position=0,
                            pinned_bytes=0, command="", phase="idle", failure_code="", batch_width=0,
                            recovery_attempts=0, recovery_stage="", recovery_reason="")
-            report = dict(sessions=[session], media=media, media_models={})
-            admin.reply = dict(report, sessions=[
+            totals = dict(queued=0, ram_hits=0, preview_denials=0, preview_host_bytes=7, preview_device_bytes=2,
+                          shared_ram_bytes=128, shared_expert_bytes=8, device_limit_bytes=13, device_bytes=3,
+                          reserved_bytes=8192, budget_bytes=8192)
+            report = dict(totals, sessions=[session], media=media, media_models={}, mode="native", kv_format="bf16",
+                          admission_policy="session_round_robin")
+
+            def runtime_status(reply, ok):
+                admin.reply = reply
+                result = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
+                if ok:
+                    assert result.returncode == 0 and json.loads(result.stdout) == reply, result
+                else:
+                    assert result.returncode == 1 and not result.stdout, result
+                    assert result.stderr.strip() == b"invalid model status", result
+
+            for mode in ("native", "mtp", "dflash2"):
+                for kv in ("bf16", "int8"):
+                    runtime_status(dict(report, mode=mode, kv_format=kv, ram_hits=2**64 - 1), True)
+            # A rejected sample remains visible until the failed worker closes.
+            runtime_status(dict(report, sessions=[dict(session, denied_bytes=1)], device_limit_bytes=12), True)
+            for key in (*totals, "mode", "kv_format", "admission_policy"):
+                runtime_status({k: v for k, v in report.items() if k != key}, False)
+            for key in totals:
+                for value in (-1, 1.5, "0", False):
+                    runtime_status(dict(report, **{key: value}), False)
+            for patch in (
+                dict(mode=False), dict(mode="unknown"), dict(kv_format="fp32"), dict(admission_policy="fifo"),
+                dict(device_bytes=2), dict(device_bytes=4), dict(device_limit_bytes=8193),
+                dict(device_limit_bytes=12), dict(device_limit_bytes=0), dict(reserved_bytes=0),
+                dict(reserved_bytes=3 * 123 + 7 + 2 + 128 + 8), dict(reserved_bytes=8193),
+                dict(shared_ram_bytes=2**64 - 1), dict(preview_device_bytes=2**64 - 1),
+                dict(sessions=[dict(session, device_bytes=2**64 - 1, reserved_bytes=2**64 - 1,
+                                    device_peak_bytes=2**64 - 1)], device_bytes=1),
+            ):
+                runtime_status(dict(report, **patch), False)
+            large = dict(report, device_bytes=5, device_limit_bytes=15, sessions=[
                 session, dict(session, slot=1, busy=True, idle_unload_seconds=None),
                 dict(session, slot=7, model="org/fixture", failure="warming", idle_unload_seconds=None),
             ], media_models={
                 f"model-{i}": dict(architecture="fixture", loaded=False, busy=False) for i in range(1200)
             })
-            large = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
-            assert large.returncode == 0 and json.loads(large.stdout) == admin.reply, large.stderr
+            runtime_status(large, True)
             # Keep extreme exponents on the wire instead of rounding them in Python.
             for target in (session, media["image"], media["speech"]):
                 fields = ["queue_ms", "memory_wait_ms"]
@@ -168,9 +201,7 @@ with tempfile.TemporaryDirectory() as directory:
                 active = dict(session, command=command, batch_width=width, busy=True, idle_unload_seconds=None,
                               recovery_attempts=2, recovery_stage="warming", recovery_reason="worker_exit",
                               reserved_bytes=1, device_peak_bytes=10)
-                admin.reply = dict(report, sessions=[active])
-                result = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
-                assert result.returncode == 0 and json.loads(result.stdout) == admin.reply, result
+                runtime_status(dict(report, sessions=[active]), True)
             invalid_sessions = [
                 dict(session, reserved_bytes=0), dict(session, device_peak_bytes=0),
                 dict(session, position=-1), dict(session, position=4097), dict(session, pinned_position=4097),
@@ -203,9 +234,7 @@ with tempfile.TemporaryDirectory() as directory:
                               *(dict(report, media_models={key: loaded}) for key in bad_media_ids),
                               dict(report, media_models={"error": dict(loaded, loaded=1)}),
                               dict(report, media_models={"bad": dict(loaded, architecture="")})):
-                admin.reply = malformed
-                bad = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
-                assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == b"invalid model status", bad
+                runtime_status(malformed, False)
             admin.expected = ("ps", "")
             ps(b'{"0":null,"0":' + json.dumps(slot).encode() + b'}')
             ps(b'{"0":')

@@ -303,8 +303,45 @@ namespace {
                value->to_number<double>() >= 0;
     }
 
+    bool valid_runtime_config(const V& mode, const V& kv) {
+        return (mode == "native" || mode == "mtp" || mode == "dflash2") && (kv == "bf16" || kv == "int8");
+    }
+
     void validate_runtime(const O& report) {
         const S error = "invalid model status";
+        check(get(report, "admission_policy") == "session_round_robin" &&
+                  valid_runtime_config(get(report, "mode"), get(report, "kv_format")),
+              error);
+        auto count = [&](const char* key) {
+            const auto value = report.if_contains(key);
+            check(valid_count(value), error);
+            return value->to_number<uint64_t>();
+        };
+        count("queued");
+        count("ram_hits");
+        count("preview_denials");
+        const auto budget = count("budget_bytes");
+        const auto limit = count("device_limit_bytes");
+        const auto device = count("device_bytes");
+        const auto reserved = count("reserved_bytes");
+        check(limit && limit <= budget, error);
+
+        // Subtract from reported totals so even malicious uint64_t sums cannot wrap.
+        auto deduct = [&](uint64_t& remaining, uint64_t bytes) {
+            check(bytes <= remaining, error);
+            remaining -= bytes;
+        };
+        auto remaining_device = device;
+        auto remaining_reserved = reserved;
+        auto available = limit;
+        deduct(remaining_reserved, count("shared_ram_bytes"));
+        deduct(remaining_reserved, count("preview_host_bytes"));
+        for (auto key : {"shared_expert_bytes", "preview_device_bytes"}) {
+            const auto bytes = count(key);
+            deduct(remaining_reserved, bytes);
+            deduct(available, bytes);
+        }
+        uint64_t rejected = 0;
         auto validate_resources = [&](const O& entry) {
             check(valid_count(entry.if_contains("device_peak_bytes")) &&
                       entry.at("device_bytes").to_number<uint64_t>() <=
@@ -312,6 +349,13 @@ namespace {
                       valid_count(entry.if_contains("denied_bytes")) && valid_duration(entry.if_contains("queue_ms")) &&
                       valid_duration(entry.if_contains("memory_wait_ms")),
                   error);
+            const auto current = entry.at("device_bytes").to_number<uint64_t>();
+            deduct(remaining_device, current);
+            deduct(remaining_reserved, entry.at("reserved_bytes").to_number<uint64_t>());
+            // WorkerMemory::sample publishes a rejected sample until the worker closes.
+            if (current == entry.at("denied_bytes").to_number<uint64_t>()) {
+                rejected += current;
+            }
         };
         std::array<bool, max_language_sessions> seen{};
         for (const auto& value : report.at("sessions").as_array()) {
@@ -363,6 +407,9 @@ namespace {
             validate_allocation(entry);
             validate_resources(entry);
         }
+        // Reservations also include the shared header and optional expert pool metadata.
+        check(remaining_device == 0 && remaining_reserved > 0 && device - rejected <= available &&
+                  reserved - rejected <= budget, error);
     }
 
     S display_path(const V& path) {
@@ -523,7 +570,7 @@ namespace {
         const auto mode = get(profile, "mode"), kv = get(profile, "kv_format");
         const auto image = get(profile, "image"), video = get(profile, "video");
         const auto rows = get(profile, "verify_rows");
-        check((mode == "native" || mode == "mtp" || mode == "dflash2") && (kv == "bf16" || kv == "int8") &&
+        check(valid_runtime_config(mode, kv) &&
                   image.is_bool() && video.is_bool() && (mode != "dflash2" || rows == 4 || rows == 8 || rows == 16),
               error);
         check(get(entry, "revision").is_string() && !field(entry, "revision").empty() &&
