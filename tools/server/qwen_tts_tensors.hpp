@@ -1,4 +1,6 @@
 #pragma once
+#include <ranges>
+#include "../../src/metal/qwen/speech.hpp"
 #include "kernstride/container.hpp"
 #include "native.hpp"
 
@@ -47,8 +49,9 @@ struct SpeechTensors {
 
     void codec_transformer(bool encoder) const {
         const S prefix = encoder ? "encoder.encoder_transformer" : "decoder.pre_transformer";
-        const uint64_t width = encoder ? 512 : 1024;
-        for (unsigned i = 0; i < 8; ++i) {
+        const auto& spec = encoder ? engine::gpu::speech_encoder : engine::gpu::speech_decoder;
+        const uint64_t width = spec.heads * spec.head_dim;
+        for (unsigned i = 0; i < spec.layers; ++i) {
             const auto layer = prefix + ".layers." + std::to_string(i) + ".";
             for (auto norm : {"input_layernorm", "post_attention_layernorm"}) {
                 expect(layer + norm + ".weight", {512});
@@ -88,7 +91,7 @@ struct SpeechTensors {
         conv(p + "0.conv", 64, 1, 7);
         unsigned i = 1;
         uint64_t c = 64;
-        for (unsigned stride : {4, 5, 6, 8}) {
+        for (unsigned stride : std::views::reverse(engine::gpu::speech_encoder_ratios)) {
             const auto block = p + std::to_string(i) + ".block.";
             conv(block + "1.conv", c / 2, c, 3);
             conv(block + "3.conv", c, c / 2, 1);
@@ -99,8 +102,10 @@ struct SpeechTensors {
         conv(p + "14.conv", 512, 1024, 3);
         codec_transformer(true);
         expect("encoder.downsample.conv.weight", {512, 512, 4});
-        quantizer("encoder.quantizer.semantic_residual_vector_quantizer", 1, true);
-        quantizer("encoder.quantizer.acoustic_residual_vector_quantizer", 31, true);
+        constexpr auto semantic = engine::gpu::speech_semantic_quantizers;
+        quantizer("encoder.quantizer.semantic_residual_vector_quantizer", semantic, true);
+        quantizer("encoder.quantizer.acoustic_residual_vector_quantizer",
+                  engine::gpu::speech_encoder_quantizers - semantic, true);
     }
 
     void snake(const S& name, uint64_t width) const {
@@ -109,16 +114,17 @@ struct SpeechTensors {
     }
 
     void decoder() const {
-        quantizer("decoder.quantizer.rvq_first", 1, false);
-        quantizer("decoder.quantizer.rvq_rest", 15, false);
+        constexpr auto semantic = engine::gpu::speech_semantic_quantizers;
+        quantizer("decoder.quantizer.rvq_first", semantic, false);
+        quantizer("decoder.quantizer.rvq_rest", engine::gpu::speech_code_groups - semantic, false);
         conv("decoder.pre_conv.conv", 1024, 512, 3);
         linear("decoder.pre_transformer.input_proj", 512, 1024);
         codec_transformer(false);
         expect("decoder.pre_transformer.norm.weight", {512});
         linear("decoder.pre_transformer.output_proj", 1024, 512);
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < engine::gpu::speech_decoder_ratios.size(); ++i) {
             const auto up = "decoder.upsample." + std::to_string(i) + ".";
-            conv(up + "0.conv", 1024, 1024, 2);
+            conv(up + "0.conv", 1024, 1024, engine::gpu::speech_decoder_ratios[i]);
             conv(up + "1.dwconv.conv", 1024, 1, 7);
             expect(up + "1.norm.weight", {1024});
             expect(up + "1.norm.bias", {1024});
@@ -129,7 +135,7 @@ struct SpeechTensors {
         conv("decoder.decoder.0.conv", 1536, 1024, 7);
         unsigned i = 1;
         uint64_t c = 1536;
-        for (unsigned stride : {8, 5, 4, 3}) {
+        for (unsigned stride : engine::gpu::speech_decoder_rates) {
             const auto block = "decoder.decoder." + std::to_string(i++) + ".block.";
             snake(block + "0", c);
             // Transposed convolution stores input channels first.
@@ -149,25 +155,26 @@ struct SpeechTensors {
     }
 
     void talker() const {
-        auto transformer = [&](const S& prefix, unsigned layers, uint64_t width) {
+        auto transformer = [&](const S& prefix, const engine::gpu::SpeechTransformer& spec) {
+            const auto width = spec.hidden;
             expect(prefix + ".norm.weight", {width});
-            for (unsigned i = 0; i < layers; ++i) {
+            for (unsigned i = 0; i < spec.layers; ++i) {
                 const auto layer = prefix + ".layers." + std::to_string(i) + ".";
                 expect(layer + "input_layernorm.weight", {width});
                 expect(layer + "post_attention_layernorm.weight", {width});
-                expect(layer + "self_attn.q_norm.weight", {128});
-                expect(layer + "self_attn.k_norm.weight", {128});
-                expect(layer + "self_attn.q_proj.weight", {2048, width});
-                expect(layer + "self_attn.k_proj.weight", {1024, width});
-                expect(layer + "self_attn.v_proj.weight", {1024, width});
-                expect(layer + "self_attn.o_proj.weight", {width, 2048});
-                expect(layer + "mlp.gate_proj.weight", {3 * width, width});
-                expect(layer + "mlp.up_proj.weight", {3 * width, width});
-                expect(layer + "mlp.down_proj.weight", {width, 3 * width});
+                expect(layer + "self_attn.q_norm.weight", {spec.head_dim});
+                expect(layer + "self_attn.k_norm.weight", {spec.head_dim});
+                expect(layer + "self_attn.q_proj.weight", {spec.heads * spec.head_dim, width});
+                expect(layer + "self_attn.k_proj.weight", {spec.kv_heads * spec.head_dim, width});
+                expect(layer + "self_attn.v_proj.weight", {spec.kv_heads * spec.head_dim, width});
+                expect(layer + "self_attn.o_proj.weight", {width, spec.heads * spec.head_dim});
+                expect(layer + "mlp.gate_proj.weight", {spec.intermediate, width});
+                expect(layer + "mlp.up_proj.weight", {spec.intermediate, width});
+                expect(layer + "mlp.down_proj.weight", {width, spec.intermediate});
             }
         };
-        transformer("talker.model", 28, 2048);
-        transformer("talker.code_predictor.model", 5, 1024);
+        transformer("talker.model", engine::gpu::speech_talker);
+        transformer("talker.code_predictor.model", engine::gpu::speech_predictor);
         expect("talker.model.text_embedding.weight", {151936, 2048});
         expect("talker.model.codec_embedding.weight", {3072, 2048});
         expect("talker.codec_head.weight", {3072, 2048});

@@ -88,7 +88,13 @@ def check_config(snapshot, component, section, key, expected, wrong):
         for name in section:
             target = target[name]
         assert target[key] == expected
-        for value in (wrong, str(expected), float(expected), True, None):
+        if isinstance(expected, list):
+            malformed = (expected[:-1], expected + [1], [float(expected[0]), *expected[1:]], expected[0])
+        elif key == "rope_theta":
+            malformed = (expected + 0.5,)
+        else:
+            malformed = (float(expected),)
+        for value in (wrong, str(expected), *malformed, True, None):
             if value is None:
                 del target[key]
             else:
@@ -124,8 +130,26 @@ for snapshot in (base, *custom):
         (codec, (), "encoder_valid_num_quantizers", 16, 8),
         (codec, ("encoder_config",), "sampling_rate", 24000, 16000),
         (codec, ("decoder_config",), "num_quantizers", 16, 8),
+        (codec, ("encoder_config",), "num_quantizers", 32, 16),
+        (codec, ("encoder_config",), "num_semantic_quantizers", 1, 2),
+        (codec, ("decoder_config",), "num_semantic_quantizers", 1, 2),
+        (codec, ("encoder_config",), "upsampling_ratios", [8, 6, 5, 4], [6, 8, 5, 4]),
+        (codec, ("decoder_config",), "upsampling_ratios", [2, 2], [1, 4]),
+        (codec, ("decoder_config",), "upsample_rates", [8, 5, 4, 3], [5, 8, 4, 3]),
     ):
         check_config(snapshot, component, section, key, expected, wrong)
+
+    fields = ("hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
+              "num_key_value_heads", "head_dim", "rope_theta")
+    for component, section, dimensions in (
+        (main, talker, (2048, 6144, 28, 16, 8, 128, 1000000)),
+        (main, talker + ("code_predictor_config",), (1024, 3072, 5, 16, 8, 128, 1000000)),
+        (codec, ("encoder_config",), (512, 2048, 8, 8, 8, 64, 10000)),
+        (codec, ("decoder_config",), (512, 1024, 8, 16, 16, 64, 10000)),
+    ):
+        for key, expected in zip(fields, dimensions, strict=True):
+            wrong = 10000 if key == "rope_theta" and expected == 1000000 else expected // 2
+            check_config(snapshot, component, section, key, expected, wrong)
 
 
 for key in ("encoder.encoder.layers.0.conv.weight", "decoder.pre_conv.conv.weight",

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <numeric>
 #include <random>
+#include <ranges>
 #include <set>
 #include "../tensor_audio.hpp"
 #include "kernstride/container.hpp"
@@ -54,7 +55,7 @@ namespace {
         std::map<S, ConvFilter> filters;
         std::map<S, Matrix> views;
         std::mt19937 random{42};
-        Cache talker{28}, predictor{5};
+        Cache talker{speech_talker.layers}, predictor{speech_predictor.layers};
         TTS(const std::filesystem::path& root) {
             auto a = read_safetensors(root / "model.safetensors"),
                  b = read_safetensors(root / "speech_tokenizer/model.safetensors");
@@ -144,15 +145,17 @@ namespace {
         }
         X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit) {
             bool lang = prefix.starts_with("talker."), enc = prefix.starts_with("encoder.");
+            const auto& spec = lang ? (prefix == "talker.model" ? speech_talker : speech_predictor)
+                                    : (enc ? speech_encoder : speech_decoder);
             for (unsigned i = 0; i < cache.size(); i++) {
                 S p = prefix + ".layers." + to_string(i) + ".", s = p + "self_attn.", m = p + "mlp.";
                 auto u = norm(x, p + "input_layernorm", 0, enc);
                 auto q = fc(u, s + "q_proj"), k = fc(u, s + "k_proj"), v = fc(u, s + "v_proj");
                 if (lang) {
-                    q = norm(q, s + "q_norm", 128);
-                    k = norm(k, s + "k_norm", 128);
+                    q = norm(q, s + "q_norm", spec.head_dim);
+                    k = norm(k, s + "k_norm", spec.head_dim);
                 }
-                auto a = attention(q, k, v, cache[i], pos, limit, lang ? 128 : 64, lang ? 1000000 : 10000, limit);
+                auto a = attention(q, k, v, cache[i], pos, limit, spec.head_dim, spec.rope_theta, limit);
                 auto residual = [&](X delta, S name) {
                     return lang ? point(x, Add, delta)
                                 : point(x, ScaledAdd, delta, vector(p + name + "_layer_scale.scale", x.c));
@@ -231,7 +234,7 @@ namespace {
             return point(x, Snake, row(key + ".alpha", x.c), vector(key + ".beta", x.c));
         }
         struct Stream {
-            Cache kv{8};
+            Cache kv{speech_decoder.layers};
             unsigned position = 0;
             X latents;
         };
@@ -316,9 +319,9 @@ namespace {
             };
             state.latents = tail(16);
             x = tail(16 + requested);
-            for (int i = 0; i < 2; i++) {
+            for (unsigned i = 0; i < speech_decoder_ratios.size(); i++) {
                 auto s = p + "upsample." + to_string(i) + ".";
-                x = conv(x, s + "0.conv", 2, 1, true);
+                x = conv(x, s + "0.conv", speech_decoder_ratios[i], 1, true);
                 s += "1.";
                 auto y = norm(conv(x, s + "dwconv.conv", 1, 1, false, false, true), s + "norm", 0, true);
                 y = fc(point(fc(y, s + "pwconv1", true), Gelu), s + "pwconv2", true);
@@ -333,7 +336,7 @@ namespace {
             }
 #endif
             int i = 0;
-            for (auto stride : {8, 5, 4, 3}) {
+            for (auto stride : speech_decoder_rates) {
                 S s = p + to_string(++i) + ".block.";
                 x = conv(snake(x, s + "0"), s + "1.conv", stride, 1, true);
 #ifdef KS_TTS_AUDIT
@@ -408,7 +411,7 @@ namespace {
         }
 #endif
         unsigned layer = 1;
-        for (auto stride : {4, 5, 6, 8}) {
+        for (auto stride : std::views::reverse(speech_encoder_ratios)) {
             S s = p + to_string(layer) + ".block.";
             auto y = conv(point(x, Elu), s + "1.conv");
             x = point(x, Add, conv(point(y, Elu), s + "3.conv"));
@@ -422,7 +425,7 @@ namespace {
         }
         x = conv(point(x, Elu), p + "14.conv");
         tap("seanet", x);
-        Cache cache(8);
+        Cache cache(speech_encoder.layers);
         x = transformer(x, "encoder.encoder_transformer", cache, 0, x.n);
         x = conv(x, "encoder.downsample.conv", 2, 1, false, false, false, false, true);
         tap("downsample", x);
@@ -550,8 +553,8 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
         model.pool.reset();
         throw;
     }
-    model.talker = Cache(28);
-    model.predictor = Cache(5);
+    model.talker = Cache(speech_talker.layers);
+    model.predictor = Cache(speech_predictor.layers);
     model.freeBuffers.clear();
     model.cached = 0;
 }

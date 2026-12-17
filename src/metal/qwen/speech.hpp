@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <span>
@@ -19,6 +20,21 @@ inline constexpr unsigned speech_code_groups = 16;
 inline constexpr unsigned speech_samples_per_frame = 1920;
 inline constexpr unsigned speech_min_frames = 2;
 inline constexpr unsigned speech_step_limit = 8192;
+
+inline constexpr unsigned speech_encoder_quantizers = 32;
+inline constexpr unsigned speech_semantic_quantizers = 1;
+// Snapshot order. The encoder applies its ratios in reverse.
+inline constexpr std::array speech_encoder_ratios{8u, 6u, 5u, 4u};
+inline constexpr std::array speech_decoder_ratios{2u, 2u};
+inline constexpr std::array speech_decoder_rates{8u, 5u, 4u, 3u};
+
+struct SpeechTransformer {
+    unsigned hidden, intermediate, layers, heads, kv_heads, head_dim, rope_theta;
+};
+inline constexpr SpeechTransformer speech_talker{2048, 6144, 28, 16, 8, 128, 1000000};
+inline constexpr SpeechTransformer speech_predictor{1024, 3072, 5, 16, 8, 128, 1000000};
+inline constexpr SpeechTransformer speech_encoder{512, 2048, 8, 8, 8, 64, 10000};
+inline constexpr SpeechTransformer speech_decoder{512, 1024, 8, 16, 16, 64, 10000};
 
 void speech(const std::filesystem::path&, const std::string&, unsigned, unsigned, std::span<const float>,
             const std::string&, const std::function<void(std::span<const float>)>&);

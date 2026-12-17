@@ -137,6 +137,26 @@ struct QwenSpeech {
         return value->as_object();
     }
 
+    static void require_rates(const O& cfg, const char* key, std::span<const unsigned> expected) {
+        const auto* value = cfg.if_contains(key);
+        check(value && value->is_array() &&
+                  std::ranges::equal(value->as_array(), expected, [](const V& v, unsigned n) { return v == n; }),
+              "unsupported Qwen3-TTS "s + key);
+    }
+
+    static void check_transformer(const O& cfg, const engine::gpu::SpeechTransformer& spec) {
+        require_value(cfg, "hidden_size", spec.hidden);
+        require_value(cfg, "intermediate_size", spec.intermediate);
+        require_value(cfg, "num_hidden_layers", spec.layers);
+        require_value(cfg, "num_attention_heads", spec.heads);
+        require_value(cfg, "num_key_value_heads", spec.kv_heads);
+        require_value(cfg, "head_dim", spec.head_dim);
+        // The official encoder serializes its RoPE base as 10000.0.
+        const auto theta = get(cfg, "rope_theta");
+        check(theta == spec.rope_theta || (theta.is_double() && theta.as_double() == spec.rope_theta),
+              "unsupported Qwen3-TTS rope_theta");
+    }
+
     static const O& talker_config(const O& config) {
         const auto& cfg = section(config, "talker_config");
         require_value(config, "im_start_token_id", engine::gpu::speech_im_start);
@@ -144,7 +164,7 @@ struct QwenSpeech {
         require_value(config, "tts_pad_token_id", engine::gpu::speech_tts_pad);
         require_value(config, "tts_bos_token_id", engine::gpu::speech_tts_bos);
         require_value(config, "tts_eos_token_id", engine::gpu::speech_tts_eos);
-        require_value(cfg, "hidden_size", 2048);
+        check_transformer(cfg, engine::gpu::speech_talker);
         require_value(cfg, "codec_pad_id", engine::gpu::speech_codec_pad);
         require_value(cfg, "codec_bos_id", engine::gpu::speech_codec_bos);
         require_value(cfg, "codec_eos_token_id", engine::gpu::speech_codec_eos);
@@ -153,6 +173,7 @@ struct QwenSpeech {
         require_value(cfg, "codec_think_eos_id", engine::gpu::speech_codec_think_eos);
         require_value(cfg, "num_code_groups", engine::gpu::speech_code_groups);
         const auto& predictor = section(cfg, "code_predictor_config");
+        check_transformer(predictor, engine::gpu::speech_predictor);
         check(get(predictor, "num_code_groups") == engine::gpu::speech_code_groups,
               "unsupported Qwen3-TTS code_predictor_config.num_code_groups");
         return cfg;
@@ -166,8 +187,18 @@ struct QwenSpeech {
         require_value(cfg, "decode_upsample_rate", engine::gpu::speech_samples_per_frame);
         // The encoder declares 32 quantizers but only 16 are used for speech.
         require_value(cfg, "encoder_valid_num_quantizers", engine::gpu::speech_code_groups);
-        require_value(section(cfg, "encoder_config"), "sampling_rate", engine::gpu::speech_sample_rate);
-        require_value(section(cfg, "decoder_config"), "num_quantizers", engine::gpu::speech_code_groups);
+        const auto& encoder = section(cfg, "encoder_config");
+        const auto& decoder = section(cfg, "decoder_config");
+        require_value(encoder, "sampling_rate", engine::gpu::speech_sample_rate);
+        require_value(encoder, "num_quantizers", engine::gpu::speech_encoder_quantizers);
+        require_value(decoder, "num_quantizers", engine::gpu::speech_code_groups);
+        require_value(encoder, "num_semantic_quantizers", engine::gpu::speech_semantic_quantizers);
+        require_value(decoder, "num_semantic_quantizers", engine::gpu::speech_semantic_quantizers);
+        require_rates(encoder, "upsampling_ratios", engine::gpu::speech_encoder_ratios);
+        require_rates(decoder, "upsampling_ratios", engine::gpu::speech_decoder_ratios);
+        require_rates(decoder, "upsample_rates", engine::gpu::speech_decoder_rates);
+        check_transformer(encoder, engine::gpu::speech_encoder);
+        check_transformer(decoder, engine::gpu::speech_decoder);
     }
 
     QwenSpeech(P model, const O& config, S binary) :
