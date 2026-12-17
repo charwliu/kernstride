@@ -20,6 +20,13 @@ inline P checkpoint_path(const P& source) {
     return fs::canonical(*resolved);
 }
 
+// Registration pins the canonical root, not the targets of individual HF blob links.
+inline bool canonical_checkpoint(const P& root) {
+    std::error_code ec;
+    auto resolved = engine::resolve_model_directory(root);
+    return resolved && fs::canonical(*resolved, ec) == root && !ec;
+}
+
 inline Files inventory(const P& root) {
     try {
         return engine::cli::artifact_inventory(root);
@@ -210,8 +217,9 @@ struct Model {
     bool unchanged() const {
         P root = field(entry, "path");
         auto& manifest = entry.at("manifest");
-        return inventory(root) == files && (manifest.at("draft").as_array().empty() ||
-                                            fs::canonical(root / "dflash2").string() == str(manifest.at("draft_root")));
+        return canonical_checkpoint(root) && inventory(root) == files &&
+               (manifest.at("draft").as_array().empty() ||
+                fs::canonical(root / "dflash2").string() == str(manifest.at("draft_root")));
     }
     static std::shared_ptr<const Model> resolve(const O& m) {
         static std::mutex mutex;
@@ -228,6 +236,10 @@ struct Model {
         auto files = inventory(root);
         check(m.contains("manifest"), "missing artifact identity, re-register model", 503);
         auto& manifest = m.at("manifest").as_object();
+        // Verify the snapshot before parsing expert planes or estimating admission costs.
+        if (seal(root, files, &manifest) != manifest) {
+            throw Error("artifact identity", 503, "invalid_registration");
+        }
         check(opt.mode != "dflash2" || !manifest.at("draft").as_array().empty(), "missing DFlash2");
         // Charge each isolated process for its own resident weights. KV covers 10
         // layers x K/V x 2 heads x (256 elements + one FP32 scale for INT8).
@@ -271,9 +283,6 @@ struct Model {
                   effective_ram_bytes() + sizeof(engine::runtime::WorkerMemory::Header) <= maximum - bytes,
               "memory budget",
               503);
-        if (seal(root, files, &manifest) != manifest) {
-            throw Error("artifact identity", 503, "invalid_registration");
-        }
         auto description = describe(root);
         if (!matches_descriptor(m, description)) {
             throw Error("model descriptor", 503, "invalid_registration");

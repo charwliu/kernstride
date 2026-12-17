@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as directory:
     required = (*weights, "tiktoken.model", "tokenizer_config.json")
     manifest = dict(files=inventory(*required), draft=[], draft_root="")
     registration = dict(id=model, created=1, revision="rev_" + "0123456789abcdef" * 2, context=4096,
-                        path=str(home / "model"), bits=4, descriptor=descriptor, manifest=manifest)
+                        path=str(home.resolve() / "model"), bits=4, descriptor=descriptor, manifest=manifest)
     bad_revisions = ("", " ", "rev_\n", "rev_" + "0" * 31, "rev_" + "A" * 32,
                      "rev_" + "0" * 31 + "\0", "bad_" + "0" * 32, registration["revision"] + "\n")
 
@@ -501,6 +501,33 @@ with tempfile.TemporaryDirectory() as directory:
             server.terminate()
             server.wait(timeout=10)
 
+    # Only the index differs from its registered digest, without a size change.
+    snapshot = home.resolve() / "probe"
+    snapshot.mkdir()
+    for name in required:
+        (snapshot / name).write_bytes(b"{}")
+    blob = (snapshot / "config.json").rename(snapshot.with_name("blob"))
+    (snapshot / "config.json").symlink_to(blob)
+    text_request = dict(model=model, input="hi")
+    files = [[name, 2, hashlib.sha256(b"{}").hexdigest()] for name in sorted(required)]
+    intact = dict(registration, path=str(snapshot), manifest=dict(manifest, files=files))
+    index = snapshot / "model.safetensors.index.json"
+    for option, value in (("--expert-cache-mib", "432"), ("--memory-mib", "1")):
+        with subprocess.Popen(serve + [option, value], env=env) as server:
+            try:
+                wait_ready(server)
+                record.write_text(json.dumps(intact))
+                index.write_bytes(b"[]")
+                error = request("responses", 503, text_request)["error"]
+                assert (error["code"], error["message"]) == ("invalid_registration", "artifact identity"), error
+                index.write_bytes(b"{}")
+                if option == "--memory-mib":
+                    assert request("responses", 503, text_request)["error"]["message"] == "memory budget"
+            finally:
+                server.terminate()
+                server.wait(timeout=10)
+    record.write_text(json.dumps(registration))
+
     with subprocess.Popen(serve, env=env) as server:
         try:
             wait_ready(server)
@@ -690,11 +717,17 @@ with tempfile.TemporaryDirectory() as directory:
                 assert "error" in management(["load", model])
             record.write_text(json.dumps(registration))
             # The inventory is structurally valid, but its digests disagree with the files on disk.
-            snapshot = home / "model"
-            snapshot.mkdir()
-            for name in required:
-                (snapshot / name).write_bytes(b"{}")
+            snapshot = snapshot.rename(registration["path"])
             assert request("models/" + model, 200) == item
+            # Only the root is pinned. Links to individual HF blobs are legitimate.
+            alias = snapshot.with_name("alias")
+            alias.symlink_to(snapshot)
+            for path in (str(alias), str(snapshot) + "/."):
+                record.write_text(json.dumps(dict(registration, path=path)))
+                assert request("models/" + model, 200) == item
+                error = request("responses", 503, text_request)["error"]
+                assert (error["code"], error["message"]) == ("invalid_registration", "registered checkpoint changed"), error
+            record.write_text(json.dumps(registration))
             # All sizes match. Digest failure must take precedence over unsupported vision.
             visual = dict(model=model, input=[dict(role="user", content=[image])])
             chat_image = dict(type="image_url", image_url=dict(url=image["image_url"]))

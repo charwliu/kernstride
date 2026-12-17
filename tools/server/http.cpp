@@ -157,6 +157,9 @@ namespace {
         if (!present) {
             throw Error("model snapshot unavailable", 503, "invalid_registration");
         }
+        if (!canonical_checkpoint(path)) {
+            throw Error("registered checkpoint changed", 503, "invalid_registration");
+        }
         return entry;
     }
 
