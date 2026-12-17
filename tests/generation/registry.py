@@ -205,7 +205,7 @@ with tempfile.TemporaryDirectory() as directory:
                            expert_staging_bound=0, expert_wait_ns=0)
             session = dict(resources, **experts, generation=1, identity="a" * 64, pinned_source="",
                            slot=0, model="alpha", capacity=4096, busy=False, failure="",
-                           idle_unload_seconds=300, execution_ms=1.5, position=4096, pinned_position=0,
+                           idle_unload_seconds=300, execution_ms=1.5, position=4095, pinned_position=0,
                            pinned_bytes=0, command="", phase="idle", failure_code="", batch_width=0,
                            recovery_attempts=0, recovery_stage="", recovery_reason="")
             MiB = 1 << 20
@@ -393,6 +393,27 @@ with tempfile.TemporaryDirectory() as directory:
             diagnostic = dict(failed, failure="prefill", command="consume_prefix", capacity=128, batch_width=512)
             runtime_status(dict(closed, sessions=[diagnostic]), False)
 
+            # Warmup reserves a seed plus the entire configured speculative window.
+            for mode, reserve in (("native", 1), ("mtp", 9), ("dflash2", 5)):
+                for capacity in (7 + reserve, 8 + reserve):
+                    block = dict(warm, capacity=capacity, batch_width=8)
+                    diagnostic = dict(failed, failure="warming_prefill", command="consume_prefix",
+                                      capacity=capacity, batch_width=8)
+                    runtime_status(dict(report, mode=mode, sessions=[block]), capacity == 8 + reserve)
+                    runtime_status(dict(closed, mode=mode, sessions=[diagnostic]), capacity == 8 + reserve)
+
+            for phase in ("recovering", "unloading"):
+                for capacity in (16, 17):
+                    block = dict(warm, phase=phase, capacity=capacity, batch_width=8)
+                    runtime_status(dict(report, mode="mtp", sessions=[block]), capacity == 17)
+            draining = dict(prefix, phase="unloading", capacity=10, batch_width=8)
+            runtime_status(dict(report, mode="mtp", sessions=[draining]), True)
+
+            # The final selected token is never included in the committed position.
+            for resident in (session, pinning):
+                for at in (127, 128, 129):
+                    runtime_status(dict(report, sessions=[dict(resident, position=at, capacity=128)]), at < 128)
+
             # Overlap can hand off two full chunks, but never doubles a clipped limit.
             for rows, width, ok in ((16, 16, True), (16, 17, False), (16, 512, False), (0, 4096, True),
                                     (2048, 4096, True), (2047, 2048, False), (0, 4097, False)):
@@ -401,17 +422,35 @@ with tempfile.TemporaryDirectory() as directory:
             oversized = dict(warm, capacity=8192, batch_width=2049)
             runtime_status(dict(report, sessions=[oversized]), False)
 
+            # Generation has already emitted one token. Only DFlash2 can pad a short tail to eight rows.
             for mode, command, width in (("mtp", "verify_next", 2), ("mtp", "verify_adaptive", 1),
-                                         ("dflash2", "verify_adaptive", 16)):
-                window = max(2, width)
+                                         ("mtp", "verify_adaptive", 2), ("mtp", "verify_adaptive", 3),
+                                         ("dflash2", "verify_adaptive", 8), ("dflash2", "verify_adaptive", 16)):
+                remaining = 8 if mode == "dflash2" and width == 8 else 1 + max(2, width)
                 verify = dict(running, phase="verify", command=command, batch_width=width,
                               position=0, pinned_source="cold")
-                for capacity in (1, window, window + 1):
+                for capacity in (1, remaining, remaining + 1):
                     runtime_status(dict(report, mode=mode, sessions=[dict(verify, capacity=capacity)]),
-                                   capacity > window)
-                for at in (128 - window, 129 - window):
-                    hit = dict(verify, capacity=128, position=at, pinned_source="live", pinned_position=at)
-                    runtime_status(dict(report, mode=mode, sessions=[hit]), at + window <= 128)
+                                   capacity > remaining)
+                    diagnostic = dict(failed, failure="verify", command=command, batch_width=width, capacity=capacity)
+                    runtime_status(dict(closed, mode=mode, sessions=[diagnostic]), capacity > remaining)
+                for source in ("live", "ram", "ssd"):
+                    limit = 128 - remaining - (source != "live")
+                    for at in (limit, limit + 1):
+                        hit = dict(verify, capacity=128, position=at if source == "live" else 0, pinned_source=source,
+                                   pinned_position=at, pinned_bytes=0 if source == "live" else 1024)
+                        runtime_status(dict(report, mode=mode, sessions=[hit]), at == limit)
+
+            # A second session can rule out eight-row tail reuse and require a wider warmup reserve.
+            tail = dict(running, phase="verify", command="verify_adaptive", batch_width=8,
+                        position=0, pinned_source="cold")
+            wide = dict(tail, slot=1, batch_width=16)
+            pair = dict(report, mode="dflash2", device_bytes=4, device_limit_bytes=6)
+            for step, minimum in ((dict(warm, batch_width=8), 25), (tail, 10)):
+                for capacity in (minimum - 1, minimum):
+                    other = dict(step, capacity=capacity)
+                    for order in ([other, wide], [wide, other]):
+                        runtime_status(dict(pair, sessions=order), capacity == minimum)
             for width in (2, 8):
                 warming = dict(running, phase="warming_verify", command="verify_adaptive", batch_width=width,
                                capacity=3, position=0)

@@ -112,7 +112,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
     if (std::getenv("KS_WORKER_WARMUP") && session.uses_metal_graph()) {
         runtime::DeviceTurn turn;
         const auto begin = std::chrono::steady_clock::now();
-        const auto reserve = mode == "native" ? 1u : tree_rows + 1;
+        const auto reserve = ks::warmup_reserve(mode, tree_rows);
         if (session.prefix_span_limit() && request.capacity > reserve) {
             send(V(std::string("prefill")));
             const size_t width = std::min<uint64_t>(prefix_width, request.capacity - reserve);
