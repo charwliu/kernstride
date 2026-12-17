@@ -69,6 +69,50 @@ struct QwenSpeechOptions {
     }
 };
 
+// CustomVoice and Base share the same 1.7B Talker and Code Predictor.
+// Shapes use Safetensors order (output rows, input columns for dense weights).
+inline void validate_talker(const engine::Container& main) {
+    auto expect = [&](const S& name, std::initializer_list<uint64_t> shape) {
+        const auto it = main.tensors.find(name);
+        if (it == main.tensors.end() || !std::ranges::equal(it->second.shape, shape)) {
+            throw Error("missing or invalid Qwen3-TTS tensor: " + name);
+        }
+    };
+    auto transformer = [&](const S& prefix, unsigned layers, uint64_t width) {
+        expect(prefix + ".norm.weight", {width});
+        for (unsigned i = 0; i < layers; ++i) {
+            const auto layer = prefix + ".layers." + std::to_string(i) + ".";
+            expect(layer + "input_layernorm.weight", {width});
+            expect(layer + "post_attention_layernorm.weight", {width});
+            expect(layer + "self_attn.q_norm.weight", {128});
+            expect(layer + "self_attn.k_norm.weight", {128});
+            expect(layer + "self_attn.q_proj.weight", {2048, width});
+            expect(layer + "self_attn.k_proj.weight", {1024, width});
+            expect(layer + "self_attn.v_proj.weight", {1024, width});
+            expect(layer + "self_attn.o_proj.weight", {width, 2048});
+            expect(layer + "mlp.gate_proj.weight", {3 * width, width});
+            expect(layer + "mlp.up_proj.weight", {3 * width, width});
+            expect(layer + "mlp.down_proj.weight", {width, 3 * width});
+        }
+    };
+    transformer("talker.model", 28, 2048);
+    transformer("talker.code_predictor.model", 5, 1024);
+    expect("talker.model.text_embedding.weight", {151936, 2048});
+    expect("talker.model.codec_embedding.weight", {3072, 2048});
+    expect("talker.codec_head.weight", {3072, 2048});
+    for (const S prefix : {"talker.text_projection.linear_fc1", "talker.text_projection.linear_fc2"}) {
+        expect(prefix + ".weight", {2048, 2048});
+        expect(prefix + ".bias", {2048});
+    }
+    expect("talker.code_predictor.small_to_mtp_projection.weight", {1024, 2048});
+    expect("talker.code_predictor.small_to_mtp_projection.bias", {1024});
+    for (unsigned i = 0; i < 15; ++i) {
+        const auto suffix = std::to_string(i) + ".weight";
+        expect("talker.code_predictor.lm_head." + suffix, {2048, 1024});
+        expect("talker.code_predictor.model.codec_embedding." + suffix, {2048, 2048});
+    }
+}
+
 // A Qwen3-TTS snapshot has two independently versioned safetensors bundles.
 // Bind both (including symlink targets) before reporting synthesis capabilities.
 struct QwenSpeech {
@@ -158,14 +202,15 @@ struct QwenSpeech {
             }
             return std::move(*weights);
         };
+        check(bool(engine::QwenTokenizer::load_qwen3_vl(root)), "invalid Qwen3-TTS vocabulary");
         auto main = inspect(root, mainFiles, engine::DType::bf16);
+        validate_talker(main);
         auto tokenizer = inspect(codec, codecFiles, engine::DType::f32);
         auto count = [](const auto& weights, S prefix) {
             return std::ranges::count_if(weights.tensors,
                                          [&](const auto& entry) { return entry.first.starts_with(prefix); });
         };
         check(count(main, "talker.") == 404 && count(main, "speaker_encoder.") == (base ? 76 : 0) &&
-                  main.tensors.contains("talker.model.codec_embedding.weight") &&
                   (!base || main.tensors.contains("speaker_encoder.fc.weight")) &&
                   count(tokenizer, "decoder.") == 271 && count(tokenizer, "encoder.") == 225,
               "incomplete Qwen3-TTS talker, speaker encoder or codec");
@@ -176,7 +221,6 @@ struct QwenSpeech {
             auto bytes = t.bytes * (t.shape.size() == 2 ? 1 : 2);
             deviceBytes += (bytes + page - 1) / page * page;
             if (key.starts_with("talker.model.layers.") && key.ends_with("self_attn.k_proj.weight")) {
-                check(t.shape.size() == 2 && t.shape[1] <= 2048, "speech KV shape");
                 deviceBytes += 2 * 2 * 8704 * t.shape[1] * sizeof(float);
             }
         }

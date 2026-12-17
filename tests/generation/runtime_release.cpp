@@ -571,6 +571,65 @@ static void speech_boundaries() {
     expect_error(503, "invalid_speech_event", [&] { embedded::finish_speech_worker(worker, true); });
 }
 
+// Keep the real header and offsets but use a sparse payload. Opening a bad
+// snapshot must fail on the schema before hashing or running any weights.
+static void speech_snapshot_checks(const P& root) {
+    Temp tmp;
+    for (const auto& file : fs::directory_iterator(fs::absolute(root))) {
+        const auto name = file.path().filename();
+        if (name != "model.safetensors" && name != "vocab.json") {
+            fs::create_symlink(file.path(), tmp.path / name);
+        }
+    }
+    const auto config = object(root / "config.json");
+    auto reject = [&](const S& reason) {
+        try {
+            embedded::QwenSpeech bad(tmp.path, config, "");
+        } catch (const Error& e) {
+            check(e.status == 400 && e.code == "invalid_request" && S(e.what()).contains(reason),
+                  "unexpected snapshot failure: "s + e.what());
+            return;
+        }
+        throw Error("accepted invalid speech snapshot: " + reason);
+    };
+    const auto source = root / "model.safetensors", target = tmp.path / "model.safetensors";
+    const auto size = fs::file_size(source);
+    std::ifstream input(source, std::ios::binary);
+    uint64_t length = 0;
+    check(input.read(reinterpret_cast<char*>(&length), sizeof length) && length <= (64ULL << 20), "speech header");
+    S header(length, 0);
+    check(bool(input.read(header.data(), length)), "speech header read");
+    auto write = [&](const O& tensors) {
+        S json = serialize(tensors);
+        json.append((8 - json.size() % 8) % 8, ' ');
+        const uint64_t bytes = json.size();
+        std::ofstream out(target, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&bytes), sizeof bytes);
+        out << json;
+        out.close();
+        check(bool(out), "speech header write");
+        fs::resize_file(target, size - length + bytes);
+    };
+    auto tensors = j::parse(header).as_object();
+    write(tensors);
+    atomic(tmp.path / "vocab.json", "{}");
+    reject("vocabulary");
+    fs::create_symlink(fs::absolute(root / "vocab.json"), tmp.path / "valid-vocab");
+    fs::rename(tmp.path / "valid-vocab", tmp.path / "vocab.json");
+
+    for (const S key : {"talker.model.text_embedding.weight", "talker.code_predictor.lm_head.14.weight"}) {
+        auto renamed = tensors;
+        renamed["talker.model.unknown.weight"] = tensors.at(key);
+        renamed.erase(key);
+        write(renamed);
+        reject(key);
+    }
+    const S codec = "talker.model.codec_embedding.weight";
+    tensors.at(codec).as_object()["shape"] = A{2048, 3072};
+    write(tensors);
+    reject(codec);
+}
+
 // Reserve real CustomVoice plans, simulating completion without launching a GPU worker.
 static void speech_release(const ks::P& root, const KSModel& model) {
     using namespace ks;
@@ -1579,6 +1638,7 @@ int main(int argc, char** argv) try {
               failed.at("recovery_stage") == "warming" && failed.at("recovery_reason") == "worker_exit",
           "recovery diagnostics");
     if (argc == 3) {
+        speech_snapshot_checks(argv[2]);
         speech_release(argv[2], model);
     }
     return 0;
