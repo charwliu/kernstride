@@ -437,7 +437,7 @@ struct Runtime {
         }
         bool pinned = false, extra_restore = false;
         bool greedy_request = false;
-        uint64_t live_floor = 0;
+        uint64_t live_floor = 0, prompt_tokens = 0, prefill_left = 0;
         std::vector<PreparedRequest::VisualSpan> visual;
         bool valid_live(uint64_t at, uint64_t limit) const {
             // A full hit skips the last prompt token and needs its saved greedy selection.
@@ -461,18 +461,29 @@ struct Runtime {
                 return span.start < at && at < span.end;
             }));
             child.require_reply((source == "cold" && !live_floor && !at && !bytes) ||
-                                (source == "live" && !bytes && valid_live(at, limit)) ||
+                                (source == "live" && !bytes && valid_live(at, limit) &&
+                                 (at == live_floor || !visual.empty())) ||
                                 ((source == "ram" || source == "ssd") && at > live_floor && at < limit && bytes &&
                                  bytes <= std::min(capacity, snapshot_limit)));
             std::lock_guard lock(owner.mutex);
             check(generation == slot.generation && slot.committed == position, "stale prefix lease", 409);
-            // The worker has already reserved the payload before copying it.
+            if (!replacement) prompt_tokens = limit;
+            // Each continuation follows a nonempty block and leaves at least one
+            // prefill token plus the final input token for selection.
+            const auto remaining = prompt_tokens - at;
+            prefill_left = remaining > 2 ? remaining - 2 : 0;
             slot.pinned_source = std::move(source);
             slot.pinned_position = at;
             slot.pinned_bytes = bytes;
+            // The worker has already reserved the payload before copying it.
             extra_restore |= bytes > slot.model->restore_budget;
             pinned = true;
             expiry = Clock::now() + std::chrono::seconds(60);
+        }
+        V generation_part() {
+            auto part = slot.child.generation_part(prefill_left > 0);
+            prefill_left = part.is_null() ? prefill_left - 1 : 0;
+            return part;
         }
         Child& activate() {
             check(pinned && generation == slot.generation && slot.committed == position && Clock::now() < expiry,

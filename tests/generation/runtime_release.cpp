@@ -751,7 +751,9 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, snapshot_limit + 1, "ssd"}, 512); });
         opt.disk = 1;
         expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, 1048577, "ssd"}, 512); });
+        permit.live_floor = 128;
         permit.pin(A{128, 0, "live"}, 512);
+        permit.live_floor = 0;
         permit.pin(A{0, 0, "cold"}, 512);
         permit.pin(A{256, 1024, "ssd"}, 512);
         auto activate = [&](const S& lines) {
@@ -761,6 +763,7 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         for (auto bad : {R"({"cached":123,"source":"ssd","restore_ms":0})",
                          R"({"cached":256,"source":"ram","restore_ms":0})",
                          R"({"cached":256.0,"source":"ssd","restore_ms":0})",
+                         R"({"cached":256,"source":"ssd","restore_ms":0,"extra":true})",
                          R"({"cached":256,"source":"ssd","restore_ms":-1})",
                          R"({"cached":256,"source":"ssd","restore_ms":-1e-400})",
                          R"({"cached":256,"source":"ssd","restore_ms":1e400})",
@@ -780,15 +783,28 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
             invalid_decode(bad);
         }
         permit.visual.clear();
+        permit.live_floor = 128;
         auto result = activate(R"([128,0,"live"])" "\n" R"({"cached":128,"source":"live","restore_ms":0})");
         check(Output::cached_count(result, 512) == 128 && slot.pinned_source == "live", "shorter lease");
         permit.pin(A{128, 0, "live"}, 512);
         expect_error(503, "invalid_worker_reply", [&] {
             activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0})");
         });
-        permit.pin(A{256, 1024, "ssd"}, 512);
+        permit.live_floor = 0;
+        permit.pin(A{256, 1024, "ssd"}, 258); // Only the fallback has room for continuations.
         result = activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0.125})");
         check(Output::cached_count(result, 512) == 0, "snapshot fallback to cold");
+        slot.child.pending = "null\nnull\n\"ok\"\nnull\n";
+        check(permit.generation_part().is_null() && permit.generation_part().is_null() &&
+                  permit.generation_part() == "ok", "prefill after fallback");
+        expect_error(503, "invalid_worker_reply", [&] { permit.generation_part(); });
+        for (int remaining : {1, 2, 3}) {
+            permit.pin(A{256, 1024, "ssd"}, 256 + remaining);
+            activate(R"({"cached":256,"source":"ssd","restore_ms":0})");
+            slot.child.pending = "null\nnull\n";
+            if (remaining == 3) check(permit.generation_part().is_null(), "one prefill continuation");
+            expect_error(503, "invalid_worker_reply", [&] { permit.generation_part(); });
+        }
         opt.disk = 0;
         permit.healthy = true;
     }
@@ -816,13 +832,19 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         pin();
         auto result = prepare_prefix(permit, request, *model);
         check(Output::cached_count(result, tokens) == int(at), "live cached count");
+        if (at == uint64_t(tokens)) {
+            slot.child.pending = "null\n";
+            expect_error(503, "invalid_worker_reply", [&] { permit.generation_part(); });
+            return;
+        }
         permit.next = tokens;
         permit.healthy = true;
     };
     live(0, 128, 0, true);
     const bool audit = std::getenv("KS_VISION_AUDIT") != nullptr;
     live(0, 128, 128, !audit);
-    if (audit) live(0, 128, 0, true);
+    check(!slot.model, "invalid full-hit reply retained worker");
+    live(0, 128, 0, true);
     live(0.9, 128, 0, false); // Even if the early reply hides the full hit.
     live(0, 128, 0, true);
     live(0.9, 256, 128, true);
@@ -839,7 +861,7 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     opt.disk = 1;
     Request request(O{{"model", "fixture"}, {"input", S(2048, 'a')}}, false, false);
     auto prepared = model->prepare(request);
-    auto trial = [&](int ready, A pin, A retry, A decode, bool valid) {
+    auto trial = [&](int ready, A pin, A retry, A decode, bool valid, bool repeat_decode = false) {
         if (!slot.model) {
             slot.model = model;
             slot.child.start({"--slow-release"});
@@ -850,7 +872,9 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
         slot.child.pending = serialize(A{prepared.tokens, ready}) + "\n" + serialize(pin) + "\n";
         if (!retry.empty()) slot.child.pending += serialize(retry) + "\n";
         if (!decode.empty()) slot.child.pending += serialize(O{{"decode", decode}}) + "\n";
-        slot.child.pending += serialize(O{{"cached", last[0]}, {"source", last[2]}, {"restore_ms", 0}}) + "\n";
+        O receipt{{"cached", last[0]}, {"source", last[2]}, {"restore_ms", 0}};
+        if (repeat_decode) receipt["decode"] = A{999};
+        slot.child.pending += serialize(receipt) + "\n";
         Runtime::Permit permit(runtime, slot, 0, "boundary-audit");
         permit.media = request.media.pin(model->digest);
         auto run = [&] {
@@ -863,6 +887,9 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
         else expect_error(503, "invalid_worker_reply", run);
     };
     auto ssd = [](int at) { return A{at, 1024, "ssd"}; };
+    trial(0, {128, 0, "live"}, {}, {}, false);
+    trial(0, ssd(192), {128, 0, "live"}, {}, false);
+    trial(0, ssd(192), ssd(64), {}, true);
     trial(128, {0, 0, "cold"}, {}, {}, false);
     trial(128, ssd(64), {}, {}, false);
     trial(128, ssd(128), {}, {}, false);
@@ -884,6 +911,8 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     const int second = model->prepare(request).tokens + 1;
     image("second");
     prepared = model->prepare(request);
+    trial(0, {128, 0, "live"}, {}, {}, true); // Media identity is resolved after ready.
+    trial(0, ssd(start), {}, {0}, false, true);
     trial(0, ssd(start + 1), {}, {}, false);
     trial(0, ssd(second + 4), ssd(second + 2), {}, false);
     trial(0, ssd(start), {}, {0, 1}, true);

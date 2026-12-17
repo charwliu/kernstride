@@ -439,7 +439,8 @@ namespace {
             child.send("go");
             prefix = child.receive();
         }
-        child.require_reply(prefix.is_object() && get(prefix.as_object(), "source") == V(permit.slot.pinned_source) &&
+        child.require_reply(prefix.is_object() && prefix.as_object().size() == 3 &&
+                            get(prefix.as_object(), "source") == V(permit.slot.pinned_source) &&
                             child.reply_count(get(prefix.as_object(), "cached")) == permit.slot.pinned_position &&
                             get(prefix.as_object(), "restore_ms").is_number());
         return prefix;
@@ -848,7 +849,7 @@ namespace {
                     // user-visible events have been issued before this boundary.
                     V part;
                     for (;;) {
-                        part = child.generation_part(true);
+                        part = permit.generation_part();
                         connected();
                         child.check_service();
                         if (!part.is_null()) {
@@ -890,7 +891,7 @@ namespace {
                             break;
                         }
                         out.push(str(part));
-                        part = child.generation_part(false);
+                        part = permit.generation_part();
                     }
                     permit.healthy = true;
                     break;
