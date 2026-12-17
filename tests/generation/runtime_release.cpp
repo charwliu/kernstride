@@ -462,6 +462,71 @@ static void speech_formats() {
     expect_error(503, "invalid_speech_event", [&] { embedded::clone_mode(params, {}); });
 }
 
+static int speech_worker(const S& scenario) {
+    S line;
+    if (!std::getline(std::cin, line)) return 1;
+    const S ready = R"({"type":"ready","voice":"test"})";
+    const S pcm = R"({"type":"speech.audio","format":"pcm_s16le","sample_rate":24000,"channels":1,)"
+                  R"("frames":1,"start_frame":0,"audio":"AAA="})";
+    const S end = R"({"type":"speech.completed","voice":"test","frames":1,"channels":1,"sample_rate":24000})";
+    std::cout << ready;
+    if (scenario == "probe") std::cout << "\n{bad";
+    if (scenario == "early") std::cout << "\n" << pcm;
+    std::cout << std::endl;
+    if (!std::getline(std::cin, line)) return scenario == "probe-exit" ? 1 : 0;
+    if (line != "begin") return 1;
+    if (scenario != "early") std::cout << pcm << '\n';
+    std::cout << end << std::endl;
+    if (scenario == "tail") std::cout << "{bad" << std::endl;
+    if (scenario == "late") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::cout << "{" << std::flush;
+    }
+    return scenario == "exit" ? 1 : 0;
+}
+
+static void speech_boundaries() {
+    using namespace std::chrono_literals;
+    Temp tmp;
+    auto trial = [&](S scenario) {
+        auto wav = tmp.path / (scenario + ".wav");
+        auto run = [&] {
+            check(!setenv("KS_TEST_SPEECH", scenario.starts_with("probe") ? scenario.c_str() : "ok", 1), "probe");
+            auto plan = std::make_shared<embedded::SpeechPlan>(
+                opt.exe, KS_SPEECH_SYNTHESIZE, "hello", "en", "test", 1, wav.string(), nullptr);
+            check(!scenario.starts_with("probe"), "accepted invalid probe");
+            check(!setenv("KS_TEST_SPEECH", scenario.c_str(), 1), "execution");
+            std::unique_ptr<embedded::SpeechTask> task;
+            runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
+                task = std::make_unique<embedded::SpeechTask>(plan, validate, verify, evict);
+            });
+            check(j::parse(task->next()).at("type") == "speech.completed", "missing speech completion");
+        };
+        if (scenario == "ok") {
+            run();
+            check(fs::file_size(wav) == 46, "missing WAV");
+        } else {
+            expect_error(503, "invalid_speech_event", run);
+            check(!fs::exists(wav), "published invalid WAV");
+        }
+        unsetenv("KS_TEST_SPEECH");
+        check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "speech reservation leaked");
+    };
+    for (auto scenario : {"probe", "probe-exit", "early", "tail", "late", "exit", "ok"}) trial(scenario);
+
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "resident speech transport");
+    Child worker, peer;
+    worker.fd = pair[0];
+    peer.fd = pair[1];
+    embedded::finish_speech_worker(worker, true);
+    peer.send("{bad");
+    expect_error(503, "invalid_speech_event", [&] {
+        embedded::speech_transport([&] { worker.send("next"); });
+    });
+    expect_error(503, "invalid_speech_event", [&] { embedded::finish_speech_worker(worker, true); });
+}
+
 // Reserve real CustomVoice plans, simulating completion without launching a GPU worker.
 static void speech_release(const ks::P& root, const KSModel& model) {
     using namespace ks;
@@ -610,7 +675,11 @@ static void speech_release(const ks::P& root, const KSModel& model) {
         plan->output.clear();
     }
     auto complete = [&] {
-        Child worker;
+        int pair[2];
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "resident speech transport");
+        Child worker, peer;
+        worker.fd = pair[0];
+        peer.fd = pair[1];
         auto audio = pcm, end = terminal;
         audio["transcript"] = end["transcript"] = "private";
         end["wav"] = "/fake.wav";
@@ -1293,6 +1362,7 @@ static void startup_replies(const std::shared_ptr<Model>& fixture) {
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if (argc == 1 && std::getenv("KS_TEST_SPEECH")) return speech_worker(std::getenv("KS_TEST_SPEECH"));
     if (argc == 3 && S(argv[1]) == "--drop-reply") {
         S line;
         if (!std::getline(std::cin, line) || line != "drop") return 1;
@@ -1408,6 +1478,7 @@ int main(int argc, char** argv) try {
     check(!denied(), "stale device denial on reuse");
     runtime.release();
     opt.exe = fs::canonical(argv[0]).string();
+    speech_boundaries();
     install();
     slot.last = AdmissionClock::now();
     slot.committed = 128;

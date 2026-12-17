@@ -3,8 +3,30 @@
 
 namespace embedded {
 using namespace ks;
+// Keep transport failures (including cancellation and device denial) distinct
+// from framing violations in the speech protocol.
+template <class F>
+auto speech_transport(F action) {
+    try {
+        return action();
+    } catch (const Error& e) {
+        if (e.code != "invalid_worker_reply") throw;
+        throw Error("invalid speech event", 503, "invalid_speech_event");
+    }
+}
+
+inline void finish_speech_worker(Child& child, bool resident) {
+    speech_transport([&] {
+        if (resident) {
+            child.await_command();
+        } else {
+            child.finish_media(0);
+        }
+    });
+}
+
 inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr) {
-    const auto line = child.line(120000, cancelled);
+    const auto line = speech_transport([&] { return child.line(120000, cancelled); });
     // Boost.JSON collapses duplicate keys. Validate the wire representation
     // before looking up any fields, including the error discriminator.
     boost::system::error_code ec;
@@ -171,6 +193,7 @@ struct SpeechPlan {
         shutdown(probe.fd, SHUT_WR);
         format = speech_event(probe);
         audio = speech_ready(format, recognize, !reference.empty());
+        finish_speech_worker(probe, false);
         // System speech assets live in an OS-managed service. Budget the
         // worker and a conservative full float decode of the source.
         if (recognize || !reference.empty()) {
@@ -396,18 +419,24 @@ struct SpeechTask {
                     plan->qwen->verify();
                 }
                 if (!plan->qwen || plan->qwen->base) {
+                    child.deadline = service_end;
+                    child.cancelled = [this] { return cancelled.load(); };
                     child.start({}, {}, plan->worker);
                     child.send(serialize(plan->request), &cancelled);
                     auto ready = speech_event(child, &cancelled);
                     speech_ready(ready, plan->recognize, bool(plan->qwen));
                     check(ready == plan->format, "speech format changed", 409);
-                    child.send("begin", &cancelled);
+                    speech_transport([&] {
+                        child.require_quiet();
+                        child.send("begin", &cancelled);
+                    });
                 }
                 if (plan->qwen) {
                     auto request = plan->request;
                     if (plan->qwen->base) {
                         auto params = speech_event(child, &cancelled);
                         mode = clone_mode(params, request);
+                        finish_speech_worker(child, false);
                         child.close();
                         request["mode"] = mode;
                         request["transcript"] = params.at("transcript");
@@ -422,7 +451,7 @@ struct SpeechTask {
                                       {"SLOT", "9"}},
                                      plan->qwen->executable);
                     }
-                    worker.send(serialize(request), &cancelled);
+                    speech_transport([&] { worker.send(serialize(request), &cancelled); });
                     output = &worker;
                 } else {
                     output = &child;
@@ -473,6 +502,7 @@ struct SpeechTask {
                         result["device_bytes"] = slot.current;
                         result["device_peak_bytes"] = slot.peak;
                     }
+                    finish_speech_worker(*output, bool(plan->qwen));
                     if (wave) {
                         result["wav"] = plan->output.string();
                     }

@@ -412,7 +412,7 @@ namespace {
         // A one-shot media worker must both close its reply stream and exit.
         // EOF alone is insufficient (the worker can shut down its write side).
         void finish_media(int expected) {
-            require_reply(pending.empty());
+            require_reply(pid > 0 && pending.empty());
             const auto limit = AdmissionClock::now() + std::chrono::seconds(6);
             for (;;) {
                 check_service();
