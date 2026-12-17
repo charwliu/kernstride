@@ -23,6 +23,44 @@ static void exit_worker(Child& child) {
 static void transport_limits() {
     using namespace std::chrono_literals;
     constexpr size_t limit = 1 << 20;
+    for (bool cancel : {false, true}) {
+        int pair[2];
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "stalled worker socket");
+        Child worker, peer;
+        worker.fd = pair[0];
+        peer.fd = pair[1];
+        int size = 4096;
+        timeval watchdog{2, 0};
+        check(setsockopt(worker.fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0 &&
+                  setsockopt(worker.fd, SOL_SOCKET, SO_SNDTIMEO, &watchdog, sizeof(watchdog)) == 0,
+              "worker send watchdog");
+        const auto end = AdmissionClock::now() + 60ms;
+        if (cancel) {
+            worker.cancelled = [end] { return AdmissionClock::now() >= end; };
+        } else {
+            worker.deadline = end;
+        }
+        expect_error(cancel ? 499 : 504, cancel ? "cancelled" : "service_timeout",
+                     [&] { worker.send(S(limit, 'x')); });
+        check(AdmissionClock::now() < end + 500ms, "worker write ignored deadline");
+    }
+    {
+        int pair[2];
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "worker round trip");
+        Child worker, peer;
+        worker.fd = pair[0];
+        peer.fd = pair[1];
+        std::atomic<bool> cancelled{true};
+        expect_error(499, "cancelled", [&] { worker.send("discard", &cancelled); });
+        cancelled = false;
+        const S payload(limit, 'a');
+        worker.deadline = AdmissionClock::now() + 5s;
+        auto received = std::async(std::launch::async, [&] { return peer.line(5000); });
+        worker.send(payload, &cancelled);
+        check(received.get() == payload, "partial worker write changed payload");
+        peer.send("ready");
+        check(worker.line() == "ready", "worker response after nonblocking send");
+    }
     for (bool oversized : {false, true}) {
         int pair[2];
         check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "worker socket");

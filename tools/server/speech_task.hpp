@@ -395,11 +395,11 @@ struct SpeechTask {
                 }
                 if (!plan->qwen || plan->qwen->base) {
                     child.start({}, {}, plan->worker);
-                    child.send(serialize(plan->request));
+                    child.send(serialize(plan->request), &cancelled);
                     auto ready = speech_event(child, &cancelled);
                     speech_ready(ready, plan->recognize, bool(plan->qwen));
                     check(ready == plan->format, "speech format changed", 409);
-                    child.send("begin");
+                    child.send("begin", &cancelled);
                 }
                 if (plan->qwen) {
                     auto request = plan->request;
@@ -420,7 +420,7 @@ struct SpeechTask {
                                       {"SLOT", "9"}},
                                      plan->qwen->executable);
                     }
-                    worker.send(serialize(request));
+                    worker.send(serialize(request), &cancelled);
                     output = &worker;
                 } else {
                     output = &child;

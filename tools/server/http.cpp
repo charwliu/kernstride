@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <thread>
 
@@ -175,32 +176,41 @@ namespace {
             check(!err, "worker unavailable", 503);
             pid = child;
         }
-        void send(S s) {
+        void send(S s, const std::atomic<bool>* cancel = nullptr) {
             s += '\n';
-            const bool timed = bool(cancelled) || deadline != AdmissionClock::time_point::max();
+            // Darwin can block large AF_UNIX writes even with MSG_DONTWAIT.
+            // Only the parent endpoint changes mode. Reads already poll first.
+            int nonblocking = 1;
+            check(ioctl(fd, FIONBIO, &nonblocking) == 0, "worker send", 503);
+            auto idle = AdmissionClock::now() + std::chrono::minutes(10);
             for (size_t i = 0; i < s.size();) {
-                if (timed) {
-                    check_service();
+                check_service();
+                check_drain();
+                if (cancel && *cancel) {
+                    throw Error("cancelled", 499, "cancelled");
                 }
-                auto n = ::send(fd, s.data() + i, s.size() - i, timed ? MSG_DONTWAIT : 0);
+                const auto now = AdmissionClock::now();
+                if (now >= idle) {
+                    failure_code = "worker_timeout";
+                    throw Error("worker timeout", 503, failure_code);
+                }
+                auto n = ::send(fd, s.data() + i, s.size() - i, MSG_DONTWAIT);
                 if (n < 0 && errno == EINTR) {
                     continue;
                 }
-                if (timed && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                     pollfd p{fd, POLLOUT, 0};
-                    auto left =
-                        deadline == AdmissionClock::time_point::max()
-                            ? 100
-                            : std::chrono::ceil<std::chrono::milliseconds>(deadline - AdmissionClock::now()).count();
-                    auto rc = poll(&p, 1, int(std::clamp<int64_t>(left, 0, 250)));
+                    auto left = std::chrono::ceil<std::chrono::milliseconds>(std::min(deadline, idle) - now);
+                    auto rc = poll(&p, 1, int(std::clamp<int64_t>(left.count(), 0, 100)));
                     check(rc >= 0 || errno == EINTR, "worker send", 503);
                     continue;
                 }
                 if (n <= 0) {
                     failure_code = "worker_write";
+                    throw Error("worker write", 503, failure_code);
                 }
-                check(n > 0, "worker write", 503);
                 i += n;
+                idle = AdmissionClock::now() + std::chrono::minutes(10);
             }
         }
         S line(int ms = 600000, const std::atomic<bool>* cancel = nullptr) {
@@ -243,6 +253,9 @@ namespace {
                 char b[8192];
                 scanned = pending.size();
                 auto n = ::read(fd, b, std::min(sizeof b, limit + 1 - scanned));
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    continue;
+                }
                 if (n <= 0 && slot >= 0) {
                     check_device_denial();
                     failure_code = "worker_exit";
@@ -581,7 +594,9 @@ namespace {
         try {
             boost::beast::flat_buffer buffer;
             http::request_parser<http::string_body> parser;
-            parser.body_limit(httpBodyLimit);
+            // Pause at the header boundary. Beast otherwise rejects Content-Length
+            // before we can check the host, credentials and route.
+            parser.body_limit(boost::none);
             parser.header_limit(65536);
             boost::system::error_code ec;
             read_request(s, buffer, parser, true);
@@ -608,6 +623,7 @@ namespace {
                 const auto id =
                     path.starts_with(prefix) ? decode_model_id(std::string_view(path).substr(prefix.size())) : S{};
                 check(!id.empty() || path == "/v1/models", "endpoint", 404);
+                check(parser.content_length().value_or(0) <= httpBodyLimit, "body", 413);
                 check_upload_headers();
                 auto media_model = [&](const S& name) {
                     return O{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", 0},
@@ -648,6 +664,8 @@ namespace {
                       (media_request ? media.enabled(path) : (video || chat || path == "/v1/responses")),
                   "endpoint", 404);
 
+            check(parser.content_length().value_or(0) <= httpBodyLimit, "body", 413);
+            parser.body_limit(httpBodyLimit);
             // Finish route and header validation before inviting a client to upload its body.
             S target;
             if (!media_request) {

@@ -216,11 +216,12 @@ with tempfile.TemporaryDirectory() as directory:
         finally:
             conn.close()
 
-    def expect_response(extra, status, param=None, path="responses"):
+    def expect_response(extra, status, param=None, path="responses", *, length=2, auth=True):
         # Withhold the body until the server either accepts the upload or rejects the headers.
         with socket.create_connection(("127.0.0.1", port), timeout=5) as conn, conn.makefile("rb") as stream:
-            headers = (f"POST /v1/{path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer registry-test\r\n"
-                       f"Content-Length: 2\r\nContent-Type: application/json\r\n{extra}\r\n\r\n")
+            authorization = "Authorization: Bearer registry-test\r\n" if auth else ""
+            headers = (f"POST /v1/{path} HTTP/1.1\r\nHost: {host}\r\n{authorization}"
+                       f"Content-Length: {length}\r\nContent-Type: application/json\r\n{extra}\r\n\r\n")
             conn.sendall(headers.encode())
             line = stream.readline()
             assert line.startswith(f"HTTP/1.1 {status} ".encode()), (extra, line)
@@ -290,6 +291,10 @@ with tempfile.TemporaryDirectory() as directory:
                 model_headers(authority, 403, param="host")
             for authority in ("LOCALHOST", "localhost:1", "127.0.0.1:65535"):
                 model_headers(authority, 200, ("Expect", "100-Continue"))
+            large = 32 * 1024 * 1024 + 1
+            expect_response("Expect: 100-continue", 401, "API key", length=large, auth=False)
+            expect_response("Expect: 100-continue", 404, "endpoint", "audio/speech", length=large)
+            expect_response("Expect: 100-continue", 413, "body", length=large)
             expect_response("Expect: 100-Continue", 100)
             expect_response("Expect: unsupported", 417)
             expect_response("Expect: 100-continue\r\nexpect: 100-continue", 417)
@@ -308,8 +313,10 @@ with tempfile.TemporaryDirectory() as directory:
                 expect_response("Expect: 100-continue\r\nX-KernStride-Queue-Ms: 0", 404, "endpoint", path)
             expect_response("Expect: 100-continue\r\nX-KernStride-Service-Ms: 0", 400,
                             "X-KernStride-Service-Ms", "chat/completions")
-            for bad in ["%FF", "%C0%80", "%ED%A0%80", "%E4%B8"]:
+            for bad in ["%00", "%1F", "%7F", "%C2%80", "%C2%85", "%C2%9F", "%FF", "%C0%80", "%ED%A0%80", "%E4%B8"]:
                 assert request("models/" + bad, 400)["error"]["param"] == "model id encoding"
+            for valid in ["%C2%A0", "%C3%85", "%25C2%2585"]:
+                assert request("models/" + valid, 404)["error"]["code"] == "model_not_found"
             assert request("models/%E4%B8%AD", 404)["error"]["code"] == "model_not_found"
             assert request("models/copy", 401, auth=False)["error"]["code"] == "invalid_api_key"
             assert request("models", 503)["error"]["code"] == "invalid_registration"
