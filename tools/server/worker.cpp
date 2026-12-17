@@ -116,7 +116,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         if (session.prefix_span_limit() && request.capacity > reserve) {
             send(V(std::string("prefill")));
             const size_t width = std::min<uint64_t>(prefix_width, request.capacity - reserve);
-            for (size_t n : {size_t(8), size_t(128), width}) {
+            for (size_t n : ks::warmup_widths(width)) {
                 if (n > width || !n) {
                     continue;
                 }

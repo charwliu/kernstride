@@ -330,7 +330,8 @@ namespace {
         bool q8 = true;
     };
 
-    void validate_worker(const O& entry, const O& report, unsigned tree_rows, std::map<S, ExpertLayouts>& layouts) {
+    void validate_worker(const O& entry, const O& report, std::vector<unsigned>& candidates,
+                         std::map<S, ExpertLayouts>& layouts) {
         const S error = "invalid model status";
         auto bounded = [&](const char* key, uint64_t limit = UINT64_MAX) {
             const auto value = entry.if_contains(key);
@@ -380,11 +381,16 @@ namespace {
                         (failure == "recovering" || initializing(failure)))),
                   error);
         }
-        // The event can be visible before the retry counter advances.
+        // Admission resets the timer. Unloading an idle child can retain its last
+        // duration, and a replacement pin can fail after activation.
+        if ((busy && phase != "unloading") || startup(failure) || failure == "ready") {
+            check(entry.at("execution_ms").to_number<double>() == 0, error);
+        }
+        // The event can precede the retry count only while open() is running.
         if (stage.empty() && reason.empty()) {
             check(!attempts, error);
         } else {
-            check((attempts || busy) &&
+            check((attempts || (busy && startup(phase))) &&
                       ((reason == "spawn" && spawning(stage)) ||
                        ((reason == "worker_exit" || reason == "worker_timeout") && initializing(stage))),
                   error);
@@ -498,21 +504,47 @@ namespace {
         };
         // During teardown a pinned lease distinguishes generation from warmup.
         const bool warming = startup(current) || (current == "unloading" && source.empty());
-        const auto reserve = warming ? warmup_reserve(mode.as_string(), tree_rows) : 2u;
-        const auto prefix_end = at + width + reserve;
         // A visual handoff can contain two full graph chunks before dispatch
         // publishes the individual widths. A smaller explicit limit disables this.
         constexpr auto chunk = engine::Qwen4GraphBackend::prefill_chunk_width;
         const bool overlap = !warming && (!rows || rows >= chunk);
         const auto prefix_limit = overlap ? 2 * chunk : (rows ? rows : chunk);
-        // Generation emits one output before entering verification. An EOG can
-        // shrink the dispatch to one row, but entry still needs two remaining steps.
-        // Only the eight-row DFlash2 tree may pad a shorter tail up to KV capacity.
-        const bool padded = mode == "dflash2" && tree_rows == 8 && width == 8;
-        const auto verify_start = warming ? 1 : min_prompt;
-        const auto verify_end = verify_start + std::max<uint64_t>(2, width) + (!warming && !padded);
-        const auto adaptive_limit = warming && mode != "native" ? tree_rows :
-                                    verification_rows(mode.as_string(), tree_rows, false);
+        // A clipped warmup maximum can identify the service-wide DFlash2
+        // configuration even when no worker is currently verifying.
+        if (matches(Command::prefix)) {
+            check(width && width <= prefix_limit, error);
+            if (!warming) {
+                check(at + width + 2 <= uint64_t(capacity), error);
+                return;
+            }
+            std::erase_if(candidates, [&](unsigned tree_rows) {
+                const auto reserve = warmup_reserve(mode.as_string(), tree_rows);
+                if (width + reserve > uint64_t(capacity)) {
+                    return true;
+                }
+                // Failed slots have lost their original prefill row limit.
+                const auto maximum = std::min<uint64_t>(prefix_limit, capacity - reserve);
+                return failure.empty() && !std::ranges::contains(warmup_widths(maximum), width);
+            });
+            check(!candidates.empty(), error);
+            return;
+        }
+        if (matches(Command::adaptive) || matches(Command::pair)) {
+            const bool pair = matches(Command::pair);
+            check(width && (!pair || (mode == "mtp" && width == 2)), error);
+            std::erase_if(candidates, [&](unsigned tree_rows) {
+                const auto limit = warming && mode != "native" ? tree_rows :
+                                   verification_rows(mode.as_string(), tree_rows, pair);
+                // Generation emits the first output before verification. Only
+                // DFlash2 with eight rows can pad a shorter tail to KV capacity.
+                const bool padded = mode == "dflash2" && tree_rows == 8 && width == 8;
+                const auto start = warming ? 1 : min_prompt;
+                const auto end = start + std::max<uint64_t>(2, width) + (!warming && !padded);
+                return width > limit || end > uint64_t(capacity);
+            });
+            check(!candidates.empty(), error);
+            return;
+        }
         // Saving advances the prefix and leaves the final input and one output.
         const auto save_end = std::max(minimum_snapshot_tokens, at + 1) + 2;
         // The first output precedes the decode loop. Warmup only consumes a seed.
@@ -522,10 +554,6 @@ namespace {
                               (capacity >= 2 && matches(Command::resume)) ||
                               (save_end <= uint64_t(capacity) && matches(Command::save)))) ||
                   (width == 1 && selection_fits && (matches(Command::select) || matches(Command::decode))) ||
-                  (verify_end <= uint64_t(capacity) &&
-                   ((mode == "mtp" && width == 2 && matches(Command::pair)) ||
-                    (width > 0 && width <= adaptive_limit && matches(Command::adaptive)))) ||
-                  (width > 0 && width <= prefix_limit && prefix_end <= uint64_t(capacity) && matches(Command::prefix)) ||
                   (width > 0 && width <= MediaLimits::visualTokens && at + width < uint64_t(capacity) &&
                    matches(Command::encode)),
               error);
@@ -596,7 +624,12 @@ namespace {
         std::array<bool, max_language_sessions> seen{};
         const auto& sessions = report.at("sessions").as_array();
         std::map<S, ExpertLayouts> layouts;
-        uint64_t max_verify = 0;
+        const auto& mode = report.at("mode").as_string();
+        std::vector<unsigned> candidates{default_verify_rows};
+        if (mode == "dflash2") {
+            candidates = {4, 8, 16};
+        }
+        uint32_t max_rows = 0;
         for (const auto& value : sessions) {
             check(value.is_object(), error);
             const auto& entry = value.as_object();
@@ -608,24 +641,12 @@ namespace {
             validate_session(entry, "model");
             check(!media_models.contains(entry.at("model").as_string()), error);
             validate_resources(entry);
-            if (get(entry, "command") == "verify_adaptive") {
-                check(valid_count(entry.if_contains("batch_width")), error);
-                max_verify = std::max(max_verify, entry.at("batch_width").to_number<uint64_t>());
-            }
-        }
-        // Infer the smallest shared DFlash2 configuration before checking any
-        // session's warmup, padded dispatch or expert working set.
-        const auto& mode = report.at("mode").as_string();
-        const unsigned dflash_rows = max_verify <= 4 ? 4 : max_verify <= 8 ? 8 : 16;
-        const unsigned tree_rows = mode == "dflash2" ? dflash_rows : default_verify_rows;
-        uint32_t max_rows = 0;
-        for (const auto& value : sessions) {
-            const auto& entry = value.as_object();
-            validate_worker(entry, report, tree_rows, layouts);
+            validate_worker(entry, report, candidates, layouts);
             max_rows = std::max(max_rows, entry.at("prefill_row_limit").to_number<uint32_t>());
         }
         if (pool) {
-            const auto minimum = minimum_expert_slots(mode, tree_rows);
+            // The smallest remaining configuration requires the fewest slots.
+            const auto minimum = minimum_expert_slots(mode, candidates.front());
             for (const auto& [identity, possible] : layouts) {
                 check((possible.q4 && expert_slot_count(pool, 4) >= minimum) ||
                           (possible.q8 && expert_slot_count(pool, 8) >= minimum),

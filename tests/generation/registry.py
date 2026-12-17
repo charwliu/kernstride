@@ -250,8 +250,8 @@ with tempfile.TemporaryDirectory() as directory:
                                     device_peak_bytes=2**64 - 1)], device_bytes=1),
             ):
                 runtime_status(dict(report, **patch), False)
-            running = dict(session, busy=True, phase="ready", idle_unload_seconds=None)
-            failed = dict(session, phase="failed", failure="warming", failure_code="service_timeout",
+            running = dict(session, busy=True, phase="ready", idle_unload_seconds=None, execution_ms=0)
+            failed = dict(session, phase="failed", failure="warming", failure_code="service_timeout", execution_ms=0,
                           idle_unload_seconds=None, position=0, reserved_bytes=0, device_bytes=0, device_peak_bytes=0)
             # Idle slots still own the resident model, even when no device allocation is sampled.
             idle = dict(session, device_bytes=0, idle_unload_seconds=0)
@@ -392,6 +392,26 @@ with tempfile.TemporaryDirectory() as directory:
                 runtime_status(dict(report, sessions=[dict(warm, batch_width=width)]), width == 127)
             diagnostic = dict(failed, failure="prefill", command="consume_prefix", capacity=128, batch_width=512)
             runtime_status(dict(closed, sessions=[diagnostic]), False)
+
+            # Warmup publishes only the fixed probes that fit and the clipped maximum.
+            for limit, maximum in ((0, 2048), (7, 7), (64, 64), (256, 256)):
+                for width in (7, 8, 17, 64, 128, maximum):
+                    block = dict(warm, capacity=4096, prefill_row_limit=limit, batch_width=width)
+                    runtime_status(dict(report, sessions=[block]), width <= maximum and width in (8, 128, maximum))
+            for phase in ("warming_prefill", "recovering", "unloading"):
+                for width in (16, 17):
+                    block = dict(warm, phase=phase, capacity=26, prefill_row_limit=64, batch_width=width)
+                    runtime_status(dict(report, mode="mtp", sessions=[block]), width == 17)
+            # A failed worker has lost the explicit row limit that could explain a smaller maximum.
+            clipped = dict(failed, failure="warming_prefill", command="consume_prefix", batch_width=17)
+            runtime_status(dict(closed, sessions=[clipped]), True)
+            # A clipped maximum can identify the shared DFlash2 configuration even without a verify command.
+            block = dict(warm, capacity=64, batch_width=55)
+            for width in (47, 55, 59):
+                peer = dict(block, slot=1, batch_width=width)
+                for order in ([block, peer], [peer, block]):
+                    runtime_status(dict(report, sessions=order, mode="dflash2", device_bytes=4, device_limit_bytes=6),
+                                   width == 55)
 
             # Warmup reserves a seed plus the entire configured speculative window.
             for mode, reserve in (("native", 1), ("mtp", 9), ("dflash2", 5)):
@@ -634,6 +654,23 @@ with tempfile.TemporaryDirectory() as directory:
                         position=100, pinned_source="live")
             for at in (99, 100, 101):
                 runtime_status(dict(report, sessions=[dict(live, pinned_position=at)]), at == 100)
+
+            # Admission clears the previous duration. Idle teardown can retain the last completed sample.
+            decoding = dict(live, pinned_position=100)
+            for worker in (running, pinning, decoding, dict(running, phase="warming")):
+                for ms in (0, 500):
+                    runtime_status(dict(report, sessions=[dict(worker, execution_ms=ms)]), ms == 0)
+            runtime_status(dict(report, sessions=[dict(running, phase="unloading", execution_ms=500)]), True)
+            runtime_status(dict(closed, sessions=[dict(failed, execution_ms=500)]), False)
+            completed = dict(failed, failure="decode", command="select", batch_width=1, execution_ms=500)
+            runtime_status(dict(closed, sessions=[completed]), True)
+
+            # The zero-count publication race ends before the worker becomes ready.
+            for worker in (running, pinning, decoding, dict(running, phase="unloading"),
+                           dict(running, phase="warming"), dict(running, phase="recovering")):
+                for attempts in (0, 1):
+                    retry = dict(worker, recovery_attempts=attempts, recovery_stage="warming", recovery_reason="worker_exit")
+                    runtime_status(dict(report, sessions=[retry]), attempts > 0 or worker["phase"] in ("warming", "recovering"))
 
             for stage in ("loading", "recovering", "compiling", "warming", "warming_prefill",
                           "warming_decode", "warming_verify"):

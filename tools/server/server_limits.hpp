@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -8,6 +9,10 @@ inline constexpr uint64_t snapshot_limit = 4ULL << 30;
 
 inline constexpr unsigned warmup_reserve(std::string_view mode, unsigned tree_rows) {
     return mode == "native" ? 1u : tree_rows + 1;
+}
+
+inline constexpr std::array<uint64_t, 3> warmup_widths(uint64_t maximum) {
+    return {8, 128, maximum};
 }
 
 inline constexpr unsigned verification_rows(std::string_view mode, unsigned configured, bool visual) {
