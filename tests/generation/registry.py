@@ -1090,6 +1090,14 @@ with tempfile.TemporaryDirectory() as directory:
         try:
             wait_ready(server)
             speech = dict(model="missing", input="hello")
+            # Empty optional fields must reach the same model lookup as an omitted field.
+            for text, status in (("", 404), ("words", 400)):
+                body = dict(speech, voice="", reference_text=text)
+                form = "".join(f'--ks\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                               for k, v in body.items()) + "--ks--\r\n"
+                for payload, mime in ((body, "application/json"), (form.encode(), "multipart/form-data; boundary=ks")):
+                    error = request("audio/speech", status, payload, content_type=mime)["error"]
+                    assert error["param"] == ("model" if not text else "reference_audio"), error
             for literal in (b"0.499999999999999999", b"2.00000000000000001"):
                 body = b'{"model":"missing","input":"hello","speed":' + literal + b'}'
                 assert request("audio/speech", 400, body)["error"]["param"] == "speed"

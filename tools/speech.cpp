@@ -28,7 +28,7 @@ int speech_command(int argc, char** argv) {
                            "[--voice NAME | --reference-audio FILE [--reference-text TEXT]] [--output NEW.wav]\n"
                            "Without --output, synthesis streams JSON lines with base64 mono PCM s16le.";
     try {
-        if (argc < 3 || argv[argc - 1] == "--help"sv) {
+        if (argc < 3 || (argc == 3 && argv[2] == "--help"sv)) {
             std::cout << usage << '\n';
             return 0;
         }
@@ -36,13 +36,18 @@ int speech_command(int argc, char** argv) {
         if (!recognize && argv[2] != "synthesize"sv) {
             throw std::invalid_argument(usage);
         }
+        if (argc == 4 && argv[3] == "--help"sv) {
+            std::cout << usage << '\n';
+            return 0;
+        }
         SpeechRecognitionRequest asr;
         SpeechSynthesisRequest tts;
         std::string checkpoint;
         std::set<std::string_view> seen;
         for (int i = 3; i < argc; i += 2) {
             std::string_view key = argv[i];
-            if (!seen.insert(key).second || i + 1 >= argc || !*argv[i + 1]) {
+            if (!seen.insert(key).second || i + 1 >= argc ||
+                (!*argv[i + 1] && key != "--voice" && key != "--reference-text")) {
                 throw std::invalid_argument(usage);
             }
             std::string_view val = argv[i + 1];

@@ -442,10 +442,8 @@ struct MediaEndpoints {
             check(speed >= 0.5 && speed <= 2, "speed");
             check(text.size() <= 8192 && valid_speech_text(text), "input");
             check(voice.size() <= 256 && (voice.empty() || valid_speech_text(voice)), "voice");
-            if (body.contains("reference_text")) {
-                check(body.contains("reference_audio"), "reference_audio");
-            }
             auto transcript = field(body, "reference_text");
+            check(transcript.empty() || body.contains("reference_audio"), "reference_audio");
             check(transcript.size() <= 8192 && (transcript.empty() || valid_speech_text(transcript)), "reference_text");
             P reference;
             if (body.contains("reference_audio")) {

@@ -47,6 +47,36 @@ def write_header(path, header, payload):
         f.truncate(f.tell() + payload)
 
 
+def check_speech_cli():
+    with tempfile.TemporaryDirectory() as directory:
+        def run(*args, ok=True):
+            result = subprocess.run([exe, "speech", *args], cwd=directory, text=True,
+                                    capture_output=True, timeout=90)
+            assert (result.returncode == 0) == ok, (args, result.returncode, result.stderr[:200])
+            return result.stdout
+
+        for command in ([], ["transcribe"], ["synthesize"]):
+            assert "kernstride speech" in run(*command, "--help")
+        run("unknown", "--help", ok=False)
+        run("synthesize", "--text", "hello", "--help", ok=False)
+        for option in ("--model", "--output", "--text", "--speed", "--reference-audio", "--locale"):
+            run("synthesize", option, "", ok=False)
+        for option in ("--voice", "--reference-text"):
+            run("synthesize", "--text", "hello", option, "", option, "", ok=False)
+        for option in ("--model", "--speed", "--voice", "--reference-text", "--reference-audio", "--locale"):
+            run("synthesize", "--text", "hello", option, "--help", ok=False)
+        run("transcribe", "--input", "missing", "--locale", "--help", ok=False)
+        phrase = "你好，今天的天气很好，我们一起去公园。"
+        # --help is a real filename in both option-value positions.
+        run("synthesize", "--text", phrase, "--voice", "", "--reference-text", "", "--output", "--help")
+        assert (Path(directory) / "--help").read_bytes().startswith(b"RIFF")
+        assert "speech.completed" in run("transcribe", "--input", "--help")
+        run("synthesize", "--output", "--help", "--text", "--help", ok=False)  # existing output
+        result = run("synthesize", "--model", base, "--text", "你好", "--reference-audio", "--help",
+                     "--output", "clone.wav", "--reference-text", "")
+        assert json.loads(result)["mode"] == "icl-auto", result
+
+
 def check_worker_modes(snapshot):
     clone = snapshot == base
     request = dict(model=str(snapshot), voice="clone" if clone else "vivian", language="chinese", text="你好")
@@ -376,6 +406,7 @@ def check_generation(snapshot):
                 reject_snapshot(root, key)
 
 
+check_speech_cli()
 check_worker_requests()
 check_sample_rates()
 check_ignored_metadata()
