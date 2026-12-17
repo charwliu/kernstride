@@ -2,19 +2,12 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include "../src/model/image21_layout.hpp"
+#include "../src/model/image21_checkpoint.hpp"
 
 namespace {
 using namespace engine;
 namespace fs = std::filesystem;
 using V = json::Value;
-template <class T>
-T take(Result<T> r) {
-    if (!r) {
-        fail_owned(std::move(r).error());
-    }
-    return std::move(*r);
-}
 void check(bool ok, const std::string& key) {
     if (!ok) {
         throw std::runtime_error("Invalid image checkpoint: " + key);
@@ -92,21 +85,16 @@ void dot32(std::ofstream& out, const Tensor& w) {
     }
 }
 void convert(const fs::path& root, const fs::path& dest, bool mma) {
-    auto dir = root / "transformer";
-    auto config = take(read_json_file(dir / "config.json"));
+    image21::Weights weights_in(root);
+    auto& config = weights_in.transformer;
     auto& obj = std::get<V::Object>(config.data);
     check(!config.find(image21::layout_key) && !config.find(image21::mma_key), "already packed");
     obj.emplace(mma ? image21::mma_key : image21::layout_key,
                 V(std::string(mma ? image21::mma_name : image21::layout_name)));
-    bool q4 = bool(config.find("quantization"));
+    const bool q4 = weights_in.mlx;
     check(!mma || !q4, "ordered MMA requires BF16 weights");
-    if (q4) {
-        auto& q = config.at("quantization");
-        check(q.at("bits").u64() == 4 && q.at("group_size").u64() == 64 && q.at("mode").string() == "affine",
-              "quantization");
-    }
     auto index = q4 ? "model.safetensors.index.json" : "diffusion_pytorch_model.safetensors.index.json";
-    auto src = take(read_safetensors_index(dir, index));
+    const auto& src = weights_in.dit;
     auto entries = src.tensors;
     auto replace = [&](auto base, unsigned n, unsigned k) {
         auto remove = [&](std::string suffix, DType type, unsigned width) {
@@ -173,7 +161,6 @@ void convert(const fs::path& root, const fs::path& dest, bool mma) {
             output / index,
             V(V::Object{{"weight_map", V(weights)}, {"metadata", V(V::Object{{"total_size", json::number(pos)}})}}));
         write_json(output / "config.json", config);
-        check(take(read_safetensors_index(output, index)).tensors.size() == entries.size(), "output");
         for (auto part : {"processor", "scheduler", "text_encoder", "vae", "LICENSE", "model_index.json"}) {
             if (fs::exists(root / part)) {
                 fs::create_symlink(root / part, dest / part);
@@ -181,6 +168,7 @@ void convert(const fs::path& root, const fs::path& dest, bool mma) {
                 check(std::string_view(part) == "LICENSE", part);
             }
         }
+        check(image21::Weights(dest).dit.tensors.size() == entries.size(), "output");
     }
     catch (...) {
         std::error_code ec;

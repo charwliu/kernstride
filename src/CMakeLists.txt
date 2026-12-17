@@ -22,6 +22,7 @@ add_library(ks_core STATIC
         cpu/activation_quant.cpp
         cpu/pointwise.cpp
         model/inspect.cpp
+        model/image21_checkpoint.cpp
         model/qwen4.cpp
         model/qwen4_lookup.cpp
         moe/routing.cpp

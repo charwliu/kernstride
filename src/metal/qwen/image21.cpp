@@ -8,11 +8,10 @@
 #include <iomanip>
 #include <optional>
 #include <random>
-#include <set>
 #include <sstream>
 #include <unistd.h>
 #include <zlib.h>
-#include "../../model/image21_layout.hpp"
+#include "../../model/image21_checkpoint.hpp"
 #include "../tensor_vit.hpp"
 #include "image21_vae_audit.hpp"
 #include "image_runtime.hpp"
@@ -55,226 +54,12 @@ namespace {
             fail(ErrorCode::invalid_argument, "Image request cancelled");
         }
     }
-    constexpr U condition_limit = 8192;
-    struct Checkpoint {
-        Container text, dit, vae;
-        vector<float> stats;
+    struct Checkpoint : image21::Weights {
         string identity;
         std::function<void()> verify;
         gpu::detail::TensorDispatchPlan dit_plan;
         double load_seconds = 0;
-        bool mlx = false, panels = false, direct_mma = false;
-        Checkpoint(const fs::path& root, string id) : identity(std::move(id)) {
-            auto read = [&](string name) { return take(read_json_file(root / name)); };
-            auto index = read("model_index.json");
-            check(index.at("_class_name").string() == "QwenImage21Pipeline", "Expected QwenImage21Pipeline");
-            auto component = [&](string name, string kind, string config, string key) {
-                auto& pair = index.at(name).array();
-                const bool vl = name == "processor" || name == "text_encoder";
-                check(pair.size() == 2 && pair[0].string() == (vl ? "transformers" : "diffusers") &&
-                          pair[1].string() == kind,
-                      "Unsupported " + name);
-                auto c = read(name + "/" + config);
-                check((name == "text_encoder" ? c.at("architectures").array().at(0) : c.at(key)).string() == kind,
-                      "Invalid " + name + " configuration");
-                return c;
-            };
-            auto special = read("processor/added_tokens.json");
-            auto processor = component("processor", "Qwen3VLProcessor", "preprocessor_config.json", "processor_class");
-            auto vl = component("text_encoder", "Qwen3VLForConditionalGeneration", "config.json", "");
-            auto transformer = component("transformer", "QwenImage21Transformer2DModel", "config.json", "_class_name");
-            auto ae = component("vae", "AutoencoderKLQwenImage21", "config.json", "_class_name");
-            auto scheduler =
-                component("scheduler", "FlowMatchEulerDiscreteScheduler", "scheduler_config.json", "_class_name");
-            auto expect = [](const json::Value& c, initializer_list<pair<string, U>> fields) {
-                for (auto& [k, n] : fields) {
-                    check(c.at(k).u64() == n, "Unsupported image model field " + k);
-                }
-            };
-            auto expect_real = [](const json::Value& c, initializer_list<pair<string, double>> fields) {
-                for (auto& [k, n] : fields) {
-                    check(c.at(k).real() == n, "Unsupported image model field " + k);
-                }
-            };
-            expect(special,
-                   {{"<|im_start|>", 151644},
-                    {"<|im_end|>", 151645},
-                    {"<|vision_start|>", 151652},
-                    {"<|vision_end|>", 151653},
-                    {"<|image_pad|>", 151655}});
-            expect(vl,
-                   {{"image_token_id", 151655}, {"vision_start_token_id", 151652}, {"vision_end_token_id", 151653}});
-            const auto& language = vl.at("text_config");
-            const auto& vision = vl.at("vision_config");
-            const auto& rope = language.at("rope_scaling");
-            check(vl.at("model_type").string() == "qwen3_vl" && language.at("model_type").string() == "qwen3_vl_text" &&
-                      vision.at("model_type").string() == "qwen3_vl",
-                  "Unsupported image encoder model type");
-            check(language.at("max_position_embeddings").u64() >= condition_limit, "Insufficient encoder context");
-            check(rope.at("mrope_interleaved").boolean() && rope.at("rope_type").string() == "default",
-                  "Unsupported image encoder RoPE");
-            check(!language.at("attention_bias").boolean() && language.at("hidden_act").string() == "silu" &&
-                      vision.at("hidden_act").string() == "gelu_pytorch_tanh",
-                  "Unsupported encoder activation or bias");
-            auto axes = [](const json::Value& a, initializer_list<U> values) {
-                auto& array = a.array();
-                check(array.size() == values.size() &&
-                          equal(array.begin(), array.end(), values.begin(), [](auto& v, U n) { return v.u64() == n; }),
-                      "Unexpected model axes");
-            };
-            axes(transformer.at("axes_dims_rope"), {16, 56, 56});
-            axes(rope.at("mrope_section"), {24, 20, 20});
-            axes(vision.at("deepstack_visual_indexes"), {8, 16, 24});
-            axes(ae.at("dim_mult"), {1, 2, 4, 8, 8});
-            expect(processor, {{"patch_size", 16}, {"merge_size", 2}, {"temporal_patch_size", 2}});
-            check(processor.at("data_format").string() == "channels_first", "Unsupported image channel layout");
-            for (auto k : {"do_convert_rgb", "do_normalize", "do_rescale", "do_resize"}) {
-                check(processor.at(k).boolean(), "Required image preprocessing step " + string(k));
-            }
-            expect_real(processor, {{"rescale_factor", 1.0 / 255}});
-            for (auto k : {"image_mean", "image_std"}) {
-                auto& a = processor.at(k).array();
-                check(a.size() == 3 && all_of(a.begin(), a.end(), [](auto& n) { return n.real() == 0.5; }),
-                      "Invalid color normalization");
-            }
-            expect(language,
-                   {{"num_hidden_layers", 36},
-                    {"hidden_size", 4096},
-                    {"intermediate_size", 12288},
-                    {"num_attention_heads", 32},
-                    {"num_key_value_heads", 8},
-                    {"head_dim", 128},
-                    {"vocab_size", 151936}});
-            expect_real(language, {{"rope_theta", 5000000}, {"rms_norm_eps", 1e-6}});
-            expect(vision,
-                   {{"depth", 27},
-                    {"hidden_size", 1152},
-                    {"in_channels", 3},
-                    {"intermediate_size", 4304},
-                    {"num_position_embeddings", 2304},
-                    {"spatial_merge_size", 2},
-                    {"temporal_patch_size", 2},
-                    {"patch_size", 16},
-                    {"num_heads", 16},
-                    {"out_hidden_size", 4096}});
-            expect(transformer,
-                   {{"num_layers", 32},
-                    {"attention_head_dim", 128},
-                    {"in_channels", 64},
-                    {"out_channels", 64},
-                    {"num_attention_heads", 32},
-                    {"context_in_dim", 4096},
-                    {"mlp_ratio", 3},
-                    {"patch_size", 1}});
-            expect_real(transformer, {{"eps", 1e-6}});
-            check(transformer.at("causal_condition").boolean(), "Condition KV reuse requires causal DiT");
-            expect(ae,
-                   {{"z_dim", 64},
-                    {"in_channels", 4},
-                    {"out_channels", 4},
-                    {"scale_factor_spatial", 16},
-                    {"num_res_blocks", 2},
-                    {"base_dim", 96},
-                    {"decoder_base_dim", 144}});
-            check(ae.at("is_residual").boolean(), "Expected residual image VAE");
-            auto& temporal = ae.at("temperal_downsample").array();
-            check(temporal.size() == 4 && !temporal[0].boolean() && temporal[1].boolean() && temporal[2].boolean() &&
-                      temporal[3].boolean(),
-                  "Unsupported VAE downsampling");
-            for (auto k : {"latents_mean", "latents_std"}) {
-                auto& a = ae.at(k).array();
-                check(a.size() == 64, "Invalid latent statistics");
-                for (auto& v : a) {
-                    float n = v.real();
-                    check(isfinite(n) && (stats.size() < 64 || n > 0), "Invalid latent statistics");
-                    stats.push_back(n);
-                }
-            }
-            expect(scheduler,
-                   {{"base_image_seq_len", 256}, {"max_image_seq_len", 8192}, {"num_train_timesteps", 1000}});
-            expect_real(scheduler, {{"base_shift", 0.5}, {"max_shift", 0.9}, {"shift_terminal", 0.02}});
-            check(scheduler.at("use_dynamic_shifting").boolean() &&
-                      scheduler.at("time_shift_type").string() == "exponential",
-                  "Unsupported Euler schedule");
-            for (auto key : {"invert_sigmas",
-                             "stochastic_sampling",
-                             "use_beta_sigmas",
-                             "use_exponential_sigmas",
-                             "use_karras_sigmas"}) {
-                check(!scheduler.at(key).boolean(), "Unsupported scheduler variant");
-            }
-            auto is_mlx = [](const json::Value& c) {
-                auto flag = c.find("mlx_format");
-                return flag && flag->boolean();
-            };
-            mlx = is_mlx(transformer);
-            check(is_mlx(vl) == mlx && is_mlx(ae) == mlx, "Mixed image checkpoint layouts");
-            if (mlx) {
-                for (auto c : {&vl, &transformer}) {
-                    const auto& q = c->at("quantization");
-                    expect(q, {{"bits", 4}, {"group_size", 64}});
-                    check(q.at("mode").string() == "affine", "Expected MLX affine quantization");
-                }
-            }
-            const string index_name = "model.safetensors.index.json";
-            const string dit_index = mlx ? index_name : "diffusion_pytorch_model.safetensors.index.json";
-            text = take(read_safetensors_index(root / "text_encoder"));
-            dit = take(read_safetensors_index(root / "transformer", dit_index));
-            set<string> panel_keys;
-            if (auto layout = transformer.find(image21::layout_key)) {
-                check(layout->string() == image21::layout_name, "Unknown DiT panel layout");
-                panels = true;
-                image21::for_panels(mlx, [&](const string& key, unsigned n, unsigned k) {
-                    const auto name = key + ".panel32";
-                    auto it = dit.tensors.find(name);
-                    check(it != dit.tensors.end() && it->second.dtype == (mlx ? DType::u32 : DType::bf16) &&
-                              it->second.shape == image21::panel_shape(mlx, n, k) &&
-                              !dit.tensors.contains(key + ".weight") && !dit.tensors.contains(key + ".scales") &&
-                              !dit.tensors.contains(key + ".biases"),
-                          "Invalid DiT panel " + key);
-                    panel_keys.insert(name);
-                });
-            }
-            if (auto layout = transformer.find(image21::mma_key)) {
-                check(!mlx && !panels && layout->string() == image21::mma_name, "Invalid ordered MMA layout");
-                image21::for_mma([&](const string& key, unsigned n, unsigned k) {
-                    auto it = dit.tensors.find(key + ".dot32");
-                    check(it != dit.tensors.end() && it->second.dtype == DType::bf16 &&
-                              it->second.shape == image21::mma_shape(n, k) && !dit.tensors.contains(key + ".weight"),
-                          "Invalid ordered MMA matrix " + key);
-                });
-                direct_mma = true;
-            }
-            vae = mlx ? take(read_safetensors_index(root / "vae"))
-                      : take(read_safetensors(root / "vae/diffusion_pytorch_model.safetensors"));
-            if (mlx) {
-                for (auto c : {&text, &dit}) {
-                    const auto& q = (c == &text ? vl : transformer).at("quantization");
-                    for (auto& [key, value] : q.object()) {
-                        if (key == "bits" || key == "mode" || key == "group_size") {
-                            continue;
-                        }
-                        auto it = c->tensors.find(key + ".weight");
-                        check(!value.boolean() && it != c->tensors.end() && it->second.dtype == DType::bf16,
-                              "Unsupported MLX quantization override " + key);
-                    }
-                    for (auto& [key, t] : c->tensors) {
-                        if (t.dtype != DType::u32 || (c == &dit && panel_keys.contains(key))) {
-                            continue;
-                        }
-                        check(key.ends_with(".weight") && t.shape.size() == 2 && t.shape[1] % 8 == 0,
-                              "Invalid packed MLX weight " + key);
-                        const auto base = key.substr(0, key.size() - 7);
-                        for (auto suffix : {".scales", ".biases"}) {
-                            auto it = c->tensors.find(base + suffix);
-                            check(it != c->tensors.end() && it->second.dtype == DType::bf16 &&
-                                      it->second.shape == Shape{t.shape[0], t.shape[1] / 8},
-                                  "Invalid MLX coefficient " + base + suffix);
-                        }
-                    }
-                }
-            }
-        }
+        Checkpoint(const fs::path& root, string id) : Weights(root), identity(std::move(id)) {}
     };
     vector<float> schedule(const ImageGenerationRequest& q) {
         if (!q.sigmas.empty()) {
@@ -416,7 +201,7 @@ namespace {
             append("\n");
             ids.push_back(151644);
             append("assistant\n");
-            check(ids.size() <= condition_limit, "Qwen3-VL condition exceeds 8192 tokens");
+            check(ids.size() <= image21::condition_limit, "Qwen3-VL condition exceeds 8192 tokens");
         }
     };
     struct Positions {

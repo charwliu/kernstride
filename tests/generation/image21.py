@@ -64,6 +64,33 @@ def test_config(cli, model, root):
     index = b"model.safetensors.index.json"
     check(index, "control")
 
+    # Both front ends must reject contradictory precision declarations before
+    # choosing an index, even in a metadata-only snapshot.
+    quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+    mlx = json.loads((snapshot / dit).read_bytes()).get("mlx_format")
+    for name in (encoder, dit, vae):
+        path = snapshot / name
+        original = path.read_bytes()
+        obj = json.loads(original)
+        if name == vae:
+            obj["quantization"] = quantization
+            expected = b"Unexpected VAE quantization"
+        elif mlx:
+            del obj["quantization"]
+            expected = b"Missing JSON key: quantization"
+        else:
+            obj["quantization"] = quantization
+            expected = b"Unexpected BF16 quantization"
+        path.write_text(json.dumps(obj))
+        check(expected, name)
+        packer = cli.with_name("ks_pack_image21")
+        if packer.exists():
+            dest = root / "unexpected-packed"
+            result = subprocess.run([packer, snapshot, dest], capture_output=True, timeout=30)
+            assert result.returncode == 1 and expected in result.stderr, (name, result.stderr)
+            assert not dest.exists()
+        path.write_bytes(original)
+
     def change(name, fields, value, expected):
         path = snapshot / name
         original = path.read_bytes()
@@ -90,7 +117,7 @@ def test_config(cli, model, root):
         change(name, field, "fraction", integer)
     change(dit, "num_layers", 32.0, integer)
     change(encoder, "text_config.max_position_embeddings", "fraction", integer)
-    if json.loads((snapshot / dit).read_bytes()).get("mlx_format"):
+    if mlx:
         for name in (encoder, dit):
             change(name, "quantization.bits quantization.group_size", "fraction", integer)
     for name, fields in [
