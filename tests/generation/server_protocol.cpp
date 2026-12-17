@@ -1467,6 +1467,10 @@ int main(int argc, char** argv) {
         auto history = j::parse(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}","status":"completed"},{"type":"function_call_output","call_id":"a","output":"ok","status":"completed"}]})").as_object();
         history["model"] = "q";
         Request completed(history, false, false);
+        auto large_history = history;
+        large_history.at("input").at(0).at("arguments") = R"({"n":[9007199254740993.0]})";
+        check(serialize(Request(large_history, false, false).segments).contains("[9007199254740993]"),
+              "preserve integer in replayed tool arguments");
         auto parts = history;
         parts.at("input").at(1).at("output") = A{O{{"type","input_text"},{"text","o"}}, O{{"type","text"},{"text","k"}}};
         check(Request(parts, false, false).segments == completed.segments, "tool result text parts");
@@ -1807,6 +1811,21 @@ int main(int argc, char** argv) {
         auto integral = parameters(R"({"type":"object","properties":{"n":{"type":"integer"}}})");
         rejects([&] { arguments(integral, "1.5"); });
         auto exact = parameters(R"({"type":"object","properties":{"n":{"enum":[9007199254740993,18446744073709551615]}}})");
+        auto wire_schema = [&](S rule) {
+            auto wire = R"({"model":"test","input":"hi","tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{"n":)" +
+                        rule + "}}}]}";
+            return Request(Request::parse_body(wire, "body"), false, false);
+        };
+        for (auto rule : {R"({"minimum":9007199254740993.0,"maximum":9007199254740992})",
+                          R"({"const":90071992547409930e-1,"maximum":9007199254740992})",
+                          R"({"enum":[-9007199254740993.0],"minimum":-9007199254740992})"}) {
+            rejects([&] { wire_schema(rule); });
+        }
+        auto precise = wire_schema(R"({"const":[9007199254740993.0,1.8446744073709551615e+19,-9223372036854775808.0]})");
+        check(arguments(precise, "[9007199254740993,18446744073709551615,-9223372036854775808]") ==
+                  R"({"n":[9007199254740993,18446744073709551615,-9223372036854775808]})", "exact nested tool literals");
+        check(arguments(exact, "9007199254740993.0") == R"({"n":9007199254740993})", "exact decimal argument");
+        arguments(exact, "184467440737095516150e-1");
         arguments(exact, "9007199254740993");
         arguments(exact, "18446744073709551615");
         rejects([&] { arguments(exact, "9007199254740992.0"); });

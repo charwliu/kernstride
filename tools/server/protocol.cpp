@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <boost/locale/utf.hpp>
 #include "kernstride/json.hpp"
 #include "native.hpp"
@@ -447,17 +448,75 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         }
         return true;
     }
+    // Boost.JSON stores decimal and exponent forms as double. Recover integral
+    // tool values from the original digits before comparing or rendering them.
+    void restore_tool_integers(V& value, const engine::json::Value& source) {
+        if (auto array = value.if_array()) {
+            const auto& raw = source.array();
+            for (size_t i = 0; i < array->size(); ++i) {
+                restore_tool_integers((*array)[i], raw.at(i));
+            }
+        } else if (auto object = value.if_object()) {
+            for (auto& [key, child] : *object) {
+                restore_tool_integers(child, source.at(key));
+            }
+        } else if (value.is_double() && std::abs(value.as_double()) >= 0x1p53) {
+            auto digits = std::get<engine::json::Number>(source.data).text;
+            // Bound the shift before arithmetic or allocation. A 64-bit
+            // magnitude needs at most 20 digits after removing the point.
+            int exponent = 0;
+            if (auto e = digits.find_first_of("eE"); e != S::npos) {
+                auto first = digits.data() + e + 1;
+                if (*first == '+') {
+                    ++first;
+                }
+                if (std::from_chars(first, digits.data() + digits.size(), exponent).ec != std::errc{} ||
+                    exponent < -static_cast<int>(digits.size()) || exponent > static_cast<int>(digits.size()) + 20) {
+                    return;
+                }
+                digits.resize(e);
+            }
+            if (auto dot = digits.find('.'); dot != S::npos) {
+                exponent -= static_cast<int>(digits.size() - dot - 1);
+                digits.erase(dot, 1);
+            }
+            while (exponent < 0 && digits.ends_with('0')) {
+                digits.pop_back();
+                ++exponent;
+            }
+            if (exponent < 0) {
+                return;
+            }
+            digits.append(exponent, '0');
+            if (digits.starts_with('-')) {
+                int64_t n;
+                if (std::from_chars(digits.data(), digits.data() + digits.size(), n).ec == std::errc{}) {
+                    value = n;
+                }
+            } else {
+                uint64_t n;
+                if (std::from_chars(digits.data(), digits.data() + digits.size(), n).ec == std::errc{}) {
+                    value = n;
+                }
+            }
+        }
+    }
     bool parse_argument(V& value) {
         if (!value.is_string()) {
             return false;
         }
         const auto text = str(value);
-        if (!engine::json::parse(text)) {
+        auto source = engine::json::parse(text);
+        if (!source) {
             return false; // Reject duplicate keys before Boost collapses them.
         }
         boost::system::error_code ec;
-        value = j::parse(text, ec);
-        return !ec;
+        value = j::parse(text, ec, {}, {.numbers = j::number_precision::precise});
+        if (ec) {
+            return false;
+        }
+        restore_tool_integers(value, *source);
+        return true;
     }
     S render_argument(const V& value, const S& path) {
         auto text = value.is_string() ? str(value) : serialize(value);
@@ -645,10 +704,15 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
 O Request::parse_body(std::string_view body, const char* error) {
     constexpr std::array fields{"max_output_tokens", "max_completion_tokens", "max_tokens"};
     std::array<bool, fields.size()> unsigned_literal{};
+    engine::json::Value tools;
     {
         auto parsed = engine::json::parse(body);
         check(bool(parsed), "JSON");
         check(std::holds_alternative<engine::json::Value::Object>(parsed->data), error);
+        auto& object = std::get<engine::json::Value::Object>(parsed->data);
+        if (auto it = object.find("tools"); it != object.end()) {
+            tools = std::move(it->second);
+        }
         for (size_t i = 0; i < fields.size(); ++i) {
             const auto* value = parsed->find(fields[i]);
             const auto* number = value ? std::get_if<engine::json::Number>(&value->data) : nullptr;
@@ -656,9 +720,12 @@ O Request::parse_body(std::string_view body, const char* error) {
         }
     }
     boost::system::error_code ec;
-    auto decoded = j::parse(body, ec);
+    auto decoded = j::parse(body, ec, {}, {.numbers = j::number_precision::precise});
     check(!ec && decoded.is_object(), error);
     auto& obj = decoded.as_object();
+    if (auto definitions = obj.if_contains("tools")) {
+        restore_tool_integers(*definitions, tools);
+    }
     // Boost promotes integers beyond uint64_t to double. Saturate only those
     // literals so the normal field conflict and context checks retain priority.
     for (size_t i = 0; i < fields.size(); ++i) {
@@ -972,11 +1039,8 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             }
             check(function_name(name), base + ".name");
             check(get(f, "arguments").is_string(), base + ".arguments");
-            auto encoded = field(f, "arguments");
-            check(bool(engine::json::parse(encoded)), base + ".arguments");
-            boost::system::error_code ec;
-            auto args = j::parse(encoded, ec);
-            check(!ec && args.is_object(), base + ".arguments");
+            V args = f.at("arguments");
+            check(parse_argument(args) && args.is_object(), base + ".arguments");
             S body = "<function=" + name + ">\n";
             for (auto& [k, x] : args.as_object()) {
                 check(parameter_name(k), base + ".arguments");

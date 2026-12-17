@@ -99,6 +99,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if mode != "missing_event":
                     name = "other" if mode == "wrong_event" else kind
                     self.wfile.write(f"event: response.{name}\n".encode())
+                if mode == "frame_details" and kind == "completed":
+                    data["incomplete_details"] = dict(reason="max_output_tokens")
+                if mode == "ok" and kind in ("output_item.added", "output_item.done"):
+                    data["item_id"] = data["item"]["id"]
+                if mode == "conflicting_id" and kind == "output_item.done":
+                    data["item_id"] = "foreign"
                 if "response" in data:
                     data["response"].update(model=body["model"], object="response")
                     if mode == "blank_response_id":
@@ -156,8 +162,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("output_text.delta", delta="visible", **identity)
             else:
                 part["text"] = ""
-            if mode in ("failed_partial", "failed_text", "failed_id", "failed_status", "failed_type"):
+            if mode in ("failed_item_details", "failed_part_error", "failed_partial", "failed_text", "failed_id", "failed_status", "failed_type"):
                 item.update(status="incomplete", content=[part])
+                if mode == "failed_item_details":
+                    item["incomplete_details"] = dict(reason="max_output_tokens")
+                if mode == "failed_part_error":
+                    part["error"] = error
                 if mode == "failed_type":
                     part["text"] = 42
                 if mode == "failed_text":
@@ -412,6 +422,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
     for server.media in ("blank_response_id", "control_item_id", "mixed_start", "nested_terminal",
+                         "frame_details", "conflicting_id", "failed_item_details", "failed_part_error",
                          "item_error", "part_details", "part_done_error", "item_done_details",
                          "wrong_mime", "missing_mime", "null_error", "chat_error", "failed_type", "failed_partial", "failed_text", "failed_id", "failed_status",
                          "mixed", "embedded", "no_delta", "changed_part", "joined", "partial", "wrong_model", "wrong_object",
@@ -427,7 +438,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
             assert (b"inconsistent failed output" in result.stderr) == (server.media != "failed_partial"), result
         if server.media == "chat_error":
             assert b"unexpected stream error envelope" in result.stderr, result
-        if server.media in ("nested_terminal", "part_done_error", "item_done_details"):
+        if server.media in ("frame_details", "conflicting_id", "nested_terminal", "part_done_error", "item_done_details"):
             assert result.stdout == b"visible", result
         if server.media in ("blank_response_id", "control_item_id", "mixed_start", "item_error", "part_details",
                             "wrong_mime", "missing_mime", "null_error", "joined", "mixed", "embedded"):

@@ -748,14 +748,14 @@ stream_idle_timeout_ms = 600000
             }
             const auto& item = items->front().as_object();
             auto content = item.if_contains("content");
-            if (get(item, "id") != V(item_id) || get(item, "type") != "message" || get(item, "role") != "assistant" ||
-                get(item, "status") != "incomplete" || !content || !content->is_array() ||
-                content->as_array().size() != 1) {
+            if (!no_response_errors(item) || get(item, "id") != V(item_id) || get(item, "type") != "message" ||
+                get(item, "role") != "assistant" || get(item, "status") != "incomplete" || !content ||
+                !content->is_array() || content->as_array().size() != 1) {
                 return false;
             }
             auto part = content->as_array().front().if_object();
             auto value = part ? part->if_contains("text") : nullptr;
-            return value && get(*part, "type") == "output_text" && *value == V(text);
+            return value && no_response_errors(*part) && get(*part, "type") == "output_text" && *value == V(text);
         }
 
         S response(const O& frame) {
@@ -764,7 +764,8 @@ stream_idle_timeout_ms = 600000
             const bool envelope = type == "response.created" || type == "response.in_progress" ||
                                   type == "response.failed" || type == "response.completed" ||
                                   type == "response.incomplete";
-            check(!frame.contains("choices") && !frame.contains("error") && frame.contains("response") == envelope,
+            check(!frame.contains("choices") && !frame.contains("error") && !frame.contains("incomplete_details") &&
+                      frame.contains("response") == envelope,
                   "unexpected response fields");
             event.clear();
             check(get(frame, "sequence_number") == sequence, "invalid response sequence");
@@ -825,7 +826,8 @@ stream_idle_timeout_ms = 600000
             if (type == "response.output_item.added" || type == "response.output_item.done") {
                 const auto& item = frame.at("item").as_object();
                 check(get(item, "type") == "message" && get(item, "role") == "assistant" &&
-                          valid_response_id(item, "id") && no_response_errors(item),
+                          valid_response_id(item, "id") && no_response_errors(item) &&
+                          (!frame.contains("item_id") || frame.at("item_id") == item.at("id")),
                       "unexpected output item");
                 const auto& parts = item.at("content").as_array();
                 if (type == "response.output_item.added") {
