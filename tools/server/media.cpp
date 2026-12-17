@@ -9,6 +9,7 @@
 #include "../../src/runtime/worker_memory.hpp"
 #include "image_grid.hpp"
 #include "native.hpp"
+#include "video_plan.hpp"
 #include "kernstride/container.hpp"
 
 namespace ks {
@@ -35,12 +36,16 @@ S base64(S s, bool decode) {
 }
 bool vision_config_supported(const O& cfg, const O& image, const O& video) {
     try {
-        const auto& rope = cfg.at("text_config").at("rope_parameters");
+        const auto& text = cfg.at("text_config");
+        const auto& rope = text.at("rope_parameters");
         if (rope.at("mrope_interleaved") != true || rope.at("mrope_section") != A{11, 11, 10} ||
             rope.at("partial_rotary_factor") != .25 || rope.at("rope_theta") != 10000000) {
             return false;
         }
         const auto& v = cfg.at("vision_config");
+        if (text.at("hidden_size") != v.at("out_hidden_size")) {
+            return false;
+        }
         if (v.at("in_channels") != 3 || v.at("intermediate_size") != 4304 || v.at("num_position_embeddings") != 2304 ||
             v.at("hidden_act") != "gelu_pytorch_tanh" || v.at("deepstack_visual_indexes") != A{}) {
             return false;
@@ -54,7 +59,20 @@ bool vision_config_supported(const O& cfg, const O& image, const O& video) {
             cfg.at("image_token_id") != 248056 || cfg.at("video_token_id") != 248057) {
             return false;
         }
-        auto valid_processor = [](const O& proc, int lo, int hi) {
+        // The shipped processors omit defaults. Explicit overrides must match the Metal and video paths.
+        auto matches = [](const O& proc, const char* key, const V& expected) {
+            auto value = proc.if_contains(key);
+            return !value || *value == expected;
+        };
+        auto valid_processor = [&](const O& proc, int lo, int hi) {
+            for (auto key : {"do_convert_rgb", "do_resize", "do_rescale", "do_normalize"}) {
+                if (!matches(proc, key, true)) {
+                    return false;
+                }
+            }
+            if (!matches(proc, "rescale_factor", 1.0 / 255) || !matches(proc, "resample", 3)) {
+                return false;
+            }
             A norm{.5, .5, .5};
             if (proc.at("patch_size") != 16 || proc.at("temporal_patch_size") != 2 || proc.at("merge_size") != 2 ||
                 proc.at("image_mean") != norm || proc.at("image_std") != norm) {
@@ -63,7 +81,11 @@ bool vision_config_supported(const O& cfg, const O& image, const O& video) {
             const auto& size = proc.at("size");
             return size.at("shortest_edge") == lo && size.at("longest_edge") == hi;
         };
-        return valid_processor(image, 65536, 16777216) && valid_processor(video, 4096, 25165824);
+        const auto fps = video.if_contains("fps");
+        return valid_processor(image, 65536, 16777216) && valid_processor(video, 4096, 25165824) &&
+               matches(video, "do_sample_frames", true) && matches(video, "min_frames", video_min_frames) &&
+               matches(video, "max_frames", video_max_frames) &&
+               (!fps || (fps->is_number() && fps->to_number<double>() == video_sample_fps));
     }
     catch (const std::exception&) {
         return false;
@@ -82,12 +104,16 @@ bool visual(const O& model) {
 #else
     try {
         P root = field(model, "path");
-        auto cfg = object(root / "config.json");
+        auto config = [&](const char* file) {
+            const auto raw = read(root / file);
+            check(bool(engine::json::parse(raw)), "invalid vision configuration");
+            return j::parse(raw, {}, {.numbers = j::number_precision::precise}).as_object();
+        };
+        auto cfg = config("config.json");
         if (!cfg.contains("quantization") && !cfg.contains("quantization_config")) {
             return false;
         }
-        if (!vision_config_supported(
-                cfg, object(root / "preprocessor_config.json"), object(root / "video_preprocessor_config.json"))) {
+        if (!vision_config_supported(cfg, config("preprocessor_config.json"), config("video_preprocessor_config.json"))) {
             return false;
         }
         auto index = engine::read_safetensors_index(root);

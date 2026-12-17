@@ -83,6 +83,17 @@ static void vision_preflight_test(O cfg, const O& image, const O& video, bool of
     if (official) {
         return;
     }
+    auto duplicate = [&](const char* file, S key) {
+        const auto path = root.path / file;
+        const S raw = read(path);
+        atomic(path, S(raw).insert(1, serialize(V(key)) + ":0,"));
+        check(!visual(model), "duplicate vision configuration key");
+        atomic(path, raw);
+    };
+    duplicate("config.json", "image_token_id");
+    duplicate("preprocessor_config.json", "patch_size");
+    duplicate("video_preprocessor_config.json", "merge_size");
+    check(visual(model), "restored vision configuration");
     check(!probe(S(map).insert(1, serialize(V(pos)) + ":\"missing.safetensors\","), text), "duplicate index key");
     check(!probe(map, S(text).insert(1, serialize(V(pos)) + ":{},")), "duplicate header key");
     auto bad = header;
@@ -1619,7 +1630,7 @@ int main(int argc, char** argv) {
             {"patch_size", 16},
             {"temporal_patch_size", 2},
             {"spatial_merge_size", 2}};
-    O cfg{{"text_config", O{{"rope_parameters", rope}}},
+    O cfg{{"text_config", O{{"rope_parameters", rope}, {"hidden_size", 2048}}},
           {"vision_config", tower},
           {"image_token_id", 248056},
           {"video_token_id", 248057},
@@ -1628,6 +1639,38 @@ int main(int argc, char** argv) {
     check(vision_config_supported(cfg, image, video), "supported vision contract");
 #ifdef ENGINE_HAS_METAL_PROJECTION
     vision_preflight_test(cfg, image, video, false);
+#endif
+    O invalid_width = cfg;
+    invalid_width.at("text_config").as_object()["hidden_size"] = 4096;
+    check(!vision_config_supported(invalid_width, image, video), "vision projection width mismatch");
+    invalid_width.at("text_config").as_object().erase("hidden_size");
+    check(!vision_config_supported(invalid_width, image, video), "missing language width");
+    for (auto proc : {&image, &video}) {
+        for (auto key : {"do_convert_rgb", "do_resize", "do_rescale", "do_normalize"}) {
+            (*proc)[key] = false;
+            check(!vision_config_supported(cfg, image, video), "disabled vision transform");
+            (*proc)[key] = true;
+        }
+        (*proc)["rescale_factor"] = .5;
+        check(!vision_config_supported(cfg, image, video), "incompatible pixel scaling");
+        (*proc)["rescale_factor"] = 1.0 / 255;
+        (*proc)["resample"] = 2;
+        check(!vision_config_supported(cfg, image, video), "incompatible interpolation");
+        (*proc)["resample"] = 3;
+    }
+    for (const auto& [key, value] : O{{"fps", 8}, {"do_sample_frames", false}, {"min_frames", 1}, {"max_frames", 32}}) {
+        O changed = video;
+        changed[key] = value;
+        check(!vision_config_supported(cfg, image, changed), "incompatible video sampling");
+    }
+    video["do_sample_frames"] = true;
+    video["min_frames"] = 4;
+    video["max_frames"] = 16;
+    video["fps"] = 2.0;
+    check(vision_config_supported(cfg, image, video), "explicit processor defaults");
+    video["fps"] = 2;
+    check(vision_config_supported(cfg, image, video), "integer sample rate");
+#ifdef ENGINE_HAS_METAL_PROJECTION
     vision_preflight_test(cfg, image, video, true);
 #endif
     check(!vision_config_supported(cfg, video, image), "swapped processor sizes");

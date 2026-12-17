@@ -5,8 +5,11 @@
 #include <vector>
 
 namespace ks {
+inline constexpr int64_t video_sample_fps = 2, video_min_frames = 4, video_max_frames = 16;
+inline constexpr int64_t video_sample_interval_us = 1000000 / video_sample_fps;
+
 inline size_t video_sample_limit(int64_t duration_us) {
-    return size_t(std::clamp<int64_t>(duration_us / 500000, 4, 16));
+    return size_t(std::clamp(duration_us / video_sample_interval_us, video_min_frames, video_max_frames));
 }
 
 // Indices into the source PTS table. The last slot is padded by the decoder.
@@ -21,7 +24,9 @@ video_slots(std::span<const int64_t> pts, int64_t duration_us, bool paired, size
     const size_t count = std::min(n, video_sample_limit(duration_us));
     std::vector<size_t> slots;
     if (!paired && n == count && n >= 2 && n <= std::min<size_t>(8, max_groups) &&
-        std::adjacent_find(pts.begin(), pts.end(), [](auto a, auto b) { return b - a <= 500000; }) == pts.end()) {
+        std::adjacent_find(pts.begin(), pts.end(), [](auto a, auto b) {
+            return b - a <= video_sample_interval_us;
+        }) == pts.end()) {
         for (size_t i = 0; i < n; ++i) {
             slots.push_back(i);
             if (i + 1 < n) {
