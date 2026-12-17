@@ -1390,10 +1390,23 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     const bool pending_segment = !parser.pending.empty() && !parser.segment_started;
     const auto reasoning_segments = parser.reasoning_segments + (pending_segment && parser.thinking);
     const auto text_segments = parser.text_segments + (pending_segment && !parser.thinking);
-    require_accounting(reasoning_segments <= nonempty && nonempty <= hidden);
+    auto required_text = text_segments;
+    auto required_reasoning = reasoning_segments;
+    size_t required_tools = !parser.raw.empty();
+    if (tokenizer) {
+        // Include pending bytes without mutating the parser before validation.
+        auto last = segment;
+        last.push(*tokenizer, parser.pending);
+        required_text = std::max(required_text, text_minimum + (parser.thinking ? 0 : last.count()));
+        required_reasoning = std::max(required_reasoning, reasoning_minimum + (parser.thinking ? last.count() : 0));
+        engine::QwenTokenizer::MinimumTokens tools;
+        tools.push(*tokenizer, parser.raw);
+        required_tools = tools.count();
+    }
+    require_accounting(required_reasoning <= nonempty && nonempty <= hidden);
     const auto ordinary = count - uint64_t(stopped) - reasoning;
-    const auto reserved = parser.reasoning_markers + text_segments;
-    require_accounting(reserved + !parser.raw.empty() <= ordinary);
+    const auto reserved = parser.reasoning_markers + required_text;
+    require_accounting(reserved + required_tools <= ordinary);
     // Each complete call needs an opening token, a nonempty function body,
     // and a closing token. Check the entire parsed group before publication.
     const auto max_calls = (ordinary - reserved) / 3;
@@ -1513,7 +1526,16 @@ void Output::append(S t) {
 void Output::push(S piece) {
     check(started && !terminal, "output not active", 500);
     try {
-        parser.push(piece, [&](S t) { append(std::move(t)); });
+        auto observe = [&](std::string_view bytes, bool thinking) {
+            if (!tokenizer) return;
+            if (!bytes.empty()) {
+                segment.push(*tokenizer, bytes);
+            } else {
+                (thinking ? reasoning_minimum : text_minimum) += segment.count();
+                segment = {};
+            }
+        };
+        parser.push(piece, [&](S t) { append(std::move(t)); }, observe);
     }
     catch (const engine::cli::OutputParser::Invalid& e) {
         throw Error(e.message, 502, e.code);

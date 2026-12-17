@@ -665,7 +665,7 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
         lease->permit->slot.child.cancelled = [l = lease.get()] { return l->cancelled.load(); };
         auto emit = [l = lease.get()](O event) { l->events.push_back(serialize(event)); };
         const int cached = Output::cached_count(prefix, p.prepared.tokens);
-        lease->output.reset(new Output{p.request, emit, p.prepared.tokens, cached});
+        lease->output.reset(new Output{p.request, emit, p.prepared.tokens, cached, &p.model->tokenizer});
         lease->output->start();
         return generation.release();
     });

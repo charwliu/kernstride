@@ -31,6 +31,19 @@ public:
      * @return 编码器或错误。 */
     static Result<QwenTokenizer> load(const std::filesystem::path& path);
 
+    /// 一个连续输出段的最少词元数。只保存最长词元所需的后缀和前缀代价。
+    class MinimumTokens {
+        std::string suffix_;
+        std::vector<size_t> costs_{0};
+        size_t replacement_ = 0;
+
+    public:
+        /// 追加任意分片的显示字节。整个段须使用同一个词表。
+        void push(const QwenTokenizer& tokenizer, std::string_view bytes);
+        /// 返回当前下限。包含 UTF-8 替换字符的词元按最大显示长度保守估计。
+        size_t count() const { return costs_.back(); }
+    };
+
     /// 读取 Qwen3-VL 的普通字节词表。调用方处理 NFC 和模板标记。
     static Result<QwenTokenizer> load_qwen3_vl(const std::filesystem::path& processor);
 

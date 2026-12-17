@@ -42,9 +42,30 @@ void qwen4_tokenizer(const std::filesystem::path& path) {
             ErrorCode::numerical, "Qwen4 text template or EOS differs");
     require(take(tokenizer.encode("<think>", true)) == std::vector<uint32_t>{248068},
             ErrorCode::numerical, "Qwen4 explicit control token");
+    // BPE yields err + aw + ing, but er + rawing is also a legal generation.
+    QwenTokenizer::MinimumTokens minimum;
+    minimum.push(tokenizer, "err");
+    minimum.push(tokenizer, "awing");
+    require(take(tokenizer.encode("errawing")).size() == 3 && minimum.count() == 2,
+            ErrorCode::numerical, "Minimum generation count must consider noncanonical splits");
+    minimum = {};
+    for (int i = 0; i < 1025; ++i) minimum.push(tokenizer, "a");
+    require(minimum.count() == 129, ErrorCode::numerical, "Minimum generation count across window compaction");
+    minimum = {};
+    minimum.push(tokenizer, std::string(1024, 'a') + "\xef");
+    minimum.push(tokenizer, "\xbf\xbd");
+    minimum.push(tokenizer, std::string(1024, 'a'));
+    require(minimum.count() > 100 && minimum.count() <= 257, ErrorCode::numerical, "Local UTF-8 replacement bound");
     for (uint32_t id = 0; id < 248320; ++id) {
         const auto literal = take(decoder.piece(id, SpecialTokenRendering::literal));
         const auto visible = take(decoder.piece(id, SpecialTokenRendering::omit_control));
+        minimum = {};
+        minimum.push(tokenizer, literal);
+        if (std::ranges::contains(decoder.model_end_tokens(), id)) {
+            require(minimum.count() > 1, ErrorCode::numerical, "End token rendered as a single piece");
+        } else {
+            require(minimum.count() == size_t(!literal.empty()), ErrorCode::numerical, "Single output piece split");
+        }
         require(literal.empty() == (id >= 248077) && (id < 248044 ? visible == literal : visible.empty()),
                 ErrorCode::numerical, "Qwen4 token rendering");
     }

@@ -810,7 +810,7 @@ namespace {
                         child.send("go");
                     }
                     replayable = false;
-                    auto& out = output.emplace(Output{r, event, tokens, cached});
+                    auto& out = output.emplace(Output{r, event, tokens, cached, &descriptor->tokenizer});
                     connected();
                     child.check_service();
                     if (r.stream) {

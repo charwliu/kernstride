@@ -32,6 +32,11 @@ struct OutputParser {
     }
 
     void push(std::string_view piece, auto&& append) {
+        push(piece, append, [](std::string_view, bool) {});
+    }
+
+    // An empty observation closes the current segment at a control marker.
+    void push(std::string_view piece, auto&& append, auto&& observe) {
         if (!raw.empty()) {
             raw += piece;
             return;
@@ -41,7 +46,9 @@ struct OutputParser {
         while (!pending.empty()) {
             auto i = pending.find('<');
             if (i != 0) {
-                content(i == std::string::npos ? pending.size() : i);
+                const auto bytes = std::string_view(pending).substr(0, i);
+                content(bytes.size());
+                observe(bytes, thinking);
                 if (!thinking) {
                     append(pending.substr(0, i));
                 }
@@ -50,12 +57,14 @@ struct OutputParser {
                 if (thinking) {
                     throw Invalid{"Nested reasoning marker"};
                 }
+                observe({}, thinking);
                 segment_started = false;
                 ++reasoning_markers;
                 saw_reasoning = true;
                 thinking = true;
                 pending.erase(0, begin.size());
             } else if (pending.starts_with(end)) {
+                observe({}, thinking);
                 segment_started = false;
                 ++reasoning_markers;
                 thinking = false;
@@ -69,6 +78,7 @@ struct OutputParser {
                 return;
             } else {
                 content(1);
+                observe("<", thinking);
                 if (!thinking) {
                     append("<");
                 }

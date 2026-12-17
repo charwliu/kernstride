@@ -12,6 +12,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "kernstride/qwen_tokenizer.hpp"
 #include "../output_parser.hpp"
 #include "image_grid.hpp"
 #include "server_limits.hpp"
@@ -222,11 +223,14 @@ struct Output {
     const Request& r;
     std::function<void(O)> emit;
     int tokens, cached;
+    const engine::QwenTokenizer* tokenizer = nullptr;
     S text, id = uid(r.chat ? "chatcmpl-" : "resp_"), mid = uid("msg_");
     long created = time(nullptr);
     int seq = 0;
     A items;
     engine::cli::OutputParser parser{r.reasoning, {}, {}};
+    engine::QwenTokenizer::MinimumTokens segment;
+    size_t text_minimum = 0, reasoning_minimum = 0;
     bool started = false, terminal = false;
     static int cached_count(const V& prefix, int tokens);
     O finish_worker(const A& record, int budget, uint64_t& next);

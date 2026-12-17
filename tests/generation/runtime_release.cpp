@@ -14,6 +14,56 @@ static void expect_error(int status, const S& code, F action) {
     throw Error("expected " + code);
 }
 
+static void output_minimum(const engine::QwenTokenizer& tokenizer) {
+    const S repeated(129, 'a');
+    const S ping = "<tool_call><function=ping></function></tool_call>";
+    O stats{{"draft_tokens", 0}, {"accepted_draft_tokens", 0}, {"rejected_draft_tokens", 0},
+            {"verification_batches", 0}, {"max_physical_rows", 0}, {"max_valid_rows", 0}, {"max_draft_depth", 0}};
+    for (bool chat : {false, true}) {
+        O input{{"model", "fixture"}, {"stream", true}};
+        input[chat ? "messages" : "input"] = A{O{{"role", "user"}, {"content", "hi"}}};
+        Request request(input, chat, false);
+        request.tools["ping"] = O{{"parameters", O{{"type", "object"}}}};
+        request.parallel = true;
+        auto trial = [&](const S& bytes, int count, int reasoning, bool valid, bool stopped = true) {
+            size_t events = 0;
+            Output output{request, [&](O) { ++events; }, 10, 0, &tokenizer};
+            output.start();
+            for (char byte : bytes) output.push(S(1, byte));
+            const auto before = events;
+            uint64_t position = 7;
+            auto finish = [&] { output.finish_worker(A{count, stopped, count + 9, reasoning, stats}, count, position); };
+            if (valid) {
+                finish();
+                check(output.terminal && position == uint64_t(count + 9), "valid tokenizer accounting");
+            } else {
+                expect_error(502, "invalid_model_output", finish);
+                check(!output.terminal && position == 7 && events == before, "published impossible output");
+            }
+        };
+        // Qwen4 has an eight-byte 'a' piece. A longer split is legal too.
+        trial("<|im_end|>", 2, 0, false);
+        trial("errawing", 3, 0, true);
+        trial(repeated, 2, 0, false);
+        trial(repeated, 17, 0, false);
+        trial(repeated, 18, 0, true);
+        trial(repeated, 130, 0, true);
+        const auto hidden = "<think>" + repeated + "</think>";
+        trial(hidden, 4, 1, false);
+        trial(hidden, 20, 16, false);
+        trial(hidden, 20, 17, true);
+        trial("<think>" + repeated, 17, 16, false, false);
+        trial("<think>" + repeated, 18, 17, true, false);
+        trial(ping, 4, 0, false);
+        trial(ping, 9, 0, false);
+        trial(ping, 10, 0, true);
+        trial(ping + " " + ping, 19, 0, false);
+        trial(ping + " " + ping, 20, 0, true);
+        trial(repeated + hidden + ping, 45, 17, false);
+        trial(repeated + hidden + ping, 46, 17, true);
+    }
+}
+
 static void exit_worker(Child& child) {
     child.start({"--exit-now"});
     siginfo_t info{};
@@ -749,6 +799,7 @@ int main(int argc, char** argv) try {
     check(argc == 2 || argc == 3, "usage: ks_runtime_release MODEL_DIR [CUSTOM_VOICE_DIR]");
     auto tokenizer = engine::QwenTokenizer::load(argv[1]);
     check(bool(tokenizer), "tokenizer");
+    output_minimum(*tokenizer);
     opt.expert_mib = 0;
     shared_memory.create(fs::temp_directory_path().string(), 16ULL << 30, 16ULL << 30, 0);
     for (size_t i = 0; i < runtime.slots.size(); ++i) {

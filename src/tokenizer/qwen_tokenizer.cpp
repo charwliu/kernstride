@@ -159,6 +159,19 @@ struct QwenTokenizer::Impl {
     std::vector<std::string> byte_pieces;                 ///< 保持原始字节词表的存储地址。
     std::unordered_map<std::string_view, uint32_t> ranks; ///< Qwen4 字节片段的词表秩。
     std::vector<Trie> trie{1};                            ///< 显式启用时匹配控制标记。
+    // Decoding can emit control pieces even when ordinary BPE cannot.
+    std::unordered_map<std::string_view, uint32_t> controls;
+    std::array<std::vector<size_t>, 256> ending_lengths;
+    size_t longest = 1;
+    void index_output() {
+        for (const auto& piece : byte_pieces) {
+            if (piece.size() <= 1) continue;
+            longest = std::max(longest, piece.size());
+            auto& lengths = ending_lengths[uint8_t(piece.back())];
+            if (std::ranges::find(lengths, piece.size()) == lengths.end()) lengths.push_back(piece.size());
+        }
+        for (auto& lengths : ending_lengths) std::ranges::sort(lengths);
+    }
     /** @brief 对一个普通片段合并。 @param word 原始字节。 @param out 输出追加位置。 */
     void bpe(std::string_view word, std::vector<uint32_t>& out) const {
         require(word.size() <= 1024 * 1024, ErrorCode::resource_limit, "Qwen BPE piece exceeds1MiB");
@@ -257,6 +270,7 @@ Result<QwenTokenizer> QwenTokenizer::load_qwen3_vl(const std::filesystem::path& 
             require(it != impl->ranks.end(), ErrorCode::invalid_format, "Incomplete BPE alphabet");
             impl->byte_ids[i] = it->second;
         }
+        impl->index_output();
         return QwenTokenizer(impl);
     });
 }
@@ -283,7 +297,6 @@ Result<QwenTokenizer> QwenTokenizer::load(const std::filesystem::path& input) {
 Result<QwenTokenizer> QwenTokenizer::from_metadata(const json::Value& metadata) {
     return attempt([&] {
         auto decoder = take(QwenPieceDecoder::from_metadata(metadata)); // 同时验证全部词表、类型和固定EOG/PAD。
-        (void)decoder;
         for (auto key :
              {"tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token", "tokenizer.ggml.add_space_prefix"}) {
             if (const auto* value = metadata.find(key)) {
@@ -311,6 +324,11 @@ Result<QwenTokenizer> QwenTokenizer::from_metadata(const json::Value& metadata) 
                 continue;
             }
             special.push_back(text);
+            // The worker counts an end token but never emits its literal bytes.
+            if (!std::ranges::contains(decoder.model_end_tokens(), id)) {
+                impl->byte_pieces[id] = text;
+                impl->controls.emplace(impl->byte_pieces[id], id);
+            }
             size_t node = 0;
             for (uint8_t byte : text) {
                 auto it = impl->trie[node].next.find(byte);
@@ -347,9 +365,48 @@ Result<QwenTokenizer> QwenTokenizer::from_metadata(const json::Value& metadata) 
             require(it != vocab.end(), ErrorCode::invalid_format, "Missing Qwen byte token");
             impl->byte_ids[byte] = it->second;
         }
+        impl->index_output();
         return QwenTokenizer(std::move(impl));
     });
 }
+void QwenTokenizer::MinimumTokens::push(const QwenTokenizer& tokenizer, std::string_view bytes) {
+    const auto& vocab = *tokenizer.impl_;
+    const auto window = 3 * vocab.longest;
+    for (char byte : bytes) {
+        suffix_ += byte;
+        // Every byte has a token. Try all longer pieces ending here, even
+        // across transport boundaries, without imposing canonical BPE merges.
+        size_t best = costs_.back() + 1;
+        for (auto length : vocab.ending_lengths[uint8_t(byte)]) {
+            if (length > suffix_.size()) break;
+            const auto start = suffix_.size() - length;
+            if (costs_[start] + 1 >= best) continue;
+            const auto piece = std::string_view(suffix_).substr(start);
+            if (vocab.ranks.contains(piece) || vocab.controls.contains(piece)) best = costs_[start] + 1;
+        }
+        costs_.push_back(best);
+        // Invalid UTF-8 can expand each raw byte to three bytes. Allow any
+        // piece crossing U+FFFD up to that bound. Its three bytes can span
+        // several tokens, so revisit all three endpoints when it completes.
+        const auto end = suffix_.size();
+        const bool replaced = suffix_.ends_with("\xef\xbf\xbd");
+        if (replaced) replacement_ = end;
+        if (replacement_ && end - replacement_ < window) {
+            for (size_t i = replaced ? end - 2 : end; i <= end; ++i) {
+                const auto first = costs_.begin() + (i > window ? i - window : 0);
+                const auto last = costs_.begin() + std::min(i, replacement_);
+                costs_[i] = std::min(costs_[i], 1 + *std::min_element(first, last));
+            }
+        }
+        // Amortize compaction while retaining every possible unfinished piece.
+        if (end >= 2 * window) {
+            suffix_.erase(0, window);
+            costs_.erase(costs_.begin(), costs_.begin() + window);
+            replacement_ = replacement_ > window ? replacement_ - window : 0;
+        }
+    }
+}
+
 Result<std::vector<uint32_t>> QwenTokenizer::encode(std::string_view text, bool recognize_control) const {
     return attempt([&] {
         require(bool(impl_), ErrorCode::invalid_argument, "Moved Qwen tokenizer");
