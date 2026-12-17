@@ -756,6 +756,19 @@ with tempfile.TemporaryDirectory() as directory:
             runtime_status(dict(report, sessions=[racing]), True)
             runtime_status(dict(report, sessions=[dict(racing, recovery_attempts=1)]), True)
 
+            # Read errors require a spawned child. The first reply is read in warming.
+            for code in ("worker_exit", "worker_timeout", "invalid_worker_reply"):
+                for stage in ("loading", "warming"):
+                    diagnostic = dict(failed, failure=stage, failure_code=code)
+                    runtime_status(dict(closed, sessions=[diagnostic]), stage == "warming")
+
+            # The second retry replaces the first event before incrementing the counter.
+            for base, state in ((report, racing), (report, session), (closed, failed)):
+                for stage in ("loading", "recovering"):
+                    for attempts in (1, 2):
+                        event = dict(state, recovery_attempts=attempts, recovery_stage=stage, recovery_reason="spawn")
+                        runtime_status(dict(base, sessions=[event]), attempts == 1 or stage == "recovering")
+
             # Writes occur only when submitting a request or continuing a worker handshake.
             for stage, command, width, ok in (
                 ("ready", "", 0, True), ("pin", "cache.pin", 0, True), ("restore", "cache.resume", 0, False),

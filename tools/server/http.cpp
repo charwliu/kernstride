@@ -382,7 +382,7 @@ namespace {
                     if (pid > 0) {
                         kill(pid, SIGKILL);
                     }
-                    throw Error("worker timeout", 503);
+                    throw Error("worker timeout", 503, failure_code);
                 }
                 char b[8192];
                 scanned = pending.size();
@@ -393,6 +393,7 @@ namespace {
                 if (n <= 0 && slot >= 0) {
                     check_device_denial();
                     failure_code = "worker_exit";
+                    throw Error("worker read", 503, failure_code);
                 }
                 check(n > 0, "worker read", 503);
                 pending.append(b, n);

@@ -76,6 +76,7 @@ assert events[-1]["type"] == "response.failed"
 first, last = events[0]["response"], events[-1]["response"]
 assert all(first[k] == last[k] for k in ("id", "model", "created_at"))
 assert last["status"] == "failed" and last["error"]["message"]
+assert last["error"]["code"] == "worker_exit" and last["error"]["type"] == "server_error", last["error"]
 text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
 assert text and last["output"][0]["content"][0]["text"] == text
 PYTHON

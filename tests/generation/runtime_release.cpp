@@ -197,12 +197,20 @@ static void worker_errors() {
             exited.line();
             throw Error("accepted worker EOF");
         } catch (const Error& e) {
-            check(e.status == 503 && (bytes ? e.code == "device_memory_limit" : S(e.what()) == "worker read"),
+            check(e.status == 503 && e.code == exited.failure_code && (bytes || S(e.what()) == "worker read"),
                   "worker EOF classification");
         }
         check(exited.failure_code == S(bytes ? "device_memory_limit" : "worker_exit"), "EOF diagnostic");
     }
     denied = 0;
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "worker timeout socket");
+    Child stalled;
+    stalled.slot = 0;
+    stalled.fd = pair[0];
+    expect_error(503, "worker_timeout", [&] { stalled.line(0); });
+    ::close(pair[1]);
+    check(S(stalled.failure_code) == "worker_timeout", "timeout diagnostic");
     for (auto raw : {"{bad", R"({"cached":5,"cached":9})", R"([{"a":1,"\u0061":2}])"}) {
         worker.pending = S(raw) + "\n";
         expect_error(503, "invalid_worker_reply", [&] { worker.receive(); });

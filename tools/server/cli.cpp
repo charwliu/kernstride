@@ -383,8 +383,9 @@ namespace {
             check(!busy && phase == "failed" && active(failure) && (failure != "loading" || !attempts) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
                        (code == "device_memory_limit" && denied) ||
-                       code == "worker_timeout" || (code == "worker_write" && writes) ||
-                       (code == "worker_exit" && !denied) || code == "invalid_worker_reply" ||
+                       (code == "worker_write" && writes) ||
+                       (failure != "loading" && (code == "worker_timeout" || code == "invalid_worker_reply" ||
+                                                 (code == "worker_exit" && !denied))) ||
                        (code == "worker_execution_failed" && !startup(failure) && !denied) ||
                        (code == "worker_initialization_failed" && initializing(failure) && !denied) ||
                        (code == "worker_recovery_exhausted" && attempts == 2 &&
@@ -400,7 +401,9 @@ namespace {
         if (stage.empty() && reason.empty()) {
             check(!attempts, error);
         } else {
-            check((attempts || (busy && startup(phase))) &&
+            // The second event is published before the count reaches two.
+            // Only the first spawn can have been attempted in loading.
+            check((attempts || (busy && startup(phase))) && (stage != "loading" || attempts < 2) &&
                       ((reason == "spawn" && spawning(stage)) ||
                        ((reason == "worker_exit" || reason == "worker_timeout") && initializing(stage))),
                   error);
