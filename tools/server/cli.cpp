@@ -369,7 +369,7 @@ namespace {
               error);
 
         const auto capacity = checked_context(get(entry, "capacity"), error);
-        bounded("position", capacity);
+        const auto position = bounded("position", capacity);
         const auto at = bounded("pinned_position", capacity);
         const auto bytes = bounded("pinned_bytes", snapshot_limit);
         const auto& source = text("pinned_source");
@@ -382,13 +382,21 @@ namespace {
 
         const auto slots = bounded("expert_slots", 40 * 256);
         const auto rows = bounded("prefill_row_limit", slots && slots < 256 ? slots / 8 : 2048);
-        if (slots) {
+        const auto pool = report.at("shared_expert_bytes").to_number<uint64_t>();
+        if (!failure.empty()) {
+            // Resident::close clears the allocation but retains the denied sample and failure diagnostics.
+            check(!bounded("reserved_bytes") && !bounded("device_bytes") && !bounded("device_peak_bytes") &&
+                      !position && !slots && !rows,
+                  error);
+        } else if (pool) {
+            // Runtime reports omit the quantization width. Both supported layouts share the same pool.
+            check(slots == expert_slot_count(pool, 4) || slots == expert_slot_count(pool, 8), error);
             const auto& mode = report.at("mode");
             // DFlash2 does not report its configured verification width here. Four rows is the minimum.
             const unsigned minimum = mode == "native" ? 8 : mode == "mtp" ? 72 : 32;
-            check(slots >= minimum && (slots >= 256 || rows) &&
-                      report.at("shared_expert_bytes").to_number<uint64_t>() > 0,
-                  error);
+            check(slots >= minimum && (slots >= 256 || rows), error);
+        } else {
+            check(!slots, error);
         }
         bounded("expert_cross_session_hits", bounded("expert_hits"));
         bounded("expert_evictions", bounded("expert_misses"));
@@ -441,6 +449,7 @@ namespace {
         auto remaining_device = device;
         auto remaining_reserved = reserved;
         auto available = limit;
+        deduct(remaining_reserved, sizeof(engine::runtime::WorkerMemory::Header));
         deduct(remaining_reserved, count("shared_ram_bytes"));
         deduct(remaining_reserved, count("preview_host_bytes"));
         for (auto key : {"shared_expert_bytes", "preview_device_bytes"}) {
@@ -487,8 +496,8 @@ namespace {
             validate_allocation(entry);
             validate_resources(entry);
         }
-        // Reservations also include the shared header and optional expert pool metadata.
-        check(remaining_device == 0 && remaining_reserved > 0 && device - rejected <= available &&
+        // The expert pool can also have alignment padding and directory metadata.
+        check(remaining_device == 0 && device - rejected <= available &&
                   reserved - rejected <= budget, error);
     }
 

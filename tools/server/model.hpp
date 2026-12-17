@@ -104,12 +104,15 @@ inline uint64_t effective_ram_bytes() {
     const auto* header = engine::runtime::memory.data;
     return header ? header->capacity : uint64_t(opt.ram) << 20;
 }
+inline uint32_t expert_slot_count(uint64_t bytes, unsigned bits) {
+    const uint64_t per_slot = ((bits == 4 ? 432ULL : 816ULL) << 20) / 256;
+    return static_cast<uint32_t>(std::min<uint64_t>(40 * 256, bytes / per_slot));
+}
 inline uint32_t expert_slots(const O& entry) {
     if (!opt.expert_mib) {
         return 0;
     }
-    const auto bits = entry.at("descriptor").at("bits").to_number<unsigned>();
-    return std::min(40u * 256u, unsigned(opt.expert_mib) * 256u / (bits == 4 ? 432u : 816u));
+    return expert_slot_count(uint64_t(opt.expert_mib) << 20, entry.at("descriptor").at("bits").to_number<unsigned>());
 }
 inline uint32_t expert_rows(const O& entry) {
     auto n = expert_slots(entry);
