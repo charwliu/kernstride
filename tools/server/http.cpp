@@ -268,6 +268,39 @@ namespace {
                 pending.append(b, n);
             }
         }
+        // A one-shot media worker must both close its reply stream and exit.
+        // EOF alone is insufficient (the worker can shut down its write side).
+        void finish_media(int expected) {
+            require_reply(pending.empty());
+            const auto limit = AdmissionClock::now() + std::chrono::seconds(6);
+            for (;;) {
+                check_service();
+                check_drain();
+                require_reply(AdmissionClock::now() < limit);
+                int status = 0;
+                const auto result = waitpid(pid, &status, WNOHANG);
+                if (result < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (result == pid || (result < 0 && errno == ECHILD)) {
+                    pid = -1;
+                }
+                require_reply(result >= 0);
+                char extra;
+                ssize_t n;
+                do {
+                    n = recv(fd, &extra, 1, MSG_DONTWAIT);
+                }
+                while (n < 0 && errno == EINTR);
+                if (result > 0) {
+                    check_service();
+                    require_reply(n == 0 && WIFEXITED(status) && WEXITSTATUS(status) == expected);
+                    return;
+                }
+                require_reply(n == 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)));
+                usleep(2000);
+            }
+        }
         void require_reply(bool valid) {
             if (!valid) {
                 failure_code = "invalid_worker_reply";
@@ -902,8 +935,15 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
         }
         const auto* stats = plan[4].if_array();
         const auto extent = std::min<int64_t>(1024, std::max(w, h));
-        return stats && stats->size() == 5 && integer(stats->front(), 1, extent * extent) &&
-               std::ranges::all_of(*stats, [&](const V& n) { return integer(n, 0, stats->front().as_int64()); });
+        if (!stats || stats->size() != 5 || !integer(stats->front(), 1, extent * extent) ||
+            !std::ranges::all_of(*stats, [&](const V& n) { return integer(n, 0, stats->front().as_int64()); })) {
+            return false;
+        }
+        // image_statistics: strong edges imply contrast. Contrast and Laplacian
+        // responses may overlap each other, but neither can occur on flat pixels.
+        const auto nonflat = stats->front().as_int64() - stats->back().as_int64();
+        const auto contrast = (*stats)[1].as_int64();
+        return (*stats)[2].as_int64() <= contrast && contrast <= nonflat && (*stats)[3].as_int64() <= nonflat;
     }
     if (args[3] != "video" || args.size() < 7 || plan.size() != 10 || !plan[3].is_bool() ||
         (plan[9] != "sdr-v1" && plan[9] != "hdr-to-sdr-v1") || !plan[4].is_array() ||
@@ -954,6 +994,7 @@ A media_plan(const std::vector<S>& args, const MediaControl& control) {
     try {
         p.start(args);
         result = p.line();
+        p.finish_media(result == "media_limit" || result == "media_invalid" ? 2 : 0);
     }
     catch (const Error& e) {
         if (p.pid > 0) {

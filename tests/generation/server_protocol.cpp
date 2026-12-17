@@ -1,3 +1,4 @@
+#include <csignal>
 #include <sys/wait.h>
 #include "../../tools/server/response_write.hpp"
 #include "../../src/metal/dispatch_policy.hpp"
@@ -1029,6 +1030,24 @@ int main(int argc, char** argv) {
         if (S(argv[2]) == "resource") { puts("media_unavailable"); return 3; }
         if (S(argv[2]) == "exit") return 1;
         if (S(argv[2]) == "invalid") { puts("media_invalid"); return 2; }
+        if (S(argv[2]) == "limit") { puts("media_limit"); return 2; }
+        if (S(argv[2]).starts_with("reply-")) {
+            const S action = argv[2];
+            puts("[32,32,[0],1]");
+            if (action == "reply-extra") puts("media_invalid");
+            fflush(stdout);
+            if (action == "reply-failure") return 3;
+            if (action == "reply-signal") raise(SIGKILL);
+            if (action == "reply-tail") {
+                usleep(50000);
+                putchar('x');
+            }
+            if (action == "reply-hang") {
+                shutdown(STDOUT_FILENO, SHUT_WR);
+                sleep(3);
+            }
+            return 0;
+        }
         if (S(argv[2]) == "wait") { sleep(3); return 0; }
         if (S(argv[2]) == "fixture") { puts(argv[3]); return 0; }
         const bool decode = S(argv[2]) == "decode";
@@ -1080,7 +1099,7 @@ int main(int argc, char** argv) {
     opt.exe = fs::canonical(argv[0]);
     auto worker_error = [](S action, MediaControl control, int expected, S code) {
         try {
-            media_plan({"--media-worker", action}, control);
+            media_plan({"--media-worker", action, "unused", "image", "0", "-1"}, control);
         } catch (const Error& e) {
             check(e.status == expected && e.code == code, "media error classification");
             return;
@@ -1090,6 +1109,9 @@ int main(int argc, char** argv) {
     worker_error("resource", {}, 503, "media_worker_failed");
     worker_error("exit", {}, 503, "media_worker_failed");
     worker_error("invalid", {}, 400, "invalid_request");
+    worker_error("limit", {}, 413, "invalid_request");
+    for (S action : {"reply-failure", "reply-signal", "reply-extra", "reply-tail"})
+        worker_error(action, {}, 503, "media_worker_failed");
     auto bad_plan = [](const S& data, S kind = "image", S mode = "") {
         std::vector<S> args{"--media-worker", "fixture", data, kind, "0", "-1"};
         if (!mode.empty()) args.push_back(mode);
@@ -1105,6 +1127,10 @@ int main(int argc, char** argv) {
                    "[32,32,[0],9]", "[8192,8192,[0],1]", "[32,32,[0],1,[]]"}) bad_plan(data);
     bad_plan("[32,32,[0],1,[8,9,0,0,0]]", "image", "statistics");
     bad_plan("[32,32,[0],1,[1025,0,0,0,0]]", "image", "statistics");
+    for (S counts : {"8,1,2,0,0", "8,4,0,0,5", "8,0,0,4,5"})
+        bad_plan("[32,32,[0],1,[" + counts + "]]", "image", "statistics");
+    media_plan({"--media-worker", "fixture", "[32,32,[0],1,[153,18,18,18,135]]", "image", "0", "-1", "statistics"});
+    media_plan({"--media-worker", "fixture", "[32,32,[0],1,[8,0,0,8,0]]", "image", "0", "-1", "statistics"});
     bad_plan("[32,32,[0,1,2,3,4],false,[0,1,2,3,4],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]", "video", "paired");
     bad_plan("[32,32,[0,600000,600000,1200000,1200000,1800000,1800000,2400000,2400000],true,"
              "[0,1,1,2,2,3,3,4,4],1,[1,0,0,1,0,0],0,2499999,\"sdr-v1\"]", "video", "auto");
@@ -1150,6 +1176,13 @@ int main(int argc, char** argv) {
     MediaControl cancel;
     cancel.cancelled = [checks = 0]() mutable { return ++checks > 1; };
     worker_error("wait", cancel, 499, "cancelled");
+    const auto started = AdmissionClock::now();
+    slow.deadline = started + std::chrono::milliseconds(200);
+    worker_error("reply-hang", slow, 504, "service_timeout");
+    const auto revoke = AdmissionClock::now() + std::chrono::milliseconds(200);
+    cancel.cancelled = [revoke] { return AdmissionClock::now() >= revoke; };
+    worker_error("reply-hang", cancel, 499, "cancelled");
+    check(AdmissionClock::now() - started < std::chrono::seconds(2), "media reap ignored deadline or cancellation");
     auto& header = *engine::runtime::memory.data;
     const S previewURL = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\ngrid", false);
     {
