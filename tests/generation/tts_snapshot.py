@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-build, base = (Path(arg).resolve() for arg in sys.argv[1:])
+build, base, *custom = (Path(arg).resolve() for arg in sys.argv[1:])
 exe = build / "kernstride"
 api = ctypes.CDLL(str(build / "libks_inference.dylib"))
 api.ks_model_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p]
@@ -17,12 +17,12 @@ api.ks_model_open.restype = ctypes.c_void_p
 api.ks_error_message.restype = ctypes.c_char_p
 
 
-def link_snapshot(root, component):
+def link_snapshot(root, component, snapshot=base):
     # Only metadata is needed for the rejected component. Never modify the source.
     for folder in ("", "speech_tokenizer"):
         (root / folder).mkdir(exist_ok=True)
-        for source in (base / folder).iterdir():
-            if source.name == "speech_tokenizer" or source.relative_to(base) == component:
+        for source in (snapshot / folder).iterdir():
+            if source.name == "speech_tokenizer" or source.relative_to(snapshot) == component:
                 continue
             (root / folder / source.name).symlink_to(source)
 
@@ -79,11 +79,11 @@ def reference_checks(root, key):
         trial(sample * size, 48001, 48000, valid=size != 24002)
 
 
-def check_config(component, section, key, expected, wrong):
+def check_config(snapshot, component, section, key, expected, wrong):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        link_snapshot(root, component)
-        config = json.loads((base / component).read_text())
+        link_snapshot(root, component, snapshot)
+        config = json.loads((snapshot / component).read_text())
         target = config
         for name in section:
             target = target[name]
@@ -99,11 +99,33 @@ def check_config(component, section, key, expected, wrong):
             assert api.ks_error_code() == 400 and key.encode() in api.ks_error_message(), api.ks_error_message()
 
 
+main = Path("config.json")
+codec = Path("speech_tokenizer/config.json")
 talker = ("talker_config",)
-check_config(Path("config.json"), talker, "codec_eos_token_id", 2150, 2151)
-check_config(Path("config.json"), talker, "num_code_groups", 16, 8)
-check_config(Path("config.json"), talker + ("code_predictor_config",), "num_code_groups", 16, 8)
-check_config(Path("speech_tokenizer/config.json"), (), "decode_upsample_rate", 1920, 960)
+for snapshot in (base, *custom):
+    for component, section, key, expected, wrong in (
+        (main, (), "im_start_token_id", 151644, 151645),
+        (main, (), "assistant_token_id", 77091, 77092),
+        (main, (), "tts_pad_token_id", 151671, 151672),
+        (main, (), "tts_bos_token_id", 151672, 151671),
+        (main, (), "tts_eos_token_id", 151673, 151672),
+        (main, talker, "codec_pad_id", 2148, 2149),
+        (main, talker, "codec_bos_id", 2149, 2150),
+        (main, talker, "codec_eos_token_id", 2150, 2151),
+        (main, talker, "codec_think_id", 2154, 2155),
+        (main, talker, "codec_think_bos_id", 2156, 2157),
+        (main, talker, "codec_think_eos_id", 2157, 2156),
+        (main, talker, "num_code_groups", 16, 8),
+        (main, talker + ("code_predictor_config",), "num_code_groups", 16, 8),
+        (codec, (), "input_sample_rate", 24000, 16000),
+        (codec, (), "output_sample_rate", 24000, 16000),
+        (codec, (), "encode_downsample_rate", 1920, 960),
+        (codec, (), "decode_upsample_rate", 1920, 960),
+        (codec, (), "encoder_valid_num_quantizers", 16, 8),
+        (codec, ("encoder_config",), "sampling_rate", 24000, 16000),
+        (codec, ("decoder_config",), "num_quantizers", 16, 8),
+    ):
+        check_config(snapshot, component, section, key, expected, wrong)
 
 
 for key in ("encoder.encoder.layers.0.conv.weight", "decoder.pre_conv.conv.weight",

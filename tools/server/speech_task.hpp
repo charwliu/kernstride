@@ -524,7 +524,7 @@ struct SpeechTask {
                     const auto* audio = obj.if_contains("audio");
                     check_pcm(type == "speech.audio" && get(obj, "format") == "pcm_s16le" &&
                               pcm_integer(obj, "channels") == 1 && pcm_integer(obj, "start_frame") == frames &&
-                              (plan->qwen ? hz == 24000 : (hz >= 8000 && hz <= 96000)) && (!rate || rate == hz) &&
+                              (plan->qwen ? hz == engine::gpu::speech_sample_rate : (hz >= 8000 && hz <= 96000)) && (!rate || rate == hz) &&
                               count && count <= 4096 && frames <= 500000000 - count && audio && audio->is_string() &&
                               audio->as_string().size() == 4 * ((2 * count + 2) / 3));
                     S samples;

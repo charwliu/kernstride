@@ -127,18 +127,47 @@ struct QwenSpeech {
     QwenSpeechOptions options;
     uint64_t deviceBytes = 0;
 
+    static void require_value(const O& config, const char* key, unsigned expected) {
+        check(get(config, key) == expected, "unsupported Qwen3-TTS "s + key);
+    }
+
+    static const O& section(const O& config, const char* key) {
+        const auto* value = config.if_contains(key);
+        check(value && value->is_object(), "invalid Qwen3-TTS "s + key);
+        return value->as_object();
+    }
+
     static const O& talker_config(const O& config) {
-        const auto* talker = config.if_contains("talker_config");
-        check(talker && talker->is_object(), "missing Qwen3-TTS talker configuration");
-        const auto& cfg = talker->as_object();
-        check(get(cfg, "hidden_size") == 2048, "unsupported Qwen3-TTS hidden size");
-        check(get(cfg, "codec_eos_token_id") == engine::gpu::speech_codec_eos, "unsupported Qwen3-TTS codec_eos_token_id");
-        check(get(cfg, "num_code_groups") == engine::gpu::speech_code_groups, "unsupported Qwen3-TTS num_code_groups");
-        const auto* predictor = cfg.if_contains("code_predictor_config");
-        check(predictor && predictor->is_object() &&
-                  get(predictor->as_object(), "num_code_groups") == engine::gpu::speech_code_groups,
+        const auto& cfg = section(config, "talker_config");
+        require_value(config, "im_start_token_id", engine::gpu::speech_im_start);
+        require_value(config, "assistant_token_id", engine::gpu::speech_assistant);
+        require_value(config, "tts_pad_token_id", engine::gpu::speech_tts_pad);
+        require_value(config, "tts_bos_token_id", engine::gpu::speech_tts_bos);
+        require_value(config, "tts_eos_token_id", engine::gpu::speech_tts_eos);
+        require_value(cfg, "hidden_size", 2048);
+        require_value(cfg, "codec_pad_id", engine::gpu::speech_codec_pad);
+        require_value(cfg, "codec_bos_id", engine::gpu::speech_codec_bos);
+        require_value(cfg, "codec_eos_token_id", engine::gpu::speech_codec_eos);
+        require_value(cfg, "codec_think_id", engine::gpu::speech_codec_think);
+        require_value(cfg, "codec_think_bos_id", engine::gpu::speech_codec_think_bos);
+        require_value(cfg, "codec_think_eos_id", engine::gpu::speech_codec_think_eos);
+        require_value(cfg, "num_code_groups", engine::gpu::speech_code_groups);
+        const auto& predictor = section(cfg, "code_predictor_config");
+        check(get(predictor, "num_code_groups") == engine::gpu::speech_code_groups,
               "unsupported Qwen3-TTS code_predictor_config.num_code_groups");
         return cfg;
+    }
+
+    static void check_codec(const O& cfg) {
+        check(field(cfg, "model_type") == "qwen3_tts_tokenizer_12hz", "expected Qwen3-TTS 12Hz tokenizer");
+        require_value(cfg, "input_sample_rate", engine::gpu::speech_sample_rate);
+        require_value(cfg, "output_sample_rate", engine::gpu::speech_sample_rate);
+        require_value(cfg, "encode_downsample_rate", engine::gpu::speech_samples_per_frame);
+        require_value(cfg, "decode_upsample_rate", engine::gpu::speech_samples_per_frame);
+        // The encoder declares 32 quantizers but only 16 are used for speech.
+        require_value(cfg, "encoder_valid_num_quantizers", engine::gpu::speech_code_groups);
+        require_value(section(cfg, "encoder_config"), "sampling_rate", engine::gpu::speech_sample_rate);
+        require_value(section(cfg, "decoder_config"), "num_quantizers", engine::gpu::speech_code_groups);
     }
 
     QwenSpeech(P model, const O& config, S binary) :
@@ -153,11 +182,7 @@ struct QwenSpeech {
         }
         check(codecFiles.contains("model.safetensors") && codecFiles.contains("config.json"),
               "missing speech tokenizer");
-        const auto cfg = object(codec / "config.json");
-        check(field(cfg, "model_type") == "qwen3_tts_tokenizer_12hz" && get(cfg, "output_sample_rate") == 24000,
-              "expected Qwen3-TTS 12Hz tokenizer");
-        check(get(cfg, "decode_upsample_rate") == engine::gpu::speech_samples_per_frame,
-              "unsupported Qwen3-TTS decode_upsample_rate");
+        check_codec(object(codec / "config.json"));
         auto inspect = [](const P& directory, const Files& files, engine::DType dtype) {
             for (const auto& [name, _] : files) {
                 check(!name.ends_with(".safetensors") || name == "model.safetensors",
@@ -210,7 +235,7 @@ struct QwenSpeech {
                            {"backend", "metal-tensor"},
                            {"identity", identity},
                            {"variant", base ? "base" : "custom_voice"},
-                           {"sample_rate", 24000},
+                           {"sample_rate", engine::gpu::speech_sample_rate},
                            {"tasks", A{"speech.synthesize"}},
                            {"inputs", base ? A{"text", "audio"} : A{"text"}},
                            {"outputs", A{"pcm_s16le", "wav"}},

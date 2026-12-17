@@ -5,7 +5,7 @@ shift
 case $# in
     0) audit=speech ;;
     2) audit=qwen_tts
-       python3 tests/generation/tts_snapshot.py "$build" "$2" ;;
+       python3 tests/generation/tts_snapshot.py "$build" "$2" "$1" ;;
     *) echo "usage: speech.sh BUILD [CUSTOM_VOICE BASE]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/ks-speech-test.XXXXXX")

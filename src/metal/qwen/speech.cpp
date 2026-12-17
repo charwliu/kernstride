@@ -447,7 +447,7 @@ namespace {
         using F = AudioTensor::F;
         auto target = tokenizer.encode(text);
         ensure(target && !target->empty(), "Invalid speech text");
-        std::vector<unsigned> ids{151644, 77091, 198, 151671, 151672};
+        std::vector<unsigned> ids{speech_im_start, speech_assistant, 198, speech_tts_pad, speech_tts_bos};
         Codes codes;
         if (!transcript.empty()) {
             auto t = tokenizer.encode(transcript);
@@ -456,7 +456,7 @@ namespace {
             codes = m.encode(ref);
         }
         ids.insert(ids.end(), target->begin(), target->end());
-        ids.push_back(151673);
+        ids.push_back(speech_tts_eos);
         F spk = ref.empty() ? m.embedding(id) : m.speaker(ref);
         F in;
         for (auto i : ids) {
@@ -478,13 +478,13 @@ namespace {
             TTS::add(e, textRow(i));
             in.insert(in.end(), e.begin(), e.end());
         };
-        for (unsigned token : {2154u, 2156u, language, 2157u}) {
+        for (unsigned token : {speech_codec_think, speech_codec_think_bos, language, speech_codec_think_eos}) {
             append(m.embedding(token), 3);
         }
         append(spk, 3);
-        append(m.embedding(2148), 4);
+        append(m.embedding(speech_codec_pad), 4);
         unsigned textIndex = 5;
-        append(m.embedding(2149), textIndex++);
+        append(m.embedding(speech_codec_bos), textIndex++);
         for (auto& frame : codes) {
             auto e = m.embedding(frame[0]);
             for (unsigned g = 1; g < speech_code_groups; g++) {

@@ -129,7 +129,7 @@ static bool read_reference_pcm(const ks::O& request, std::vector<float>& samples
     if (bytes <= 0 || bytes % sizeof(float)) return false;
     const auto n = size_t(bytes) / sizeof(float);
     // AVAudioConverter can round a fractional output frame in either direction.
-    const auto scaled = uint64_t(count) * 24000;
+    const auto scaled = uint64_t(count) * engine::gpu::speech_sample_rate;
     if (n < scaled / hz || n > (scaled + hz - 1) / hz) return false;
     samples.resize(n);
     input.seekg(0);
@@ -180,7 +180,7 @@ int qwen_tts_worker() {
                         }
                         std::cout << serialize(O{
                                          {"type", "speech.audio"},
-                                         {"sample_rate", 24000},
+                                         {"sample_rate", engine::gpu::speech_sample_rate},
                                          {"channels", 1},
                                          {"format", "pcm_s16le"},
                                          {"start_frame", frames},
@@ -195,7 +195,7 @@ int qwen_tts_worker() {
             rusage usage{};
             getrusage(RUSAGE_SELF, &usage);
             std::cout << serialize(O{{"type", "speech.completed"},
-                                     {"sample_rate", 24000},
+                                     {"sample_rate", engine::gpu::speech_sample_rate},
                                      {"channels", 1},
                                      {"voice", voice},
                                      {"model", "Qwen3-TTS"},
