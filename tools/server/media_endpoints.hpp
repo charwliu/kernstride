@@ -156,6 +156,7 @@ struct MediaEndpoints {
             return header.substr(first, pos - first);
         };
         S value;
+        bool seenName = false, seenBoundary = false;
         while (pos < header.size()) {
             check(header[pos++] == ';', error);
             space();
@@ -178,8 +179,16 @@ struct MediaEndpoints {
             } else {
                 text = token();
             }
+            // Duplicates are invalid even when this header uses the other parameter.
+            if (boost::beast::iequals(key, "name")) {
+                check(!seenName, error);
+                seenName = true;
+            } else if (boost::beast::iequals(key, "boundary")) {
+                check(!seenBoundary, error);
+                seenBoundary = true;
+            }
             if (boost::beast::iequals(key, name)) {
-                check(value.empty() && !text.empty(), error);
+                check(!text.empty(), error);
                 value = std::move(text);
             }
             space();
@@ -261,7 +270,17 @@ struct MediaEndpoints {
                 check(colon != S::npos && colon > 0 && std::all_of(header.begin(), header.begin() + colon, tokenChar) &&
                           std::all_of(header.begin() + colon + 1, header.end(), headerChar),
                       "multipart header");
-                if (boost::beast::iequals(header.substr(0, colon), "Content-Disposition")) {
+                auto fieldName = header.substr(0, colon);
+                if (boost::beast::iequals(fieldName, "Content-Type")) {
+                    auto content = header.substr(colon + 1);
+                    auto type = trim(content.substr(0, content.find(';')));
+                    auto slash = type.find('/');
+                    check(slash != S::npos && slash > 0 && slash + 1 < type.size() &&
+                              std::all_of(type.begin(), type.begin() + slash, tokenChar) &&
+                              std::all_of(type.begin() + slash + 1, type.end(), tokenChar),
+                          "Content-Type");
+                    parameter(content, {});
+                } else if (boost::beast::iequals(fieldName, "Content-Disposition")) {
                     auto disposition = header.substr(colon + 1);
                     check(key.empty() &&
                               boost::beast::iequals(trim(disposition.substr(0, disposition.find(';'))), "form-data"),

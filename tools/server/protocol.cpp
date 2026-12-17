@@ -510,57 +510,65 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         return ToolNode::literal;
     }
 
-    // Binary64 may erase a fractional tail or round a large integer to its
-    // neighbour. Recover the exact magnitude using the original decimal scale.
-    bool restore_tool_number(V& value, S digits, ToolNode node) {
-        int exponent = 0;
+    // Canonical decimal coefficient and scale, independent of the spelling on
+    // the wire. Never allocate space proportional to an untrusted exponent.
+    struct ToolDecimal {
+        bool negative;
+        S digits;
+        int64_t exponent = 0;
+        bool operator==(const ToolDecimal&) const = default;
+    };
+    ToolDecimal tool_decimal(S text) {
+        ToolDecimal result{text.starts_with('-'), std::move(text)};
+        auto& [negative, digits, exponent] = result;
         if (auto e = digits.find_first_of("eE"); e != S::npos) {
             auto first = digits.data() + e + 1;
-            if (*first == '+') {
-                ++first;
+            if (*first == '+') ++first;
+            int power = 0;
+            if (std::from_chars(first, digits.data() + digits.size(), power).ec != std::errc{}) {
+                power = *first == '-' ? INT_MIN : INT_MAX;
             }
-            if (std::from_chars(first, digits.data() + digits.size(), exponent).ec != std::errc{}) {
-                exponent = *first == '-' ? INT_MIN : INT_MAX;
-            }
+            exponent = power;
             digits.resize(e);
         }
-        const bool negative = digits.starts_with('-');
-        if (negative) {
-            digits.erase(0, 1);
-        }
-        if (digits.find_first_of("123456789") == S::npos) {
-            return true;
-        }
-        // Shifting past all digits only leaves a fraction. A shift beyond
-        // 20 significant digits cannot produce a 64-bit integer.
-        const int size = static_cast<int>(digits.size());
-        if (exponent > size + 20) {
-            return true;
-        }
-        exponent = std::max(exponent, -size);
+        if (negative) digits.erase(0, 1);
         if (auto dot = digits.find('.'); dot != S::npos) {
-            exponent -= static_cast<int>(digits.size() - dot - 1);
+            exponent -= static_cast<int64_t>(digits.size() - dot - 1);
             digits.erase(dot, 1);
         }
-        while (exponent < 0 && digits.ends_with('0')) {
+        digits.erase(0, digits.find_first_not_of('0'));
+        while (digits.ends_with('0')) {
             digits.pop_back();
             ++exponent;
         }
+        return result;
+    }
+
+    bool restore_tool_number(V& value, const S& text, ToolNode node) {
+        if (!std::isfinite(value.as_double())) return false;
+        auto decimal = tool_decimal(text);
+        auto& [negative, digits, exponent] = decimal;
+        if (digits.empty()) return true;
         const bool fractional = exponent < 0;
         if (fractional) {
-            if (node != ToolNode::lower && node != ToolNode::upper) {
-                return false;
+            // Distinct wire decimals must not compare equal after conversion.
+            // Test the actual JSON representation used for replay and dispatch.
+            if (std::trunc(value.as_double()) != value.as_double()) {
+                return decimal == tool_decimal(serialize(value));
             }
-            digits.resize(std::max(0, static_cast<int>(digits.size()) + exponent));
-        } else if (std::abs(value.as_double()) < 0x1p53) {
-            return true;
+            if (node != ToolNode::lower && node != ToolNode::upper) return false;
+            digits.resize(std::max<int64_t>(0, static_cast<int64_t>(digits.size()) + exponent));
         } else {
+            // Preserve the JSON storage kind for exact small doubles. Array
+            // length keywords still require an integer literal.
+            if (std::abs(value.as_double()) < 0x1p53) return true;
+            if (digits.size() + exponent > 20) return false;
             digits.append(exponent, '0');
         }
         uint64_t magnitude = 0;
         if (!digits.empty() &&
             std::from_chars(digits.data(), digits.data() + digits.size(), magnitude).ec != std::errc{}) {
-            return !fractional;
+            return false;
         }
         // ceil(minimum) and floor(maximum) preserve exactly the legal integers.
         if (fractional && ((node == ToolNode::lower) != negative)) {
@@ -574,7 +582,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         } else if (magnitude <= uint64_t(INT64_MAX) + 1) {
             value = magnitude == uint64_t(INT64_MAX) + 1 ? INT64_MIN : -static_cast<int64_t>(magnitude);
         } else {
-            return !fractional;
+            return false;
         }
         return true;
     }
@@ -594,7 +602,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                     return "." + S(key) + *path;
                 }
             }
-        } else if (value.is_double() && std::trunc(value.as_double()) == value.as_double() &&
+        } else if (value.is_double() &&
                    !restore_tool_number(value, std::get<engine::json::Number>(source.data).text, node)) {
             return S{};
         }

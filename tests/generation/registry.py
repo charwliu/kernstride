@@ -319,7 +319,9 @@ with tempfile.TemporaryDirectory() as directory:
                 request("audio/speech", 404, clone, content_type=mime)
             expect_response("Expect: 100-continue", 400, "multipart boundary", "audio/speech",
                             content_type="multipart/form-data; boundary=ks; boundary=other")
-            for mime in ("text/plain", "application/json-extra", "application/json; charset",
+            expect_response("Expect: 100-continue", 400, "multipart boundary", "audio/speech",
+                            content_type="multipart/form-data; boundary=ks; name=x; NAME=y")
+            for mime in ("application/json; boundary=x; Boundary=y", "text/plain", "application/json-extra", "application/json; charset",
                          'application/json; charset="bad', "application/json; charset=utf-8; key="):
                 expect_response("Expect: 100-continue", 400, "Content-Type", "audio/speech", content_type=mime)
         finally:

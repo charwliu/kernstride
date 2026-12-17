@@ -904,6 +904,14 @@ int main(int argc, char** argv) {
                       "input\r\n: x", "input\r\nX-Test: a\x7f"}) {
             rejects([&] { form(bad, "text"); });
         }
+        rejects([&] { parser.parse(mime + "; name=x; NAME=y", part + "--ks--"); });
+        rejects([&] { form("file; boundary=x; Boundary=y", "text"); });
+        rejects([&] { form("input\r\nContent-Type: text/plain charset=utf-8", "ok"); });
+        for (S tail : {"; charset", "; charset=\"bad", "; boundary=x; BOUNDARY=y", "; Name=\"\"; name=x"}) {
+            rejects([&] { form("input\r\nContent-Type: text/plain" + tail, "ok"); });
+        }
+        check(field(form("input\r\ncontent-TYPE: text/plain; charset=\"utf-8\"", "ok"), "input") == "ok",
+              "valid part content type");
         auto quoted = parser.parse("multipart/form-data; boundary=\"a b:c\"",
             "--a b:c\r\nContent-Disposition: form-data; filename=\"a\\\";b\"; name=\"文本\"\r\n\r\nok\r\n--a b:c--");
         check(field(quoted, "文本") == "ok", "escaped multipart filename and UTF-8 field name");
@@ -1563,6 +1571,10 @@ int main(int argc, char** argv) {
               "preserve integer in replayed tool arguments");
         large_history.at("input").at(0).at("arguments") = R"({"n":[1.00000000000000001]})";
         rejects([&] { Request replay(large_history, false, false); });
+        for (S n : {"-9223372036854775809", "18446744073709551616", "0.50000000000000001", "1e400"}) {
+            large_history.at("input").at(0).at("arguments") = "{\"n\":[" + n + "]}";
+            rejects([&] { Request replay(large_history, false, false); });
+        }
         auto parts = history;
         parts.at("input").at(1).at("output") = A{O{{"type","input_text"},{"text","o"}}, O{{"type","text"},{"text","k"}}};
         check(Request(parts, false, false).segments == completed.segments, "tool result text parts");
@@ -2203,6 +2215,23 @@ int main(int argc, char** argv) {
         arguments(negative, "-2");
         rejects([&] { arguments(negative, "-1"); });
         rejects([&] { arguments(negative, "-3"); });
+        rejects([&] { wire_schema(R"({"type":"array","minItems":1.0})"); });
+        auto lowest = wire_schema(R"({"type":"integer","const":-9223372036854775808})");
+        arguments(lowest, "-92233720368547758080e-1");
+        for (S n : {"-9223372036854775809", "-9223372036854775809.0", "-92233720368547758090e-1"}) {
+            rejects([&] { arguments(lowest, n); });
+            rejects([&] { wire_schema("{\"const\":" + n + "}"); });
+        }
+        rejects([&] { wire_schema(R"({"type":"number","minimum":0.50000000000000001,"maximum":0.5})"); });
+        for (auto rule : {R"({"type":"number","maximum":0.5})", R"({"enum":[0.5]})", R"({"const":50e-2})"}) {
+            auto half = wire_schema(rule);
+            arguments(half, "0.5000");
+            rejects([&] { arguments(half, "50000000000000001e-17"); });
+        }
+        auto decimal = wire_schema(R"({"type":"number","minimum":0.1,"maximum":0.2})");
+        arguments(decimal, "100e-3");
+        arguments(decimal, "0.10000000000000002");
+        rejects([&] { arguments(decimal, "0.099999999999999999"); });
         auto precise = wire_schema(R"({"const":[9007199254740993.0,1.8446744073709551615e+19,-9223372036854775808.0]})");
         check(arguments(precise, "[9007199254740993,18446744073709551615,-9223372036854775808]") ==
                   R"({"n":[9007199254740993,18446744073709551615,-9223372036854775808]})", "exact nested tool literals");
