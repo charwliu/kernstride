@@ -216,18 +216,18 @@ struct Resident {
         child.failure_code = "execution_aborted";
         child.start({"--resident-worker", root, serialize(m.at("context"))}, vars);
         phase = "warming";
-        auto message = child.receive();
+        auto message = child.receive(Child::ReplyPhase::startup);
         while (message.is_string() && message != "ready") {
             if (message == "compiling") {
                 phase = "compiling";
-                message = child.receive();
+                message = child.receive(Child::ReplyPhase::startup);
                 continue;
             }
             check(message == "prefill" || message == "decode" || message == "verify", "warmup stage", 503);
             phase = message == "prefill"  ? "warming_prefill"
                     : message == "decode" ? "warming_decode"
                                           : "warming_verify";
-            message = child.receive();
+            message = child.receive(Child::ReplyPhase::startup);
         }
         if (message == false) {
             child.check_device_denial();

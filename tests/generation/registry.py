@@ -734,8 +734,27 @@ with tempfile.TemporaryDirectory() as directory:
                 runtime_status(dict(closed, mode="mtp", sessions=[initialization]), not spawning)
                 conflict = dict(initialization, denied_bytes=4096)
                 runtime_status(dict(closed, mode="mtp", sessions=[conflict]), False)
+                premature = dict(failed, failure=stage, failure_code="worker_execution_failed")
+                runtime_status(dict(closed, mode="mtp", sessions=[premature]), False)
                 write = dict(failed, failure=stage, failure_code="worker_write")
                 runtime_status(dict(closed, mode="mtp", sessions=[write]), False)
+
+            # Both EOF and an explicit failure consult the device ledger before choosing the error code.
+            for code in ("worker_exit", "worker_execution_failed", "device_memory_limit"):
+                for denied in (0, 4096):
+                    diagnostic = dict(failed, failure="decode", command="select", batch_width=1,
+                                      failure_code=code, denied_bytes=denied)
+                    runtime_status(dict(closed, sessions=[diagnostic]), bool(denied) == (code == "device_memory_limit"))
+            for stage in ("loading", "recovering", "warming"):
+                for attempts in (0, 1, 2):
+                    diagnostic = dict(failed, failure=stage, recovery_attempts=attempts,
+                                      recovery_stage="warming" if attempts else "",
+                                      recovery_reason="worker_exit" if attempts else "")
+                    runtime_status(dict(closed, sessions=[diagnostic]), stage != "loading" or not attempts)
+            # Unlike a final failure, a running snapshot can sample the phase before the retry counter.
+            racing = dict(running, phase="loading", recovery_stage="loading", recovery_reason="spawn")
+            runtime_status(dict(report, sessions=[racing]), True)
+            runtime_status(dict(report, sessions=[dict(racing, recovery_attempts=1)]), True)
 
             # Writes occur only when submitting a request or continuing a worker handshake.
             for stage, command, width, ok in (

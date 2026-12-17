@@ -441,7 +441,8 @@ namespace {
             require_reply(value.is_uint64() || (value.is_int64() && value.as_int64() >= 0));
             return value.to_number<uint64_t>();
         }
-        V receive() {
+        enum class ReplyPhase { startup, request };
+        V receive(ReplyPhase phase = ReplyPhase::request) {
             auto raw = line();
             boost::system::error_code ec;
             auto v = j::parse(raw, ec);
@@ -462,6 +463,8 @@ namespace {
             if (v.is_object() && v.as_object().contains("worker_failure")) {
                 require_reply(v.as_object().size() == 1 && v.at("worker_failure") == true);
                 check_device_denial();
+                // Before ready the worker reports initialization failure with false.
+                require_reply(phase == ReplyPhase::request);
                 failure_code = "worker_execution_failed";
                 throw Error("worker execution failed", 503, failure_code);
             }

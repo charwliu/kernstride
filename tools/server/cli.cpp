@@ -377,12 +377,16 @@ namespace {
             // acknowledgements. Startup and token generation only read replies.
             const bool writes = failure == "ready" || failure == "pin" || failure == "vision" ||
                                 (failure == "prefill" && (command == "consume_prefix" || command == "cache.save"));
-            check(!busy && phase == "failed" && active(failure) &&
+            // Final failures are captured after open() exits. In-flight reports
+            // can sample the phase and retry counter on opposite sides of a retry.
+            const bool denied = bounded("denied_bytes") != 0;
+            check(!busy && phase == "failed" && active(failure) && (failure != "loading" || !attempts) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
-                       (code == "device_memory_limit" && bounded("denied_bytes") > 0) ||
+                       (code == "device_memory_limit" && denied) ||
                        code == "worker_timeout" || (code == "worker_write" && writes) ||
-                       code == "worker_exit" || code == "invalid_worker_reply" || code == "worker_execution_failed" ||
-                       (code == "worker_initialization_failed" && initializing(failure) && !bounded("denied_bytes")) ||
+                       (code == "worker_exit" && !denied) || code == "invalid_worker_reply" ||
+                       (code == "worker_execution_failed" && !startup(failure) && !denied) ||
+                       (code == "worker_initialization_failed" && initializing(failure) && !denied) ||
                        (code == "worker_recovery_exhausted" && attempts == 2 &&
                         (failure == "recovering" || initializing(failure)))),
                   error);

@@ -181,6 +181,26 @@ static void worker_errors() {
         worker.pending = R"({"worker_failure":true})" "\n";
         expect_error(503, bytes ? "device_memory_limit" : "worker_execution_failed", [&] { worker.receive(); });
         check(worker.failure_code == S(bytes ? "device_memory_limit" : "worker_execution_failed"), "diagnostic code");
+
+        worker.pending = R"({"worker_failure":true})" "\n";
+        expect_error(503, bytes ? "device_memory_limit" : "invalid_worker_reply",
+                     [&] { worker.receive(Child::ReplyPhase::startup); });
+        check(worker.failure_code == S(bytes ? "device_memory_limit" : "invalid_worker_reply"), "startup diagnostic");
+
+        int pair[2];
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "worker EOF socket");
+        Child exited;
+        exited.slot = 0;
+        exited.fd = pair[0];
+        ::close(pair[1]);
+        try {
+            exited.line();
+            throw Error("accepted worker EOF");
+        } catch (const Error& e) {
+            check(e.status == 503 && (bytes ? e.code == "device_memory_limit" : S(e.what()) == "worker read"),
+                  "worker EOF classification");
+        }
+        check(exited.failure_code == S(bytes ? "device_memory_limit" : "worker_exit"), "EOF diagnostic");
     }
     denied = 0;
     for (auto raw : {"{bad", R"({"cached":5,"cached":9})", R"([{"a":1,"\u0061":2}])"}) {
