@@ -9,6 +9,7 @@
 #include "../../src/runtime/worker_memory.hpp"
 #include "image_grid.hpp"
 #include "native.hpp"
+#include "model.hpp"
 #include "video_plan.hpp"
 #include "kernstride/container.hpp"
 
@@ -113,7 +114,16 @@ S frame_identity(const A& times, size_t group, int64_t start, int64_t end) {
 }
 // Standalone CLI queries have no resolved Model to guarantee a usable tokenizer.
 bool visual(const O& model) {
-    return vision_artifacts_supported(model) && engine::QwenTokenizer::load(field(model, "path")).has_value();
+    try {
+        const P root = field(model, "path");
+        const auto& manifest = model.at("manifest").as_object();
+        const auto files = inventory(root);
+        return vision_artifacts_supported(model) && engine::QwenTokenizer::load(root) &&
+               seal(root, files, &manifest) == manifest;
+    }
+    catch (const std::exception&) {
+        return false;
+    }
 }
 
 bool vision_artifacts_supported(const O& model) {

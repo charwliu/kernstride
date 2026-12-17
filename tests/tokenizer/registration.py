@@ -45,6 +45,17 @@ with tempfile.TemporaryDirectory() as directory:
         assert record.read_bytes() == registered, case
         show("false")
 
+    # Same bytes on disk in a different order still form a usable rank table.
+    # A successful tokenizer load alone must not attest the registered snapshot.
+    lines = data.splitlines(keepends=True)
+    lines[0], lines[1] = lines[1], lines[0]
+    changed = b"".join(lines)
+    assert len(changed) == len(data) and changed != data
+    vocab.write_bytes(changed)
+    subprocess.run([build / "ks_qwen_tokenizer_tests", "--qwen4", root], check=True, timeout=60)
+    show("false")
+    vocab.write_bytes(data)
+
     invalid = json.loads(original)
     tokens = invalid["added_tokens_decoder"]
     tokens["248056"], tokens["248057"] = tokens["248057"], tokens["248056"]
@@ -63,7 +74,17 @@ with tempfile.TemporaryDirectory() as directory:
     table = json.loads((official / "tokenizer-compat/tokenizer.json").read_bytes())
     compat.write_text(json.dumps(table, ensure_ascii=False))
     subprocess.run([build / "ks_qwen_tokenizer_tests", "--qwen4", root], check=True, timeout=60)
+    vocab.mkdir()
+    reject("directory instead of root vocabulary")
+    vocab.rmdir()
+    vocab.symlink_to("missing.model")
+    reject("dangling root vocabulary")
+    vocab.unlink()
+    rules = table["model"]["merges"]
     for section, key, value in [
+        ("model", "merges", []), ("model", "merges", False),
+        ("model", "merges", rules[1::-1] + rules[2:]),
+        ("model", "merges", [rules[0]] + rules[:-1]),
         ("model", "dropout", 0.5), ("model", "end_of_word_suffix", "</w>"),
         ("model", "continuing_subword_prefix", "##"), ("model", "unk_token", "<unk>"),
         ("model", "fuse_unk", True), ("decoder", "add_prefix_space", True),

@@ -1,4 +1,5 @@
 #include "qwen_mlx_vocab.hpp"
+#include "kernstride/comparison_fixture.hpp"
 
 #include <array>
 #include <charconv>
@@ -149,6 +150,34 @@ namespace {
                            {"tokenizer.ggml.padding_token_id", json::number(uint64_t{248044})}});
     }
 
+    // The native BPE implementation uses vocabulary ranks. Accept only the Qwen4
+    // compatibility merge table it was validated against, independent of JSON formatting.
+    void validate_merges(const json::Value& model, const json::Value::Object& vocab) {
+        const auto& rules = model.at("merges").array();
+        require(rules.size() == 247587, ErrorCode::unsupported, "Qwen4 merge count");
+        std::string canonical;
+        uint64_t previous = 255;
+        for (const auto& rule : rules) {
+            const auto& pair = rule.string();
+            const auto split = pair.find(' ');
+            require(split != pair.npos && pair.find_first_of("\r\n") == pair.npos,
+                    ErrorCode::invalid_format,
+                    "Malformed Qwen4 merge");
+            const auto left = pair.substr(0, split), right = pair.substr(split + 1);
+            const auto merged = vocab.find(left + right);
+            require(vocab.contains(left) && vocab.contains(right) && merged != vocab.end() &&
+                        merged->second.u64() > previous,
+                    ErrorCode::unsupported,
+                    "Qwen4 merge disagrees with vocabulary");
+            previous = merged->second.u64();
+            canonical.append(pair).push_back('\n');
+        }
+        const auto digest = validation::content_sha256(std::as_bytes(std::span(canonical)));
+        require(digest && *digest == "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d",
+                ErrorCode::unsupported,
+                "Unsupported Qwen4 merge table");
+    }
+
     Result<json::Value> read_qwen_vocab(const std::filesystem::path& directory) {
         auto tokenizer = read_json_file(directory / "tokenizer-compat" / "tokenizer.json");
         if (!tokenizer) {
@@ -191,6 +220,7 @@ namespace {
             const auto& base = model.at("vocab").object();
             const auto& added = tokenizer->at("added_tokens").array();
             require(base.size() == 248044 && added.size() == 33, ErrorCode::unsupported, "MLX Qwen vocabulary size");
+            validate_merges(model, base);
             V::Array tokens(248320), types(248320, json::number(uint64_t{5}));
             const auto put = [&](uint64_t id, const std::string& text, uint64_t type) {
                 require(std::holds_alternative<std::nullptr_t>(tokens[id].data),
@@ -225,6 +255,20 @@ namespace {
     }
 } // namespace
 
+bool has_qwen_tiktoken(const std::filesystem::path& directory) {
+    const auto path = directory / "tiktoken.model";
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found &&
+        (!error || error == std::errc::no_such_file_or_directory)) {
+        return false;
+    }
+    require(!error && std::filesystem::is_regular_file(path, error),
+            ErrorCode::io,
+            "Invalid Qwen4 tiktoken.model path");
+    return true;
+}
+
 Result<json::Value> read_qwen_directory_vocab(const std::filesystem::path& directory) {
     return attempt([&] {
         auto resolved = resolve_model_directory(directory);
@@ -235,9 +279,8 @@ Result<json::Value> read_qwen_directory_vocab(const std::filesystem::path& direc
         const auto* type =
             config && std::holds_alternative<json::Value::Object>(config->data) ? config->find("model_type") : nullptr;
         const bool qwen4 = type && std::get_if<std::string>(&type->data) && type->string() == "qwen4_moe";
-        std::error_code error;
         require(qwen4, ErrorCode::unsupported, "Expected Qwen4 tokenizer configuration");
-        if (std::filesystem::is_regular_file(*resolved / "tiktoken.model", error)) {
+        if (has_qwen_tiktoken(*resolved)) {
             return read_qwen4_tiktoken(*resolved);
         }
         auto tables = read_qwen_vocab(*resolved);

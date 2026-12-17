@@ -8,6 +8,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "kernstride/identity.hpp"
+#include "../tokenizer/qwen_mlx_vocab.hpp"
 
 namespace engine {
 namespace {
@@ -70,7 +71,7 @@ Result<json::Value> verify_artifact_identity(const Model& model, const json::Val
             require(bool(model.weights.files.front()), ErrorCode::invalid_argument, "Missing first weight");
             const auto root = model.weights.files.front()->path().parent_path();
             protocol = {"config.json", "model.safetensors.index.json"};
-            if (std::filesystem::is_regular_file(root / "tiktoken.model") ||
+            if (detail::has_qwen_tiktoken(root) ||
                 !std::filesystem::is_regular_file(root / "tokenizer-compat/tokenizer.json")) {
                 protocol.insert(protocol.end(), {"tiktoken.model", "tokenizer_config.json"});
             } else {

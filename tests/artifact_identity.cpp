@@ -253,6 +253,13 @@ void sidecar_cases(const std::filesystem::path& root) {
         files.push_back(entry("tokenizer-compat/tokenizer.json"));
         const auto report = take(verify_artifact_identity(model, expected));
         check(report.at("artifact_verified_file_count").u64() == 5, "Qwen4 tokenizer compatibility sidecar");
+        const auto primary = fixture.path / "tiktoken.model";
+        std::filesystem::create_directory(primary);
+        rejected(verify_artifact_identity(model, expected), ErrorCode::io, "Directory masks compat tokenizer");
+        std::filesystem::remove(primary);
+        std::filesystem::create_symlink("missing", primary);
+        rejected(verify_artifact_identity(model, expected), ErrorCode::io, "Dangling root tokenizer");
+        std::filesystem::remove(primary);
         files.back() = entry("../tokenizer.json");
         rejected(verify_artifact_identity(model, expected), ErrorCode::invalid_format, "Unsafe tokenizer path");
     }
