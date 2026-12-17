@@ -106,7 +106,7 @@ struct Resident {
                            delay.count());
                 std::this_thread::sleep_until(std::min(child.deadline, std::chrono::steady_clock::now() + delay));
                 child.check_service();
-                check(!stopping, "shutdown", 503);
+                check_accepting();
             }
         }
     }
@@ -272,7 +272,7 @@ struct Runtime {
         Clock::duration memory{};
         const std::function<void()> validate = [&] {
             connected();
-            check(!stopping, "shutdown", 503);
+            check_accepting();
             AdmissionDeadline{end, Clock::time_point::max()}.check_at(Clock::now());
         };
         struct RetryAdmission {};
@@ -562,7 +562,7 @@ struct Runtime {
             if (connected) {
                 connected();
             }
-            check(!stopping, "shutdown", 503);
+            check_accepting();
             limits.check_at(Clock::now());
         };
         const auto id = queue.push(model->digest, target, limits.expiry(), label);

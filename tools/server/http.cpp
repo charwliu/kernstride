@@ -42,6 +42,11 @@ namespace {
             throw Error("shutdown", 503, "shutdown");
         }
     }
+    void check_accepting() {
+        if (stopping) {
+            throw Error("shutdown", 503, "shutdown");
+        }
+    }
     void send_response(int fd, std::string_view data) {
         write_response(fd, data, [] {
             if (stopping && AdmissionClock::now() >= shutdown_deadline()) throw ResponseClosed{};
@@ -201,12 +206,15 @@ namespace {
         S line(int ms = 600000, const std::atomic<bool>* cancel = nullptr) {
             using Clock = std::chrono::steady_clock;
             auto until = std::min(deadline, Clock::now() + std::chrono::milliseconds(ms));
+            constexpr size_t limit = 1 << 20; // Payload bytes, excluding LF.
+            size_t scanned = 0;
             while (true) {
                 check_service();
                 if (cancel && *cancel) {
                     throw Error("cancelled", 499);
                 }
-                auto end = pending.find('\n');
+                auto end = pending.find('\n', scanned);
+                require_reply((end == S::npos ? pending.size() : end) <= limit);
                 if (end != S::npos) {
                     auto s = pending.substr(0, end);
                     pending.erase(0, end + 1);
@@ -233,13 +241,13 @@ namespace {
                     throw Error("worker timeout", 503);
                 }
                 char b[8192];
-                auto n = ::read(fd, b, sizeof b);
+                scanned = pending.size();
+                auto n = ::read(fd, b, std::min(sizeof b, limit + 1 - scanned));
                 if (n <= 0 && slot >= 0) {
                     check_device_denial();
                     failure_code = "worker_exit";
                 }
                 check(n > 0, "worker read", 503);
-                check(pending.size() < 1048576, "worker protocol limit", 503);
                 pending.append(b, n);
             }
         }
@@ -394,23 +402,22 @@ namespace {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     }
-    template <class T>
-    S readline(T& s, size_t limit) {
-        net::streambuf b(limit);
-        net::read_until(s, b, "\n");
+    // Requests use an inactivity timeout. Replies have one absolute deadline,
+    // even when the peer keeps sending fragments without completing the line.
+    S management_line(Local::socket& socket, size_t limit, AdmissionClock::time_point deadline) {
+        const bool request = deadline == AdmissionClock::time_point::max();
+        auto end_time = request ? AdmissionClock::now() + std::chrono::seconds(30) : deadline;
+        auto remaining = [&] {
+            if (request) check_drain();
+            auto left = end_time - AdmissionClock::now();
+            check(left > AdmissionClock::duration::zero(), request ? "management timeout" : "management response timeout");
+            return std::chrono::ceil<std::chrono::milliseconds>(left);
+        };
         S line;
-        std::getline(std::istream(&b), line);
-        return line;
-    }
-    S management_line(Local::socket& socket) {
-        constexpr size_t limit = 65536;
-        S line;
-        auto idle = AdmissionClock::now() + std::chrono::seconds(30);
         while (line.size() < limit) {
-            check_drain();
-            check(AdmissionClock::now() < idle, "management timeout");
+            auto wait = std::min(remaining(), std::chrono::milliseconds(100));
             pollfd p{socket.native_handle(), POLLIN, 0};
-            int ready = poll(&p, 1, 100);
+            int ready = poll(&p, 1, int(wait.count()));
             if (!ready || (ready < 0 && errno == EINTR)) {
                 continue;
             }
@@ -425,12 +432,12 @@ namespace {
             auto end = chunk.find('\n');
             line.append(chunk.substr(0, end));
             if (end != S::npos) {
-                check_drain();
+                remaining();
                 return line;
             }
-            idle = AdmissionClock::now() + std::chrono::seconds(30);
+            if (request) end_time = AdmissionClock::now() + std::chrono::seconds(30);
         }
-        throw Error("management request too long");
+        throw Error(request ? "management request too long" : "management response too long");
     }
     bool valid_management_request(const V& args) {
         if (!args.is_array() || args.as_array().size() != 2 || !args.at(0).is_string() || !args.at(1).is_string()) {
@@ -971,7 +978,8 @@ V control(S op, S name) {
     identity.verify();
     net::write(s, net::buffer(serialize(A{op, name}) + "\n"));
     // A runtime report or registration manifest can exceed the request limit.
-    const auto line = readline(s, engine::json::Limits{}.max_bytes + 1);
+    const auto timeout = (op == "ps" || op == "runtime") ? std::chrono::seconds(30) : std::chrono::hours(1);
+    const auto line = management_line(s, engine::json::Limits{}.max_bytes + 1, AdmissionClock::now() + timeout);
     identity.verify();
     const S error = op == "ps" || op == "runtime" ? "invalid model status" : "invalid management response";
     check(bool(engine::json::parse(line)), error);
@@ -1074,7 +1082,7 @@ int serve() {
                     try {
                         timeout(x.native_handle(), 30);
                         boost::system::error_code ec;
-                        auto args = j::parse(management_line(x), ec);
+                        auto args = j::parse(management_line(x, 65536, AdmissionClock::time_point::max()), ec);
                         if (ec || !valid_management_request(args)) {
                             send_response(x.native_handle(), serialize(O{{"error", "invalid management request"}}) + "\n");
                             return;

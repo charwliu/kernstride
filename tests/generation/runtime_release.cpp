@@ -20,6 +20,65 @@ static void exit_worker(Child& child) {
     check(waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT) == 0, "worker exit fixture");
 }
 
+static void transport_limits() {
+    using namespace std::chrono_literals;
+    constexpr size_t limit = 1 << 20;
+    for (bool oversized : {false, true}) {
+        int pair[2];
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "worker socket");
+        Child worker;
+        worker.fd = pair[0];
+        worker.pending.assign(limit - 1, 'x');
+        // The final read crosses the limit or ends exactly on it. A subsequent
+        // reply in the same write must not count against this one.
+        const S tail = oversized ? "xy\n" : "x\nnext\n";
+        check(::write(pair[1], tail.data(), tail.size()) == ssize_t(tail.size()), "worker tail");
+        ::close(pair[1]);
+        if (oversized) {
+            expect_error(503, "invalid_worker_reply", [&] { worker.line(); });
+            check(worker.failure_code == S("invalid_worker_reply"), "worker overflow diagnostic");
+        } else {
+            check(worker.line() == S(limit, 'x') && worker.line() == "next", "worker exact limit");
+        }
+    }
+    Child buffered;
+    buffered.pending = "ok\n" + S(limit + 1, 'x') + "\n";
+    check(buffered.line() == "ok", "worker reply isolation");
+    expect_error(503, "invalid_worker_reply", [&] { buffered.line(); });
+
+    net::io_context context;
+    Local::socket client(context), peer(context);
+    net::local::connect_pair(client, peer);
+    net::write(peer, net::buffer(S("abc\n")));
+    check(management_line(client, 4, AdmissionClock::now() + 1s) == "abc", "management exact limit");
+    net::write(peer, net::buffer(S("abcd\n")));
+    try {
+        management_line(client, 4, AdmissionClock::now() + 1s);
+        throw Error("accepted long management response");
+    } catch (const Error& e) {
+        check(S(e.what()) == "management response too long", "management size diagnostic");
+    }
+    for (bool partial : {false, true}) {
+        Local::socket reader(context), writer(context);
+        net::local::connect_pair(reader, writer);
+        std::jthread trickle([&](std::stop_token stop) {
+            for (int i = 0; partial && i < 50 && !stop.stop_requested(); ++i) {
+                net::write(writer, net::buffer("x", 1));
+                std::this_thread::sleep_for(10ms);
+            }
+        });
+        const auto end = AdmissionClock::now() + 60ms;
+        try {
+            management_line(reader, 1024, end);
+            throw Error("accepted incomplete management response");
+        } catch (const Error& e) {
+            auto now = AdmissionClock::now();
+            check(S(e.what()) == "management response timeout" && now >= end && now < end + 300ms,
+                  "management deadline");
+        }
+    }
+}
+
 static void worker_errors() {
     Child worker;
     worker.slot = 0;
@@ -657,6 +716,7 @@ int main(int argc, char** argv) try {
     for (size_t i = 0; i < runtime.slots.size(); ++i) {
         runtime.slots[i].index = i;
     }
+    transport_limits();
     worker_errors();
     speech_formats();
     stopping = true;
@@ -664,16 +724,14 @@ int main(int argc, char** argv) try {
     check_drain(end - 1ms);
     expect_error(503, "shutdown", [&] { check_drain(end); });
     for (bool speech : {false, true}) {
-        try {
+        expect_error(503, "shutdown", [&] {
             runtime.admit_media(speech, 0ms, [] {}, [](const auto&, const auto&, const auto&) {});
-            throw Error("accepted media during shutdown");
-        } catch (const Error& e) {
-            check(e.status == 503 && S(e.what()) == "shutdown", "shutdown admission");
-        }
+        });
     }
-    stopping = false;
     KSModel model{};
     model.model = std::make_shared<Model>(Model{O{{"context", 4096}}, {}, std::move(*tokenizer), 0, 0, 0, "fixture"});
+    expect_error(503, "shutdown", [&] { runtime.admit(model.model); });
+    stopping = false;
     auto& slot = runtime.slots[0];
 #ifdef ENGINE_HAS_METAL_PROJECTION
     image_failures(model);
