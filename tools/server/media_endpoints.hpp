@@ -9,6 +9,7 @@
 #include "kernstride/inference_bridge.h"
 #include "kernstride/json.hpp"
 #include "registry.hpp"
+#include "speech_text.hpp"
 
 namespace ks {
 struct MediaEndpoints {
@@ -415,7 +416,7 @@ struct MediaEndpoints {
             }
         };
         auto locale = field(body, "language", "zh-CN");
-        check(!locale.empty() && locale.size() <= 64 && locale.find('\0') == S::npos, "language");
+        check(locale.size() <= 64 && valid_speech_text(locale), "language");
         if (path == "/v1/audio/transcriptions") {
             keys(body, "model stream file language response_format");
 
@@ -439,13 +440,13 @@ struct MediaEndpoints {
             check(rate.is_number(), "speed");
             auto speed = rate.to_number<double>();
             check(speed >= 0.5 && speed <= 2, "speed");
-            check(!trim(text).empty() && text.size() <= 8192, "input");
-            check(voice.size() <= 256, "voice");
+            check(text.size() <= 8192 && valid_speech_text(text), "input");
+            check(voice.size() <= 256 && (voice.empty() || valid_speech_text(voice)), "voice");
             if (body.contains("reference_text")) {
                 check(body.contains("reference_audio"), "reference_audio");
             }
             auto transcript = field(body, "reference_text");
-            check(transcript.size() <= 8192 && (transcript.empty() || !trim(transcript).empty()), "reference_text");
+            check(transcript.size() <= 8192 && (transcript.empty() || valid_speech_text(transcript)), "reference_text");
             P reference;
             if (body.contains("reference_audio")) {
                 check(voice.empty(), "voice");

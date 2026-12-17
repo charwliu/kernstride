@@ -26,6 +26,10 @@ int main(int argc, char** argv) try {
         model.prepare(SpeechRecognitionRequest{"/dev/null"})) {
         return 3;
     }
+    auto malformed = model.prepare(SpeechSynthesisRequest{"hello \xff", "zh-CN"});
+    if (malformed || malformed.error().code != 400) {
+        throw std::runtime_error("Invalid UTF-8 reached speech synthesis");
+    }
     std::string scratch = fs::temp_directory_path() / "ks-test-XXXXXX";
     if (!mkdtemp(scratch.data())) {
         return 4;

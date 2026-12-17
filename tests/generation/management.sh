@@ -93,9 +93,11 @@ for path, fields, key in [
     assert error['param'] == key and error['message'] == key, error
 subprocess.run([exe, 'stop', 'apple-speech'], check=True)
 for bad in (dict(invalid=1), dict(speed=3), dict(response_format='mp3'), dict(language=''),
+            dict(voice='\u3000'), dict(language='\u00a0'), dict(input='\u2003'),
+            dict(reference_text='\u3000', reference_audio='YWJj'),
             dict(voice=42), dict(stream='yes'), dict(language=False), dict(reference_audio=[]),
             dict(reference_text=3), dict(speed=None), dict(voice='a\x00b')):
-    error = request('audio/speech', 400, dict(model='apple-speech', input='hello', **bad))
+    error = request('audio/speech', 400, dict(model='apple-speech', input='hello') | bad)
     assert error['error']['param'] == next(iter(bad)), error
     assert not json.loads(subprocess.check_output([exe, 'ps', '--json']))['media_models']['apple-speech']['loaded']
 

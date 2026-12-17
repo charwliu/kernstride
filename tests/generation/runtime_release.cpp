@@ -442,8 +442,14 @@ static void speech_formats() {
         bad["frames"] = value;
         invalid(bad);
     }
-    for (const V& value : A{42, nullptr, "", " ", S("a\0b", 3)}) {
+    for (const V& value : A{42, nullptr, "", " ", "\u3000", "\v\f\u00a0\u2003\u2028", S("a\0b", 3)}) {
         invalid(O{{"type", "ready"}, {"voice", value}}, false);
+    }
+    embedded::speech_ready(O{{"type", "ready"}, {"voice", "\u3000音色 A\u3000"}}, false, false);
+    for (auto invalid : {"a\xff", "a\xc0\x80", "a\xed\xa0\x80", "a\xf4\x90\x80\x80", "a\xe4\xb8", "\u3000"}) {
+        expect_error(400, "invalid_request", [&] {
+            embedded::SpeechPlan plan("", KS_SPEECH_SYNTHESIZE, invalid, "en", "", 1, "", nullptr);
+        });
     }
     auto clone = ready;
     clone["voice"] = "clone";
@@ -458,6 +464,9 @@ static void speech_formats() {
     O params{{"type", "speech.prepared"}, {"mode", "icl-auto"}, {"transcript", "text"}};
     check(embedded::clone_mode(params, {}) == "icl-auto", "automatic mode");
     expect_error(503, "invalid_speech_event", [&] { embedded::clone_mode(params, O{{"transcript", "text"}}); });
+    auto blank = params;
+    blank["transcript"] = "\u3000";
+    expect_error(503, "invalid_speech_event", [&] { embedded::clone_mode(blank, {}); });
     params["mode"] = "x-vector";
     expect_error(503, "invalid_speech_event", [&] { embedded::clone_mode(params, {}); });
 }
@@ -465,7 +474,8 @@ static void speech_formats() {
 static int speech_worker(const S& scenario) {
     S line;
     if (!std::getline(std::cin, line)) return 1;
-    const S ready = R"({"type":"ready","voice":"test"})";
+    const S voice = scenario == "changed" ? "other" : scenario == "probe-blank" ? "\u3000" : "test";
+    const S ready = serialize(O{{"type", "ready"}, {"voice", voice}});
     const S pcm = R"({"type":"speech.audio","format":"pcm_s16le","sample_rate":24000,"channels":1,)"
                   R"("frames":1,"start_frame":0,"audio":"AAA="})";
     const S end = R"({"type":"speech.completed","voice":"test","frames":1,"channels":1,"sample_rate":24000})";
@@ -512,7 +522,9 @@ static void speech_boundaries() {
         unsetenv("KS_TEST_SPEECH");
         check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "speech reservation leaked");
     };
-    for (auto scenario : {"probe", "probe-exit", "early", "tail", "late", "exit", "ok"}) trial(scenario);
+    for (auto scenario : {"probe", "probe-exit", "probe-blank", "changed", "early", "tail", "late", "exit", "ok"}) {
+        trial(scenario);
+    }
 
     int pair[2];
     check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "resident speech transport");

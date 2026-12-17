@@ -1,5 +1,6 @@
 #pragma once
 #include "qwen_tts.hpp"
+#include "speech_text.hpp"
 
 namespace embedded {
 using namespace ks;
@@ -62,8 +63,7 @@ inline KSAudioFormat speech_ready(const O& event, bool recognize, bool clone) {
     require_speech_event(get(event, "type") == "ready");
     if (!recognize) {
         const auto voice = get(event, "voice");
-        require_speech_event(voice.is_string() && !trim(str(voice)).empty() &&
-                             voice.as_string().find('\0') == j::string::npos && (!clone || voice == "clone"));
+        require_speech_event(voice.is_string() && valid_speech_text(str(voice)) && (!clone || voice == "clone"));
         if (!clone) {
             return {};
         }
@@ -87,7 +87,7 @@ inline S clone_mode(const O& params, const O& request) {
         require_speech_event(mode == "icl" && transcript == request.at("transcript"));
     } else {
         require_speech_event((mode == "x-vector" && transcript.as_string().empty()) ||
-                             (mode == "icl-auto" && !trim(str(transcript)).empty()));
+                             (mode == "icl-auto" && valid_speech_text(str(transcript))));
     }
     return str(mode);
 }
@@ -107,6 +107,11 @@ struct SpeechPlan {
                std::shared_ptr<const QwenSpeech> model, S reference = {}, S transcript = {}) :
         worker(std::move(binary)), recognize(task == KS_SPEECH_RECOGNIZE), qwen(std::move(model)) {
         check(input && *input && locale && *locale && std::strlen(locale) <= 64, "speech input and locale");
+        check(valid_speech_text(locale), "language");
+        if (!recognize) {
+            check(std::strlen(input) <= 8192 && valid_speech_text(input), "input");
+            check(voice.size() <= 256 && (voice.empty() || valid_speech_text(voice)), "voice");
+        }
         request["locale"] = locale;
         if (qwen) {
             check(!recognize && speed == 1, "Qwen3-TTS only accepts synthesis at native speed");
@@ -115,7 +120,7 @@ struct SpeechPlan {
                 check(voice.empty(), "cannot mix a preset voice and reference audio");
                 voice = "clone";
                 if (!transcript.empty()) {
-                    check(!trim(transcript).empty() && transcript.size() <= 8192, "invalid reference transcript");
+                    check(transcript.size() <= 8192 && valid_speech_text(transcript), "invalid reference transcript");
                     request["transcript"] = transcript;
                 }
             } else {
@@ -166,9 +171,7 @@ struct SpeechPlan {
             check(destination.empty() && voice.empty() && speed == 1, "recognition options");
             request["task"] = "recognize";
         } else {
-            check(task == KS_SPEECH_SYNTHESIZE && std::strlen(input) <= 8192 && !trim(input).empty() &&
-                      voice.size() <= 256 && speed >= 0.5 && speed <= 2,
-                  "speech text, voice or speed");
+            check(task == KS_SPEECH_SYNTHESIZE && speed >= 0.5 && speed <= 2, "speech task or speed");
             if (!destination.empty()) {
                 output = fs::absolute(destination);
                 check(fs::is_directory(output.parent_path()) &&
@@ -425,6 +428,9 @@ struct SpeechTask {
                     child.send(serialize(plan->request), &cancelled);
                     auto ready = speech_event(child, &cancelled);
                     speech_ready(ready, plan->recognize, bool(plan->qwen));
+                    if (!plan->recognize) {
+                        require_speech_event(ready.at("voice") == plan->request.at("voice"));
+                    }
                     check(ready == plan->format, "speech format changed", 409);
                     speech_transport([&] {
                         child.require_quiet();
