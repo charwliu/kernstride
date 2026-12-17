@@ -149,7 +149,9 @@ struct SpeechPlan {
                   "speech text, voice or speed");
             if (!destination.empty()) {
                 output = fs::absolute(destination);
-                check(fs::is_directory(output.parent_path()) && fs::symlink_status(output).type() == fs::file_type::not_found, "expected new WAV file");
+                check(fs::is_directory(output.parent_path()) &&
+                          fs::symlink_status(output).type() == fs::file_type::not_found,
+                      "expected new WAV file");
             }
             request["task"] = "synthesize";
             request["text"] = input;
@@ -247,7 +249,8 @@ struct Transcript {
     uint64_t last_start = 0;
     uint64_t duration_us;
     explicit Transcript(KSAudioFormat audio) :
-        duration_us(audio.sample_rate ? (audio.audio_frames * 1000000 + audio.sample_rate / 2) / audio.sample_rate : 0) {
+        duration_us(audio.sample_rate ? (audio.audio_frames * 1000000 + audio.sample_rate / 2) / audio.sample_rate
+                                      : 0) {
     }
 
     static void require(bool valid) {
@@ -289,9 +292,8 @@ struct SpeechTask {
     uint32_t frames = 0, rate = 0;
     bool done = false;
     template <class Verify, class Evict>
-    SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate,
-               const Verify& verify_model, const Evict& evict) :
-        plan(std::move(p)), transcript(plan->audio), mode(field(plan->request, "mode")) {
+    SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate, const Verify& verify_model,
+               const Evict& evict) : plan(std::move(p)), transcript(plan->audio), mode(field(plan->request, "mode")) {
         // Runtime::admit_media holds the admission mutex.
         check(!runtime.media_busy[1], "speech busy", 429);
         for (;;) {
@@ -451,7 +453,8 @@ struct SpeechTask {
                         check_pcm(frames && pcm_integer(obj, "frames") == frames &&
                                   pcm_integer(obj, "sample_rate") == rate && pcm_integer(obj, "channels") == 1);
                     }
-                    auto result = plan->recognize ? select({"text"}) : select({"voice", "frames", "sample_rate", "channels"});
+                    auto result =
+                        plan->recognize ? select({"text"}) : select({"voice", "frames", "sample_rate", "channels"});
                     auto copy_counter = [&](const char* key) {
                         if (const auto* field = obj.if_contains(key)) {
                             require_speech_event(field->is_uint64() || (field->is_int64() && field->as_int64() >= 0));
@@ -460,8 +463,7 @@ struct SpeechTask {
                     };
                     copy_counter("worker_peak_rss_bytes");
                     if (plan->qwen) {
-                        require_speech_event(get(obj, "model") == "Qwen3-TTS" &&
-                                             get(obj, "mode") == V(mode));
+                        require_speech_event(get(obj, "model") == "Qwen3-TTS" && get(obj, "mode") == V(mode));
                         result["model"] = "Qwen3-TTS";
                         result["mode"] = mode;
                         copy_counter("worker_generation");
@@ -493,7 +495,8 @@ struct SpeechTask {
                     S samples;
                     try {
                         samples = base64(str(*audio), true);
-                    } catch (const Error&) {
+                    }
+                    catch (const Error&) {
                         throw Error("invalid speech audio", 503, "invalid_speech_audio");
                     }
                     check_pcm(samples.size() == 2 * count);
@@ -504,8 +507,9 @@ struct SpeechTask {
                         continue;
                     }
                 }
-                event = serialize(plan->recognize ? select({"text", "start_us", "end_us"})
-                                                  : select({"format", "channels", "sample_rate", "start_frame", "frames", "audio"}));
+                event = serialize(
+                    plan->recognize ? select({"text", "start_us", "end_us"})
+                                    : select({"format", "channels", "sample_rate", "start_frame", "frames", "audio"}));
                 return event.c_str();
             }
         }

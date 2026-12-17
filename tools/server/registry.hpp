@@ -16,7 +16,10 @@ class RegistrationLock {
     int fd;
 
 public:
-    enum class Mode { shared, exclusive };
+    enum class Mode {
+        shared,
+        exclusive
+    };
     RegistrationLock(const S& id, Mode mode) {
         fs::create_directories(opt.home);
         const auto file = opt.home / (".registration-" + sha(id));

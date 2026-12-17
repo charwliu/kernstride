@@ -24,8 +24,8 @@
 #include "media_endpoints.hpp"
 #include "model.hpp"
 #include "native.hpp"
-#include "video_plan.hpp"
 #include "response_write.hpp"
+#include "video_plan.hpp"
 namespace ks {
 namespace net = boost::asio;
 namespace http = boost::beast::http;
@@ -50,7 +50,9 @@ namespace {
     }
     void send_response(int fd, std::string_view data) {
         write_response(fd, data, [] {
-            if (stopping && AdmissionClock::now() >= shutdown_deadline()) throw ResponseClosed{};
+            if (stopping && AdmissionClock::now() >= shutdown_deadline()) {
+                throw ResponseClosed{};
+            }
         });
     }
     struct Child {
@@ -97,7 +99,8 @@ namespace {
             pid_t result;
             do {
                 result = waitpid(pid, nullptr, WNOHANG);
-            } while (result < 0 && errno == EINTR);
+            }
+            while (result < 0 && errno == EINTR);
             if (result != pid && !(result < 0 && errno == ECHILD)) {
                 return false;
             }
@@ -389,8 +392,7 @@ namespace {
             child.send("go");
             prefix = child.receive();
         }
-        child.require_reply(prefix.is_object() &&
-                            get(prefix.as_object(), "source") == V(permit.slot.pinned_source) &&
+        child.require_reply(prefix.is_object() && get(prefix.as_object(), "source") == V(permit.slot.pinned_source) &&
                             child.reply_count(get(prefix.as_object(), "cached")) == permit.slot.pinned_position &&
                             get(prefix.as_object(), "restore_ms").is_number());
         return prefix;
@@ -421,9 +423,12 @@ namespace {
         const bool request = deadline == AdmissionClock::time_point::max();
         auto end_time = request ? AdmissionClock::now() + std::chrono::seconds(30) : deadline;
         auto remaining = [&] {
-            if (request) check_drain();
+            if (request) {
+                check_drain();
+            }
             auto left = end_time - AdmissionClock::now();
-            check(left > AdmissionClock::duration::zero(), request ? "management timeout" : "management response timeout");
+            check(left > AdmissionClock::duration::zero(),
+                  request ? "management timeout" : "management response timeout");
             return std::chrono::ceil<std::chrono::milliseconds>(left);
         };
         S line;
@@ -448,7 +453,9 @@ namespace {
                 remaining();
                 return line;
             }
-            if (request) end_time = AdmissionClock::now() + std::chrono::seconds(30);
+            if (request) {
+                end_time = AdmissionClock::now() + std::chrono::seconds(30);
+            }
         }
         throw Error(request ? "management request too long" : "management response too long");
     }
@@ -612,7 +619,8 @@ namespace {
                 check(req.count(http::field::content_type) <= 1, "Content-Type");
                 const auto count = req.count(http::field::expect);
                 check(!count || (count == 1 && boost::beast::iequals(req[http::field::expect], "100-continue")),
-                      "Expect", 417);
+                      "Expect",
+                      417);
                 return count != 0;
             };
             S path(req.target());
@@ -625,7 +633,10 @@ namespace {
                 check(parser.content_length().value_or(0) <= httpBodyLimit, "body", 413);
                 check_upload_headers();
                 auto media_model = [&](const S& name) {
-                    return O{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", 0},
+                    return O{{"object", "model"},
+                             {"id", name},
+                             {"owned_by", "kernstride"},
+                             {"created", 0},
                              {"endpoints", media.endpoints(name)}};
                 };
                 auto text_model = [](const S& name, const O& entry) {
@@ -661,7 +672,8 @@ namespace {
             const bool media_request = MediaEndpoints::matches(path);
             check(req.method() == http::verb::post &&
                       (media_request ? media.enabled(path) : (video || chat || path == "/v1/responses")),
-                  "endpoint", 404);
+                  "endpoint",
+                  404);
 
             check(parser.content_length().value_or(0) <= httpBodyLimit, "body", 413);
             parser.body_limit(httpBodyLimit);
@@ -888,21 +900,20 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
                std::ranges::all_of(*stats, [&](const V& n) { return integer(n, 0, stats->front().as_int64()); });
     }
     if (args[3] != "video" || args.size() < 7 || plan.size() != 10 || !plan[3].is_bool() ||
-        (plan[9] != "sdr-v1" && plan[9] != "hdr-to-sdr-v1") ||
-        !plan[4].is_array() || plan[4].as_array().size() != times.size() ||
-        !integer(plan[5], INT32_MIN, INT32_MAX) || !plan[6].is_array() || plan[6].as_array().size() != 6 ||
-        !std::ranges::all_of(plan[6].as_array(), [](const V& n) {
-            return n.is_number() && std::isfinite(n.to_number<double>());
-        }) || !integer(plan[7], 0, MediaLimits::videoDurationUs) ||
-        !integer(plan[8], 1, MediaLimits::videoDurationUs)) {
+        (plan[9] != "sdr-v1" && plan[9] != "hdr-to-sdr-v1") || !plan[4].is_array() ||
+        plan[4].as_array().size() != times.size() || !integer(plan[5], INT32_MIN, INT32_MAX) || !plan[6].is_array() ||
+        plan[6].as_array().size() != 6 ||
+        !std::ranges::all_of(plan[6].as_array(),
+                             [](const V& n) { return n.is_number() && std::isfinite(n.to_number<double>()); }) ||
+        !integer(plan[7], 0, MediaLimits::videoDurationUs) || !integer(plan[8], 1, MediaLimits::videoDurationUs)) {
         return false;
     }
     const auto start = plan[7].as_int64(), end = plan[8].as_int64();
     const auto& frames = plan[4].as_array();
     const bool overlap = plan[3].as_bool();
     const auto samples = overlap ? (times.size() + 1) / 2 : times.size();
-    if (start >= end || samples > video_sample_limit(end - start) ||
-        args[4] != std::to_string(start) || (args[5] != "-1" && args[5] != std::to_string(end)) ||
+    if (start >= end || samples > video_sample_limit(end - start) || args[4] != std::to_string(start) ||
+        (args[5] != "-1" && args[5] != std::to_string(end)) ||
         (overlap && (args[6] == "paired" || times.size() < 3 || times.size() % 2 == 0)) ||
         w * h * int64_t((times.size() + 1) / 2) > 33554432) {
         return false;
@@ -912,8 +923,9 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
             (i && times[i].as_int64() < times[i - 1].as_int64())) {
             return false;
         }
-        if (overlap && i && (i % 2 ? times[i].as_int64() - times[i - 1].as_int64() <= 500000
-                                   : times[i] != times[i - 1] || frames[i] != frames[i - 1])) {
+        if (overlap && i &&
+            (i % 2 ? times[i].as_int64() - times[i - 1].as_int64() <= 500000
+                   : times[i] != times[i - 1] || frames[i] != frames[i - 1])) {
             return false;
         }
     }
@@ -957,8 +969,8 @@ namespace {
             const auto* architecture = entry->if_contains("architecture");
             const auto* loaded = entry->if_contains("loaded");
             const auto* busy = entry->if_contains("busy");
-            if (!architecture || !architecture->is_string() || architecture->as_string().empty() ||
-                !loaded || !loaded->is_bool() || !busy || !busy->is_bool()) {
+            if (!architecture || !architecture->is_string() || architecture->as_string().empty() || !loaded ||
+                !loaded->is_bool() || !busy || !busy->is_bool()) {
                 return false;
             }
         }
@@ -1017,8 +1029,8 @@ V control(S op, S name) {
         const auto sessions = report.if_contains("sessions");
         const auto media = report.if_contains("media");
         const auto models = report.if_contains("media_models");
-        check(sessions && sessions->is_array() && sessions->as_array().size() <= max_language_sessions &&
-                  media && media->is_object() && models && models->is_object() && valid_media_status(models->as_object()),
+        check(sessions && sessions->is_array() && sessions->as_array().size() <= max_language_sessions && media &&
+                  media->is_object() && models && models->is_object() && valid_media_status(models->as_object()),
               error);
     }
     return v;
@@ -1071,12 +1083,15 @@ int serve() {
                 if (!slots.try_acquire()) {
                     const auto id = uid("req_");
                     diagnostic(id, "request failed status=429 code=queue_full");
-                    const auto busy = "HTTP/1.0 429 Busy\r\nX-Request-ID: " + id +
-                            "\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"queue_full\",\"message\":\"queue full\",\"type\":\"server_error\",\"param\":null}}"s;
+                    const auto busy =
+                        "HTTP/1.0 429 Busy\r\nX-Request-ID: " + id +
+                        "\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"queue_full\",\"message\":\"queue full\",\"type\":\"server_error\",\"param\":null}}"s;
                     // The accept loop must never wait for a rejected client.
                     boost::system::error_code ec;
                     socket.non_blocking(true, ec);
-                    if (!ec) socket.write_some(net::buffer(busy), ec);
+                    if (!ec) {
+                        socket.write_some(net::buffer(busy), ec);
+                    }
                 } else {
                     net::post(pool, [x = std::move(socket), &slots, &media]() mutable {
                         try {
@@ -1099,7 +1114,8 @@ int serve() {
                         boost::system::error_code ec;
                         auto args = j::parse(management_line(x, 65536, AdmissionClock::time_point::max()), ec);
                         if (ec || !valid_management_request(args)) {
-                            send_response(x.native_handle(), serialize(O{{"error", "invalid management request"}}) + "\n");
+                            send_response(x.native_handle(),
+                                          serialize(O{{"error", "invalid management request"}}) + "\n");
                             return;
                         }
                         auto op = str(args.at(0));
