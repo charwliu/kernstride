@@ -34,6 +34,12 @@ static void worker_errors() {
             embedded::speech_event(worker);
         });
     }
+    for (auto raw : {"[]", "{bad", "null", "{}", R"({"type":5})",
+                     R"({"type":"speech.segment","text":"ok","start_us":-1,"start_us":0,"end_us":2})",
+                     R"({"type":"speech.completed","data":{"a":1,"\u0061":2}})"}) {
+        worker.pending = S(raw) + "\n";
+        expect_error(503, "invalid_speech_event", [&] { embedded::speech_event(worker); });
+    }
     expect_error(503, "device_memory_limit", [] {
         MediaEndpoints::checked(embedded::boundary<int>([] { check_device_budget(false); return 1; }));
     });
@@ -123,7 +129,7 @@ static void image_failures(const KSModel& model) {
         if (!entered.try_acquire_for(2s)) {
             return;
         }
-        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto&) {
+        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto&, const auto&) {
             validate();
             check(runtime.unavailable("@image", ""), "concurrent image verification");
         });
@@ -200,8 +206,8 @@ static void image_failures(const KSModel& model) {
         return {};
     };
     KSGeneration generation{};
-    runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate, const auto& verify_model) {
-        generation.image = std::make_unique<embedded::ImageTask>(plan, validate, verify_model);
+    runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate, const auto& verify_model, const auto& evict) {
+        generation.image = std::make_unique<embedded::ImageTask>(plan, validate, verify_model, evict);
     });
     std::jthread cancel([&] {
         if (verifying.try_acquire_for(2s)) {
@@ -223,8 +229,8 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     auto plan = std::make_shared<embedded::SpeechPlan>("", KS_SPEECH_SYNTHESIZE, "test", "en", "", 1, "", speech);
     auto reserve = [&] {
         std::unique_ptr<embedded::SpeechTask> task;
-        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify_model) {
-            task = std::make_unique<embedded::SpeechTask>(plan, validate, verify_model);
+        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify_model, const auto& evict) {
+            task = std::make_unique<embedded::SpeechTask>(plan, validate, verify_model, evict);
         });
         {
             std::lock_guard lock(runtime.mutex);
@@ -290,6 +296,15 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     // Supply worker events directly, without depending on installed ASR assets.
     plan->qwen.reset();
     plan->recognize = true;
+    for (auto bad : {"[]", "{bad", R"({"type":"speech.completed","text":"wrong","text":""})"}) {
+        Child worker;
+        worker.pending = S(bad) + "\n";
+        KSGeneration generation{};
+        generation.speech = reserve();
+        generation.speech->output = &worker;
+        expect_error(503, "invalid_speech_event", [&] { MediaEndpoints::checked(ks_next(&generation)); });
+        check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "bad event leaked reservation");
+    }
     const O segment{{"type", "speech.segment"}, {"text", "a"}, {"start_us", 10}, {"end_us", 20}};
     for (auto bad : {O{{"type", "speech.segment"}, {"text", "b"}, {"start_us", -1}, {"end_us", 20}},
                      O{{"type", "speech.segment"}, {"start_us", 21}, {"end_us", 22}},
@@ -336,8 +351,8 @@ static void speech_release(const ks::P& root, const KSModel& model) {
             const auto charge = worker.charge();
             limit = 1;
             expect_error(503, "device_memory_limit", [&] {
-                runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify_model) {
-                    embedded::SpeechTask task(replacement, validate, verify_model);
+                runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify_model, const auto& evict) {
+                    embedded::SpeechTask task(replacement, validate, verify_model, evict);
                 });
             });
             limit = previous;
@@ -360,9 +375,87 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     }
 }
 
+static void reclamation(const KSModel& fixture) {
+    using namespace std::chrono_literals;
+    auto& h = *shared_memory.data;
+    auto& first = runtime.slots[0];
+    auto& second = runtime.slots[1];
+    first.model = second.model = fixture.model;
+    first.child.start({"--slow-release"});
+    h.workers[0].planned = h.workers[1].planned = 2ULL << 30;
+    auto large = std::make_shared<Model>(*fixture.model);
+    large->bytes = 15ULL << 30;
+    large->digest = "large";
+    std::exception_ptr failure;
+    std::jthread request([&] {
+        try {
+            expect_error(429, "queue_timeout", [&] {
+                runtime.admit(large, "timeout", {}, 0, 50ms);
+            });
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    {
+        std::unique_lock lock(runtime.mutex);
+        check(runtime.changed.wait_for(lock, 2s, [&] { return first.busy && first.discard_on_release; }),
+              "worker exit blocked admission mutex");
+        check(first.model && h.workers[0].charge() == (2ULL << 30), "early worker release");
+    }
+    runtime.admit_media(true, 100ms, [] {}, [&](const auto& validate, const auto&, const auto&) {
+        validate();
+        check(first.busy && first.model, "speech waited for language exit");
+    });
+    {
+        std::lock_guard lock(runtime.mutex);
+        runtime.media_busy[1] = false;
+        runtime.changed.notify_all();
+    }
+    request.join();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    check(!first.busy && !first.model && !h.workers[0].charge() && second.model == fixture.model &&
+              h.workers[1].charge() == (2ULL << 30) && !runtime.queue.size(),
+          "expired request kept evicting workers");
+    runtime.release();
+
+    first.phase = "failed";
+    first.failure = "warming";
+    first.retries = 2;
+    first.retryReason = "worker_exit";
+    first.retryStage = "warming";
+    for (std::string_view mode : {"unchanged", "temporary", "device"}) {
+        const auto temporary = mode == "temporary" ? 4096u : 0u;
+        const auto now = AdmissionClock::now();
+        auto waiting = runtime.queue.push("other", "other", now + 1s);
+        runtime.queue.pressure(waiting, now);
+        {
+            auto grant = runtime.admit(large, "active", {}, temporary);
+            check(grant.slot.busy && S(grant.slot.phase.load()) == "loading" && grant.slot.failure.empty() &&
+                      !grant.slot.retries && !*grant.slot.retryReason.load() && !*grant.slot.retryStage.load(),
+                  "reused slot retained recovery state");
+            if (mode == "device") {
+                h.workers[0].current = large->bytes - 4096;
+            }
+            grant.healthy = true;
+        }
+        check(runtime.queue.backing_off(waiting, now + 1ms) == (mode == "unchanged"),
+              "permit release did not respect memory backoff");
+        runtime.queue.cancel(waiting);
+        runtime.release();
+    }
+}
+
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if (argc == 2 && S(argv[1]) == "--slow-release") {
+        char c;
+        while (::read(STDIN_FILENO, &c, 1) > 0) {}
+        std::this_thread::sleep_for(300ms);
+        return 0;
+    }
     if (argc == 4 && S(argv[1]) == "--resident-worker") {
         return 1; // Simulate a worker exiting before the ready handshake.
     }
@@ -371,6 +464,9 @@ int main(int argc, char** argv) try {
     check(bool(tokenizer), "tokenizer");
     opt.expert_mib = 0;
     shared_memory.create(fs::temp_directory_path().string(), 16ULL << 30, 16ULL << 30, 0);
+    for (size_t i = 0; i < runtime.slots.size(); ++i) {
+        runtime.slots[i].index = i;
+    }
     worker_errors();
     stopping = true;
     const auto end = shutdown_deadline();
@@ -378,7 +474,7 @@ int main(int argc, char** argv) try {
     expect_error(503, "shutdown", [&] { check_drain(end); });
     for (bool speech : {false, true}) {
         try {
-            runtime.admit_media(speech, 0ms, [] {}, [](const auto&, const auto&) {});
+            runtime.admit_media(speech, 0ms, [] {}, [](const auto&, const auto&, const auto&) {});
             throw Error("accepted media during shutdown");
         } catch (const Error& e) {
             check(e.status == 503 && S(e.what()) == "shutdown", "shutdown admission");
@@ -408,8 +504,8 @@ int main(int argc, char** argv) try {
         } else if (action == "reset") {
             check(ks_reset(&model, "s"), "session reset");
         } else if (action == "evict") {
-            std::lock_guard lock(runtime.mutex);
-            check(runtime.evict_language(), "eviction");
+            std::unique_lock lock(runtime.mutex);
+            check(runtime.evict_language(lock), "eviction");
         } else {
             runtime.release(action == "stop" ? "test" : "other");
         }
@@ -430,6 +526,7 @@ int main(int argc, char** argv) try {
     check(!denied(), "stale device denial on reuse");
     runtime.release();
     opt.exe = fs::canonical(argv[0]).string();
+    reclamation(model);
     auto fixture = std::make_shared<Model>(*model.model);
     fixture->entry["path"] = argv[1];
     fixture->entry["manifest"] = O{{"draft", A{}}};

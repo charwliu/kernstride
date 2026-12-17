@@ -213,6 +213,10 @@ static void admission_test() {
     check(paused.eligible(media, now, idle), "stop does not drain media");
     paused.drain({});
     check(paused.eligible(stopped, now, idle), "resume original queue position");
+    a->reclaiming = true;
+    check(!q.eligible(a, now, idle) && !q.eligible(a2, now, idle) && q.eligible(b, now, idle),
+          "reclamation yields only to other sessions");
+    a->reclaiming = false;
     check(q.eligible(a, now, idle) && !q.eligible(a2, now, idle), "FIFO within a session");
     check(q.eligible(b, now, busy), "blocked session cannot block unrelated requests");
     q.cancel(expired);

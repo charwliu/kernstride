@@ -199,13 +199,13 @@ static std::pair<KSPermit*, ks::AdmissionClock::time_point>
 media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const std::function<void()>& probe,
              std::chrono::milliseconds service = {}) {
     auto ticket = std::make_unique<KSPermit>();
-    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate, const auto& verify_model) {
+    ks::runtime.admit_media(bool(p->speech), wait, probe, [&](const auto& validate, const auto& verify_model, const auto& evict) {
         if (p->speech) {
-            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate, verify_model);
+            ticket->speech = std::make_unique<embedded::SpeechTask>(p->speech, validate, verify_model, evict);
         }
 #ifdef ENGINE_HAS_METAL_PROJECTION
         else if (p->image)
-            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate, verify_model);
+            ticket->image = std::make_unique<embedded::ImageTask>(p->image, validate, verify_model, evict);
 #endif
         else
             throw ks::Error("media plan");
@@ -779,7 +779,7 @@ int ks_reset(const KSModel* m, const char* session) {
             std::lock_guard state(l->mutex);
             l->release();
         }
-        std::lock_guard lock(runtime.mutex);
+        std::unique_lock lock(runtime.mutex);
         for (auto& resident : runtime.slots) {
             if (resident.target != id) {
                 continue;
@@ -787,7 +787,7 @@ int ks_reset(const KSModel* m, const char* session) {
             if (resident.busy) {
                 resident.discard_on_release = true;
             } else {
-                runtime.close_idle(resident);
+                runtime.close_idle(resident, lock);
             }
         }
         runtime.changed.notify_all();

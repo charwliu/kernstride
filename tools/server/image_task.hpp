@@ -52,9 +52,9 @@ struct ImageTask {
     S event;
     std::exception_ptr error;
     std::jthread worker;
-    template <class Verify>
+    template <class Verify, class Evict>
     ImageTask(std::shared_ptr<const engine::image::Plan> p, const std::function<void()>& validate,
-              const Verify& verify_model) :
+              const Verify& verify_model, const Evict& evict) :
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         for (;;) {
@@ -83,7 +83,7 @@ struct ImageTask {
             }
             validate();
             // Closing a worker takes the accounting lock independently.
-            if (!evict_idle_speech() && !runtime.evict_language()) {
+            if (!evict_idle_speech() && !evict()) {
                 throw Error("image memory budget", 503, "memory_busy");
             }
         }

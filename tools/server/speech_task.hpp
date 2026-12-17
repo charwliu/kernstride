@@ -4,9 +4,23 @@
 namespace embedded {
 using namespace ks;
 inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr) {
-    O event = j::parse(child.line(120000, cancelled)).as_object();
+    const auto line = child.line(120000, cancelled);
+    // Boost.JSON collapses duplicate keys. Validate the wire representation
+    // before looking up any fields, including the error discriminator.
+    boost::system::error_code ec;
+    auto value = j::parse(line, ec);
+    if (ec || !value.is_object() || !engine::json::parse(line)) {
+        throw Error("invalid speech event", 503, "invalid_speech_event");
+    }
+    auto event = std::move(value.as_object());
+    if (!get(event, "type").is_string() || field(event, "type").empty()) {
+        throw Error("invalid speech event", 503, "invalid_speech_event");
+    }
     if (get(event, "type") == "speech.error") {
         child.check_device_denial();
+        if (event.contains("param") && !event.at("param").is_string()) {
+            throw Error("invalid speech event", 503, "invalid_speech_event");
+        }
         const auto param = field(event, "param");
         if (param == "voice" || param == "language" || param == "file" || param == "reference_audio") {
             throw Error(param);
@@ -232,9 +246,9 @@ struct SpeechTask {
     Transcript transcript;
     uint32_t frames = 0, rate = 0;
     bool done = false;
-    template <class Verify>
+    template <class Verify, class Evict>
     SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate,
-               const Verify& verify_model) :
+               const Verify& verify_model, const Evict& evict) :
         plan(std::move(p)) {
         // Runtime::admit_media holds the admission mutex.
         check(!runtime.media_busy[1], "speech busy", 429);
@@ -279,7 +293,7 @@ struct SpeechTask {
                 QwenSpeech::evict();
                 continue;
             }
-            if (!runtime.evict_language()) {
+            if (!evict()) {
                 throw Error("speech memory budget", 503, "memory_busy");
             }
         }

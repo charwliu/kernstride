@@ -45,6 +45,7 @@ class AdmissionQueue {
         AdmissionClock::time_point expiry;
         AdmissionClock::time_point retry{};
         unsigned bypasses = 0;
+        bool reclaiming = false;
     };
     std::list<Entry> pending;
     S lastModel, lastSession, drainingLabel;
@@ -87,7 +88,7 @@ public:
         auto repeat = pending.end();
         auto first = pending.end();
         for (auto it = pending.begin(); it != pending.end(); ++it) {
-            if ((!drainingLabel.empty() && it->label == drainingLabel) || it->expiry <= now ||
+            if (it->reclaiming || (!drainingLabel.empty() && it->label == drainingLabel) || it->expiry <= now ||
                 busy(it->model, it->session)) {
                 continue;
             }
