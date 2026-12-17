@@ -3,7 +3,10 @@
  */
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <print>
+#include <unistd.h>
+#include "kernstride/container.hpp"
 #include "../metal/runtime.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
 #include "kernstride/text_decoder.hpp"
@@ -25,8 +28,73 @@ void preflight() {
             ErrorCode::numerical,
             "Qwen input accepted wrong pretokenizer");
 }
+void tokenizer_config_regressions(const std::filesystem::path& source) {
+    namespace fs = std::filesystem;
+    using V = json::Value;
+    using O = V::Object;
+    auto name = (fs::temp_directory_path() / "ks-tokenizer-XXXXXX").string();
+    require(::mkdtemp(name.data()) != nullptr, ErrorCode::io, "Tokenizer fixture directory");
+    struct Scratch {
+        fs::path path;
+        ~Scratch() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } temp{name};
+    for (auto file : {"config.json", "tiktoken.model"}) {
+        fs::create_symlink(fs::absolute(source / file), temp.path / file);
+    }
+    const auto original = take(read_json_file(source / "tokenizer_config.json"));
+    auto probe = [&](const V& config, bool valid, std::string_view reason) {
+        std::ofstream out(temp.path / "tokenizer_config.json");
+        out << json::dump(config);
+        out.close();
+        require(out.good(), ErrorCode::io, "Writing tokenizer fixture");
+        require(bool(QwenTokenizer::load(temp.path)) == valid && bool(QwenPieceDecoder::load(temp.path)) == valid,
+                ErrorCode::numerical, reason);
+    };
+    probe(original, true, "Unmodified tokenizer fixture");
+    auto reject = [&](std::string_view reason, auto mutate) {
+        auto config = original;
+        mutate(std::get<O>(config.data));
+        probe(config, false, reason);
+    };
+    auto added = [](O& config) -> O& { return std::get<O>(config.at("added_tokens_decoder").data); };
+    for (int id : {248053, 248056, 248058, 248066, 248068}) {
+        reject("Swapped Qwen4 control IDs", [&](O& config) {
+            auto& tokens = added(config);
+            std::swap(tokens.at(std::to_string(id)), tokens.at(std::to_string(id + 1)));
+        });
+    }
+    for (auto key : {"eos_token", "pad_token", "pretokenize_regex", "tokenizer_class"}) {
+        reject(key, [&](O& config) { config[key] = V(std::string(".")); });
+    }
+    for (auto key : {"add_bos_token", "add_eos_token", "add_prefix_space", "split_special_tokens",
+                     "clean_up_tokenization_spaces"}) {
+        reject(key, [&](O& config) { config[key] = V(true); });
+    }
+    for (auto key : {"special", "normalized", "single_word", "lstrip", "rstrip"}) {
+        reject(key, [&](O& config) {
+            auto& flag = std::get<O>(added(config).at("248053").data).at(key);
+            flag = V(!flag.boolean());
+        });
+    }
+    reject("FIM special flag", [&](O& config) {
+        std::get<O>(added(config).at("248060").data)["special"] = V(true);
+    });
+    reject("Error handling", [](O& config) { config["errors"] = V(std::string("ignore")); });
+    if (original.find("extra_special_tokens")) {
+        reject("Conflicting image token", [](O& config) {
+            std::get<O>(config.at("extra_special_tokens").data)["image_token"] = V(std::string("<|video_pad|>"));
+        });
+    }
+}
+
 /** @brief 对照官方 Qwen4 tokenizer 示例中的正文词元和非思考模板。 */
 void qwen4_tokenizer(const std::filesystem::path& path) {
+    if (std::filesystem::is_regular_file(path / "tiktoken.model")) {
+        tokenizer_config_regressions(path);
+    }
     const auto tokenizer = take(QwenTokenizer::load(path));
     const auto decoder = take(QwenPieceDecoder::load(path));
     constexpr std::string_view body{"Write a Python function to merge two sorted linked lists. <think>"};

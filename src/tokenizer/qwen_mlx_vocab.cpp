@@ -6,6 +6,46 @@
 
 namespace engine::detail {
 namespace {
+    constexpr std::string_view pattern =
+        R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+    void validate_added_token(const json::Value& token, uint64_t id) {
+        // FIM and repository markers are added tokens without the HF special flag.
+        const bool special = id < 248060 || id > 248065;
+        require(token.at("special").boolean() == special && !token.at("lstrip").boolean() &&
+                    !token.at("rstrip").boolean() && !token.at("single_word").boolean() &&
+                    !token.at("normalized").boolean(),
+                ErrorCode::unsupported,
+                "Unsupported Qwen4 added token properties");
+    }
+
+    void validate_tokenizer_config(const json::Value& config) {
+        require(config.at("tokenizer_class").string() == "Qwen4Tokenizer" &&
+                    config.at("pretokenize_regex").string() == pattern &&
+                    config.at("eos_token").string() == "<|im_end|>" &&
+                    config.at("pad_token").string() == "<|endoftext|>",
+                ErrorCode::unsupported,
+                "Unsupported Qwen4 tokenizer configuration");
+        for (auto key : {"add_bos_token", "add_eos_token", "add_prefix_space", "split_special_tokens",
+                         "clean_up_tokenization_spaces"}) {
+            if (const auto* flag = config.find(key)) {
+                require(!flag->boolean(), ErrorCode::unsupported, "Unsupported Qwen4 tokenizer policy");
+            }
+        }
+        if (const auto* extra = config.find("extra_special_tokens")) {
+            for (const auto& [key, label] : std::array<std::pair<std::string_view, std::string_view>, 7>{{
+                     {"vision_bos_token", "<|vision_start|>"}, {"vision_eos_token", "<|vision_end|>"},
+                     {"image_token", "<|image_pad|>"}, {"video_token", "<|video_pad|>"},
+                     {"audio_bos_token", "<|audio_start|>"}, {"audio_eos_token", "<|audio_end|>"},
+                     {"audio_token", "<|audio_pad|>"}}}) {
+                require(extra->at(key).string() == label, ErrorCode::unsupported, "Qwen4 special token alias");
+            }
+        }
+        if (const auto* errors = config.find("errors")) {
+            require(errors->string() == "replace", ErrorCode::unsupported, "Unsupported Qwen4 decoding policy");
+        }
+    }
+
     std::string bytelevel_token(std::string_view encoded) {
         static constexpr auto alphabet = [] {
             std::array<uint16_t, 256> result{};
@@ -82,6 +122,7 @@ namespace {
         if (!config) {
             fail_owned(std::move(config).error());
         }
+        validate_tokenizer_config(*config);
         const auto& added = config->at("added_tokens_decoder").object();
         require(added.size() == special_count, ErrorCode::unsupported, "Qwen4 special token count");
         for (const auto& [rank, token] : added) {
@@ -90,6 +131,7 @@ namespace {
                         std::holds_alternative<std::nullptr_t>(tokens[id].data),
                     ErrorCode::invalid_format,
                     "Qwen4 special token rank");
+            validate_added_token(token, id);
             tokens[id] = V(token.at("content").string());
             types[id] = json::number(uint64_t{3});
         }
@@ -115,8 +157,6 @@ namespace {
             const auto& model = tokenizer->at("model");
             const auto& pre = tokenizer->at("pre_tokenizer");
             const auto& steps = pre.at("pretokenizers").array();
-            constexpr std::string_view pattern =
-                R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
             const auto& normalizer = tokenizer->at("normalizer");
             const bool valid_normalizer = std::holds_alternative<std::nullptr_t>(normalizer.data);
             require(
@@ -147,11 +187,10 @@ namespace {
             }
             for (const auto& token : added) {
                 const auto id = token.at("id").u64();
-                require(id >= base.size() && id < base.size() + added.size() && !token.at("lstrip").boolean() &&
-                            !token.at("rstrip").boolean() && !token.at("single_word").boolean() &&
-                            !token.at("normalized").boolean(),
-                        ErrorCode::unsupported,
-                        "MLX added token properties");
+                require(id >= base.size() && id < base.size() + added.size(),
+                        ErrorCode::invalid_format,
+                        "MLX added token ID");
+                validate_added_token(token, id);
                 put(id, token.at("content").string(), 3);
             }
             for (auto id = base.size() + added.size(); id < tokens.size(); ++id) {

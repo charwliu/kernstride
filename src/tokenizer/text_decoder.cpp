@@ -28,7 +28,15 @@ namespace {
         }
         return table;
     }();
-    constexpr std::array<uint32_t, 5> control_ids{248044, 248046, 248063, 248064, 248065}; ///< 固定 Qwen4 控制词元。
+    // Consecutive Qwen4 IDs 248044..248076, shared by GGUF and both directory layouts.
+    constexpr std::array<std::string_view, 33> control_labels{
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+        "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>",
+        "<|quad_start|>", "<|quad_end|>", "<|vision_start|>", "<|vision_end|>",
+        "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>", "</tool_call>",
+        "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+        "<tool_response>", "</tool_response>", "<think>", "</think>", "<|audio_start|>", "<|audio_end|>",
+        "<tts_pad>", "<tts_text_bos>", "<tts_text_eod>", "<tts_text_bos_single>", "<|audio_pad|>"};
 } // namespace
 
 Result<std::string> decode_bytelevel_piece(std::string_view encoded) {
@@ -87,12 +95,11 @@ Result<QwenPieceDecoder> QwenPieceDecoder::from_metadata(const json::Value& meta
         require(counts[1] == 248044 && counts[3] == 33u && counts[5] == 243,
                 ErrorCode::unsupported,
                 "Unsupported Qwen token type distribution");
-        for (size_t i = 0; i < control_ids.size(); ++i) {
-            constexpr std::array<std::string_view, 5> labels{
-                "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"};
-            const auto& token = result.pieces_[control_ids[i]];
-            require(
-                token.type == 3u && token.bytes == labels[i], ErrorCode::unsupported, "Qwen4 control token mismatch");
+        for (size_t i = 0; i < control_labels.size(); ++i) {
+            const auto& token = result.pieces_[248044 + i];
+            require(token.type == 3u && token.bytes == control_labels[i],
+                    ErrorCode::unsupported,
+                    "Qwen4 control token mismatch");
         }
         return result;
     });
