@@ -1391,6 +1391,30 @@ int main(int argc, char** argv) {
     cfg.at("text_config").at("rope_parameters").as_object()["mrope_section"] = A{10, 11, 11};
     check(!vision_config_supported(cfg, image, video), "unsupported M-RoPE");
     rejects([] { keys(O{{"image_url detail", 1}}, "type image_url detail"); });
+    for (bool chat : {false, true}) {
+        auto sample = [&](S key, S number) {
+            S wire = chat ? R"({"model":"q","messages":[{"role":"user","content":"hi"}],)"
+                          : R"({"model":"q","input":"hi",)";
+            return Request(Request::parse_body(wire + serialize(V(key)) + ":" + number + "}", "body"), chat, false);
+        };
+        auto invalid_number = [&](S key, S number) {
+            try {
+                sample(key, number);
+                throw std::runtime_error("accepted out-of-range " + key + "=" + number);
+            } catch (const Error& e) {
+                check(e.status == 400 && e.param == key, "sampling parameter path");
+            }
+        };
+        for (auto number : {"-1e-400", "1e-400", "2.00000000000000001", "200000000000000001e-17"})
+            invalid_number("temperature", number);
+        for (auto number : {"-1e-400", "0e99", "1e-400", "1.00000000000000001", "0.100000000000000001e1"})
+            invalid_number("top_p", number);
+        check(sample("temperature", "-0.0e12").temperature == 0 &&
+              sample("temperature", "0.02000E+2").temperature == 2 &&
+              sample("temperature", "1e-300").temperature > 0 &&
+              sample("top_p", "100000000000000000e-17").top == 1 &&
+              sample("top_p", "0.99999999999999999").top == 1, "sampling boundary");
+    }
     O body{{"model", "q"}, {"tools", A{tool()}}, {"input", "hello"}};
     for (const auto& bad : {R"({"type":"string","format":"date"})",
                             R"({"enum":[]})",

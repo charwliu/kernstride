@@ -103,6 +103,12 @@ with tempfile.TemporaryDirectory() as directory:
             command("load", "error", {"error": loaded})
             command("stop", "error", {"error": stopped})
             command("load", "id", {"error": stopped, "id": loaded})
+            command("load", "apple-speech", {"apple-speech": loaded})
+            command("load", "a" * 96, {"a" * 96: loaded})
+            bad_media_ids = ("bad\nid", "x\0y", "a" * 97, "a/b", "a b", "音频")
+            for key in bad_media_ids:
+                command("load", "alpha", {"alpha": loaded, key: stopped}, b"invalid management response")
+                command("stop", "alpha", {"alpha": stopped, key: loaded}, b"invalid management response")
             command("load", "alpha", dict(entry, manifest={}, revision="r1"))
             command("stop", "alpha", None)
             command("clear", "", None)
@@ -126,7 +132,7 @@ with tempfile.TemporaryDirectory() as directory:
             admin.expected = ("runtime", "")
             resources = dict(queue_ms=0.1, memory_wait_ms=0, reserved_bytes=123, device_bytes=1,
                              device_peak_bytes=4, denied_bytes=0)
-            media = dict(image=resources, speech=resources)
+            media = dict(image=resources.copy(), speech=resources.copy())
             session = dict(resources, slot=0, model="alpha", capacity=4096, busy=False, failure="",
                            idle_unload_seconds=300, execution_ms=1.5)
             report = dict(sessions=[session], media=media, media_models={})
@@ -138,6 +144,22 @@ with tempfile.TemporaryDirectory() as directory:
             })
             large = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
             assert large.returncode == 0 and json.loads(large.stdout) == admin.reply, large.stderr
+            # Keep extreme exponents on the wire instead of rounding them in Python.
+            for target in (session, media["image"], media["speech"]):
+                fields = ["queue_ms", "memory_wait_ms"]
+                if target is session:
+                    fields.append("execution_ms")
+                for field in fields:
+                    original = target[field]
+                    target[field] = "duration"
+                    wire = json.dumps(report).encode()
+                    target[field] = original
+                    for literal, ok in ((b"-0.0e12", True), (b"1e-300", True), (b"-1e-400", False)):
+                        admin.reply = wire.replace(b'"duration"', literal)
+                        result = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
+                        assert result.returncode == (0 if ok else 1), (field, literal, result)
+                        if not ok:
+                            assert not result.stdout and result.stderr.strip() == b"invalid model status"
             invalid_sessions = [
                 None, {}, dict(session, slot=8), dict(session, slot=-1), dict(session, slot=0.5),
                 dict(session, model=""), dict(session, capacity=0), dict(session, busy=1),
@@ -153,6 +175,7 @@ with tempfile.TemporaryDirectory() as directory:
                               dict(report, media=None), dict(report, media=dict(image=resources)),
                               dict(report, media=dict(media, image=dict(resources, queue_ms="0"))),
                               dict(report, media=dict(media, speech=dict(resources, denied_bytes=-1))),
+                              *(dict(report, media_models={key: loaded}) for key in bad_media_ids),
                               dict(report, media_models={"error": dict(loaded, loaded=1)}),
                               dict(report, media_models={"bad": dict(loaded, architecture="")})):
                 admin.reply = malformed
@@ -210,7 +233,8 @@ with tempfile.TemporaryDirectory() as directory:
         if content_type is not None:
             headers["Content-Type"] = content_type
         try:
-            conn.request("POST" if body else "GET", "/v1/" + path, json.dumps(body) if body else None, headers)
+            payload = body if isinstance(body, bytes) else json.dumps(body) if body else None
+            conn.request("POST" if body else "GET", "/v1/" + path, payload, headers)
             response = conn.getresponse()
             result = json.loads(response.read())
             assert response.status == status, (path, response.status, result)
@@ -305,6 +329,13 @@ with tempfile.TemporaryDirectory() as directory:
             assert "sessions" in management(["runtime", ""])
             report = json.loads(query("ps", "--json", ok=True))
             assert report["sessions"] == [] and report["media_models"] == {}
+            for path, prompt in (("responses", dict(input="hi")),
+                                 ("chat/completions", dict(messages=[dict(role="user", content="hi")]))):
+                for field, literal in (("temperature", b"-1e-400"), ("temperature", b"2.00000000000000001"),
+                                       ("top_p", b"1.00000000000000001")):
+                    wire = json.dumps(dict(prompt, model=model, **{field: "number"})).encode()
+                    error = request(path, 400, wire.replace(b'"number"', literal))["error"]
+                    assert error["param"] == field, error
             for path in ("models", "models/org%2Ffixture"):
                 model_headers(host, 400, ("Content-Type", "text/plain"), ("content-type", "application/json"),
                               param="Content-Type", path=path)

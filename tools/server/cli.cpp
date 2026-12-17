@@ -1304,9 +1304,7 @@ int main_cli(int argc, char** argv) {
                     id = value.substr(0, eq);
                     value.erase(0, eq + 1);
                 }
-                check(std::regex_match(id, std::regex("[a-zA-Z0-9_.:-]{1,96}")) && id != "apple-speech" &&
-                          !value.empty(),
-                      "media id");
+                check(valid_media_id(id) && id != "apple-speech" && !value.empty(), "media id");
                 check(opt.media_models
                           .emplace(id, std::make_pair(speech ? "Qwen3-TTS" : "Qwen-Image-2.1", checkpoint_path(value)))
                           .second,

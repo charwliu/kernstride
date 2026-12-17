@@ -699,9 +699,9 @@ kernstride stop qwen4:oq4e
 
 本地管理套接字须由当前用户拥有，客户端和服务端均核对连接对端的用户身份。客户端拒绝符号链接，在发送管理请求前和收到响应后核对套接字的设备号和 inode。启动服务时，只有旧套接字明确拒绝连接且身份未变时才清理它。退出时仅清理仍与启动时身份一致的套接字，保留替换后的路径。
 
-本地管理套接字每次连接处理一行 JSON 请求，含换行最多 64 KiB。读取半行请求时也遵守服务共享的 5 秒停机排空期限，到期关闭连接，不派发残缺请求。请求为两个字符串组成的数组 `[操作, 模型名]`。`ps`、`runtime`、`clear` 要求模型名为空，`load`、`stop`、`capabilities` 要求模型名非空且不含 NUL。服务在派发前拒绝未知操作及格式错误的请求。客户端接收的响应正文上限为 64 MiB，拒绝重复 JSON 键。从请求写完起，`ps` 和 `runtime` 最多等待 30 秒，涉及装载、预热或排空的其他操作最多等待 1 小时。收到部分响应不延长截止时间，超时报 `management response timeout`，不自动重发。`ps --json` 要求 `sessions` 是最多 8 项的数组，`media` 与 `media_models` 均为对象。语言槽号须在 0 至 7 之间且不重复，模型名和上下文容量须合法。忙碌或失败时 `idle_unload_seconds` 为 `null`，其余情况下为 0 至 300 的整数。语言槽及 `media.image`、`media.speech` 的预留、设备用量、峰值和拒绝字节数均须为非负整数，排队和内存等待耗时以及语言槽执行耗时均须为有限非负数。
+本地管理套接字每次连接处理一行 JSON 请求，含换行最多 64 KiB。读取半行请求时也遵守服务共享的 5 秒停机排空期限，到期关闭连接，不派发残缺请求。请求为两个字符串组成的数组 `[操作, 模型名]`。`ps`、`runtime`、`clear` 要求模型名为空，`load`、`stop`、`capabilities` 要求模型名非空且不含 NUL。服务在派发前拒绝未知操作及格式错误的请求。客户端接收的响应正文上限为 64 MiB，拒绝重复 JSON 键。从请求写完起，`ps` 和 `runtime` 最多等待 30 秒，涉及装载、预热或排空的其他操作最多等待 1 小时。收到部分响应不延长截止时间，超时报 `management response timeout`，不自动重发。`ps --json` 要求 `sessions` 是最多 8 项的数组，`media` 与 `media_models` 均为对象。语言槽号须在 0 至 7 之间且不重复，模型名和上下文容量须合法。忙碌或失败时 `idle_unload_seconds` 为 `null`，其余情况下为 0 至 300 的整数。语言槽及 `media.image`、`media.speech` 的预留、设备用量、峰值和拒绝字节数均须为非负整数，排队和内存等待耗时以及语言槽执行耗时均须为有限非负数。转换为双精度前按原始十进制字面量检查符号，接受带负号的零，拒绝下溢为负零的负耗时。
 
-媒体状态记录须包含非空字符串 `architecture` 和布尔值 `loaded`、`busy`。媒体模型可以命名为 `error` 或 `id`，客户端按字段类型区分状态记录与管理错误。
+`ps --json`、`load` 和 `stop` 的媒体状态表中，每个模型 ID 均须符合 `[A-Za-z0-9_.:-]{1,96}`，包括非目标条目。内置 `apple-speech` 可出现在回执中，不能用作自定义媒体模型名。媒体状态记录须包含非空字符串 `architecture` 和布尔值 `loaded`、`busy`。媒体模型可以命名为 `error` 或 `id`，客户端按字段类型区分状态记录与管理错误。
 
 客户端核对 `load` 和 `stop` 的回执。语言模型加载须返回目标 ID 和对象形式的文件清单，语言模型卸载与清理缓存成功时返回 `null`。媒体回执须包含目标模型，且 `loaded` 与操作一致。服务在持锁时记录目标模型的卸载结果，后续请求重新加载该模型不会改变本次回执。`ps --json` 仍报告查询时的状态。
 
@@ -723,7 +723,7 @@ kernstride stop qwen4:oq4e
 
 **推理段。** Responses 使用 `reasoning.effort`，Chat Completions 使用 `reasoning_effort`。仅支持默认的 `none` 和开启独立推理段的 `medium`。流解析器跨分片识别起止标记，推理段不进入正文和工具派发。生成达到上限时丢弃尚未闭合的推理段并报告截断，正常停止时未闭合则报告模型输出错误。按 Qwen4 的控制词元统计段内生成词元，排除分隔标记，在对应的 usage 明细和 Swift 通道报告。
 
-两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。嵌套选项、消息、正文段和工具历史逐层校验。未知字段即使值为 `null` 也返回 HTTP 400。已知字段按各自的可空规则处理。字段名中的 NUL 按 JSON 转义保留，后续字符不截断。`error.param` 标出对应字段，包含原始请求中的数组下标，例如 `input[0].content[1].detail`、`messages[0].content[0].image_url.detail` 和 `tools[0].parameters.properties.when.format`。
+两种生成协议都支持文本、`temperature`、`top_p`、`tools`、`tool_choice` 和 `parallel_tool_calls`。按原始 JSON 十进制值校验 `temperature` ∈ [0, 2] 和 `top_p` ∈ (0, 1]。正数转换为双精度后若下溢为零，拒绝请求并指出对应字段，避免改变采样行为。适配器将 system、developer、user、assistant 和工具结果按顺序转换为 `ChatRequest`，保留指令优先级。由模型执行一次模板渲染。只提供无状态请求，默认 `store=false`，客户端随下一轮重传历史。拒绝 `store=true`、`previous_response_id`、后台任务、托管工具及未验收的媒体类型。未知且影响行为的参数返回带参数路径的错误。嵌套选项、消息、正文段和工具历史逐层校验。未知字段即使值为 `null` 也返回 HTTP 400。已知字段按各自的可空规则处理。字段名中的 NUL 按 JSON 转义保留，后续字符不截断。`error.param` 标出对应字段，包含原始请求中的数组下标，例如 `input[0].content[1].detail`、`messages[0].content[0].image_url.detail` 和 `tools[0].parameters.properties.when.format`。
 
 #### Qwen4 媒体输入协议
 

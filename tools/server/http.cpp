@@ -965,10 +965,34 @@ A media_plan(const std::vector<S>& args, const MediaControl& control) {
     return std::move(plan.as_array());
 }
 namespace {
+    // Check signs before binary64 conversion can erase a negative duration.
+    // The CLI checks the complete report shape, types and finite values.
+    void check_duration_signs(const engine::json::Value& report, const S& error) {
+        using Json = engine::json::Value;
+        auto resource = [&](const Json& entry, bool language) {
+            if (!std::holds_alternative<Json::Object>(entry.data)) return;
+            for (std::string_view key : {"queue_ms", "memory_wait_ms", "execution_ms"}) {
+                if (!language && key == "execution_ms") continue;
+                const auto* value = entry.find(key);
+                const auto* number = value ? std::get_if<engine::json::Number>(&value->data) : nullptr;
+                if (number) check(decimal_order(number->text, 0) >= 0, error);
+            }
+        };
+        if (!std::holds_alternative<Json::Object>(report.data)) return;
+        if (auto sessions = report.find("sessions"); sessions && std::holds_alternative<Json::Array>(sessions->data)) {
+            for (const auto& session : sessions->array()) resource(session, true);
+        }
+        if (auto media = report.find("media"); media && std::holds_alternative<Json::Object>(media->data)) {
+            for (auto key : {"image", "speech"}) {
+                if (auto entry = media->find(key)) resource(*entry, false);
+            }
+        }
+    }
+
     bool valid_media_status(const O& models) {
         for (const auto& [id, value] : models) {
             const auto* entry = value.if_object();
-            if (id.empty() || !entry) {
+            if (!valid_media_id(id) || !entry) {
                 return false;
             }
             const auto* architecture = entry->if_contains("architecture");
@@ -1014,7 +1038,11 @@ V control(S op, S name) {
     const auto line = management_line(s, engine::json::Limits{}.max_bytes + 1, AdmissionClock::now() + timeout);
     identity.verify();
     const S error = op == "ps" || op == "runtime" ? "invalid model status" : "invalid management response";
-    check(bool(engine::json::parse(line)), error);
+    {
+        auto parsed = engine::json::parse(line);
+        check(bool(parsed), error);
+        if (op == "runtime") check_duration_signs(*parsed, error);
+    }
     boost::system::error_code ec;
     auto v = j::parse(line, ec);
     check(!ec, error);

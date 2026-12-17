@@ -6,6 +6,32 @@
 #include "kernstride/json.hpp"
 #include "native.hpp"
 namespace ks {
+int decimal_order(std::string_view text, unsigned digit) {
+    const auto e = text.find_first_of("eE");
+    const auto mantissa = text.substr(0, e);
+    const auto first = mantissa.find_first_of("123456789");
+    if (first == text.npos) return digit ? -1 : 0; // Includes signed zero.
+    if (text.front() == '-') return -1;
+    if (!digit) return 1;
+
+    // Only the position of the first significant digit and a possible
+    // nonzero tail matter. Never scale by an untrusted exponent.
+    int exponent = 0;
+    if (e != text.npos) {
+        auto exp = text.substr(e + 1);
+        if (exp.front() == '+') exp.remove_prefix(1);
+        if (std::from_chars(exp.data(), exp.data() + exp.size(), exponent).ec != std::errc{}) {
+            return exp.front() == '-' ? -1 : 1;
+        }
+    }
+    const auto dot = std::min(mantissa.find('.'), mantissa.size());
+    const int64_t place = int64_t(dot) - int64_t(first) - (first < dot) + exponent;
+    if (place != 0) return place < 0 ? -1 : 1;
+    const auto leading = unsigned(mantissa[first] - '0');
+    if (leading != digit) return leading < digit ? -1 : 1;
+    return mantissa.find_first_of("123456789", first + 1) == text.npos ? 0 : 1;
+}
+
 bool control_free_utf8(std::string_view text) {
     for (auto it = text.begin(); it != text.end();) {
         const auto point = boost::locale::utf::utf_traits<char>::decode(it, text.end());
@@ -801,11 +827,21 @@ O Request::parse_body(std::string_view body, const char* error) {
     constexpr std::array fields{"max_output_tokens", "max_completion_tokens", "max_tokens"};
     std::array<bool, fields.size()> unsigned_literal{};
     engine::json::Value tools;
+    bool positive_temperature = false;
     {
         auto parsed = engine::json::parse(body);
         check(bool(parsed), "JSON");
         check(std::holds_alternative<engine::json::Value::Object>(parsed->data), error);
         auto& object = std::get<engine::json::Value::Object>(parsed->data);
+        for (std::string_view key : {"temperature", "top_p"}) {
+            const auto* value = parsed->find(key);
+            const auto* number = value ? std::get_if<engine::json::Number>(&value->data) : nullptr;
+            if (!number) continue; // The request constructor handles types and null defaults.
+            const bool temp = key == "temperature";
+            const auto sign = decimal_order(number->text, 0);
+            check((temp ? sign >= 0 : sign > 0) && decimal_order(number->text, temp ? 2 : 1) <= 0, S(key));
+            if (temp) positive_temperature = sign > 0;
+        }
         if (auto it = object.find("tools"); it != object.end()) {
             tools = std::move(it->second);
         }
@@ -819,6 +855,8 @@ O Request::parse_body(std::string_view body, const char* error) {
     auto decoded = j::parse(body, ec, {}, {.numbers = j::number_precision::precise});
     check(!ec && decoded.is_object(), error);
     auto& obj = decoded.as_object();
+    // An underflowed temperature would silently enable greedy decoding.
+    check(!positive_temperature || obj.at("temperature").to_number<double>() > 0, "temperature");
     if (auto definitions = obj.if_contains("tools")) {
         if (auto path = restore_tool_numbers(*definitions, tools, ToolNode::definition)) {
             throw Error("tools" + *path);
