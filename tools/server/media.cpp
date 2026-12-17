@@ -303,7 +303,7 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
     const auto source = path + (video ? ".video_data" : chat ? ".image_url.url" : ".image_url");
     int64_t start = 0, end = -1;
     if (video) {
-        keys(o, "type video_data start_us end_us temporal_mode", path + ".", false);
+        keys(o, "type video_data start_us end_us temporal_mode", path + ".");
         check(!o.contains("temporal_mode") || o.at("temporal_mode").is_string(), path + ".temporal_mode");
         temporal = field(o, "temporal_mode", "auto");
         check(temporal == "auto" || temporal == "paired", path + ".temporal_mode");
@@ -323,12 +323,12 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
     } else {
         check(get(o, "type") == (chat ? "image_url" : "input_image"), path + ".type");
         if (chat) {
-            keys(o, "type image_url", path + ".", false);
+            keys(o, "type image_url", path + ".");
             check(o.contains("image_url") && o.at("image_url").is_object(), path + ".image_url");
         }
         const auto prefix = path + (chat ? ".image_url." : ".");
         auto& data = chat ? o.at("image_url").as_object() : o;
-        keys(data, chat ? "url detail" : "type image_url detail", prefix, false);
+        keys(data, chat ? "url detail" : "type image_url detail", prefix);
         check(!data.contains("detail") || data.at("detail").is_string(), prefix + "detail");
         detail = field(data, "detail", "auto");
         check(detail == "auto" || detail == "low" || detail == "high" || detail == "original", prefix + "detail");

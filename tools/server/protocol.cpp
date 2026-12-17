@@ -448,58 +448,130 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         }
         return true;
     }
-    // Boost.JSON stores decimal and exponent forms as double. Recover integral
-    // tool values from the original digits before comparing or rendering them.
-    void restore_tool_integers(V& value, const engine::json::Value& source) {
-        if (auto array = value.if_array()) {
-            const auto& raw = source.array();
-            for (size_t i = 0; i < array->size(); ++i) {
-                restore_tool_integers((*array)[i], raw.at(i));
+    enum class ToolNode {
+        definition,
+        schema,
+        properties,
+        literal,
+        lower,
+        upper
+    };
+
+    // Only schema bounds may be rounded inwards. An object inside const, enum
+    // or an argument can have the same keys and must remain ordinary data.
+    ToolNode tool_child(ToolNode parent, const O& object, std::string_view key) {
+        if (parent == ToolNode::definition) {
+            return key == "parameters" ? ToolNode::schema : ToolNode::definition;
+        }
+        if (parent == ToolNode::properties) {
+            return ToolNode::schema;
+        }
+        if (parent == ToolNode::schema) {
+            if (key == "properties") {
+                return ToolNode::properties;
             }
-        } else if (auto object = value.if_object()) {
-            for (auto& [key, child] : *object) {
-                restore_tool_integers(child, source.at(key));
+            if (key == "items" || key == "additionalProperties" || key == "anyOf") {
+                return ToolNode::schema;
             }
-        } else if (value.is_double() && std::abs(value.as_double()) >= 0x1p53) {
-            auto digits = std::get<engine::json::Number>(source.data).text;
-            // Bound the shift before arithmetic or allocation. A 64-bit
-            // magnitude needs at most 20 digits after removing the point.
-            int exponent = 0;
-            if (auto e = digits.find_first_of("eE"); e != S::npos) {
-                auto first = digits.data() + e + 1;
-                if (*first == '+') {
-                    ++first;
-                }
-                if (std::from_chars(first, digits.data() + digits.size(), exponent).ec != std::errc{} ||
-                    exponent < -static_cast<int>(digits.size()) || exponent > static_cast<int>(digits.size()) + 20) {
-                    return;
-                }
-                digits.resize(e);
-            }
-            if (auto dot = digits.find('.'); dot != S::npos) {
-                exponent -= static_cast<int>(digits.size() - dot - 1);
-                digits.erase(dot, 1);
-            }
-            while (exponent < 0 && digits.ends_with('0')) {
-                digits.pop_back();
-                ++exponent;
-            }
-            if (exponent < 0) {
-                return;
-            }
-            digits.append(exponent, '0');
-            if (digits.starts_with('-')) {
-                int64_t n;
-                if (std::from_chars(digits.data(), digits.data() + digits.size(), n).ec == std::errc{}) {
-                    value = n;
-                }
-            } else {
-                uint64_t n;
-                if (std::from_chars(digits.data(), digits.data() + digits.size(), n).ec == std::errc{}) {
-                    value = n;
+            if (key == "minimum" || key == "maximum") {
+                auto type = object.if_contains("type");
+                if (type && (*type == "integer" || *type == A{"integer"})) {
+                    return key == "minimum" ? ToolNode::lower : ToolNode::upper;
                 }
             }
         }
+        return ToolNode::literal;
+    }
+
+    // Binary64 may erase a fractional tail or round a large integer to its
+    // neighbour. Recover the exact magnitude using the original decimal scale.
+    bool restore_tool_number(V& value, S digits, ToolNode node) {
+        int exponent = 0;
+        if (auto e = digits.find_first_of("eE"); e != S::npos) {
+            auto first = digits.data() + e + 1;
+            if (*first == '+') {
+                ++first;
+            }
+            if (std::from_chars(first, digits.data() + digits.size(), exponent).ec != std::errc{}) {
+                exponent = *first == '-' ? INT_MIN : INT_MAX;
+            }
+            digits.resize(e);
+        }
+        const bool negative = digits.starts_with('-');
+        if (negative) {
+            digits.erase(0, 1);
+        }
+        if (digits.find_first_of("123456789") == S::npos) {
+            return true;
+        }
+        // Shifting past all digits only leaves a fraction. A shift beyond
+        // 20 significant digits cannot produce a 64-bit integer.
+        const int size = static_cast<int>(digits.size());
+        if (exponent > size + 20) {
+            return true;
+        }
+        exponent = std::max(exponent, -size);
+        if (auto dot = digits.find('.'); dot != S::npos) {
+            exponent -= static_cast<int>(digits.size() - dot - 1);
+            digits.erase(dot, 1);
+        }
+        while (exponent < 0 && digits.ends_with('0')) {
+            digits.pop_back();
+            ++exponent;
+        }
+        const bool fractional = exponent < 0;
+        if (fractional) {
+            if (node != ToolNode::lower && node != ToolNode::upper) {
+                return false;
+            }
+            digits.resize(std::max(0, static_cast<int>(digits.size()) + exponent));
+        } else if (std::abs(value.as_double()) < 0x1p53) {
+            return true;
+        } else {
+            digits.append(exponent, '0');
+        }
+        uint64_t magnitude = 0;
+        if (!digits.empty() &&
+            std::from_chars(digits.data(), digits.data() + digits.size(), magnitude).ec != std::errc{}) {
+            return !fractional;
+        }
+        // ceil(minimum) and floor(maximum) preserve exactly the legal integers.
+        if (fractional && ((node == ToolNode::lower) != negative)) {
+            if (magnitude == UINT64_MAX) {
+                return false;
+            }
+            ++magnitude;
+        }
+        if (!negative) {
+            value = magnitude;
+        } else if (magnitude <= uint64_t(INT64_MAX) + 1) {
+            value = magnitude == uint64_t(INT64_MAX) + 1 ? INT64_MIN : -static_cast<int64_t>(magnitude);
+        } else {
+            return !fractional;
+        }
+        return true;
+    }
+
+    // Construct the field path only on failure.
+    std::optional<S> restore_tool_numbers(V& value, const engine::json::Value& source, ToolNode node) {
+        if (auto array = value.if_array()) {
+            const auto& raw = source.array();
+            for (size_t i = 0; i < array->size(); ++i) {
+                if (auto path = restore_tool_numbers((*array)[i], raw.at(i), node)) {
+                    return "[" + std::to_string(i) + "]" + *path;
+                }
+            }
+        } else if (auto object = value.if_object()) {
+            for (auto& [key, child] : *object) {
+                if (auto path = restore_tool_numbers(child, source.at(key), tool_child(node, *object, key))) {
+                    return "." + S(key) + *path;
+                }
+            }
+        } else if (value.is_double() && std::trunc(value.as_double()) == value.as_double() &&
+                   !restore_tool_number(value, std::get<engine::json::Number>(source.data).text, node)) {
+            return S{};
+        }
+        return std::nullopt;
     }
     bool parse_argument(V& value) {
         if (!value.is_string()) {
@@ -515,8 +587,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         if (ec) {
             return false;
         }
-        restore_tool_integers(value, *source);
-        return true;
+        return !restore_tool_numbers(value, *source, ToolNode::literal);
     }
     S render_argument(const V& value, const S& path) {
         auto text = value.is_string() ? str(value) : serialize(value);
@@ -675,9 +746,18 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
         }
     }
-    S text_part(const O& part, const S& path, bool assistant = false) {
+    enum class TextContext {
+        chat,
+        user,
+        assistant,
+        instruction
+    };
+    S text_part(const O& part, const S& path, TextContext context) {
         auto type = get(part, "type");
-        check(type == "input_text" || type == "text" || (assistant && type == "output_text"), path + ".type");
+        check((type == "text" && (context == TextContext::chat || context == TextContext::instruction)) ||
+                  (type == "input_text" && context != TextContext::chat) ||
+                  (type == "output_text" && context == TextContext::assistant),
+              path + ".type");
         keys(part, type == "output_text" ? "type text annotations logprobs" : "type text", path + ".");
         if (type == "output_text") {
             history_array(part, "annotations", path, annotation);
@@ -686,7 +766,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         check(get(part, "text").is_string(), path + ".text");
         return str(part.at("text"));
     }
-    S content(const V& v, const S& path, bool assistant = false) {
+    S content(const V& v, const S& path, TextContext context) {
         if (v.is_string()) {
             return str(v);
         }
@@ -696,7 +776,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         for (auto& x : v.as_array()) {
             auto part = path + "[" + std::to_string(index++) + "]";
             check(x.is_object(), part);
-            s += text_part(x.as_object(), part, assistant);
+            s += text_part(x.as_object(), part, context);
         }
         return s;
     }
@@ -724,7 +804,9 @@ O Request::parse_body(std::string_view body, const char* error) {
     check(!ec && decoded.is_object(), error);
     auto& obj = decoded.as_object();
     if (auto definitions = obj.if_contains("tools")) {
-        restore_tool_integers(*definitions, tools);
+        if (auto path = restore_tool_numbers(*definitions, tools, ToolNode::definition)) {
+            throw Error("tools" + *path);
+        }
     }
     // Boost promotes integers beyond uint64_t to double. Saturate only those
     // literals so the normal field conflict and context checks retain priority.
@@ -801,7 +883,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     auto format = get(text.as_object(), "format", O{});
     check(format.is_object(), "text.format");
     keys(format.as_object(), "type", "text.format.");
-    check(get(format.as_object(), "type", "text") == "text", "text.format.type");
+    check(!format.as_object().contains("type") || format.at("type") == "text", "text.format.type");
     if (chat && !get(b, "max_completion_tokens").is_null()) {
         check(get(b, "max_tokens").is_null(), "max_tokens");
     }
@@ -890,7 +972,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     check(!required || !tools.empty(), "tools");
     std::vector<S> sys, func;
     if (auto x = b.if_contains("instructions"); x && !x->is_null()) {
-        sys.push_back(content(*x, "instructions"));
+        sys.push_back(content(*x, "instructions", TextContext::instruction));
     }
     for (auto& [key, f] : tools) {
         func.push_back(serialize(V(O{{"type", "function"}, {"function", f}})));
@@ -939,7 +1021,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         const auto path = inputKey + "[" + std::to_string(messageIndex++) + "]";
         check(v.is_object(), path);
         auto& o = v.as_object();
-        check(get(o, "type", "message").is_string(), path + ".type");
+        check(!o.contains("type") || o.at("type").is_string(), path + ".type");
         check(get(o, "role", "").is_string(), path + ".role");
         auto kind = field(o, "type", "message"), role = field(o, "role");
         if (!chat && (kind == "function_call" || kind == "function_call_output") && o.contains("status")) {
@@ -958,7 +1040,8 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             check(get(o, key).is_string(), path + "." + key);
             auto call = pending.find(field(o, key));
             check(call != pending.end(), path + "." + key);
-            auto result = content(get(o, output), path + "." + output);
+            auto result =
+                content(get(o, output), path + "." + output, chat ? TextContext::chat : TextContext::instruction);
             if (groupSize > 1) {
                 result = "Result for tool call #" + std::to_string(call->second.ordinal) + ":\n" + result;
             }
@@ -998,12 +1081,16 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             if (role == "developer") {
                 role = "system";
             }
+            auto context = chat                  ? TextContext::chat
+                           : role == "assistant" ? TextContext::assistant
+                           : role == "system"    ? TextContext::instruction
+                                                 : TextContext::user;
             if (role == "system" && turns.empty()) {
-                sys.push_back(content(value, path + ".content"));
+                sys.push_back(content(value, path + ".content", context));
                 continue;
             }
             if (role != "user" || !value.is_array()) {
-                value = content(value, path + ".content", role == "assistant");
+                value = content(value, path + ".content", context);
             }
             turns.push_back({role, value, {}, path + ".content"});
             calls = std::move(history.as_array());
@@ -1064,7 +1151,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 const auto path = t.path + "[" + std::to_string(partIndex++) + "]";
                 check(x.is_object(), path);
                 if (contains(A{"input_text", "text"}, get(x.as_object(), "type"))) {
-                    buf += text_part(x.as_object(), path);
+                    buf += text_part(x.as_object(), path, chat ? TextContext::chat : TextContext::user);
                 } else {
                     if (!buf.empty()) {
                         part(false, buf);

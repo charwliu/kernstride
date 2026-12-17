@@ -343,6 +343,20 @@ with tempfile.TemporaryDirectory() as directory:
                 tool = dict(type="function", name="f", parameters=dict(type="object", properties={name: {"type": "string"}}))
                 error = request("responses", 400, dict(model="not-here", input="hi", tools=[tool]))["error"]
                 assert error["param"] == error["message"] == "tools[0].parameters.properties." + name, error
+            for path, key, role, part, field in [
+                ("responses", "input", "user", dict(type="text", text="hi"), "type"),
+                ("responses", "input", "user", dict(type="input_text", text="hi", extra=None), "extra"),
+                ("chat/completions", "messages", "assistant", dict(type="output_text", text="hi"), "type"),
+                ("chat/completions", "messages", "user", dict(type="input_text", text="hi"), "type"),
+            ]:
+                body = {"model": "not-here", key: [dict(role=role, content=[part])]}
+                error = request(path, 400, body)["error"]
+                assert error["param"] == f"{key}[0].content[0].{field}", error
+            body = dict(model="not-here", input=[dict(role="user", type=None, content="hi")])
+            assert request("responses", 400, body)["error"]["param"] == "input[0].type"
+            body = dict(model="not-here", messages=[dict(role="assistant", content=None),
+                        dict(role="user", content=[dict(type="text", text="hi")])], max_tokens=None)
+            request("chat/completions", 404, body)
             part = {"type": "input_text", "text": "hi", "unexpected\x00field": 1}
             error = request("responses", 400, dict(model="not-here", input=[dict(role="user", content=[part])]))["error"]
             assert error["param"] == "input[0].content[0].unexpected\x00field", error

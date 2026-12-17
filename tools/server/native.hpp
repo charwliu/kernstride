@@ -98,12 +98,10 @@ inline S join(const std::vector<S>& a, S sep) {
     }
     return r;
 }
-inline void keys(const O& o, S list, const S& prefix = {}, bool ignore_null = true) {
+inline void keys(const O& o, S list, const S& prefix = {}) {
     const S allowed = " " + list + " ";
     for (auto& [k, v] : o) {
-        check((ignore_null && v.is_null()) ||
-                  (!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " ")),
-              prefix + S(k));
+        check(!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " "), prefix + S(k));
     }
 }
 struct Options {

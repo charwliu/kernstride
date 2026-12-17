@@ -1445,6 +1445,20 @@ int main(int argc, char** argv) {
             "messages[0].tool_calls[1].id", true);
         invalid_option(R"({"messages":[{"role":"assistant","tool_calls":[]}]})", "messages[0].content", true);
         invalid_option(R"({"messages":[{"role":"assistant","tool_calls":null}]})", "messages[0].content", true);
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"text","text":"x"}]}]})",
+                       "input[0].content[0].type");
+        for (auto role : {"user", "assistant", "system", "developer"}) {
+            for (auto type : {"input_text", "output_text"}) {
+                invalid_option(serialize(O{{"messages", A{O{{"role", role}, {"content", A{O{{"type", type}, {"text", "x"}}}}}}}}),
+                               "messages[0].content[0].type", true);
+            }
+        }
+        invalid_option(R"({"input":[{"role":"user","type":null,"content":"ok"}]})", "input[0].type");
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_text","text":"hi","extra":null}]}]})",
+                       "input[0].content[0].extra");
+        invalid_option(R"({"stream_options":{"other":null}})", "stream_options.other");
+        invalid_option(R"({"unknown":null})", "unknown");
+        invalid_option(R"({"text":{"format":{"type":null}}})", "text.format.type");
         invalid_option(R"({"instructions":[{"type":"output_text","text":"x"}]})", "instructions[0].type");
         invalid_option(R"({"input":[{"role":"developer","content":[{"type":"output_text","text":"x"}]}]})",
                        "input[0].content[0].type");
@@ -1471,6 +1485,8 @@ int main(int argc, char** argv) {
         large_history.at("input").at(0).at("arguments") = R"({"n":[9007199254740993.0]})";
         check(serialize(Request(large_history, false, false).segments).contains("[9007199254740993]"),
               "preserve integer in replayed tool arguments");
+        large_history.at("input").at(0).at("arguments") = R"({"n":[1.00000000000000001]})";
+        rejects([&] { Request replay(large_history, false, false); });
         auto parts = history;
         parts.at("input").at(1).at("output") = A{O{{"type","input_text"},{"text","o"}}, O{{"type","text"},{"text","k"}}};
         check(Request(parts, false, false).segments == completed.segments, "tool result text parts");
@@ -1821,6 +1837,26 @@ int main(int argc, char** argv) {
                           R"({"enum":[-9007199254740993.0],"minimum":-9007199254740992})"}) {
             rejects([&] { wire_schema(rule); });
         }
+        for (auto rule : {R"({"type":"integer","const":1.00000000000000001})",
+                          R"({"type":"integer","minimum":1.00000000000000001,"maximum":1.5})",
+                          R"({"type":"integer","minimum":-1.5,"maximum":-100000000000000001e-17})",
+                          R"({"type":"integer","enum":[9007199254740992.5]})"}) {
+            rejects([&] { wire_schema(rule); });
+        }
+        for (auto value : {"1.00000000000000001", "-100000000000000001e-17", "9007199254740992.5"}) {
+            rejects([&] { arguments(integral, value); });
+        }
+        check(j::parse(arguments(integral, "100000000000000000e-17")).at("n").to_number<double>() == 1,
+              "integral exponent with trailing zeros");
+        rejects([&] { wire_schema(R"({"const":{"type":"integer","minimum":1.00000000000000001}})"); });
+        auto rounded = wire_schema(R"({"type":["integer"],"minimum":1.00000000000000001,"maximum":2.99999999999999999})");
+        arguments(rounded, "2");
+        rejects([&] { arguments(rounded, "1"); });
+        rejects([&] { arguments(rounded, "3"); });
+        auto negative = wire_schema(R"({"type":"integer","minimum":-2.99999999999999999,"maximum":-1.00000000000000001})");
+        arguments(negative, "-2");
+        rejects([&] { arguments(negative, "-1"); });
+        rejects([&] { arguments(negative, "-3"); });
         auto precise = wire_schema(R"({"const":[9007199254740993.0,1.8446744073709551615e+19,-9223372036854775808.0]})");
         check(arguments(precise, "[9007199254740993,18446744073709551615,-9223372036854775808]") ==
                   R"({"n":[9007199254740993,18446744073709551615,-9223372036854775808]})", "exact nested tool literals");
