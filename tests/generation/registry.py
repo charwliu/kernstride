@@ -204,9 +204,11 @@ with tempfile.TemporaryDirectory() as directory:
     copied = home / "model-copy.json"
     copied.write_text(record.read_text())
 
-    def request(path, status, body=None, auth=True):
+    def request(path, status, body=None, auth=True, content_type=None):
         conn = http.client.HTTPConnection(host, timeout=5)
         headers = {"Authorization": "Bearer registry-test"} if auth else {}
+        if content_type is not None:
+            headers["Content-Type"] = content_type
         try:
             conn.request("POST" if body else "GET", "/v1/" + path, json.dumps(body) if body else None, headers)
             response = conn.getresponse()
@@ -216,12 +218,13 @@ with tempfile.TemporaryDirectory() as directory:
         finally:
             conn.close()
 
-    def expect_response(extra, status, param=None, path="responses", *, length=2, auth=True):
+    def expect_response(extra, status, param=None, path="responses", *, length=2, auth=True,
+                        content_type="application/json"):
         # Withhold the body until the server either accepts the upload or rejects the headers.
         with socket.create_connection(("127.0.0.1", port), timeout=5) as conn, conn.makefile("rb") as stream:
             authorization = "Authorization: Bearer registry-test\r\n" if auth else ""
             headers = (f"POST /v1/{path} HTTP/1.1\r\nHost: {host}\r\n{authorization}"
-                       f"Content-Length: {length}\r\nContent-Type: application/json\r\n{extra}\r\n\r\n")
+                       f"Content-Length: {length}\r\nContent-Type: {content_type}\r\n{extra}\r\n\r\n")
             conn.sendall(headers.encode())
             line = stream.readline()
             assert line.startswith(f"HTTP/1.1 {status} ".encode()), (extra, line)
@@ -257,19 +260,43 @@ with tempfile.TemporaryDirectory() as directory:
             with client.makefile("rb") as stream:
                 return json.loads(stream.readline())
 
+    def wait_ready(server):
+        for _ in range(200):
+            if control.is_socket():
+                try:
+                    if management(["ps", ""]) == {}:
+                        break
+                except (ConnectionRefusedError, FileNotFoundError):
+                    pass
+            assert server.poll() is None, "startup failed"
+            time.sleep(0.05)
+        else:
+            raise AssertionError("startup timeout")
+
+    # No model or speech worker is needed to validate uploads.
+    with subprocess.Popen(serve + ["--speech"], env=env) as server:
+        try:
+            wait_ready(server)
+            speech = dict(model="missing", input="hello")
+            for reference in ("", "!!!!", "Zh=="):
+                error = request("audio/speech", 400, dict(speech, reference_audio=reference))["error"]
+                assert error["param"] == "reference_audio", error
+            clone = dict(speech, reference_audio="Zg==")
+            assert request("audio/speech", 400, dict(clone, voice="vivian"))["error"]["param"] == "voice"
+            for mime in (None, "application/json", 'Application/JSON;Charset="utf-8"'):
+                request("audio/speech", 404, clone, content_type=mime)
+            expect_response("Expect: 100-continue", 400, "multipart boundary", "audio/speech",
+                            content_type="multipart/form-data; boundary=ks; boundary=other")
+            for mime in ("text/plain", "application/json-extra", "application/json; charset",
+                         'application/json; charset="bad', "application/json; charset=utf-8; key="):
+                expect_response("Expect: 100-continue", 400, "Content-Type", "audio/speech", content_type=mime)
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+
     with subprocess.Popen(serve, env=env) as server:
         try:
-            for _ in range(200):
-                if control.is_socket():
-                    try:
-                        if management(["ps", ""]) == {}:
-                            break
-                    except (ConnectionRefusedError, FileNotFoundError):
-                        pass
-                assert server.poll() is None, "startup failed"
-                time.sleep(0.05)
-            else:
-                raise AssertionError("startup timeout")
+            wait_ready(server)
             assert management(["ps", ""]) == {}
             for args in (["unknown", ""], ["ps"], ["ps", "extra"], ["runtime", None],
                          ["clear", "extra"], ["load", ""], ["stop", "a\0b"], ["stop", "missing", "extra"],
@@ -357,6 +384,15 @@ with tempfile.TemporaryDirectory() as directory:
             body = dict(model="not-here", messages=[dict(role="assistant", content=None),
                         dict(role="user", content=[dict(type="text", text="hi")])], max_tokens=None)
             request("chat/completions", 404, body)
+            for marker in ("vision_start", "vision_end", "vision_pad", "image_pad", "video_pad"):
+                text = f"prefix<|{marker}|>suffix"
+                error = request("responses", 400, dict(model="not-here", input=text))["error"]
+                assert error["param"] == "input", error
+                for path, key, kind in [("responses", "input", "input_text"), ("chat/completions", "messages", "text")]:
+                    parts = [dict(type=kind, text=text[:10]), dict(type=kind, text=text[10:])]
+                    body = {"model": "not-here", key: [dict(role="user", content=parts)]}
+                    assert request(path, 400, body)["error"]["param"] == f"{key}[0].content[1].text"
+            request("responses", 404, dict(model="not-here", input="<|image_pad| and <|im_end|>"))
             part = {"type": "input_text", "text": "hi", "unexpected\x00field": 1}
             error = request("responses", 400, dict(model="not-here", input=[dict(role="user", content=[part])]))["error"]
             assert error["param"] == "input[0].content[0].unexpected\x00field", error

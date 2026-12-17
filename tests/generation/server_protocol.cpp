@@ -879,6 +879,11 @@ int main(int argc, char** argv) {
             }
             throw Error("media JSON object required");
         }
+        for (S bad : {"text/plain", "application/jsonx", "application/json; key=", "application/json; x=1 junk",
+                      "application/json; x=1; y", "application/json; x=\"unterminated"}) {
+            rejects([&] { MediaEndpoints::parse(bad, "{}"); });
+        }
+        check(MediaEndpoints::parse("Application/JSON;Charset=\"utf-8\"; x=a", "{}").empty(), "JSON parameters");
         const S mime = "multipart/form-data; boundary=\"ks\"";
         const S part = "--ks\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../bad\"\r\n\r\n" +
                        S("a\0b", 3) + "\r\n";
@@ -1459,6 +1464,21 @@ int main(int argc, char** argv) {
         invalid_option(R"({"stream_options":{"other":null}})", "stream_options.other");
         invalid_option(R"({"unknown":null})", "unknown");
         invalid_option(R"({"text":{"format":{"type":null}}})", "text.format.type");
+        invalid_option(R"({"instructions":"<|vision_start|>"})", "instructions");
+        invalid_option(R"({"tools":[{"type":"namespace","name":"ns","description":"<|image_pad|>","tools":[]}]})",
+                       "tools[0].description");
+        invalid_option(R"({"tools":[{"type":"function","name":"f","description":"<|image_pad|>"}]})",
+                       "tools[0].description");
+        invalid_option(R"({"tools":[{"type":"function","name":"f","parameters":{"type":"object","title":"<|video_pad|>"}}]})",
+                       "tools[0].parameters");
+        invalid_option(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","output":[{"type":"text","text":"<|vision_"},{"type":"text","text":"end|>"}]}]})",
+                       "input[1].output[1].text");
+        invalid_option(R"({"messages":[{"role":"user","content":"<|image_pad|>"}]})", "messages[0].content", true);
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_text","text":"<|video_pad|>"}]}]})",
+                       "input[0].content[0].text");
+        invalid_option(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{\"x\":\"<|vision_pad|>\"}"}]})",
+                       "input[0].arguments");
         invalid_option(R"({"instructions":[{"type":"output_text","text":"x"}]})", "instructions[0].type");
         invalid_option(R"({"input":[{"role":"developer","content":[{"type":"output_text","text":"x"}]}]})",
                        "input[0].content[0].type");

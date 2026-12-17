@@ -746,13 +746,24 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
         }
     }
+    // Adjacent text parts are concatenated. Scan the join as well as the
+    // new text, without repeatedly scanning the entire preceding message.
+    void check_media_markers(std::string_view text, const S& path, size_t offset = 0) {
+        for (std::string_view marker :
+             {"<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"}) {
+            auto start = offset >= marker.size() ? offset - marker.size() + 1 : 0;
+            if (text.find(marker, start) != text.npos) {
+                throw Error(path);
+            }
+        }
+    }
     enum class TextContext {
         chat,
         user,
         assistant,
         instruction
     };
-    S text_part(const O& part, const S& path, TextContext context) {
+    void append_text(S& text, const O& part, const S& path, TextContext context) {
         auto type = get(part, "type");
         check((type == "text" && (context == TextContext::chat || context == TextContext::instruction)) ||
                   (type == "input_text" && context != TextContext::chat) ||
@@ -764,10 +775,13 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             history_array(part, "logprobs", path, [](const O& v, const S& p) { token_probability(v, p, false); });
         }
         check(get(part, "text").is_string(), path + ".text");
-        return str(part.at("text"));
+        auto offset = text.size();
+        text += part.at("text").as_string();
+        check_media_markers(text, path + ".text", offset);
     }
     S content(const V& v, const S& path, TextContext context) {
         if (v.is_string()) {
+            check_media_markers(v.as_string(), path);
             return str(v);
         }
         check(v.is_array(), path);
@@ -776,7 +790,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         for (auto& x : v.as_array()) {
             auto part = path + "[" + std::to_string(index++) + "]";
             check(x.is_object(), part);
-            s += text_part(x.as_object(), part, context);
+            append_text(s, x.as_object(), part, context);
         }
         return s;
     }
@@ -925,6 +939,8 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         check(function_name(name) && !tools.contains(name), path + ".name");
         auto schema = get(f, "parameters", O{{"type", "object"}, {"properties", O{}}});
         check(schema.is_object() && get(schema.as_object(), "type") == "object", path + ".parameters");
+        check_media_markers(field(f, "description"), path + ".description");
+        check_media_markers(serialize(schema), path + ".parameters");
         spec(schema.as_object(), f.contains("strict") ? f.at("strict").as_bool() : chat ? 0 : -1, path + ".parameters");
         if (!ns.empty()) {
             namespaces.insert(name);
@@ -939,6 +955,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         if (!chat && t.is_object() && get(t.as_object(), "type") == "namespace") {
             keys(t.as_object(), "type name description tools", path + ".");
             check(get(t.as_object(), "description", "").is_string(), path + ".description");
+            check_media_markers(field(t.as_object(), "description"), path + ".description");
             check(get(t.as_object(), "name").is_string(), path + ".name");
             auto ns = str(t.at("name"));
             check(std::regex_match(ns, std::regex("[A-Za-z0-9_-]+")), path + ".name");
@@ -989,7 +1006,8 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     }
     const S inputKey = chat ? "messages" : "input";
     auto items = get(b, inputKey);
-    if (!chat && items.is_string()) {
+    const bool string_input = !chat && items.is_string();
+    if (string_input) {
         items = A{O{{"role", "user"}, {"content", items}}};
     }
     check(items.is_array() && !items.as_array().empty(), inputKey);
@@ -1090,7 +1108,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 continue;
             }
             if (role != "user" || !value.is_array()) {
-                value = content(value, path + ".content", context);
+                value = content(value, string_input ? inputKey : path + ".content", context);
             }
             turns.push_back({role, value, {}, path + ".content"});
             calls = std::move(history.as_array());
@@ -1133,6 +1151,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 check(parameter_name(k), base + ".arguments");
                 body += "<parameter=" + S(k) + ">\n" + render_argument(x, base + ".arguments") + "\n</parameter>\n";
             }
+            check_media_markers(body, base + ".arguments");
             turns.back().calls.push_back(body + "</function>\n");
         }
     }
@@ -1151,7 +1170,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 const auto path = t.path + "[" + std::to_string(partIndex++) + "]";
                 check(x.is_object(), path);
                 if (contains(A{"input_text", "text"}, get(x.as_object(), "type"))) {
-                    buf += text_part(x.as_object(), path, chat ? TextContext::chat : TextContext::user);
+                    append_text(buf, x.as_object(), path, chat ? TextContext::chat : TextContext::user);
                 } else {
                     if (!buf.empty()) {
                         part(false, buf);

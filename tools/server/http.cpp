@@ -691,12 +691,17 @@ namespace {
             auto wait = limit("X-KernStride-Queue-Ms", 120000, 120000);
             auto service = limit("X-KernStride-Service-Ms", 3600000, 0);
             check(!req.count(http::field::transfer_encoding) && parser.content_length().value_or(0) > 0, "body");
-            if (check_upload_headers()) {
+            const bool expect = check_upload_headers();
+            S boundary;
+            if (media_request && req.count(http::field::content_type)) {
+                boundary = MediaEndpoints::upload_boundary(S(req[http::field::content_type]));
+            }
+            if (expect) {
                 write("HTTP/1.1 100 Continue\r\n\r\n");
             }
             read_request(s, buffer, parser, false);
             if (media_request) {
-                auto input = MediaEndpoints::parse(S(req[http::field::content_type]), req.body());
+                auto input = MediaEndpoints::parse_body(boundary, req.body());
                 if (auto stream = input.if_contains("stream")) {
                     check(stream->is_bool(), "stream");
                     media_stream = stream->as_bool();

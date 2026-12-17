@@ -136,8 +136,11 @@ struct MediaEndpoints {
     }
     // Consume the entire suffix. A valid prefix must not hide a malformed second parameter.
     static S parameter(const S& header, const S& name) {
-        const auto error = "multipart " + name;
+        const S error = name.empty() ? "Content-Type" : "multipart " + name;
         auto pos = header.find(';');
+        if (pos == S::npos && name.empty()) {
+            return {};
+        }
         check(pos != S::npos, error);
         auto space = [&] {
             while (pos < header.size() && (header[pos] == ' ' || header[pos] == '\t')) {
@@ -181,22 +184,34 @@ struct MediaEndpoints {
             }
             space();
         }
-        check(!value.empty(), error);
+        check(name.empty() || !value.empty(), error);
         return value;
     }
+    // An empty boundary selects JSON. Validate the whole header before 100 Continue.
+    static S upload_boundary(const S& content) {
+        auto type = trim(content.substr(0, content.find(';')));
+        if (boost::beast::iequals(type, "application/json")) {
+            return parameter(content, {});
+        }
+        check(boost::beast::iequals(type, "multipart/form-data"), "Content-Type");
+        S boundary = parameter(content, "boundary");
+        check(boundary.size() <= 70 && boundary.back() != ' ' &&
+                  boundary.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                             "'()+_,-./:=? ") == S::npos,
+              "multipart boundary");
+        return boundary;
+    }
     static O parse(const S& content, const S& body) {
-        if (!boost::beast::iequals(trim(content.substr(0, content.find(';'))), "multipart/form-data")) {
+        return parse_body(upload_boundary(content), body);
+    }
+    static O parse_body(const S& boundary, const S& body) {
+        if (boundary.empty()) {
             check(bool(engine::json::parse(body)), "JSON");
             boost::system::error_code ec;
             auto value = j::parse(body, ec);
             check(!ec && value.is_object(), "JSON");
             return std::move(value.as_object());
         }
-        S boundary = parameter(content, "boundary");
-        check(boundary.size() <= 70 && boundary.back() != ' ' &&
-                  boundary.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                                             "'()+_,-./:=? ") == S::npos,
-              "multipart boundary");
         auto marker = "--" + boundary;
         O result;
         A images;
@@ -380,15 +395,18 @@ struct MediaEndpoints {
             }
             auto transcript = field(body, "reference_text");
             check(transcript.size() <= 8192 && (transcript.empty() || !trim(transcript).empty()), "reference_text");
+            P reference;
+            if (body.contains("reference_audio")) {
+                check(voice.empty(), "voice");
+                reference = save(field(body, "reference_audio"), "reference", "reference_audio");
+            }
             resolve();
             const bool system = registry.at(id).architecture == "system";
             check(system || speed == 1, "speed");
             const auto* destination = connected.stream ? nullptr : output.c_str();
             O terminal;
-            if (body.contains("reference_audio")) {
+            if (!reference.empty()) {
                 check(!system, "reference_audio");
-                check(voice.empty(), "voice");
-                auto reference = save(field(body, "reference_audio"), "reference", "reference_audio");
                 auto selected = load(id);
                 terminal = run(ks_prepare_voice_clone(selected.get(),
                                                       text.c_str(),
