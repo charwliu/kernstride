@@ -1747,6 +1747,17 @@ int main(int argc, char** argv) {
             siblings["accepted_draft_tokens"] = 2;
             siblings["rejected_draft_tokens"] = 0;
             invalid({4, false, 13, 0, siblings}, 4);
+            // The first round has room for two proposals, the second only one.
+            auto tail = siblings;
+            tail["verification_batches"] = 2;
+            tail["accepted_draft_tokens"] = 0;
+            tail["draft_tokens"] = tail["rejected_draft_tokens"] = 4;
+            invalid({4, false, 13, 0, tail}, 4);
+            tail["accepted_draft_tokens"] = tail["rejected_draft_tokens"] = 2;
+            invalid({5, false, 14, 0, tail}, 5); // At least one acceptance precedes the last round.
+            auto fork = siblings;
+            fork["verification_batches"] = 2;
+            invalid({5, false, 14, 0, fork}, 5); // Both siblings cannot be accepted.
             auto tree = siblings;
             tree["max_draft_depth"] = 2;
             invalid({3, true, 12, 0, tree}, 5);
@@ -1772,6 +1783,27 @@ int main(int argc, char** argv) {
             invalid({2, true, 11, 0, unconfirmed});
             opt.mode = "dflash2";
             opt.rows = 4;
+            auto short_window = details;
+            short_window["draft_tokens"] = 3;
+            short_window["rejected_draft_tokens"] = 2;
+            short_window["max_valid_rows"] = 4;
+            invalid({3, false, 12, 0, short_window});
+            opt.rows = 16;
+            invalid({3, false, 12, 0, short_window});
+            opt.rows = 8;
+            invalid({3, false, 12, 0, short_window}); // Only the full eight-row tree can be reused.
+            auto warm = short_window;
+            warm["max_valid_rows"] = warm["max_physical_rows"] = 8;
+            warm["draft_tokens"] = 7;
+            warm["rejected_draft_tokens"] = 6;
+            opt.rows = 16;
+            invalid({3, false, 12, 0, warm});
+            opt.rows = 4;
+            auto branched = short_window;
+            branched["max_draft_depth"] = branched["verification_batches"] = 2;
+            branched["draft_tokens"] = branched["accepted_draft_tokens"] = 4;
+            branched["rejected_draft_tokens"] = 0;
+            invalid({7, false, 16, 0, branched}, 7);
             auto sparse = rejected;
             sparse["verification_batches"] = 2;
             invalid({4, false, 13, 0, sparse}, 4);
@@ -1785,7 +1817,8 @@ int main(int argc, char** argv) {
             auto false_match = pair;
             false_match["matched_pair_end"] = true;
             invalid({2, true, 11, 0, false_match});
-            auto wide = record;
+            const A short_record{3, false, 12, 1, pair};
+            auto wide = short_record;
             wide.at(4).at("max_physical_rows") = 8;
             invalid(wide);
             auto noBatch = details;
@@ -1806,7 +1839,7 @@ int main(int argc, char** argv) {
             invalid({3, false, 12, 1, overAccepted});
             invalid({3, true, 12, 1, overAccepted});
             request.temperature = 0.5;
-            invalid(record);
+            invalid(short_record);
             request.temperature = 0;
             auto noRows = details;
             for (auto key : {"max_valid_rows", "max_physical_rows", "max_draft_depth"}) noRows[key] = 0;
@@ -1814,7 +1847,7 @@ int main(int argc, char** argv) {
             invalid({3, false, 12, 1, O{}});
             for (auto key : {"draft_tokens", "accepted_draft_tokens", "rejected_draft_tokens",
                              "max_valid_rows", "max_draft_depth", "verification_batches"}) {
-                auto bad = record;
+                auto bad = short_record;
                 bad.at(4).at(key) = S(key) == "verification_batches" ? -1 : 9;
                 invalid(bad);
             }
@@ -1822,7 +1855,7 @@ int main(int argc, char** argv) {
             inflated["accepted_draft_tokens"] = 3;
             inflated["rejected_draft_tokens"] = 1;
             invalid({3, false, 12, 1, inflated});
-            auto extra = record;
+            auto extra = short_record;
             extra.at(4).as_object()["worker_private"] = "internal";
             auto result = out.finish_worker(extra, 3, next);
             check(!serialize(result).contains("worker_private") && !serialize(emitted).contains("worker_private"),
@@ -1830,7 +1863,7 @@ int main(int argc, char** argv) {
             check(next == 12 && result.at("usage").at("total_tokens") == 13 && out.terminal, "validated commit");
             before = emitted.size();
             out.failed({});
-            rejects([&] { out.finish_worker(record, 3, next); });
+            rejects([&] { out.finish_worker(short_record, 3, next); });
             rejects([&] { out.push("late"); });
             check(emitted.size() == before, "event after terminal");
 
@@ -1840,11 +1873,25 @@ int main(int argc, char** argv) {
                 good.finish_worker(A{count, stop, count + 9, 0, stats}, budget, next);
                 check(good.terminal && next == uint64_t(count + 9), "valid verification boundary");
             };
+            valid(pair, 3, false, 3);
+            valid(short_window, 3, true, 5);
+            branched["draft_tokens"] = 5;
+            branched["rejected_draft_tokens"] = 1;
+            valid(branched, 7, false, 7);
+            opt.rows = 8;
+            valid(warm, 3, false, 3);
+            opt.rows = 4;
             sparse["draft_tokens"] = sparse["rejected_draft_tokens"] = 3;
             valid(sparse, 4, false, 4);
             valid(zero, 4, false, 4); // DFlash2 may fall back to anchor-only steps.
             opt.mode = "mtp";
             valid(mtp.at(4).as_object(), 4, false, 4);
+            tail["accepted_draft_tokens"] = 0;
+            tail["draft_tokens"] = tail["rejected_draft_tokens"] = 3;
+            valid(tail, 4, false, 4);
+            fork["draft_tokens"] = 3;
+            fork["rejected_draft_tokens"] = 1;
+            valid(fork, 5, false, 5); // One sibling rejected, one proposal accepted in each round.
             request.media.jobs.emplace_back();
             valid(zero, 1, true, 5);
             valid(zero, 2, false, 2);

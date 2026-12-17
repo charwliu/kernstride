@@ -1336,6 +1336,25 @@ namespace {
             throw Error("Invalid worker accounting", 502, "invalid_model_output");
         }
     }
+    // Work backwards from the last verification. Before the first batch of
+    // a suffix, all earlier anchors and any acceptances that cannot fit in
+    // the suffix have already consumed selections. Once a full window fits,
+    // all earlier windows fit too.
+    uint64_t proposal_limit(uint64_t budget, uint64_t batches, uint64_t width, uint64_t depth, uint64_t accepted) {
+        auto limit = batches * width;
+        for (uint64_t suffix = 1; suffix <= batches; ++suffix) {
+            const auto earlier_anchors = batches - suffix;
+            const auto earlier_accepted = accepted - std::min(accepted, suffix * depth);
+            const auto consumed = 1 + earlier_anchors + earlier_accepted;
+            require_accounting(consumed + 2 <= budget);
+            const auto available = budget - consumed - 1; // Reserve the current anchor.
+            if (available >= width) {
+                break;
+            }
+            limit -= width - available;
+        }
+        return limit;
+    }
     uint64_t counter(const V& value) {
         require_accounting(nonnegative_integer(value));
         return value.to_number<uint64_t>();
@@ -1361,8 +1380,8 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     require_accounting(position == uint64_t(tokens) + count - 1 && reasoning <= count - uint64_t(stopped));
     const auto& details = record[4].as_object();
     auto draft = counter(details, "draft_tokens"), accepted = counter(details, "accepted_draft_tokens");
-    require_accounting(accepted <= draft && accepted < count &&
-                       counter(details, "rejected_draft_tokens") == draft - accepted);
+    const auto rejected = counter(details, "rejected_draft_tokens");
+    require_accounting(accepted <= draft && accepted < count && rejected == draft - accepted);
     auto rows = counter(details, "max_valid_rows"), depth = counter(details, "max_draft_depth");
     auto physical = counter(details, "max_physical_rows");
     require_accounting(physical <= verification_rows(opt.mode, opt.rows, !r.media.jobs.empty()));
@@ -1375,18 +1394,24 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     // Both factors are bounded above by the checked budget and configured width.
     if (batches) {
         require_accounting((depth == 0) == (rows == 1));
-        require_accounting(draft >= rows - 1 && draft <= batches * (rows - 1) && accepted <= batches * depth);
+        const auto proposals = rows - 1;
+        // The widest batch can accept at most one root-to-leaf path.
+        require_accounting(draft >= proposals && rejected >= proposals - depth && accepted <= batches * depth);
+        // DFlash2 can reuse an already built eight-row tree for a short
+        // tail. The GPU limits commits, but can still propose all seven nodes.
+        const bool reusable = opt.mode == "dflash2" && opt.rows == 8 && physical == 8;
+        require_accounting(reusable || physical < uint64_t(budget));
+        const auto limit = reusable ? batches * proposals
+                                    : proposal_limit(budget, batches, proposals, depth, accepted);
+        require_accounting(draft <= limit);
         if (opt.mode == "mtp") {
-            // The first selection precedes verification. MTP never pads a
-            // window beyond the remaining budget, even for a short tail.
-            require_accounting(physical < uint64_t(budget));
             if (!r.media.jobs.empty()) {
                 require_accounting(physical == 2 && rows == 2 && depth == 1 && draft == batches);
             }
         } else if (opt.mode == "dflash2") {
             // Anchor-only fallbacks do not count as verification batches.
             // The widest batch proposed rows - 1, every other batch at least one.
-            require_accounting(rows >= 2 && draft >= (rows - 1) + (batches - 1));
+            require_accounting(rows >= 2 && draft >= proposals + (batches - 1));
         }
     }
 
@@ -1412,7 +1437,7 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     }
     O usage{{"draft_tokens", draft},
             {"accepted_draft_tokens", accepted},
-            {"rejected_draft_tokens", draft - accepted},
+            {"rejected_draft_tokens", rejected},
             {"verification_batches", batches},
             {"max_valid_rows", rows},
             {"max_physical_rows", physical},
