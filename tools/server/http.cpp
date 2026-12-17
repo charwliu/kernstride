@@ -209,7 +209,7 @@ namespace {
         int fd = -1;
         pid_t pid = -1;
         S pending;
-        bool dropped = false;
+        bool awaiting_command = false;
         int slot = -1;
         // A worker may report an explicit failure before closing its transport.
         void check_device_denial() {
@@ -249,7 +249,7 @@ namespace {
             }
             fd = -1;
             pending.clear();
-            dropped = false;
+            awaiting_command = false;
             if (pid <= 0) {
                 return;
             }
@@ -313,10 +313,10 @@ namespace {
             pid = child;
         }
         void send(S s, const std::atomic<bool>* cancel = nullptr) {
-            if (dropped) {
-                // Catch unsolicited bytes that arrived while the worker was idle.
+            if (awaiting_command) {
+                // Catch unsolicited bytes that arrived before the next command.
                 require_quiet();
-                dropped = false;
+                awaiting_command = false;
             }
             s += '\n';
             // Darwin can block large AF_UNIX writes even with MSG_DONTWAIT.
@@ -495,6 +495,10 @@ namespace {
             }
             require_reply(n < 0); // Even a partial extra line belongs to no request.
         }
+        void await_command() {
+            require_quiet();
+            awaiting_command = true;
+        }
         void drop_prefix() {
             send("drop");
             const auto raw = line(1000);
@@ -504,13 +508,13 @@ namespace {
                 parse_reply(raw, ReplyPhase::request);
                 require_reply(false);
             }
-            require_quiet();
-            dropped = true;
+            await_command();
         }
         V generation_part(bool prefill) {
             auto part = receive();
             require_reply((part.is_string() && !part.as_string().empty()) || part.is_array() ||
                           (prefill && part.is_null()));
+            if (part.is_array()) await_command();
             return part;
         }
     };

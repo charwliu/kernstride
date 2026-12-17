@@ -253,6 +253,7 @@ struct Resident {
             }
         }
         child.require_reply(message == "ready");
+        child.await_command();
         check(model->unchanged(), "model changed", 503);
     }
 };
@@ -489,6 +490,7 @@ struct Runtime {
                                 (source == "live" && !bytes && valid_live(at, limit) &&
                                  (at == live_floor || !visual.empty())) ||
                                 ((source == "ram" || source == "ssd") && at > live_floor && at < limit && fits_snapshot));
+            child.await_command();
             std::lock_guard lock(owner.mutex);
             check(generation == slot.generation && slot.committed == position, "stale prefix lease", 409);
             if (!replacement) prompt_tokens = limit;

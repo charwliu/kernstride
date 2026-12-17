@@ -800,9 +800,17 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         permit.live_floor = 0;
         permit.pin(A{0, 0, "cold"}, 512);
         permit.pin(A{256, 2048, "ssd"}, 512);
-        auto activate = [&](const S& lines) {
-            slot.child.pending = lines + "\n";
-            return prepare_prefix(permit, request, *model);
+        auto activate = [&](const S& first, const S& fallback = {}) {
+            auto replies = std::async(std::launch::async, [&] {
+                for (const auto* reply : {&first, &fallback}) {
+                    if (reply->empty()) break;
+                    check(peer.line(5000).starts_with("begin "), "expected activation");
+                    peer.send(*reply);
+                }
+            });
+            auto result = prepare_prefix(permit, request, *model);
+            replies.get();
+            return result;
         };
         for (auto bad : {R"({"cached":123,"source":"ssd","restore_ms":0})",
                          R"({"cached":256,"source":"ram","restore_ms":0})",
@@ -817,7 +825,7 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         }
         auto invalid_decode = [&](A indices) {
             expect_error(503, "invalid_worker_reply", [&] {
-                activate(serialize(O{{"decode", indices}}) + "\n" + R"({"cached":256,"source":"ssd","restore_ms":0})");
+                activate(serialize(O{{"decode", indices}}));
             });
             permit.pin(A{256, 2048, "ssd"}, 512);
         };
@@ -828,15 +836,15 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         }
         permit.visual.clear();
         permit.live_floor = 128;
-        auto result = activate(R"([128,0,"live"])" "\n" R"({"cached":128,"source":"live","restore_ms":0})");
+        auto result = activate(R"([128,0,"live"])", R"({"cached":128,"source":"live","restore_ms":0})");
         check(Output::cached_count(result, 512) == 128 && slot.pinned_source == "live", "shorter lease");
         permit.pin(A{128, 0, "live"}, 512);
         expect_error(503, "invalid_worker_reply", [&] {
-            activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0})");
+            activate(R"([0,0,"cold"])");
         });
         permit.live_floor = 0;
         permit.pin(A{256, 2048, "ssd"}, 258); // Only the fallback has room for continuations.
-        result = activate(R"([0,0,"cold"])" "\n" R"({"cached":0,"source":"cold","restore_ms":0.125})");
+        result = activate(R"([0,0,"cold"])", R"({"cached":0,"source":"cold","restore_ms":0.125})");
         check(Output::cached_count(result, 512) == 0, "snapshot fallback to cold");
         slot.child.pending = "null\nnull\n\"ok\"\nnull\n";
         check(permit.generation_part().is_null() && permit.generation_part().is_null() &&
@@ -845,7 +853,7 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         for (int remaining : {1, 2, 3}) {
             permit.pin(A{256, 2048, "ssd"}, 256 + remaining);
             activate(R"({"cached":256,"source":"ssd","restore_ms":0})");
-            slot.child.pending = "null\nnull\n";
+            slot.child.pending = remaining == 3 ? "null\nnull\n" : "null\n";
             if (remaining == 3) check(permit.generation_part().is_null(), "one prefill continuation");
             expect_error(503, "invalid_worker_reply", [&] { permit.generation_part(); });
         }
@@ -855,20 +863,18 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
     slot.child.close();
     runtime.release();
 
-    // Keep the process alive while supplying synthetic replies through the read buffer.
     auto live = [&](double temperature, int tokens, int ready, bool valid) {
         if (!slot.model) {
             slot.model = model;
-            slot.child.start({"--slow-release"});
+            slot.child.start({"--prefix-worker"});
         }
         slot.busy = true;
         request.temperature = temperature;
         const auto at = slot.committed;
-        slot.child.pending = serialize(A{tokens, ready}) + "\n" +
-                             serialize(A{at, 0, at ? "live" : "cold"}) + "\n" +
-                             serialize(O{{"cached", at}, {"source", at ? "live" : "cold"}, {"restore_ms", 0}}) + "\n";
+        A replies{serialize(A{tokens, ready}), serialize(A{at, 0, at ? "live" : "cold"}),
+                  serialize(O{{"cached", at}, {"source", at ? "live" : "cold"}, {"restore_ms", 0}})};
         Runtime::Permit permit(runtime, slot, 0, "live-audit");
-        auto pin = [&] { pin_prefix(permit, request, PreparedRequest{"[]", tokens, 1}, *model); };
+        auto pin = [&] { pin_prefix(permit, request, PreparedRequest{serialize(replies), tokens, 1}, *model); };
         if (!valid) {
             expect_error(503, "invalid_worker_reply", pin);
             return;
@@ -908,17 +914,18 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     auto trial = [&](int ready, A pin, A retry, A decode, bool valid, bool repeat_decode = false) {
         if (!slot.model) {
             slot.model = model;
-            slot.child.start({"--slow-release"});
+            slot.child.start({"--prefix-worker"});
         }
         slot.busy = true;
         slot.committed = 128;
         const auto& last = retry.empty() ? pin : retry;
-        slot.child.pending = serialize(A{prepared.tokens, ready}) + "\n" + serialize(pin) + "\n";
-        if (!retry.empty()) slot.child.pending += serialize(retry) + "\n";
-        if (!decode.empty()) slot.child.pending += serialize(O{{"decode", decode}}) + "\n";
+        A replies{serialize(A{prepared.tokens, ready}), serialize(pin)};
+        if (!retry.empty()) replies.emplace_back(serialize(retry));
+        if (!decode.empty()) replies.emplace_back(serialize(O{{"decode", decode}}));
         O receipt{{"cached", last[0]}, {"source", last[2]}, {"restore_ms", 0}};
         if (repeat_decode) receipt["decode"] = A{999};
-        slot.child.pending += serialize(receipt) + "\n";
+        replies.emplace_back(serialize(receipt));
+        prepared.payload = serialize(replies);
         Runtime::Permit permit(runtime, slot, 0, "boundary-audit");
         permit.media = request.media.pin(model->digest);
         auto run = [&] {
@@ -985,6 +992,53 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     trial(0, ssd(start), {}, {0, 1}, true);
     opt.disk = 0;
     runtime.release();
+}
+
+static void reply_boundaries(const std::shared_ptr<Model>& model) {
+    const S restore = R"({"cached":0,"source":"cold","restore_ms":0})";
+    const S terminal = R"([1,true,4,0,{"draft_tokens":0,"accepted_draft_tokens":0,"rejected_draft_tokens":0,)"
+                       R"("verification_batches":0,"max_physical_rows":0,"max_valid_rows":0,"max_draft_depth":0}])";
+    auto& slot = runtime.slots[0];
+    auto trial = [&](bool early, const S& tail) {
+        slot.model = model;
+        slot.child.start({"--prefix-worker"});
+        slot.busy = true;
+        auto run = [&] {
+            Runtime::Permit permit(runtime, slot, 0, "reply-boundary");
+            Request request(O{{"model", "fixture"}, {"input", "hello"}}, false, false);
+            S pin = R"([0,0,"cold"])";
+            if (early) pin += "\n" + restore;
+            A replies{"[4,0]", pin, (early ? S{} : restore + "\n") + "\"text\"\n" + terminal + tail};
+            pin_prefix(permit, request, PreparedRequest{serialize(replies), 4, 1}, *model);
+            check(!early, "accepted restore before begin");
+            prepare_prefix(permit, request, *model);
+            check(permit.generation_part() == "text", "missing fragment");
+            check(permit.generation_part() == j::parse(terminal), "missing terminal");
+            permit.healthy = true;
+        };
+        if (early || !tail.empty()) {
+            expect_error(503, "invalid_worker_reply", run);
+            check(!slot.model && slot.child.pid < 0 && slot.child.pending.empty(), "retained invalid worker");
+        } else {
+            run();
+            check(slot.model && slot.child.pid > 0, "discarded valid worker");
+            runtime.release();
+        }
+    };
+    trial(false, "");
+    trial(true, "");
+    trial(false, "\n[999,0]");
+    trial(false, "\n[");
+
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "terminal transport");
+    Child child, peer;
+    child.fd = pair[0];
+    peer.fd = pair[1];
+    peer.send(terminal);
+    check(child.generation_part(false).is_array(), "clean terminal");
+    peer.send("[999,0]");
+    expect_error(503, "invalid_worker_reply", [&] { child.send("next"); });
 }
 
 static void drop_replies(const std::shared_ptr<Model>& fixture) {
@@ -1057,7 +1111,6 @@ static void replacement_admission(const std::shared_ptr<Model>& fixture) {
     other->digest = "independent";
     other->entry["id"] = "independent";
     check(setenv("KS_TEST_STARTUP_REPLY", "\"ready\"", 1) == 0, "replacement fixture");
-    check(setenv("KS_TEST_HOLD_RESIDENT", "1", 1) == 0, "resident fixture");
     for (bool replace : {false, true}) {
         auto grant = runtime.admit(model, "first");
         auto& slot = grant.slot;
@@ -1091,7 +1144,6 @@ static void replacement_admission(const std::shared_ptr<Model>& fixture) {
         grant.healthy = true;
     }
     unsetenv("KS_TEST_STARTUP_REPLY");
-    unsetenv("KS_TEST_HOLD_RESIDENT");
     runtime.release();
 }
 
@@ -1156,6 +1208,8 @@ static void startup_replies(const std::shared_ptr<Model>& fixture) {
     opt.mode = "native";
     opt.warmup = false;
     run("\"ready\"");
+    run("\"ready\"\n[4,0]", invalid);
+    run("\"ready\"\n[", invalid);
     run("\"decode\"\n\"ready\"", invalid);
     run("\"compiling\"\n\"ready\"", invalid);
     run("\"unknown\"", invalid);
@@ -1201,6 +1255,20 @@ int main(int argc, char** argv) try {
     if (argc == 2 && S(argv[1]) == "--exit-now") {
         return 0;
     }
+    if (argc == 2 && S(argv[1]) == "--prefix-worker") {
+        // The request carries one scripted response per parent command.
+        S line;
+        while (std::getline(std::cin, line)) {
+            auto script = j::parse(line);
+            bool first = true;
+            for (const auto& reply : script.as_array()) {
+                if (!first && !std::getline(std::cin, line)) return 0;
+                std::cout << str(reply) << std::endl;
+                first = false;
+            }
+        }
+        return 0;
+    }
     if (argc == 2 && S(argv[1]) == "--slow-release") {
         char c;
         while (::read(STDIN_FILENO, &c, 1) > 0) {}
@@ -1211,10 +1279,8 @@ int main(int argc, char** argv) try {
         if (const auto* lines = std::getenv("KS_TEST_STARTUP_REPLY")) {
             std::puts(lines);
             std::fflush(stdout);
-            if (std::getenv("KS_TEST_HOLD_RESIDENT")) {
-                char c;
-                while (::read(STDIN_FILENO, &c, 1) > 0) {}
-            }
+            char c;
+            while (::read(STDIN_FILENO, &c, 1) > 0) {}
             return 0;
         }
         return 1; // Simulate a worker exiting before the ready handshake.
@@ -1335,6 +1401,7 @@ int main(int argc, char** argv) try {
     first_recovery_admission(fixture);
     prefix_replies(fixture);
     prefix_boundaries(fixture);
+    reply_boundaries(fixture);
     slot.model = fixture;
     slot.identity = fixture->digest;
     slot.busy = true;
