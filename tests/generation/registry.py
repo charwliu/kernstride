@@ -293,6 +293,15 @@ with tempfile.TemporaryDirectory() as directory:
                 runtime_status(dict(report, sessions=[resident], device_bytes=2), True)
                 runtime_status(dict(report, sessions=[dict(resident, reserved_bytes=0)], device_bytes=2), False)
 
+            pinning = dict(running, phase="pin", command="cache.pin")
+            snapshot = dict(pinned_source="ssd", pinned_position=100, pinned_bytes=1024)
+            for phase in ("loading", "recovering", "compiling", "warming", "warming_prefill", "warming_decode",
+                          "warming_verify", "ready", "unloading"):
+                worker = dict(running, phase=phase)
+                runtime_status(dict(report, mode="mtp", sessions=[worker]), True)
+                for point in (snapshot, dict(pinned_source="cold")):
+                    runtime_status(dict(report, mode="mtp", sessions=[dict(worker, **point)]), phase == "unloading")
+            runtime_status(dict(report, sessions=[dict(pinning, **snapshot)]), True)
             for phase, command, width in (
                 ("pin", "cache.pin", 0), ("restore", "cache.resume", 0), ("prefill", "cache.save", 0),
                 ("prefill", "select", 1), ("decode", "select", 1), ("prefill", "consume_prefix", 2048),
@@ -301,6 +310,8 @@ with tempfile.TemporaryDirectory() as directory:
                 active = dict(running, phase=phase, command=command, batch_width=width,
                               recovery_attempts=2, recovery_stage="warming", recovery_reason="worker_exit",
                               reserved_bytes=1, device_peak_bytes=10)
+                runtime_status(dict(report, mode="mtp", sessions=[active]), phase == "pin")
+                active["pinned_source"] = "cold"
                 diagnostic = dict(failed, failure=phase, command=command, batch_width=width)
                 for mode in ("native", "mtp", "dflash2"):
                     ok = phase != "verify" or mode == "mtp" or (mode == "dflash2" and command == "verify_adaptive")
@@ -318,13 +329,29 @@ with tempfile.TemporaryDirectory() as directory:
                 ("recovering", "consume_prefix", 8, "native", True), ("warming", "cache.pin", 0, "mtp", False),
             ):
                 worker = dict(running, phase=phase, command=command, batch_width=width)
+                if phase in ("decode", "verify"):
+                    worker["pinned_source"] = "cold"
                 runtime_status(dict(report, mode=mode, sessions=[worker]), ok)
+
+            # Validate pool geometry even before any language worker has been admitted.
+            for pool, ok in ((0, True), (1, False), (13 << 20, False), (14 << 20, True),
+                             ((14 << 20) + 1, False), (32640 << 20, True), (32641 << 20, False)):
+                total = pool + (1 << 20)
+                runtime_status(dict(report, sessions=[], device_bytes=2, shared_expert_bytes=pool,
+                                    reserved_bytes=total, budget_bytes=total, device_limit_bytes=total), ok)
+            runtime_status(dict(report, sessions=[dict(session, prefill_row_limit=32)]), True)
+            for key in experts.keys() - {"expert_slots", "prefill_row_limit"}:
+                runtime_status(dict(report, sessions=[dict(session, **{key: 1})]), False)
+            history = dict(failed, expert_hits=100, expert_cross_session_hits=20)
+            runtime_status(dict(closed, sessions=[history]), False)
 
             def expert_report(worker, mib, mode="native"):
                 pool = mib << 20
                 return dict(report, sessions=[worker], mode=mode, shared_expert_bytes=pool,
                             device_limit_bytes=pool + 5, reserved_bytes=pool + (1 << 20), budget_bytes=pool + (1 << 20))
 
+            for patch in (dict(expert_cross_session_hits=1), dict(expert_evictions=1), dict(expert_overlap_ns=1)):
+                runtime_status(expert_report(dict(session, expert_slots=256, **patch), 432), False)
             for mode, minimum in (("native", 8), ("mtp", 72), ("dflash2", 32)):
                 for slots in (minimum - 1, minimum):
                     worker = dict(session, expert_slots=slots, prefill_row_limit=1)
@@ -348,7 +375,7 @@ with tempfile.TemporaryDirectory() as directory:
             runtime_status(dict(expert_report(worker, 216), device_limit_bytes=(216 << 20) + 4), False)
             for rows in (0, 17):
                 runtime_status(expert_report(dict(worker, prefill_row_limit=rows), 216), False)
-            runtime_status(dict(expert_report(failed, 432), device_bytes=2), True)
+            runtime_status(dict(expert_report(history, 432), device_bytes=2), True)
             runtime_status(dict(expert_report(dict(failed, expert_slots=256), 432), device_bytes=2), False)
             live = dict(running, phase="decode", command="select", batch_width=1,
                         position=100, pinned_source="live")
@@ -381,9 +408,9 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(running, phase="unloading"),
                 dict(running, phase="recovering", recovery_stage="loading", recovery_reason="spawn"),
                 dict(session, recovery_attempts=1, recovery_stage="compiling", recovery_reason="worker_exit"),
-                dict(running, pinned_source="cold"), dict(running, pinned_source="live", pinned_position=4096),
-                dict(running, pinned_source="ram", pinned_position=2, pinned_bytes=128),
-                dict(running, pinned_source="ssd", pinned_position=4095, pinned_bytes=4 << 30),
+                dict(pinning, pinned_source="cold"), dict(pinning, pinned_source="live", pinned_position=4096),
+                dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=128),
+                dict(pinning, pinned_source="ssd", pinned_position=4095, pinned_bytes=4 << 30),
             ):
                 runtime_status(dict(report, sessions=[valid], device_bytes=2 + valid["device_bytes"]), True)
             runtime_status(dict(closed, mode="mtp", sessions=[exhausted]), True)
@@ -396,14 +423,14 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(session, recovery_reason="spawn"), dict(running, phase="unknown"),
                 dict(exhausted, recovery_attempts=1, recovery_stage="warming"), dict(exhausted, recovery_stage="decode"),
                 dict(exhausted, recovery_stage="warming", recovery_reason="unknown"), dict(exhausted, recovery_stage="warming", recovery_reason=""),
-                dict(running, pinned_source="unknown"), dict(session, pinned_source="cold"),
-                dict(running, pinned_position=1), dict(running, pinned_source="cold", pinned_position=1),
-                dict(running, pinned_source="live"), dict(running, pinned_source="live", pinned_position=2, pinned_bytes=1),
-                dict(running, pinned_source="ram", pinned_position=2, pinned_bytes=1),
-                dict(running, pinned_source="ram", pinned_position=2, pinned_bytes=129),
-                dict(running, pinned_source="ssd", pinned_position=2, pinned_bytes=8),
-                dict(running, pinned_source="ssd", pinned_position=4096, pinned_bytes=20000),
-                dict(running, pinned_source="ssd", pinned_position=1, pinned_bytes=(4 << 30) + 1),
+                dict(pinning, pinned_source="unknown"), dict(session, pinned_source="cold"),
+                dict(pinning, pinned_position=1), dict(pinning, pinned_source="cold", pinned_position=1),
+                dict(pinning, pinned_source="live"), dict(pinning, pinned_source="live", pinned_position=2, pinned_bytes=1),
+                dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=1),
+                dict(pinning, pinned_source="ram", pinned_position=2, pinned_bytes=129),
+                dict(pinning, pinned_source="ssd", pinned_position=2, pinned_bytes=8),
+                dict(pinning, pinned_source="ssd", pinned_position=4096, pinned_bytes=20000),
+                dict(pinning, pinned_source="ssd", pinned_position=1, pinned_bytes=(4 << 30) + 1),
                 dict(session, expert_hits=-1), dict(session, expert_worker_disk_bytes="0"),
                 dict(session, expert_wait_ns=1.5), dict(session, expert_read_bytes=False),
                 dict(session, expert_cross_session_hits=1), dict(session, expert_overlap_ns=1),

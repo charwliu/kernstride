@@ -318,6 +318,10 @@ namespace {
         return (mode == "native" || mode == "mtp" || mode == "dflash2") && (kv == "bf16" || kv == "int8");
     }
 
+    bool valid_expert_mib(uint64_t mib) {
+        return mib >= 14 && mib <= 32640;
+    }
+
     void validate_worker(const O& entry, const O& report) {
         const S error = "invalid model status";
         auto bounded = [&](const char* key, uint64_t limit = UINT64_MAX) {
@@ -384,6 +388,10 @@ namespace {
         const auto bytes = bounded("pinned_bytes", snapshot_limit);
         const auto& source = text("pinned_source");
         const auto ram = report.at("shared_ram_bytes").to_number<uint64_t>();
+        // Pinning and teardown can expose either side of the lease transition.
+        if (busy && phase != "pin" && phase != "unloading") {
+            check(source.empty() == (startup(phase) || phase == "ready"), error);
+        }
         check((source.empty() && !at && !bytes) ||
                   (busy && ((source == "cold" && !at && !bytes) || (source == "live" && at && at == position && !bytes) ||
                             ((source == "ssd" || (source == "ram" && bytes <= ram)) && at && at < uint64_t(capacity) &&
@@ -408,9 +416,11 @@ namespace {
         } else {
             check(!slots, error);
         }
-        bounded("expert_cross_session_hits", bounded("expert_hits"));
-        bounded("expert_evictions", bounded("expert_misses"));
-        bounded("expert_overlap_ns", bounded("expert_independent_gpu_ns"));
+        // A failed slot may keep statistics after releasing its model. The pool is service-wide.
+        const uint64_t maximum = pool ? UINT64_MAX : 0;
+        bounded("expert_cross_session_hits", bounded("expert_hits", maximum));
+        bounded("expert_evictions", bounded("expert_misses", maximum));
+        bounded("expert_overlap_ns", bounded("expert_independent_gpu_ns", maximum));
         for (auto key : {"expert_read_bytes",
                          "expert_packed_planes",
                          "expert_load_ns",
@@ -419,7 +429,7 @@ namespace {
                          "expert_gpu_unavailable",
                          "expert_staging_bound",
                          "expert_wait_ns"}) {
-            bounded(key);
+            bounded(key, maximum);
         }
         const auto& command = text("command");
         const auto width = bounded("batch_width", UINT32_MAX);
@@ -485,7 +495,10 @@ namespace {
         const auto ram = count("shared_ram_bytes");
         deduct(remaining_reserved, sizeof(Memory::Header));
         deduct(remaining_reserved, ram);
-        if (count("shared_expert_bytes")) {
+        const auto pool = count("shared_expert_bytes");
+        if (pool) {
+            constexpr uint64_t mib = 1ULL << 20;
+            check(pool % mib == 0 && valid_expert_mib(pool / mib), error);
             deduct(remaining_reserved, Memory::expert_padding(ram));
             deduct(remaining_reserved, Memory::expert_directory_bytes());
         }
@@ -1620,7 +1633,7 @@ int main_cli(int argc, char** argv) {
             opt.warmup = true;
         }
         if (opt.expert_mib) {
-            check(opt.expert_mib >= 14 && opt.expert_mib <= 32640, "expert cache");
+            check(valid_expert_mib(opt.expert_mib), "expert cache");
         }
         check(opt.sessions >= 1 && opt.sessions <= max_language_sessions && opt.ram <= 65536 &&
                   opt.disk <= opt.global && opt.global <= 1048576 && opt.write_mib <= 1048576 && opt.features <= 4096 &&
