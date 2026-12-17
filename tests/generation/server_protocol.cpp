@@ -1038,10 +1038,21 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (S(argv[4]) == "image") {
+            if (!decode && argc == 8 && read(argv[3]).ends_with("preview-change")) {
+                puts("[288,288,[0],2,[1000,0,0,0,1000]]");
+                return 0;
+            }
             if (decode) {
+                const auto marker = S(argv[3]) + ".fault";
+                const S fault = fs::exists(marker) ? read(marker) : S{};
+                if (fault == "plan") { puts("[288,288,[0],9]"); return 0; }
+                if (fault == "missing") { puts("[288,288,[0],1]"); return 0; }
                 const size_t n = 9 * 9 * 4 * 1536 * 2, page = getpagesize();
                 S data(n, 'A');
                 data.resize((n + page - 1) / page * page, 'B');
+                if (fault == "digest") data.front() ^= 1;
+                if (fault == "short") data.pop_back();
+                if (fault == "long") data.push_back('x');
                 auto source = read(argv[3]);
                 if (source.ends_with("short")) data.resize(n - 1);
                 if (source.ends_with("long")) data.push_back('x');
@@ -1101,6 +1112,14 @@ int main(int argc, char** argv) {
                    "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]",
                    "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\"]"}) bad_plan(data, "video", "auto");
     bad_plan(R"([32,32,[0],false,[0],1,[1,0,0,1,0,0],0,10,"unknown"])", "video", "auto");
+    auto video_plan = [](S matrix) {
+        return "[32,32,[0],false,[0],1,[" + matrix + R"(],0,10,"sdr-v1"])";
+    };
+    for (S matrix : {"0,0,0,0,0,0", "1,2,2,4,7,8", "0,1,0,2,0,0", "0.1,0.1,0.1,0.1,0,0",
+                     "0.1,0.2,0.2,0.4,0,0", "1e200,0,0,1e200,0,0"})
+        bad_plan(video_plan(matrix), "video", "auto");
+    for (S matrix : {"0,1,-1,0,32,0", "-1,0,0,1,32,0", "0.5,0,0,2,0,0"})
+        media_plan({"--media-worker", "fixture", video_plan(matrix), "video", "0", "-1", "auto"});
     {
         int pair[2];
         check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "response pair");
@@ -1170,10 +1189,10 @@ int main(int argc, char** argv) {
         try {
             operation();
         } catch (const Error& error) {
-            check(error.status == status && error.code == code, "cached media cancellation classification");
+            check(error.status == status && error.code == code, "media error classification");
             return;
         }
-        throw Error("cached media ignored request control");
+        throw Error("expected media failure");
     };
     auto cached_preview = [&](const MediaControl& control) {
         Media m;
@@ -1264,6 +1283,34 @@ int main(int argc, char** argv) {
         expect_control([&] { invalid.resolve("invalid"); }, 503, "media_worker_failed");
         check(invalid.pin("invalid").digests.front().empty(), "bad patch published");
     }
+    auto image_job = [](Media& media, const S& suffix) {
+        A segments;
+        auto url = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\n" + suffix, false);
+        media.append(segments, O{{"type","input_image"},{"image_url",url}}, false, false);
+    };
+    Media inconsistent;
+    expect_control([&] { image_job(inconsistent, "preview-change"); }, 503, "media_worker_failed");
+    check(!header.preview_host && !header.preview_device, "preview mismatch leaked reservation");
+    for (S fault : {"short", "long", "missing", "plan", "digest"}) {
+        Media original, retry, fresh;
+        image_job(original, fault + "-warm");
+        const auto expected = original.resolve("warm");
+        auto pinned = original.pin("warm");
+        image_job(retry, fault + "-warm");
+        check(retry.resolve("warm") == expected && !retry.jobs.front().decoded, "warm mapping required");
+        atomic(retry.jobs.front().args[2] + ".fault", fault);
+        const A needed{0};
+        MediaControl interrupt;
+        interrupt.cancelled = [checks = 0]() mutable { return ++checks == 2; };
+        expect_control([&] { retry.resolve("warm", &needed, interrupt); }, 499, "cancelled");
+        check(retry.pin("warm").digests == pinned.digests, "cancelled retry lost digest");
+        expect_control([&] { retry.resolve("warm", &needed); }, 503, "media_worker_failed");
+        check(retry.jobs.front().patches.empty() && !retry.jobs.front().decoded, "failed retry retained digest");
+        pinned.verify("warm");
+        image_job(fresh, fault + "-warm");
+        check(fresh.pin("warm").digests.front().empty(), "failed retry left shared mapping");
+        check(fresh.resolve("warm") == expected && fresh.jobs.front().decoded, "failed to rebuild mapping");
+    }
     Media padded;
     A imageSegments;
     padded.append(imageSegments,
@@ -1308,7 +1355,7 @@ int main(int argc, char** argv) {
         check(changed.resolve("a") == expected && !changed.jobs.front().decoded, "prime verified mapping");
         changed.jobs.front().args.at(5) = "2900000";
         const A needed{0};
-        rejects([&] { changed.resolve("a", &needed); });
+        expect_control([&] { changed.resolve("a", &needed); }, 503, "media_worker_failed");
         Media fresh;
         fresh.append(parts, video_part, false, true);
         check(changed.jobs.front().patches.empty() && fresh.pin("a").digests.front().empty(),

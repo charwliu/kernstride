@@ -2,6 +2,7 @@
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
 #include <charconv>
+#include <cmath>
 #include <condition_variable>
 #include <crt_externs.h>
 #include <deque>
@@ -913,6 +914,14 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
         !integer(plan[7], 0, MediaLimits::videoDurationUs) || !integer(plan[8], 1, MediaLimits::videoDurationUs)) {
         return false;
     }
+    // CGAffineTransform stores [a,b,c,d,tx,ty]. Translation cannot restore
+    // a collapsed axis. Reflections and rotations are both valid.
+    const auto& transform = plan[6].as_array();
+    // Compare both rounded products directly. A fused multiply-subtract can
+    // leave a nonzero residual even when the two columns are identical.
+    const double ad = transform[0].to_number<double>() * transform[3].to_number<double>();
+    const double bc = transform[1].to_number<double>() * transform[2].to_number<double>();
+    if (ad == bc || !std::isfinite(ad - bc)) return false;
     const auto start = plan[7].as_int64(), end = plan[8].as_int64();
     const auto& frames = plan[4].as_array();
     const bool overlap = plan[3].as_bool();

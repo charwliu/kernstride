@@ -244,9 +244,9 @@ namespace {
         PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>(), gate);
         args.emplace_back("statistics");
         auto plan = media_plan(args, control);
-        check(plan.size() == 5 && metadata.size() == 4 && std::equal(metadata.begin(), metadata.end(), plan.begin()),
-              "preview plan changed",
-              503);
+        if (plan.size() != 5 || metadata.size() != 4 || !std::equal(metadata.begin(), metadata.end(), plan.begin())) {
+            throw Error("preview plan changed", 503, "media_worker_failed");
+        }
         std::lock_guard lock(mappingMutex);
         if (previews.size() >= 4096) {
             previews.erase(previews.begin());
@@ -585,45 +585,49 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
             auto args = job.args;
             args.push_back(std::to_string(job.w * 2));
             args.push_back(std::to_string(job.h * 2));
+            std::vector<S> verified;
             try {
                 if (media_plan(args, control) != job.plan) {
-                    std::lock_guard lock(mappingMutex);
-                    mappings.erase(id);
-                    job.patches.clear();
-                    throw Error("media plan changed", 503);
+                    throw Error("media plan changed", 503, "media_worker_failed");
+                }
+                for (size_t i = 0; i < groups; ++i) {
+                    auto file = args[2] + ".patches" + (args[3] == "video" ? "." + std::to_string(i) : "");
+                    // PatchMapping pads the file to a VM page for Metal NoCopy.
+                    // Match the worker's logical BF16 span, excluding padding.
+                    const uint64_t logical = uint64_t(job.w) * job.h * 4 * 1536 * 2;
+                    const uint64_t page = getpagesize();
+                    const auto padded = (logical + page - 1) / page * page;
+                    std::ifstream input(file, std::ios::binary | std::ios::ate);
+                    if (!input || input.tellg() != std::streamoff(padded)) {
+                        throw Error("media patch size", 503, "media_worker_failed");
+                    }
+                    S data(padded, '\0');
+                    if (!input.seekg(0).read(data.data(), data.size()) || input.peek() != EOF || input.bad()) {
+                        throw Error("media patch read", 503, "media_worker_failed");
+                    }
+                    data.resize(logical);
+                    verified.push_back(sha(data));
+                }
+                if (!job.patches.empty() && job.patches != verified) {
+                    throw Error("media verification changed", 503, "media_worker_failed");
                 }
             }
             catch (const Error& e) {
+                // Cancellation and timeouts say nothing about the cached pixels.
+                // A concurrent recovery may already have published a different mapping.
+                if (e.code == "media_worker_failed" || e.status == 400 || e.status == 413) {
+                    std::lock_guard lock(mappingMutex);
+                    if (auto it = mappings.find(id); it != mappings.end() && it->second == job.patches) {
+                        mappings.erase(it);
+                    }
+                    job.patches.clear();
+                }
                 if (e.status == 400 || e.status == 413) {
                     throw Error(job.path, e.status, e.code);
                 }
                 throw;
             }
-            std::vector<S> verified;
-            for (size_t i = 0; i < groups; ++i) {
-                auto file = args[2] + ".patches" + (args[3] == "video" ? "." + std::to_string(i) : "");
-                // PatchMapping pads the file to a VM page for Metal NoCopy.
-                // Match the worker's logical BF16 span, excluding padding.
-                const uint64_t logical = uint64_t(job.w) * job.h * 4 * 1536 * 2;
-                const uint64_t page = getpagesize();
-                const auto padded = (logical + page - 1) / page * page;
-                std::ifstream input(file, std::ios::binary | std::ios::ate);
-                if (!input || input.tellg() != std::streamoff(padded)) {
-                    throw Error("media patch size", 503, "media_worker_failed");
-                }
-                S data(padded, '\0');
-                if (!input.seekg(0).read(data.data(), data.size()) || input.peek() != EOF || input.bad()) {
-                    throw Error("media patch read", 503, "media_worker_failed");
-                }
-                data.resize(logical);
-                verified.push_back(sha(data));
-            }
             std::lock_guard lock(mappingMutex);
-            if (!job.patches.empty() && job.patches != verified) {
-                mappings.erase(id);
-                job.patches.clear();
-                throw Error("media verification changed", 503);
-            }
             job.patches = verified;
             job.decoded = true;
             if (mappings.size() >= 4096) {
