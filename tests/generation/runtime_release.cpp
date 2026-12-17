@@ -507,7 +507,16 @@ static int speech_worker(const S& scenario) {
     S line;
     if (!std::getline(std::cin, line)) return 1;
     const S voice = scenario == "changed" ? "other" : scenario == "probe-blank" ? "\u3000" : "test";
-    const S ready = serialize(O{{"type", "ready"}, {"voice", voice}});
+    O fields{{"type", "ready"}, {"voice", voice}};
+    if (scenario == "extra") fields["path"] = "/private/ignored";
+    if (scenario.starts_with("asr")) {
+        fields = {{"type", "ready"}, {"sample_rate", 24000}, {"channels", 1}, {"frames", 24000}};
+        if (scenario == "asr-extra") fields["transcript"] = "ignored";
+        if (scenario == "asr-rate") fields["sample_rate"] = 16000;
+        if (scenario == "asr-channels") fields["channels"] = 2;
+        if (scenario == "asr-frames") fields["frames"] = 24001;
+    }
+    const S ready = serialize(fields);
     const S pcm = R"({"type":"speech.audio","format":"pcm_s16le","sample_rate":24000,"channels":1,)"
                   R"("frames":1,"start_frame":0,"audio":"AAA="})";
     const S end = R"({"type":"speech.completed","voice":"test","frames":1,"channels":1,"sample_rate":24000})";
@@ -517,6 +526,10 @@ static int speech_worker(const S& scenario) {
     std::cout << std::endl;
     if (!std::getline(std::cin, line)) return scenario == "probe-exit" ? 1 : 0;
     if (line != "begin") return 1;
+    if (scenario.starts_with("asr")) {
+        std::cout << R"({"type":"speech.completed","text":""})" << std::endl;
+        return 0;
+    }
     if (scenario != "early") std::cout << pcm << '\n';
     std::cout << end << std::endl;
     if (scenario == "tail") std::cout << "{bad" << std::endl;
@@ -544,7 +557,7 @@ static void speech_boundaries() {
             });
             check(j::parse(task->next()).at("type") == "speech.completed", "missing speech completion");
         };
-        if (scenario == "ok") {
+        if (scenario == "ok" || scenario == "extra") {
             run();
             check(fs::file_size(wav) == 46, "missing WAV");
         } else {
@@ -554,8 +567,27 @@ static void speech_boundaries() {
         unsetenv("KS_TEST_SPEECH");
         check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "speech reservation leaked");
     };
-    for (auto scenario : {"probe", "probe-exit", "probe-blank", "changed", "early", "tail", "late", "exit", "ok"}) {
+    for (auto scenario : {"probe", "probe-exit", "probe-blank", "changed", "early", "tail", "late", "exit", "extra", "ok"}) {
         trial(scenario);
+    }
+
+    auto source = tmp.path / "ok.wav";
+    for (S scenario : {"asr-extra", "asr-rate", "asr-channels", "asr-frames"}) {
+        check(!setenv("KS_TEST_SPEECH", "asr", 1), "ASR probe");
+        auto plan = std::make_shared<embedded::SpeechPlan>(
+            opt.exe, KS_SPEECH_RECOGNIZE, source.c_str(), "en", "", 1, "", nullptr);
+        check(!setenv("KS_TEST_SPEECH", scenario.c_str(), 1), "ASR execution");
+        std::unique_ptr<embedded::SpeechTask> task;
+        runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
+            task = std::make_unique<embedded::SpeechTask>(plan, validate, verify, evict);
+        });
+        if (scenario == "asr-extra") {
+            check(j::parse(task->next()).at("text") == "", "ASR ready metadata");
+        } else {
+            expect_error(409, "invalid_request", [&] { task->next(); });
+        }
+        unsetenv("KS_TEST_SPEECH");
+        check(!runtime.media_busy[1], "ASR reservation leaked");
     }
 
     int pair[2];
@@ -719,6 +751,27 @@ static void speech_release(const ks::P& root, const KSModel& model) {
         expect_error(503, "invalid_speech_audio", [&] { MediaEndpoints::checked(ks_next(&generation)); });
         check(!fs::exists(plan->output) && !runtime.media_busy[1] && !shared_memory.data->workers[9].charge(),
               "invalid reference published WAV or retained speech slot");
+        plan->output.clear();
+    }
+    // The final legal sample may stream. Reject the next chunk before delivery or WAV append.
+    for (bool file : {false, true}) {
+        constexpr unsigned limit = 8191 * 1920;
+        auto last = pcm, over = pcm;
+        last["start_frame"] = limit - 1;
+        over["start_frame"] = limit;
+        Child worker;
+        worker.pending = serialize(last) + "\n" + serialize(over) + "\n";
+        auto task = reserve();
+        task->frames = limit - 1;
+        task->output = &worker;
+        if (file) {
+            plan->output = tmp.path / "over.wav";
+            task->wave = std::make_unique<embedded::WaveFile>();
+        } else {
+            check(j::parse(task->next()) == last, "last legal Qwen sample");
+        }
+        expect_error(503, "invalid_speech_audio", [&] { task->next(); });
+        check(task->frames == limit && !runtime.media_busy[1] && !fs::exists(plan->output), "oversized Qwen stream");
         plan->output.clear();
     }
     // Supply worker events directly, without depending on installed ASR assets.

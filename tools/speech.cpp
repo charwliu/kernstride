@@ -111,6 +111,7 @@ int speech_command(int argc, char** argv) {
 #include <sys/resource.h>
 #include "../src/runtime/worker_memory.hpp"
 #include "server/native.hpp"
+#include "server/speech_text.hpp"
 #include "speech.hpp"
 #include <cmath>
 // The Swift worker has exited. Validate the exact samples handed to Metal.
@@ -160,6 +161,18 @@ int qwen_tts_worker() {
             std::vector<float> ref;
             const bool clone = field(config, "tts_model_type") == "base";
             check(clone == (voice == "clone"), "voice");
+            // The two transcript sources are mutually exclusive. Derive the
+            // completion mode from the same inputs that drive generation.
+            const bool automatic = q.contains("auto_transcript");
+            const auto& text = get(q, automatic ? "auto_transcript" : "transcript");
+            const bool hasText = text.is_string() && !text.as_string().empty();
+            const S mode = !clone ? "custom_voice" : !hasText ? "x-vector" : automatic ? "icl-auto" : "icl";
+            if (!text.is_string() || (automatic && (!hasText || q.contains("transcript"))) ||
+                (hasText && (!clone || text.as_string().size() > 8192 || !valid_speech_text(str(text)))) ||
+                get(q, "mode") != V(mode)) {
+                std::cout << serialize(O{{"type", "speech.error"}, {"code", "invalid_speech_event"}}) << std::endl;
+                return 1;
+            }
             if (clone) {
                 if (!read_reference_pcm(q, ref)) {
                     std::cout << serialize(O{{"type", "speech.error"}, {"code", "invalid_speech_audio"}}) << std::endl;
@@ -170,7 +183,7 @@ int qwen_tts_worker() {
             }
             unsigned frames = 0;
             engine::gpu::speech(
-                root, field(q, "text"), language, id, ref, field(q, "transcript"), [&](std::span<const float> signal) {
+                root, field(q, "text"), language, id, ref, str(text), [&](std::span<const float> signal) {
                     while (!signal.empty()) {
                         unsigned n = std::min<size_t>(4096, signal.size());
                         std::vector<int16_t> pcm(n);
@@ -199,7 +212,7 @@ int qwen_tts_worker() {
                                      {"channels", 1},
                                      {"voice", voice},
                                      {"model", "Qwen3-TTS"},
-                                     {"mode", field(q, "mode")},
+                                     {"mode", mode},
                                      {"frames", frames},
                                      {"worker_generation", ++generation},
                                      {"worker_peak_rss_bytes", usage.ru_maxrss}})

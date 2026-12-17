@@ -46,6 +46,24 @@ def write_header(path, header, payload):
         f.truncate(f.tell() + payload)
 
 
+def check_worker_modes(snapshot):
+    clone = snapshot == base
+    request = dict(model=str(snapshot), voice="clone" if clone else "vivian", language="chinese", text="你好")
+    # No reference file is needed. Reject contradictory inputs before PCM access or Metal.
+    cases = [dict(mode=mode, transcript="") for mode in
+             (None, 1, "", "unknown", "icl", "icl-auto", "custom_voice" if clone else "x-vector")]
+    cases += [dict(transcript=""), dict(mode="icl", transcript=None),
+              dict(mode="icl", transcript="　"), dict(mode="icl", transcript="a" * 8193),
+              dict(mode="icl-auto", transcript="explicit"), dict(mode="icl", auto_transcript="auto"),
+              dict(mode="icl-auto", transcript="explicit", auto_transcript="auto"),
+              dict(mode="x-vector" if clone else "custom_voice", transcript="unexpected")]
+    for fields in cases:
+        result = subprocess.run([exe, "--qwen-tts-worker"], input=json.dumps(request | fields) + "\n",
+                                text=True, capture_output=True, timeout=60)
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        assert json.loads(result.stdout) == {"type": "speech.error", "code": "invalid_speech_event"}, fields
+
+
 def reference_checks(root, key):
     # A valid buffer reaches the intentionally missing encoder tensor.
     # Invalid buffers must fail before any Metal batch or audio event.
@@ -331,6 +349,7 @@ check_config(base, main, ("speaker_encoder_config",), "enc_dim", 2048, 1024)
 check_config(base, main, ("speaker_encoder_config",), "sample_rate", 24000, 16000)
 
 for snapshot in (base, *custom):
+    check_worker_modes(snapshot)
     check_token_mappings(snapshot)
     check_merges(snapshot)
     check_rank_identity(snapshot)

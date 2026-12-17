@@ -44,6 +44,9 @@ inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr
         if (get(event, "code") == "invalid_speech_audio") {
             throw Error("invalid speech audio", 503, "invalid_speech_audio");
         }
+        if (get(event, "code") == "invalid_speech_event") {
+            throw Error("invalid speech event", 503, "invalid_speech_event");
+        }
         if (event.contains("param") && !event.at("param").is_string()) {
             throw Error("invalid speech event", 503, "invalid_speech_event");
         }
@@ -101,7 +104,7 @@ struct SpeechPlan {
     Temp files{};
     S worker{};
     P output{};
-    O request{}, format{};
+    O request{};
     KSResources resources{};
     KSAudioFormat audio{};
     bool recognize{};
@@ -180,7 +183,7 @@ struct SpeechPlan {
         probe.start({}, {}, worker);
         probe.send(serialize(request));
         shutdown(probe.fd, SHUT_WR);
-        format = speech_event(probe);
+        const auto format = speech_event(probe);
         audio = speech_ready(format, recognize, !reference.empty());
         finish_speech_worker(probe, false);
         // System speech assets live in an OS-managed service. Budget the
@@ -413,11 +416,12 @@ struct SpeechTask {
                     child.start({}, {}, plan->worker);
                     child.send(serialize(plan->request), &cancelled);
                     auto ready = speech_event(child, &cancelled);
-                    speech_ready(ready, plan->recognize, bool(plan->qwen));
+                    const auto audio = speech_ready(ready, plan->recognize, bool(plan->qwen));
                     if (!plan->recognize) {
                         require_speech_event(ready.at("voice") == plan->request.at("voice"));
                     }
-                    check(ready == plan->format, "speech format changed", 409);
+                    check(audio.audio_frames == plan->audio.audio_frames && audio.sample_rate == plan->audio.sample_rate &&
+                              audio.channels == plan->audio.channels, "speech format changed", 409);
                     speech_transport([&] {
                         child.require_quiet();
                         child.send("begin", &cancelled);
@@ -434,7 +438,7 @@ struct SpeechTask {
                         request["reference_frames"] = plan->audio.audio_frames;
                         request["reference_sample_rate"] = plan->audio.sample_rate;
                         request["mode"] = mode;
-                        request["transcript"] = params.at("transcript");
+                        request[mode == "icl-auto" ? "auto_transcript" : "transcript"] = params.at("transcript");
                     }
                     check(!cancelled, "cancelled", 499);
                     auto& worker = plan->qwen->worker;
@@ -522,10 +526,12 @@ struct SpeechTask {
                     const auto hz = pcm_integer(obj, "sample_rate");
                     const auto count = pcm_integer(obj, "frames");
                     const auto* audio = obj.if_contains("audio");
+                    constexpr auto qwenLimit = (engine::gpu::speech_step_limit - 1) * engine::gpu::speech_samples_per_frame;
+                    const auto limit = plan->qwen ? qwenLimit : 500000000u;
                     check_pcm(type == "speech.audio" && get(obj, "format") == "pcm_s16le" &&
                               pcm_integer(obj, "channels") == 1 && pcm_integer(obj, "start_frame") == frames &&
                               (plan->qwen ? hz == engine::gpu::speech_sample_rate : (hz >= 8000 && hz <= 96000)) && (!rate || rate == hz) &&
-                              count && count <= 4096 && frames <= 500000000 - count && audio && audio->is_string() &&
+                              count && count <= 4096 && frames <= limit - count && audio && audio->is_string() &&
                               audio->as_string().size() == 4 * ((2 * count + 2) / 3));
                     S samples;
                     try {
