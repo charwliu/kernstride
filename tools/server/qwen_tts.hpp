@@ -1,5 +1,7 @@
 #pragma once
+#include <charconv>
 #include <future>
+#include <set>
 #include "../../src/metal/qwen/speech.hpp"
 #include "qwen_tts_tensors.hpp"
 #include "speech_text.hpp"
@@ -127,7 +129,16 @@ struct QwenSpeech {
     QwenSpeechOptions options;
     uint64_t deviceBytes = 0;
 
-    static void require_value(const O& config, const char* key, unsigned expected) {
+    static O config_object(const P& path) {
+        const auto data = read(path);
+        boost::system::error_code ec;
+        auto value = j::parse(data, ec);
+        // Reject duplicate keys before using the mapping selected by Boost.JSON.
+        check(!ec && value.is_object() && engine::json::parse(data), "invalid Qwen3-TTS " + path.filename().string());
+        return std::move(value.as_object());
+    }
+
+    static void require_value(const O& config, const char* key, const V& expected) {
         check(get(config, key) == expected, "unsupported Qwen3-TTS "s + key);
     }
 
@@ -137,6 +148,49 @@ struct QwenSpeech {
         return value->as_object();
     }
 
+    static void check_tokenizer(const P& root) {
+        const auto cfg = config_object(root / "tokenizer_config.json");
+        require_value(cfg, "tokenizer_class", "Qwen2Tokenizer");
+        require_value(cfg, "add_bos_token", false);
+        require_value(cfg, "add_prefix_space", false);
+        require_value(cfg, "split_special_tokens", false);
+        require_value(cfg, "eos_token", "<|im_end|>");
+        require_value(cfg, "pad_token", "<|endoftext|>");
+        const auto& added = section(cfg, "added_tokens_decoder");
+        // Added tokens must not shadow the two ordinary pieces of the prompt.
+        std::set<S> contents{"assistant", "\n"};
+        for (const auto& [key, token] : added) {
+            unsigned id = 0;
+            const auto [end, error] = std::from_chars(key.data(), key.data() + key.size(), id);
+            check(error == std::errc{} && end == key.data() + key.size() && key == std::to_string(id) &&
+                      id >= 151643 && id < engine::gpu::speech_text_vocab_size && token.is_object(),
+                  "invalid Qwen3-TTS added_tokens_decoder entry");
+            const auto content = get(token.as_object(), "content");
+            check(content.is_string() && !content.as_string().empty() && contents.emplace(str(content)).second,
+                  "invalid Qwen3-TTS added token content");
+        }
+        auto special = [&](unsigned id, const char* text) {
+            const auto key = std::to_string(id);
+            const auto& token = section(added, key.c_str());
+            check(get(token, "content") == text && get(token, "special") == true &&
+                      get(token, "lstrip") == false && get(token, "rstrip") == false &&
+                      get(token, "normalized") == false && get(token, "single_word") == false,
+                  "invalid Qwen3-TTS special token " + key);
+        };
+        special(151643, "<|endoftext|>");
+        special(engine::gpu::speech_im_start, "<|im_start|>");
+        special(engine::gpu::speech_im_end, "<|im_end|>");
+        special(engine::gpu::speech_tts_pad, "<tts_pad>");
+        special(engine::gpu::speech_tts_bos, "<tts_text_bos>");
+        special(engine::gpu::speech_tts_eos, "<tts_text_eod>");
+
+        const auto tokenizer = engine::QwenTokenizer::load_qwen3_vl(root);
+        check(bool(tokenizer), "invalid Qwen3-TTS vocabulary");
+        const auto prompt = tokenizer->encode("assistant\n");
+        check(prompt && *prompt == std::vector<uint32_t>{engine::gpu::speech_assistant, engine::gpu::speech_newline},
+              "invalid Qwen3-TTS assistant or newline vocabulary mapping");
+    }
+
     static void require_rates(const O& cfg, const char* key, std::span<const unsigned> expected) {
         const auto* value = cfg.if_contains(key);
         check(value && value->is_array() &&
@@ -144,7 +198,10 @@ struct QwenSpeech {
               "unsupported Qwen3-TTS "s + key);
     }
 
-    static void check_transformer(const O& cfg, const engine::gpu::SpeechTransformer& spec) {
+    static void check_transformer(const O& cfg, const engine::gpu::SpeechTransformer& spec,
+                                  const char* activation) {
+        require_value(cfg, "hidden_act", activation);
+        require_value(cfg, "attention_bias", false);
         require_value(cfg, "hidden_size", spec.hidden);
         require_value(cfg, "intermediate_size", spec.intermediate);
         require_value(cfg, "num_hidden_layers", spec.layers);
@@ -157,14 +214,24 @@ struct QwenSpeech {
               "unsupported Qwen3-TTS rope_theta");
     }
 
+    static bool is_base(const O& config) {
+        const auto type = get(config, "tts_model_type");
+        check(type == "base" || type == "custom_voice", "unsupported Qwen3-TTS tts_model_type");
+        return type == "base";
+    }
+
     static const O& talker_config(const O& config) {
         const auto& cfg = section(config, "talker_config");
+        require_value(config, "architectures", A{"Qwen3TTSForConditionalGeneration"});
+        require_value(config, "tokenizer_type", "qwen3_tts_tokenizer_12hz");
+        require_value(cfg, "model_type", "qwen3_tts_talker");
+        require_value(config, "im_end_token_id", engine::gpu::speech_im_end);
         require_value(config, "im_start_token_id", engine::gpu::speech_im_start);
         require_value(config, "assistant_token_id", engine::gpu::speech_assistant);
         require_value(config, "tts_pad_token_id", engine::gpu::speech_tts_pad);
         require_value(config, "tts_bos_token_id", engine::gpu::speech_tts_bos);
         require_value(config, "tts_eos_token_id", engine::gpu::speech_tts_eos);
-        check_transformer(cfg, engine::gpu::speech_talker);
+        check_transformer(cfg, engine::gpu::speech_talker, "silu");
         require_value(cfg, "text_vocab_size", engine::gpu::speech_text_vocab_size);
         require_value(cfg, "text_hidden_size", engine::gpu::speech_talker.hidden);
         require_value(cfg, "vocab_size", engine::gpu::speech_talker_vocab_size);
@@ -176,7 +243,8 @@ struct QwenSpeech {
         require_value(cfg, "codec_think_eos_id", engine::gpu::speech_codec_think_eos);
         require_value(cfg, "num_code_groups", engine::gpu::speech_code_groups);
         const auto& predictor = section(cfg, "code_predictor_config");
-        check_transformer(predictor, engine::gpu::speech_predictor);
+        require_value(predictor, "model_type", "qwen3_tts_talker_code_predictor");
+        check_transformer(predictor, engine::gpu::speech_predictor, "silu");
         require_value(predictor, "vocab_size", engine::gpu::speech_codebook_size);
         check(get(predictor, "num_code_groups") == engine::gpu::speech_code_groups,
               "unsupported Qwen3-TTS code_predictor_config.num_code_groups");
@@ -184,7 +252,8 @@ struct QwenSpeech {
     }
 
     static void check_codec(const O& cfg) {
-        check(field(cfg, "model_type") == "qwen3_tts_tokenizer_12hz", "expected Qwen3-TTS 12Hz tokenizer");
+        require_value(cfg, "architectures", A{"Qwen3TTSTokenizerV2Model"});
+        require_value(cfg, "model_type", "qwen3_tts_tokenizer_12hz");
         require_value(cfg, "input_sample_rate", engine::gpu::speech_sample_rate);
         require_value(cfg, "output_sample_rate", engine::gpu::speech_sample_rate);
         require_value(cfg, "encode_downsample_rate", engine::gpu::speech_samples_per_frame);
@@ -203,17 +272,16 @@ struct QwenSpeech {
         require_rates(encoder, "upsampling_ratios", engine::gpu::speech_encoder_ratios);
         require_rates(decoder, "upsampling_ratios", engine::gpu::speech_decoder_ratios);
         require_rates(decoder, "upsample_rates", engine::gpu::speech_decoder_rates);
-        check_transformer(encoder, engine::gpu::speech_encoder);
-        check_transformer(decoder, engine::gpu::speech_decoder);
+        check_transformer(encoder, engine::gpu::speech_encoder, "gelu");
+        check_transformer(decoder, engine::gpu::speech_decoder, "silu");
     }
 
     QwenSpeech(P model, const O& config, S binary) :
         root(fs::canonical(model)), codec(root / "speech_tokenizer"), executable(std::move(binary)),
-        mainFiles(inventory(root)), codecFiles(inventory(codec)), base(field(config, "tts_model_type") == "base"),
+        mainFiles(inventory(root)), codecFiles(inventory(codec)), base(is_base(config)),
         options(talker_config(config), base) {
-        check(field(config, "model_type") == "qwen3_tts" && field(config, "tts_model_size") == "1b7" &&
-                  (base || field(config, "tts_model_type") == "custom_voice"),
-              "expected Qwen3-TTS 12Hz 1.7B Base or CustomVoice");
+        require_value(config, "model_type", "qwen3_tts");
+        require_value(config, "tts_model_size", "1b7");
         if (base) {
             const auto& speaker = section(config, "speaker_encoder_config");
             require_value(speaker, "enc_dim", engine::gpu::speech_talker.hidden);
@@ -224,7 +292,7 @@ struct QwenSpeech {
         }
         check(codecFiles.contains("model.safetensors") && codecFiles.contains("config.json"),
               "missing speech tokenizer");
-        check_codec(object(codec / "config.json"));
+        check_codec(config_object(codec / "config.json"));
         auto inspect = [](const P& directory, const Files& files, engine::DType dtype) {
             for (const auto& [name, _] : files) {
                 check(!name.ends_with(".safetensors") || name == "model.safetensors",
@@ -237,7 +305,7 @@ struct QwenSpeech {
             }
             return std::move(*weights);
         };
-        check(bool(engine::QwenTokenizer::load_qwen3_vl(root)), "invalid Qwen3-TTS vocabulary");
+        check_tokenizer(root);
         auto main = inspect(root, mainFiles, engine::DType::bf16);
         SpeechTensors{main}.talker();
         if (base) SpeechTensors{main}.speaker();
@@ -266,7 +334,7 @@ struct QwenSpeech {
         auto codecSeal = std::async(std::launch::async, [this] { return seal(codec, codecFiles); });
         auto mainSeal = seal(root, mainFiles);
         identity = sha(serialize(A{std::move(mainSeal), codecSeal.get()}));
-        check(object(root / "config.json") == config, "Qwen3-TTS config changed", 409);
+        check(config_object(root / "config.json") == config, "Qwen3-TTS config changed", 409);
         verify();
     }
     void verify() const {

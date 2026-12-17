@@ -5,6 +5,8 @@
 #include <span>
 namespace engine::gpu {
 inline constexpr unsigned speech_im_start = 151644;
+inline constexpr unsigned speech_im_end = 151645;
+inline constexpr unsigned speech_newline = 198;
 inline constexpr unsigned speech_assistant = 77091;
 inline constexpr unsigned speech_tts_pad = 151671;
 inline constexpr unsigned speech_tts_bos = 151672;

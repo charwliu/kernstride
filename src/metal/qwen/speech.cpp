@@ -451,7 +451,7 @@ namespace {
         using F = AudioTensor::F;
         auto target = tokenizer.encode(text);
         ensure(target && !target->empty(), "Invalid speech text");
-        std::vector<unsigned> ids{speech_im_start, speech_assistant, 198, speech_tts_pad, speech_tts_bos};
+        std::vector<unsigned> ids{speech_im_start, speech_assistant, speech_newline, speech_tts_pad, speech_tts_bos};
         Codes codes;
         if (!transcript.empty()) {
             auto t = tokenizer.encode(transcript);

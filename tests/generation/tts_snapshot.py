@@ -79,6 +79,12 @@ def reference_checks(root, key):
         trial(sample * size, 48001, 48000, valid=size != 24002)
 
 
+def reject_snapshot(root, field):
+    model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
+    assert not model, field
+    assert api.ks_error_code() == 400 and field.encode() in api.ks_error_message(), api.ks_error_message()
+
+
 def check_config(snapshot, component, section, key, expected, wrong):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -91,23 +97,69 @@ def check_config(snapshot, component, section, key, expected, wrong):
             assert isinstance(target[key], dict)
         else:
             assert target[key] == expected
-        if isinstance(expected, list):
-            malformed = (expected[:-1], expected + [1], [float(expected[0]), *expected[1:]], expected[0])
-        elif expected is dict:
-            malformed = (0,)
-        elif key == "rope_theta":
-            malformed = (expected + 0.5,)
+        if isinstance(expected, (str, bool)) or (isinstance(expected, list) and isinstance(expected[0], str)):
+            invalid = (wrong, 0, {}, None)
         else:
-            malformed = (float(expected),)
-        for value in (wrong, str(expected), *malformed, True, None):
+            if isinstance(expected, list):
+                malformed = (expected[:-1], expected + [1], [float(expected[0]), *expected[1:]], expected[0])
+            elif expected is dict:
+                malformed = (0,)
+            elif key == "rope_theta":
+                malformed = (expected + 0.5,)
+            else:
+                malformed = (float(expected),)
+            invalid = (wrong, str(expected), *malformed, True, None)
+        for value in invalid:
             if value is None:
                 del target[key]
             else:
                 target[key] = value
             (root / component).write_text(json.dumps(config))
-            model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
-            assert not model, (section, key, value)
-            assert api.ks_error_code() == 400 and key.encode() in api.ks_error_message(), api.ks_error_message()
+            reject_snapshot(root, key)
+
+
+def check_token_mappings(snapshot):
+    component = Path("vocab.json")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, component, snapshot)
+        vocab = json.loads((snapshot / component).read_text())
+        # Keep a complete, bijective BPE table while breaking just one prompt ID.
+        for name in ("assistant", "Ċ"):
+            vocab[name], vocab["x"] = vocab["x"], vocab[name]
+            (root / component).write_text(json.dumps(vocab))
+            reject_snapshot(root, "vocabulary mapping")
+            vocab[name], vocab["x"] = vocab["x"], vocab[name]
+
+    component = Path("tokenizer_config.json")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, component, snapshot)
+        config = json.loads((snapshot / component).read_text())
+        added = config["added_tokens_decoder"]
+        for key in ("151643", "151644", "151645", "151671", "151672", "151673"):
+            token = added.pop(key)
+            for replacement in (None, dict(token, content="<invalid>"), dict(token, special=False),
+                                dict(token, normalized=True), dict(token, single_word=True),
+                                dict(token, lstrip=True), dict(token, rstrip=True)):
+                if replacement is not None:
+                    added[key] = replacement
+                (root / component).write_text(json.dumps(config))
+                reject_snapshot(root, key)
+            added[key] = token
+        for alias in ("<tts_text_bos>", "assistant", "\n"):
+            added["151676"] = dict(added["151672"], content=alias)
+            (root / component).write_text(json.dumps(config))
+            reject_snapshot(root, "content")
+        del added["151676"]
+        added["0151672"] = added["151672"]
+        (root / component).write_text(json.dumps(config))
+        reject_snapshot(root, "added_tokens_decoder")
+        del added["0151672"]
+        raw = json.dumps(config)
+        for malformed in ("{", "[]", raw.replace('"151672":', '"151672": null, "151672":')):
+            (root / component).write_text(malformed)
+            reject_snapshot(root, "tokenizer_config.json")
 
 
 main = Path("config.json")
@@ -119,7 +171,25 @@ check_config(base, main, ("speaker_encoder_config",), "enc_dim", 2048, 1024)
 check_config(base, main, ("speaker_encoder_config",), "sample_rate", 24000, 16000)
 
 for snapshot in (base, *custom):
+    check_token_mappings(snapshot)
+    tokenizer = Path("tokenizer_config.json")
+    predictor = talker + ("code_predictor_config",)
     for component, section, key, expected, wrong in (
+        (main, (), "architectures", ["Qwen3TTSForConditionalGeneration"], ["wrong"]),
+        (main, (), "tokenizer_type", "qwen3_tts_tokenizer_12hz", "wrong"),
+        (main, (), "tts_model_type", "base" if snapshot == base else "custom_voice", "wrong"),
+        (main, (), "tts_model_size", "1b7", "wrong"),
+        (main, (), "im_end_token_id", 151645, 151644),
+        (main, talker, "model_type", "qwen3_tts_talker", "wrong"),
+        (main, predictor, "model_type", "qwen3_tts_talker_code_predictor", "wrong"),
+        (codec, (), "architectures", ["Qwen3TTSTokenizerV2Model"], ["wrong"]),
+        (codec, (), "model_type", "qwen3_tts_tokenizer_12hz", "wrong"),
+        (tokenizer, (), "tokenizer_class", "Qwen2Tokenizer", "wrong"),
+        (tokenizer, (), "add_bos_token", False, True),
+        (tokenizer, (), "add_prefix_space", False, True),
+        (tokenizer, (), "split_special_tokens", False, True),
+        (tokenizer, (), "eos_token", "<|im_end|>", "<|endoftext|>"),
+        (tokenizer, (), "pad_token", "<|endoftext|>", "<|im_end|>"),
         (main, (), "im_start_token_id", 151644, 151645),
         (main, (), "assistant_token_id", 77091, 77092),
         (main, (), "tts_pad_token_id", 151671, 151672),
@@ -163,6 +233,9 @@ for snapshot in (base, *custom):
         (codec, ("encoder_config",), (512, 2048, 8, 8, 8, 64, 10000)),
         (codec, ("decoder_config",), (512, 1024, 8, 16, 16, 64, 10000)),
     ):
+        activation = "gelu" if section == ("encoder_config",) else "silu"
+        check_config(snapshot, component, section, "hidden_act", activation, "relu")
+        check_config(snapshot, component, section, "attention_bias", False, True)
         for key, expected in zip(fields, dimensions, strict=True):
             wrong = 10000 if key == "rope_theta" and expected == 1000000 else expected // 2
             check_config(snapshot, component, section, key, expected, wrong)

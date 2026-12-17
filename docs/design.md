@@ -401,6 +401,10 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 
 **已实现。** 选择本地 Qwen3-TTS 12Hz 1.7B 快照时，C++ 通过 `Model::open(executable, checkpoint)` 打开模型，Swift 使用 `KernstrideRuntime(executable:checkpoint:)`。模型描述列出变体、音色和克隆模式。主模型 BF16，内置 `speech_tokenizer/` 编解码器 FP32。打开模型时核对推理使用的消息起始、助手、文本和声学特殊标记 ID。其中 `tts_bos_token_id` 为 151672，Talker 的 `codec_bos_id` 为 2149、`codec_eos_token_id` 为 2150。Talker 和 Code Predictor 的 `num_code_groups`、编码器的有效量化器数 `encoder_valid_num_quantizers` 和解码器的 `num_quantizers` 均为 16。编解码器输入、输出及编码器采样率均为 24000 Hz，`encode_downsample_rate` 和 `decode_upsample_rate` 均为 1920。这些字段必须是整数，缺失或不匹配时返回 400。
 
+加载器核对主模型和语音编解码器的架构声明、`tokenizer_type`、Talker 和 Code Predictor 的 `model_type`，以及文本分词器的 `tokenizer_class`。Talker、Code Predictor 和解码器的 Transformer 使用 SiLU 门控，编码器使用 GELU，四者均不带注意力投影偏置。配置与实现不匹配时返回 400。
+
+文本分词器使用 Qwen2Tokenizer 配置，不自动添加 BOS 或前导空格，不拆分特殊标记。用实际字节词表编码 `assistant` 和紧随的换行符，须依次得到 77091、198。检查补充词元 ID 的范围及规范十进制写法，拒绝重复内容和覆盖上述两个普通词元的别名。按 ID 核对填充、消息起止与三个 TTS 标记的内容和特殊标记属性，核对 EOS 和填充名称。补充词元表中的重复键也会被拒绝。
+
 Talker 的文本词表大小为 151936，文本嵌入宽度为 2048，声学词表大小为 3072。Code Predictor 的词表大小与编码器、解码器的 `codebook_size` 均为 2048。Base 还要求 `speaker_encoder_config` 中的 `enc_dim` 为 2048、`sample_rate` 为 24000。CustomVoice 无需说话人编码器。上述数值必须为整数，缺失或不匹配时返回 400。
 
 编码器共有 32 个量化器，编解码器各有 1 个语义量化器。编码器的 `upsampling_ratios` 为 `[8,6,5,4]`，卷积按反序执行。解码器的 `upsampling_ratios` 为 `[2,2]`，`upsample_rates` 为 `[8,5,4,3]`。按顺序逐项核对整数倍率。Talker、Code Predictor、编码器和解码器分别核对隐藏层宽度、中间层宽度、层数、注意力头数、KV 头数、头维度和 RoPE 基数。前两者头维度为 128、基数为 1000000，后两者头维度为 64、基数为 10000。基数允许等值浮点数。缺失或不匹配时返回 400。

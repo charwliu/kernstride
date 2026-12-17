@@ -317,7 +317,7 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
 #ifndef ENGINE_HAS_METAL_PROJECTION
                 check(false, "Qwen3-TTS requires Metal", 503);
 #endif
-                if (field(cfg, "tts_model_type") == "base") {
+                if (get(cfg, "tts_model_type") == "base") {
                     check(
                         fs::is_regular_file(worker) && access(worker.c_str(), X_OK) == 0, "Missing speech worker", 503);
                 }
