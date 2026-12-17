@@ -120,4 +120,10 @@ with tempfile.TemporaryDirectory() as directory:
     profile = home / ".codex" / "kernstride.config.toml"
     launch("--model", "test")
     assert "env_key" not in tomllib.loads(profile.read_text())["model_providers"]["kernstride"]
+    register(1)
+    launch("--model", "test")
+    tiny = tomllib.loads(profile.read_text())
+    assert "model_context_window" not in tiny and "model_auto_compact_token_limit" not in tiny
+    model = json.loads(Path(tiny["model_catalog_json"]).read_text())["models"][0]
+    assert "context_window" not in model and model["truncation_policy"]["limit"] == 1
 print("Offline Codex profile checks passed")

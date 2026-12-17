@@ -172,6 +172,13 @@ bool probe_tools(const S& model, int mode, Send send) {
             !get(call, "namespace").is_null() || !get(call, "arguments").is_string()) {
             return false;
         }
+        // The continuation replays the entire item, including null fields.
+        try {
+            keys(call, response_call_fields, "item.");
+        }
+        catch (const Error&) {
+            return false;
+        }
         auto encoded = field(call, "arguments");
         if (!engine::json::parse(encoded)) {
             return false;

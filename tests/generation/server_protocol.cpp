@@ -103,6 +103,7 @@ static void tool_probe_test() {
                                           {"arguments", serialize(O{{"task", task}})}});
                 }
                 auto& call = output.front().as_object();
+                if (fault == "unknown_call_field") call["debug"] = nullptr;
                 if (fault == "partial") call["status"] = "incomplete";
                 if (fault == "namespace") call["namespace"] = "other";
                 if (fault == "same_id") call["id"] = call.at("call_id");
@@ -164,6 +165,9 @@ static void tool_probe_test() {
                        "message_details", "part_error", "part_details", "chat", "event", "wrapped", "event_type",
                        "control_id", "blank_response", "blank_item", "blank_call"}) {
         check(!trial(0, false, false, fault), "accepted invalid probe: "s + fault);
+    }
+    for (int mode = 0; mode < 4; ++mode) {
+        check(!trial(mode, false, false, "unknown_call_field"), "unreplayable probe call");
     }
     check(!trial(1, false, false, "repeat_item") && !trial(1, false, false, "cross_id"), "duplicate probe item ID");
 

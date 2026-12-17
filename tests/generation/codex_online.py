@@ -42,6 +42,8 @@ class Responses(http.server.BaseHTTPRequestHandler):
             tasks = ["alpha", "beta"] if body["parallel_tool_calls"] else ["test"]
             output = [dict(type="function_call", id="fc_" + task, call_id=task, name="readTaskStatus",
                            status="completed", arguments=json.dumps(dict(task=task))) for task in tasks]
+            if mode == "bad_call" or (mode == "bad_parallel" and body["parallel_tool_calls"]):
+                output[-1]["debug"] = None
             if mode == "bad_preamble":
                 output.insert(0, dict(type="message", id="msg", role="assistant", status="completed",
                                       content=[dict(type="output_text", text="ok", annotations=[{}])]))
@@ -96,8 +98,19 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             assert result.returncode and b"invalid server capabilities" in result.stderr, (profile, result)
             assert state == dict(checks=1, posts=0) and config.read_bytes() == original
             assert not list(root.glob("kernstride-models-*.json"))
+        # A matching identity digest does not make a malformed manifest valid.
+        for manifest in (None, [], "files", 1, False):
+            record.write_text(json.dumps(dict(entry, manifest=manifest)))
+            raw = json.dumps([manifest, digest], separators=(",", ":")).encode()
+            profile = capabilities(identity=hashlib.sha256(raw).hexdigest())
+            state = dict(checks=0, posts=0)
+            result = subprocess.run([exe, "launch", "codex", "--model", "test", "--config"],
+                                    capture_output=True, env=env, timeout=10)
+            assert result.returncode and b"model changed" in result.stderr, (manifest, result)
+            assert state["posts"] == 0 and config.read_bytes() == original
+            assert not list(root.glob("kernstride-models-*.json"))
         profile = capabilities()
-        for mode, posts in [("bad_preamble", 1), ("tiny_score", 2), ("changed_profile", 8), ("symlink", 0),
+        for mode, posts in [("bad_call", 1), ("bad_preamble", 1), ("tiny_score", 2), ("changed_profile", 8), ("symlink", 0),
                             ("mid_probe", 1), ("optional", 3), ("final_socket", 8),
                             ("registration", 8), ("ok", 8)]:
             if mode == "symlink":
@@ -113,7 +126,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             if mode != "ok":
                 reason = {"registration": b"model changed", "changed_profile": b"server capabilities changed"}.get(
                     mode, b"control socket")
-                if mode in ("bad_preamble", "tiny_score"):
+                if mode in ("bad_call", "bad_preamble", "tiny_score"):
                     reason = b"probe.output[0].content[0].logprobs[0].logprob" if mode == "tiny_score" else b"tool call"
                 assert result.returncode and reason in result.stderr, (mode, result)
                 assert config.read_bytes() == original
@@ -135,6 +148,27 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             assert state == dict(checks=2, posts=8)
             catalogs.add(tomllib.loads(config.read_text())["model_catalog_json"])
         assert len(catalogs) == 3
+        mode = "bad_parallel"
+        profile = capabilities()
+        state = dict(checks=0, posts=0)
+        subprocess.run([exe, "launch", "codex", "--model", "test", "--config"],
+                       check=True, env=env, timeout=10)
+        assert state == dict(checks=2, posts=7)
+        settings = tomllib.loads(config.read_text())
+        catalog = json.loads(Path(settings["model_catalog_json"]).read_text())
+        assert not catalog["models"][0]["supports_parallel_tool_calls"]
+        mode = "ok"
+        for cap, limit, compact in [(1, 1, 1), (2, 1, 1), (3, 1, 2), (8, 2, 6), (131072, 10000, 104857)]:
+            record.write_text(json.dumps(dict(entry, context=cap)))
+            profile = capabilities(context=cap)
+            state = dict(checks=0, posts=0)
+            subprocess.run([exe, "launch", "codex", "--model", "test", "--config"],
+                           check=True, env=env, timeout=10)
+            settings = tomllib.loads(config.read_text())
+            assert settings["model_context_window"] == cap
+            assert settings["model_auto_compact_token_limit"] == compact
+            model = json.loads(Path(settings["model_catalog_json"]).read_text())["models"][0]
+            assert model["context_window"] == cap and model["truncation_policy"]["limit"] == limit
         admin.shutdown()
         httpd.shutdown()
 print("Online Codex profile checks passed")

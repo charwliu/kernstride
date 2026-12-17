@@ -1,4 +1,5 @@
 #include <CommonCrypto/CommonDigest.h>
+#include <algorithm>
 #include <array>
 #include <boost/beast/core/string.hpp>
 #include <cerrno>
@@ -489,7 +490,7 @@ namespace {
               error);
         check(get(entry, "revision").is_string() && !field(entry, "revision").empty() &&
                   get(profile, "revision") == entry.at("revision") && get(profile, "context") == entry.at("context") &&
-                  entry.contains("manifest"),
+                  entry.contains("manifest") && entry.at("manifest").is_object(),
               "model changed");
         const auto identity = sha(serialize(A{entry.at("manifest"), engine_identity()}));
         check(get(profile, "identity") == V(identity), "model changed");
@@ -578,7 +579,7 @@ namespace {
                {"input_modalities", images ? A{"text", "image"} : A{"text"}},
                {"shell_type", "shell_command"},
                {"experimental_supported_tools", A{}},
-               {"truncation_policy", O{{"mode", "tokens"}, {"limit", std::min(10000, cap / 4)}}},
+               {"truncation_policy", O{{"mode", "tokens"}, {"limit", std::clamp(cap / 4, 1, 10000)}}},
                {"base_instructions",
                 "You are a coding assistant. Use available functions to inspect the workspace, make requested changes "
                 "and verify them. Report results accurately."}};
@@ -591,7 +592,7 @@ namespace {
                     "\nmodel_catalog_json = " + serialize(V(catalog.string())) + "\n";
         if (online) {
             toml += "model_context_window = " + std::to_string(cap) +
-                    "\nmodel_auto_compact_token_limit = " + std::to_string(cap * 8 / 10);
+                    "\nmodel_auto_compact_token_limit = " + std::to_string(std::max(1, cap * 8 / 10));
         }
         toml += R"(
 web_search = "disabled"

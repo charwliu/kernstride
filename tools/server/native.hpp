@@ -34,6 +34,7 @@ using P = fs::path;
 // Compare a validated JSON number with digit * 10^power (digit in 0..9).
 int decimal_order(std::string_view text, unsigned digit, int power = 0);
 bool same_json_value(const engine::json::Value& a, const engine::json::Value& b);
+inline constexpr char response_call_fields[] = "id type status call_id name namespace arguments";
 void validate_message_fields(const O& message, const S& path);
 void validate_probe_scores(const engine::json::Value& response);
 void validate_output_part(const O& part);

@@ -1252,7 +1252,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             auto base = chat ? path + ".tool_calls[" + std::to_string(callIndex++) + "]" : path;
             check(call.is_object(), base);
             auto& item = call.as_object();
-            keys(item, chat ? "id type function" : "id type status call_id name namespace arguments", base + ".");
+            keys(item, chat ? "id type function" : response_call_fields, base + ".");
             const S idKey = chat ? "id" : "call_id";
             check(get(item, idKey).is_string(), base + "." + idKey);
             auto id = field(item, idKey);
