@@ -350,6 +350,31 @@ with tempfile.TemporaryDirectory() as directory:
                 runtime_status(expert_report(dict(worker, prefill_row_limit=rows), 216), False)
             runtime_status(dict(expert_report(failed, 432), device_bytes=2), True)
             runtime_status(dict(expert_report(dict(failed, expert_slots=256), 432), device_bytes=2), False)
+            live = dict(running, phase="decode", command="select", batch_width=1,
+                        position=100, pinned_source="live")
+            for at in (99, 100, 101):
+                runtime_status(dict(report, sessions=[dict(live, pinned_position=at)]), at == 100)
+
+            for stage in ("loading", "recovering", "compiling", "warming", "warming_prefill",
+                          "warming_decode", "warming_verify"):
+                spawning = stage in ("loading", "recovering")
+                for reason in ("spawn", "worker_exit", "worker_timeout"):
+                    retry = dict(recovery_stage=stage, recovery_reason=reason)
+                    ok = spawning == (reason == "spawn")
+                    # The event can precede the count, but its two fields belong to one attempt.
+                    for base in (dict(running, phase="recovering"), dict(session, recovery_attempts=1)):
+                        runtime_status(dict(report, mode="mtp", sessions=[dict(base, **retry)]), ok)
+                initialization = dict(failed, failure=stage, failure_code="worker_initialization_failed")
+                runtime_status(dict(closed, mode="mtp", sessions=[initialization]), not spawning)
+
+            for code in ("worker_initialization_failed", "worker_recovery_exhausted"):
+                decoded = dict(failed, failure="decode", failure_code=code, command="select", batch_width=1,
+                               recovery_attempts=2, recovery_stage="warming", recovery_reason="worker_exit")
+                runtime_status(dict(closed, sessions=[decoded]), False)
+            spawn_failure = dict(failed, failure="recovering", failure_code="worker_recovery_exhausted",
+                                 recovery_attempts=2, recovery_stage="recovering", recovery_reason="spawn")
+            runtime_status(dict(closed, sessions=[spawn_failure]), True)
+            runtime_status(dict(closed, sessions=[dict(spawn_failure, recovery_stage="warming_decode")]), False)
             exhausted = dict(failed, failure_code="worker_recovery_exhausted", recovery_attempts=2,
                              recovery_stage="warming_verify", recovery_reason="worker_timeout")
             for valid in (

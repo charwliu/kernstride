@@ -21,8 +21,11 @@ struct Resident {
     bool discard_on_release = false;
     std::atomic<const char*> phase{"idle"};
     std::atomic<unsigned> retries{0};
-    std::atomic<const char*> retryStage{""};
-    std::atomic<const char*> retryReason{""};
+    struct Retry {
+        const char* stage = "";
+        const char* reason = "";
+    };
+    std::atomic<Retry> retry{};
     S failure{}, target{};
     SharedMemory::Progress failed_command{};
     const char* failure_code = "";
@@ -61,8 +64,7 @@ struct Resident {
     }
     void open(const S& request_id) {
         retries = 0;
-        retryStage = "";
-        retryReason = "";
+        retry.store({});
         for (;;) {
             try {
                 open_once();
@@ -81,10 +83,11 @@ struct Resident {
                     child.failure_code = "worker_recovery_exhausted";
                     throw Error("worker startup failed", 503, child.failure_code);
                 }
-                retryStage = phase.load();
-                retryReason = reason == "worker read"      ? "worker_exit"
-                              : reason == "worker timeout" ? "worker_timeout"
-                                                           : "spawn";
+                // A status query must not combine a previous spawn failure with a new warmup stage.
+                const Retry event{phase.load(), reason == "worker read"      ? "worker_exit"
+                                                : reason == "worker timeout" ? "worker_timeout"
+                                                                             : "spawn"};
+                retry.store(event);
                 phase = "recovering";
                 if (child.pid > 0) {
                     kill(child.pid, SIGKILL);
@@ -104,9 +107,9 @@ struct Resident {
                            " slot=",
                            index,
                            " stage=",
-                           retryStage.load(),
+                           event.stage,
                            " reason=",
-                           retryReason.load(),
+                           event.reason,
                            " attempt=",
                            retries.load(),
                            " delay_ms=",
@@ -738,8 +741,7 @@ struct Runtime {
                         selected->model = std::move(model);
                         selected->target = std::move(target);
                         selected->retries = 0;
-                        selected->retryStage = "";
-                        selected->retryReason = "";
+                        selected->retry.store({});
                         selected->failed_command = {};
                         selected->phase = selected->child.pid > 0 ? "ready" : "loading";
                         selected->busy = true;
@@ -842,6 +844,8 @@ struct Runtime {
                 phase = progress.stage();
             }
             device += w.current;
+            const auto attempts = s.retries.load();
+            const auto event = s.retry.load();
             sessions.emplace_back(O{{"slot", &s - slots.data()},
                                     {"generation", s.generation},
                                     {"expert_slots", s.model ? expert_slots(s.model->entry) : 0u},
@@ -873,9 +877,9 @@ struct Runtime {
                                     {"batch_width", progress.width},
                                     {"failure_code", s.failure_code},
                                     {"failure", s.failure},
-                                    {"recovery_attempts", s.retries.load()},
-                                    {"recovery_stage", s.retryStage.load()},
-                                    {"recovery_reason", s.retryReason.load()},
+                                    {"recovery_attempts", attempts},
+                                    {"recovery_stage", event.stage},
+                                    {"recovery_reason", event.reason},
                                     {"reserved_bytes", charge},
                                     {"device_bytes", w.current},
                                     {"device_peak_bytes", w.peak},

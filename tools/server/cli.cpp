@@ -344,10 +344,12 @@ namespace {
         const auto attempts = bounded("recovery_attempts", 2);
         const auto& stage = text("recovery_stage");
         const auto& reason = text("recovery_reason");
-        auto startup = [](const j::string& name) {
-            return name == "loading" || name == "recovering" || name == "compiling" || name == "warming" ||
-                   name == "warming_prefill" || name == "warming_decode" || name == "warming_verify";
+        auto spawning = [](const j::string& name) { return name == "loading" || name == "recovering"; };
+        auto initializing = [](const j::string& name) {
+            return name == "compiling" || name == "warming" || name == "warming_prefill" ||
+                   name == "warming_decode" || name == "warming_verify";
         };
+        auto startup = [&](const j::string& name) { return spawning(name) || initializing(name); };
         auto active = [&](const j::string& name) {
             return startup(name) || name == "ready" || name == "pin" || name == "restore" || name == "vision" ||
                    name == "prefill" || name == "decode" || name == "verify";
@@ -361,15 +363,20 @@ namespace {
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
                        code == "device_memory_limit" || code == "worker_timeout" || code == "worker_write" ||
                        code == "worker_exit" || code == "invalid_worker_reply" || code == "worker_execution_failed" ||
-                       code == "worker_initialization_failed" ||
-                       (code == "worker_recovery_exhausted" && attempts == 2)),
+                       (code == "worker_initialization_failed" && initializing(failure)) ||
+                       (code == "worker_recovery_exhausted" && attempts == 2 &&
+                        (failure == "recovering" || initializing(failure)))),
                   error);
         }
-        // Startup publishes stage and reason before incrementing the atomic retry count.
-        check((stage.empty() || startup(stage)) &&
-                  (reason.empty() || reason == "worker_exit" || reason == "worker_timeout" || reason == "spawn") &&
-                  (attempts ? !stage.empty() && !reason.empty() : busy || (stage.empty() && reason.empty())),
-              error);
+        // The event can be visible before the retry counter advances.
+        if (stage.empty() && reason.empty()) {
+            check(!attempts, error);
+        } else {
+            check((attempts || busy) &&
+                      ((reason == "spawn" && spawning(stage)) ||
+                       ((reason == "worker_exit" || reason == "worker_timeout") && initializing(stage))),
+                  error);
+        }
 
         const auto capacity = checked_context(get(entry, "capacity"), error);
         const auto position = bounded("position", capacity);
@@ -378,7 +385,7 @@ namespace {
         const auto& source = text("pinned_source");
         const auto ram = report.at("shared_ram_bytes").to_number<uint64_t>();
         check((source.empty() && !at && !bytes) ||
-                  (busy && ((source == "cold" && !at && !bytes) || (source == "live" && at && !bytes) ||
+                  (busy && ((source == "cold" && !at && !bytes) || (source == "live" && at && at == position && !bytes) ||
                             ((source == "ssd" || (source == "ram" && bytes <= ram)) && at && at < uint64_t(capacity) &&
                              bytes > at * sizeof(uint32_t)))),
               error);

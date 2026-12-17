@@ -709,8 +709,7 @@ static void reclamation(const KSModel& fixture) {
     first.phase = "failed";
     first.failure = "warming";
     first.retries = 2;
-    first.retryReason = "worker_exit";
-    first.retryStage = "warming";
+    first.retry.store({"warming", "worker_exit"});
     for (std::string_view mode : {"unchanged", "temporary", "device"}) {
         const auto temporary = mode == "temporary" ? 4096u : 0u;
         const auto now = AdmissionClock::now();
@@ -719,7 +718,7 @@ static void reclamation(const KSModel& fixture) {
         {
             auto grant = runtime.admit(large, "active", {}, temporary);
             check(grant.slot.busy && S(grant.slot.phase.load()) == "loading" && grant.slot.failure.empty() &&
-                      !grant.slot.retries && !*grant.slot.retryReason.load() && !*grant.slot.retryStage.load(),
+                      !grant.slot.retries && !*grant.slot.retry.load().reason && !*grant.slot.retry.load().stage,
                   "reused slot retained recovery state");
             if (mode == "device") {
                 h.workers[0].current = large->bytes - 4096;
@@ -1090,7 +1089,8 @@ int main(int argc, char** argv) try {
     const auto report = runtime.report();
     const auto& failed = report.at("sessions").at(0);
     check(failed.at("failure_code") == "worker_recovery_exhausted" && failed.at("recovery_attempts") == 2 &&
-              failed.at("recovery_reason") == "worker_exit", "recovery diagnostics");
+              failed.at("recovery_stage") == "warming" && failed.at("recovery_reason") == "worker_exit",
+          "recovery diagnostics");
     if (argc == 3) {
         speech_release(argv[2], model);
     }
