@@ -42,11 +42,16 @@ class Responses(http.server.BaseHTTPRequestHandler):
             tasks = ["alpha", "beta"] if body["parallel_tool_calls"] else ["test"]
             output = [dict(type="function_call", id="fc_" + task, call_id=task, name="readTaskStatus",
                            status="completed", arguments=json.dumps(dict(task=task))) for task in tasks]
+            if mode == "bad_preamble":
+                output.insert(0, dict(type="message", id="msg", role="assistant", status="completed",
+                                      content=[dict(type="output_text", text="ok", annotations=[{}])]))
+        if mode == "tiny_score" and body["tool_choice"] == "none":
+            output[0]["content"][0]["logprobs"] = [dict(token="x", logprob="tiny")]
         result = dict(object="response", status="completed", id=str(state["posts"]), model="test", output=output)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps(result).encode())
+        self.wfile.write(json.dumps(result).encode().replace(b'"tiny"', b'1e-400'))
 
 
 exe = Path(sys.argv[1]).resolve() / "kernstride"
@@ -92,7 +97,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             assert state == dict(checks=1, posts=0) and config.read_bytes() == original
             assert not list(root.glob("kernstride-models-*.json"))
         profile = capabilities()
-        for mode, posts in [("changed_profile", 8), ("symlink", 0), ("mid_probe", 1), ("optional", 3), ("final_socket", 8),
+        for mode, posts in [("bad_preamble", 1), ("tiny_score", 2), ("changed_profile", 8), ("symlink", 0),
+                            ("mid_probe", 1), ("optional", 3), ("final_socket", 8),
                             ("registration", 8), ("ok", 8)]:
             if mode == "symlink":
                 control.rename(saved)
@@ -107,6 +113,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             if mode != "ok":
                 reason = {"registration": b"model changed", "changed_profile": b"server capabilities changed"}.get(
                     mode, b"control socket")
+                if mode in ("bad_preamble", "tiny_score"):
+                    reason = b"probe.output[0].content[0].logprobs[0].logprob" if mode == "tiny_score" else b"tool call"
                 assert result.returncode and reason in result.stderr, (mode, result)
                 assert config.read_bytes() == original
                 if mode == "symlink":

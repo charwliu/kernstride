@@ -858,8 +858,29 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         return s;
     }
 } // namespace
+void validate_message_fields(const O& message, const S& path) {
+    keys(message, "type role content id status phase", path + ".");
+    if (auto phase = message.if_contains("phase"); phase && !phase->is_null()) {
+        check(get(message, "role") == "assistant" && (*phase == "commentary" || *phase == "final_answer"),
+              path + ".phase");
+    }
+}
+
+// Check the original decimal sign before the probe response loses precision.
+void validate_probe_scores(const Json& response) {
+    each_raw(response, "output", [&](const Json& message, size_t i) {
+        each_raw(message, "content", [&](const Json& part, size_t j) {
+            check_probability_signs(part, "probe.output[" + std::to_string(i) + "].content[" + std::to_string(j) + "]");
+        });
+    });
+}
+
 void validate_output_part(const O& part, const Json& raw) {
     check_probability_signs(raw, "part");
+    validate_output_part(part);
+}
+
+void validate_output_part(const O& part) {
     S text;
     append_text(text, part, "part", TextContext::assistant);
 }
@@ -1191,16 +1212,12 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             check(kind == "message", path + ".type");
             require_results();
             check(contains(A{"user", "system", "assistant", "developer"}, V(role)), path + ".role");
-            keys(o,
-                 chat ? (role == "assistant" ? "role name content tool_calls" : "role name content")
-                      : "type role content id status phase",
-                 path + ".");
-            if (!chat) {
+            if (chat) {
+                keys(o, role == "assistant" ? "role name content tool_calls" : "role name content", path + ".");
+            } else {
+                validate_message_fields(o, path);
                 if (auto status = o.if_contains("status")) {
                     check(*status == "completed" || *status == "incomplete", path + ".status");
-                }
-                if (auto phase = o.if_contains("phase"); phase && !phase->is_null()) {
-                    check(role == "assistant" && (*phase == "commentary" || *phase == "final_answer"), path + ".phase");
                 }
             }
             auto value = get(o, "content");

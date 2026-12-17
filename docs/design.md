@@ -777,7 +777,7 @@ HTTP 媒体只允许受支持 MIME 的 Base64 data URL。省略 `detail` 或 `te
 
 CLI 仅在 HTTP 200 且媒体类型为 `text/event-stream` 时解析事件。媒体类型忽略大小写，允许附带参数。接受 LF 和 CRLF，拒绝孤立的 CR，只有空行才能结束事件。单行最多 64 MiB，不计行尾的 LF 或 CRLF。事件及 HTTP 错误正文的 JSON 各层键必须唯一。HTTP 错误正文无效、传输中断或超过 64 KiB 时仅报告 HTTP 状态。Chat 块和错误帧不能夹带 Responses 事件类型、响应对象或序号，Responses 事件不能夹带 Chat 的 `choices` 或顶层 `error`、`incomplete_details`。输出项添加和完成事件若附带 `item_id`，须与 `item.id` 一致。只有起始和终态事件携带 `response` 对象。
 
-CLI 核对 Responses 的正文增量和完成事件。解析 SSE 的 `event:` 时只移除冒号后至多一个 ASCII 空格，其余字符须与 JSON 的 `type` 完全一致。正文段沿用历史回放的注解、词元概率和字节校验。正文段完成、输出项完成和终态之间按原始十进制数值核对嵌套字段，允许等价的指数和尾零写法，整数专用字段仍须使用整数。无正文时输出数组为空。有正文时，完成的消息必须保留已确认的完整内容段。失败时，已显示的文本应原样包含在同一条 `incomplete` 助手消息中。若失败响应与已显示内容不一致，或失败消息及正文段中出现非空的 `error` 或 `incomplete_details`，CLI 在原错误详情后追加提示。
+CLI 核对 Responses 的正文增量和完成事件。解析 SSE 的 `event:` 时只移除冒号后至多一个 ASCII 空格，其余字符须与 JSON 的 `type` 完全一致。消息沿用历史回放的字段白名单和 `phase` 规则，正文段沿用注解、词元概率和字节校验。正文段完成、输出项完成和终态之间按原始十进制数值核对嵌套字段，允许等价的指数和尾零写法，整数专用字段仍须使用整数。无正文时输出数组为空。有正文时，完成的消息必须保留已确认的完整内容段。失败时，已显示的文本应原样包含在同一条 `incomplete` 助手消息中。若失败响应与已显示内容不一致，或失败消息及正文段中出现非空的 `error` 或 `incomplete_details`，CLI 在原错误详情后追加提示。
 
 - **Chat Completions。** 消息数组中的文本段使用 `text`，不接受 Responses 的 `input_text` 或 `output_text`。SSE 先发角色，再发 `delta.content` 或带稳定索引的 `delta.tool_calls`。正常结束给出 `stop`、`length` 或 `tool_calls`。没有工具调用且没有可见正文时，助手消息返回空字符串，也接受旧版返回的显式 `content: null`。助手历史省略 `content` 时须提供非空的 `tool_calls` 数组。请求计量时在结束标记前追加 `choices=[]` 的 usage 块，最后发送 `data: [DONE]`。
 - **Responses。** SSE 的 `event` 与 JSON 的 `type` 一致，`sequence_number` 递增。先发 `response.created`、`response.in_progress`。CLI 要求两个起始帧均为 `in_progress`，输出为空且无错误或截断详情。终态与响应 ID、输出项状态一致，仅截断时允许 `incomplete_details`。每项从 `response.output_item.added` 到 `response.output_item.done`，保持 `item_id` 和 `output_index`。消息段依次发送 `response.content_part.added`、`response.output_text.delta`、`response.output_text.done` 和 `response.content_part.done`，保持 `content_index`。函数项发送 `response.function_call_arguments.delta` 和对应 done。正常结束含工具调用的响应也发 `response.completed`。超限发 `response.incomplete` 并设置 `incomplete_details.reason=max_output_tokens`，执行失败发 `response.failed`，沿用响应 ID、模型和递增序号，携带错误和已发出的可见文本。可写连接上只发送一个终态，包含完整响应。断流缺失终态视为结果未确认。
@@ -829,7 +829,7 @@ supports_websockets = false
 
 **已实现。** 启动器检查本地登记目录、视觉配置、两份处理器和 333 个视觉张量的名称、形状、类型及文件区间，并从管理通道读取当前加载的模型身份、修订号、上下文容量、推测模式、媒体上限和配置摘要。
 
-**已实现。** 启动器向同一服务的 `/v1/responses` 发送本地生成的纯红色 PNG 和颜色问题。仅在响应及唯一助手消息均正常完成、输入词元数为大于 64 的整数、模型名匹配且探测前后配置一致时，才检查答案。唯一正文段必须是英文单词 `red`，忽略大小写、首尾空白和可选的末尾句号或感叹号。否定、混合答案和截断响应均不授予图像能力。离线 `--config` 或图像探测未通过时只声明文本。离线配置省略 profile 中的上下文窗口、自动压缩阈值和模型目录中的上下文窗口。在线验证后重新生成配置才写入这些值。目录名绑定配置摘要。模型身份或版本变化会中止本次启动。Codex 不声明原生视频能力。
+**已实现。** 启动器向同一服务的 `/v1/responses` 发送本地生成的纯红色 PNG 和颜色问题。仅在响应及唯一助手消息均正常完成、输入词元数为大于 64 的整数、模型名匹配且探测前后配置一致时，才检查答案。唯一正文段必须是英文单词 `red`，忽略大小写、首尾 Unicode 空白和可选的末尾句号或感叹号。否定、混合答案和截断响应均不授予图像能力。离线 `--config` 或图像探测未通过时只声明文本。离线配置省略 profile 中的上下文窗口、自动压缩阈值和模型目录中的上下文窗口。在线验证后重新生成配置才写入这些值。目录名绑定配置摘要。模型身份或版本变化会中止本次启动。Codex 不声明原生视频能力。
 
 验收使用本机 Codex 附加一张含随机标识的截图，提示中不泄露标识。确认请求确实包含 `input_image`，核对识别结果、工具调用、回填后的流式续答和实际复用位置。替换同尺寸图片再试，答案须随内容改变。另测纯文本目录拒绝图片、超预算与断连，保留脱敏事件及计量。
 
@@ -889,7 +889,7 @@ App 的主要接口是结构化 `ChatRequest`，包含角色消息、工具定�
 
 Qwen4 适配器负责聊天模板、停止词元和输出协议。`.toolCalling` 由通过工具声明、调用标记、`tool` 角色与工具结果续生成验收的 checkpoint 声明。
 
-**能力探测。** `ks_model_probe_tools`、C++ `Model::probeTools` 和 Swift `probeTools` 可分别探测自动单调用、并行双调用、强制调用和指定函数。指定函数测试会加入另一个候选。两轮探测均要求响应来自指定模型，响应和输出项都已完成。工具和图像探测共用响应校验。响应、输出项及正文段均不得带有非空的 `error` 或 `incomplete_details`。完整响应的顶层不得混入 Chat 的 `choices` 或流式事件的 `type`、`sequence_number`、`response`。响应 ID、输出项 ID 和调用 ID 不得为空、仅含空格或包含 ASCII 控制字符。两轮响应 ID 必须不同。首轮核对工具名、命名空间、调用次数和任务参数，拒绝重复 JSON 键。输出项 ID 和调用 ID 在同一响应中不得重复。续轮保留工具调用前的助手正文，回填模拟结果后，要求唯一助手正文段包含每个完整的随机状态值，较长标识符中的子串不算命中。匹配两侧按 Unicode 字母、数字、组合标记、连接标点和连接控制符判断边界，允许中文标点分隔。探测不执行外部工具。在线 Codex 仅在自动单调用成功后启动，记录其他三项的独立结果，仅双调用通过才声明并行能力。Swift Foundation Models 按自动单调用声明工具能力，未通过并行探测时限制每轮一次调用，未通过强制探测时拒绝框架的 required 请求。原生接口可单独查询并选择指定函数。实际生成仍须在派发前逐次校验。
+**能力探测。** `ks_model_probe_tools`、C++ `Model::probeTools` 和 Swift `probeTools` 可分别探测自动单调用、并行双调用、强制调用和指定函数。指定函数测试会加入另一个候选。两轮探测均要求响应来自指定模型，响应和输出项都已完成。工具和图像探测共用响应校验。前导消息和最终回答均按历史规则检查消息字段、正文注解、词元概率和字节，正数概率下溢为零仍拒绝。响应、输出项及正文段均不得带有非空的 `error` 或 `incomplete_details`。完整响应的顶层不得混入 Chat 的 `choices` 或流式事件的 `type`、`sequence_number`、`response`。响应 ID、输出项 ID 和调用 ID 不得为空、仅含空格或包含 ASCII 控制字符。两轮响应 ID 必须不同。首轮核对工具名、命名空间、调用次数和任务参数，拒绝重复 JSON 键。输出项 ID 和调用 ID 在同一响应中不得重复。续轮保留工具调用前的助手正文，回填模拟结果后，要求唯一助手正文段包含每个完整的随机状态值，较长标识符中的子串不算命中。匹配两侧按 Unicode 字母、数字、组合标记、连接标点和连接控制符判断边界，允许中文标点分隔。探测不执行外部工具。在线 Codex 仅在自动单调用成功后启动，记录其他三项的独立结果，仅双调用通过才声明并行能力。Swift Foundation Models 按自动单调用声明工具能力，未通过并行探测时限制每轮一次调用，未通过强制探测时拒绝框架的 required 请求。原生接口可单独查询并选择指定函数。实际生成仍须在派发前逐次校验。
 
 [KernstrideExecutor](../swift/LanguageModel.swift) 将 transcript 转为 Responses 请求，保留图文顺序和函数调用 ID。工具定义移除显示顺序和宿主凭据，参数由 C++ schema 解析器校验后，仅从完整函数事件向框架交付。使用 [KernstrideToolLedger](../swift/ToolLedger.swift) 时，App 以同一会话 UUID 构造模型和工具包装器，在逻辑请求期间配对调用 start 和 finish。账本目录须为本地文件 URL。构造账本时通过 `targets` 登记工具名到稳定执行目标 ID 的映射。构造 `KernstrideTool`、直接调用 `dispatch` 或 `resume` 时传入同一 `target`。凭据绑定请求、工具、执行目标、授权范围及规范化参数。缺少目标的旧记录不能直接重放，其他请求仍可使用同一目录。Foundation Models 的 `GeneratedContent` 可能舍入大整数。包装器和历史回填先核对框架表示，再从原记录取出精确参数，保留嵌套的 64 位整数。并发重入共享执行任务，失败后不自动重发。Swift 在构造参数字典前调用严格 JSON 解析器，授权、派发及恢复均拒绝任意层级的重复键。记录包含未加密参数与结果，须由宿主管理私有目录与保存期限。跨进程故障后的回执核对由 Harness 负责。
 

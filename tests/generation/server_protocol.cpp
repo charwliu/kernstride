@@ -71,17 +71,22 @@ static void tool_probe_test() {
               "https://huggingface.co/org/repo/resolve/" + revision + "/dflash2/model.safetensors", "draft path");
     auto probe = [](S text, S status = "completed", V tokens = 130, S fault = {}) {
         O part{{"type","output_text"},{"text",text}};
+        if (fault == "score") part["logprobs"] = A{O{{"token","r"},{"logprob",1}}};
+        if (fault == "annotation") part["annotations"] = A{O{{"type","unknown"}}};
         O message{{"id","msg"},{"type","message"},{"role","assistant"},{"status","completed"},{"content",A{part}}};
-        if (!fault.empty()) message[fault] = O{};
+        if (fault == "phase") message["phase"] = "analysis";
+        if (fault == "error" || fault == "incomplete_details") message[fault] = O{};
         return accepts_red_probe(O{{"id","resp"},{"model","fixture"},{"object","response"},{"status",status},
                                    {"output",A{message}},{"usage",O{{"input_tokens",tokens}}}}, "fixture");
     };
     check(probe(" Red. ") && probe("RED") && !probe("not red") && !probe("red or blue") &&
           !probe("red","incomplete") && !probe("red","failed") && !probe("red","completed",64) &&
           !probe("red","completed",65.5), "red probe");
-    for (auto key : {"error", "incomplete_details"}) {
+    for (auto key : {"error", "incomplete_details", "score", "annotation", "phase"}) {
         check(!probe("red", "completed", 130, key), "accepted inconsistent image probe");
     }
+    check(probe("\fred\v") && probe("　Red.　") && probe("\u00a0RED!\u2028") &&
+          !probe("re　d") && !probe("red\u200b") && !probe("　"), "Unicode red probe whitespace");
     auto trial = [](int mode, bool wrong, bool duplicate, S fault = {}) {
         const bool parallel = mode == 1;
         return probe_tools("fixture", mode, [&](const O& body) -> V {
@@ -115,6 +120,8 @@ static void tool_probe_test() {
                     }
                 }
                 O part{{"type", fault == "part" ? "input_text" : "output_text"}, {"text", wrong ? "guess" : answer}};
+                if (fault == "score") part["logprobs"] = A{O{{"token","x"},{"logprob",1}}};
+                if (fault == "annotation") part["annotations"] = A{O{{"type","unknown"}}};
                 output.emplace_back(O{{"type", "message"}, {"id", "msg"}, {"role", fault == "role" ? "user" : "assistant"},
                                       {"status", fault == "unfinished" ? "in_progress" : "completed"}, {"content", A{part}}});
             }
@@ -124,6 +131,7 @@ static void tool_probe_test() {
             auto& item = reply.at("output").at(0).as_object();
             if (fault == "call_error" && !resumed) item["error"] = O{};
             if (fault == "call_details" && !resumed) item["incomplete_details"] = O{};
+            if (fault == "phase" && resumed) item["phase"] = "analysis";
             if (fault == "message_error" && resumed) item["error"] = O{};
             if (fault == "message_details" && resumed) item["incomplete_details"] = O{};
             if (fault == "part_error" && resumed) item.at("content").at(0).as_object()["error"] = O{};
@@ -151,7 +159,7 @@ static void tool_probe_test() {
     check(!contains_challenge("中KS_x", "KS_x") && !contains_challenge("KS_x́", "KS_x") &&
           !contains_challenge("KS_x９", "KS_x") && contains_challenge("αKS_x，KS_x！", "KS_x"),
           "whole status value");
-    for (auto fault : {"error", "details", "model", "replay", "partial", "namespace", "same_id", "duplicate_key",
+    for (auto fault : {"score", "annotation", "phase", "error", "details", "model", "replay", "partial", "namespace", "same_id", "duplicate_key",
                        "role", "part", "unfinished", "suffix", "call_error", "call_details", "message_error",
                        "message_details", "part_error", "part_details", "chat", "event", "wrapped", "event_type",
                        "control_id", "blank_response", "blank_item", "blank_call"}) {

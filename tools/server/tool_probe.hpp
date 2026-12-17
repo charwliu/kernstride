@@ -60,6 +60,13 @@ inline const V* probe_text(const O& message) {
     if (!part || !no_response_errors(*part) || get(*part, "type") != "output_text" || !get(*part, "text").is_string()) {
         return nullptr;
     }
+    try {
+        validate_message_fields(message, "item");
+        validate_output_part(*part);
+    }
+    catch (const Error&) {
+        return nullptr;
+    }
     return part->if_contains("text");
 }
 
@@ -74,9 +81,23 @@ inline bool accepts_red_probe(const V& result, const S& model) {
         return false;
     }
     auto tokens = get(usage->as_object(), "input_tokens");
+    // Trim Unicode White_Space only at the edges of the answer.
+    const auto& answer = text->as_string();
+    const auto whitespace = CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline);
+    auto first = answer.end(), last = answer.end();
+    for (auto it = answer.begin(); it != answer.end();) {
+        auto start = it;
+        auto point = boost::locale::utf::utf_traits<char>::decode(it, answer.end());
+        if (point > 0x10ffff) return false;
+        // CoreFoundation also includes U+200B, which is a format character.
+        if (point == 0x200b || !CFCharacterSetIsLongCharacterMember(whitespace, point)) {
+            if (first == answer.end()) first = start;
+            last = it;
+        }
+    }
     static const std::regex red(R"(red[.!]?)", std::regex::icase);
     return ((tokens.is_int64() && tokens.as_int64() > 64) || (tokens.is_uint64() && tokens.as_uint64() > 64)) &&
-           std::regex_match(trim(str(*text)), red);
+           std::regex_match(first, last, red);
 }
 
 // Treat Unicode letters, marks, numbers, connector punctuation and join controls

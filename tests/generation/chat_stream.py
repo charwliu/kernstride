@@ -148,6 +148,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 item["error"] = error
             if mode == "bad_item":
                 item["status"] = "completed"
+            if mode == "start_phase":
+                item["phase"] = "analysis"
             send("output_item.added", output_index=0, item=item)
             part = dict(type="output_text", text="")
             if mode == "part_details":
@@ -171,9 +173,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("output_text.delta", delta="visible", **identity)
             else:
                 part["text"] = ""
+            if mode == "failed_phase":
+                item["phase"] = 42
             if mode == "failed_score":
                 part["logprobs"] = [dict(token="visible", logprob=1)]
-            if mode in ("failed_score", "failed_item_details", "failed_part_error", "failed_partial", "failed_text", "failed_id", "failed_status", "failed_type"):
+            if mode in ("failed_phase", "failed_score", "failed_item_details", "failed_part_error", "failed_partial", "failed_text", "failed_id", "failed_status", "failed_type"):
                 item.update(status="incomplete", content=[part])
                 if mode == "failed_item_details":
                     item["incomplete_details"] = dict(reason="max_output_tokens")
@@ -215,6 +219,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             item.update(content=[part], status=status)
             if mode == "item_done_details":
                 item["incomplete_details"] = dict(reason="max_output_tokens")
+            if mode in ("bad_phase", "number_phase", "final_phase", "comment_phase"):
+                item["phase"] = {"bad_phase": "analysis", "number_phase": 42, "final_phase": "final_answer",
+                                 "comment_phase": "commentary"}[mode]
+            if mode == "unknown_message":
+                item["debug"] = None
             send("output_item.done", output_index=0, item=item)
             if mode == "missing":
                 return
@@ -452,7 +461,8 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("rounded_item", "rounded_terminal", "equivalent", "invalid_annotation", "bad_start_annotation",
+    for server.media in ("start_phase", "failed_phase", "bad_phase", "number_phase", "unknown_message",
+                         "final_phase", "comment_phase", "rounded_item", "rounded_terminal", "equivalent", "invalid_annotation", "bad_start_annotation",
                          "invalid_score", "tiny_top", "bad_bytes", "failed_score", "event_space", "extra_space", "tab",
                          "byte_item", "byte_terminal", "tight", "blank_response_id", "control_item_id", "mixed_start", "nested_terminal",
                          "frame_details", "conflicting_id", "failed_item_details", "failed_part_error",
@@ -463,7 +473,12 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
                          "missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
         result = subprocess.run(cli + ["--image", str(fixture)], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
-        assert (result.returncode == 0) == (server.media in ("ok", "length", "tight", "equivalent")), (server.media, result)
+        success = server.media in ("ok", "length", "tight", "equivalent", "final_phase", "comment_phase")
+        assert (result.returncode == 0) == success, (server.media, result)
+        if server.media in ("start_phase", "bad_phase", "number_phase"):
+            assert b"item.phase" in result.stderr, result
+        if server.media == "unknown_message":
+            assert b"item.debug" in result.stderr, result
         assert b"late" not in result.stdout and b"foreign" not in result.stdout, result
         if server.media.startswith("failed_") and server.media != "failed_start":
             assert result.stdout == b"visible", result
@@ -473,7 +488,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
             assert b"unexpected stream error envelope" in result.stderr, result
         if server.media in ("frame_details", "conflicting_id", "nested_terminal", "part_done_error", "item_done_details"):
             assert result.stdout == b"visible", result
-        if server.media in ("blank_response_id", "control_item_id", "mixed_start", "item_error", "part_details",
+        if server.media in ("start_phase", "blank_response_id", "control_item_id", "mixed_start", "item_error", "part_details",
                             "wrong_mime", "missing_mime", "null_error", "joined", "mixed", "embedded"):
             assert not result.stdout, result
         if not result.returncode:

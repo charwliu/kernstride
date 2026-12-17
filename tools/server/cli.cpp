@@ -471,8 +471,10 @@ namespace {
         socket.verify();
         curl.go("http://" + opt.host + "/v1/responses");
         socket.verify();
-        check(bool(engine::json::parse(response)), "invalid probe JSON");
-        return j::parse(response);
+        auto raw = engine::json::parse(response);
+        check(bool(raw), "invalid probe JSON");
+        validate_probe_scores(*raw);
+        return j::parse(response, {}, {.numbers = j::number_precision::precise});
     }
 
     void verify_capabilities(const V& report, const O& entry) {
@@ -757,6 +759,7 @@ stream_idle_timeout_ms = 600000
             auto value = part ? part->if_contains("text") : nullptr;
             if (!value || get(*part, "type") != "output_text" || *value != V(text)) return false;
             try {
+                validate_message_fields(item, "item");
                 validate_output_part(*part, raw.array().front().at("content").array().front());
                 return true;
             }
@@ -841,6 +844,7 @@ stream_idle_timeout_ms = 600000
                           valid_response_id(item, "id") && no_response_errors(item) &&
                           (!frame.contains("item_id") || frame.at("item_id") == item.at("id")),
                       "unexpected output item");
+                validate_message_fields(item, "item");
                 const auto& parts = item.at("content").as_array();
                 if (type == "response.output_item.added") {
                     item_id = field(item, "id");
