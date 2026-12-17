@@ -514,7 +514,7 @@ namespace {
             auto part = receive();
             require_reply((part.is_string() && !part.as_string().empty()) || part.is_array() ||
                           (prefill && part.is_null()));
-            if (part.is_array()) await_command();
+            if (part.is_null() || part.is_array()) await_command();
             return part;
         }
     };
@@ -570,6 +570,7 @@ namespace {
                             child.reply_count(ready.at(0)) == uint64_t(prepared.tokens));
         const auto live = child.reply_count(ready.at(1));
         child.require_reply(!live || (r.media.jobs.empty() && permit.valid_live(live, prepared.tokens)));
+        child.await_command();
         permit.live_floor = live;
         permit.visual = prepared.visual;
         const auto& scope = model.digest;
@@ -621,6 +622,7 @@ namespace {
                 child.require_reply(seen.insert(groups[i].feature).second);
                 next = i + 1;
             }
+            child.await_command();
             r.media.resolve(scope, &needed->as_array(), {child.deadline, child.cancelled});
             child.send("go");
             prefix = child.receive();

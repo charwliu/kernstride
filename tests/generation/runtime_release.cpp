@@ -227,7 +227,7 @@ static void worker_errors() {
     worker.pending = "\" \"\n";
     check(worker.generation_part(true) == " ", "whitespace is a valid text fragment");
     worker.pending = "null\n\"ok\"\n";
-    check(worker.generation_part(true).is_null() && worker.generation_part(false) == "ok", "prefill handshake");
+    expect_error(503, "invalid_worker_reply", [&] { worker.generation_part(true); });
     worker.slot = 9;
     auto& speech = shared_memory.data->workers[9];
     for (auto bytes : {4096, 0}) {
@@ -846,15 +846,22 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
         permit.pin(A{256, 2048, "ssd"}, 258); // Only the fallback has room for continuations.
         result = activate(R"([0,0,"cold"])", R"({"cached":0,"source":"cold","restore_ms":0.125})");
         check(Output::cached_count(result, 512) == 0, "snapshot fallback to cold");
-        slot.child.pending = "null\nnull\n\"ok\"\nnull\n";
-        check(permit.generation_part().is_null() && permit.generation_part().is_null() &&
-                  permit.generation_part() == "ok", "prefill after fallback");
+        auto resume = [&] {
+            peer.send("null");
+            check(permit.generation_part().is_null(), "prefill continuation");
+            slot.child.send("go");
+            check(peer.line(1000) == "go", "missing prefill acknowledgement");
+        };
+        resume();
+        resume();
+        peer.send("\"ok\"\nnull");
+        check(permit.generation_part() == "ok", "prefill after fallback");
         expect_error(503, "invalid_worker_reply", [&] { permit.generation_part(); });
         for (int remaining : {1, 2, 3}) {
             permit.pin(A{256, 2048, "ssd"}, 256 + remaining);
             activate(R"({"cached":256,"source":"ssd","restore_ms":0})");
-            slot.child.pending = remaining == 3 ? "null\nnull\n" : "null\n";
-            if (remaining == 3) check(permit.generation_part().is_null(), "one prefill continuation");
+            if (remaining == 3) resume();
+            peer.send("null");
             expect_error(503, "invalid_worker_reply", [&] { permit.generation_part(); });
         }
         opt.disk = 0;
@@ -937,6 +944,29 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
         if (valid) run();
         else expect_error(503, "invalid_worker_reply", run);
     };
+    auto premature = [&](A replies, bool before_pin) {
+        if (!slot.model) {
+            slot.model = model;
+            slot.child.start({"--prefix-worker"});
+        }
+        slot.busy = true;
+        prepared.payload = serialize(replies);
+        {
+            Runtime::Permit permit(runtime, slot, 0, "premature-reply");
+            permit.media = request.media.pin(model->digest);
+            auto pin = [&] { pin_prefix(permit, request, prepared, *model); };
+            if (before_pin) {
+                expect_error(503, "invalid_worker_reply", pin);
+            } else {
+                pin();
+                expect_error(503, "invalid_worker_reply", [&] { prepare_prefix(permit, request, *model); });
+            }
+        }
+        check(!slot.model && slot.child.pid < 0 && slot.child.pending.empty(), "reused premature worker");
+    };
+    const S cold = R"([0,0,"cold"])";
+    auto ready = [&] { return serialize(A{prepared.tokens, 0}); };
+    premature({ready() + "\n" + cold}, true); // Before go.
     auto ssd = [](int at) { return A{at, 4096, "ssd"}; };
     trial(0, {128, 0, "live"}, {}, {}, false);
     trial(0, ssd(192), {128, 0, "live"}, {}, false);
@@ -963,6 +993,10 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     const int second = model->prepare(request).tokens + 1;
     image("second");
     prepared = model->prepare(request);
+    premature({ready() + "\n" + cold}, true); // Before patch digests.
+    const S decode = R"({"decode":[0]})";
+    premature({ready(), cold, decode + "\n" + R"({"cached":0,"source":"cold","restore_ms":0})"}, false);
+    premature({ready(), cold, decode + "\n{"}, false);
     trial(0, {128, 0, "live"}, {}, {}, true); // Media identity is resolved after ready.
     trial(0, ssd(start), {}, {0}, false, true);
     trial(0, ssd(start + 1), {}, {}, false);
@@ -1030,6 +1064,20 @@ static void reply_boundaries(const std::shared_ptr<Model>& model) {
     trial(false, "\n[999,0]");
     trial(false, "\n[");
 
+    {
+        int pair[2];
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "prefill transport");
+        Child child, peer;
+        child.fd = pair[0];
+        peer.fd = pair[1];
+        peer.send("null");
+        check(child.generation_part(true).is_null(), "clean continuation");
+        peer.send("\"early\"");
+        expect_error(503, "invalid_worker_reply", [&] { child.send("go"); });
+        char c;
+        check(recv(peer.fd, &c, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK),
+              "sent go after premature text");
+    }
     int pair[2];
     check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "terminal transport");
     Child child, peer;
