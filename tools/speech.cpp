@@ -112,6 +112,38 @@ int speech_command(int argc, char** argv) {
 #include "../src/runtime/worker_memory.hpp"
 #include "server/native.hpp"
 #include "speech.hpp"
+#include <cmath>
+// The Swift worker has exited. Validate the exact samples handed to Metal.
+static bool read_reference_pcm(const ks::O& request, std::vector<float>& samples) {
+    using namespace ks;
+    const auto frames = get(request, "reference_frames"), rate = get(request, "reference_sample_rate");
+    if (!frames.is_int64() || !rate.is_int64()) return false;
+    const auto hz = rate.as_int64(), count = frames.as_int64();
+    if (hz < 8000 || hz > 96000 || count < hz || count > 30 * hz) return false;
+
+    const auto path = field(request, "reference") + ".pcm";
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(path, ec))) return false;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto bytes = std::streamoff(input.tellg());
+    if (bytes <= 0 || bytes % sizeof(float)) return false;
+    const auto n = size_t(bytes) / sizeof(float);
+    // AVAudioConverter can round a fractional output frame in either direction.
+    const auto scaled = uint64_t(count) * 24000;
+    if (n < scaled / hz || n > (scaled + hz - 1) / hz) return false;
+    samples.resize(n);
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(samples.data()), bytes) || input.peek() != EOF || input.bad()) {
+        return false;
+    }
+    bool audible = false;
+    for (float sample : samples) {
+        if (!std::isfinite(sample)) return false;
+        if (std::abs(sample) > 0.0001f) audible = true;
+    }
+    return audible;
+}
+
 int qwen_tts_worker() {
     using namespace ks;
     try {
@@ -129,12 +161,10 @@ int qwen_tts_worker() {
             const bool clone = field(config, "tts_model_type") == "base";
             check(clone == (voice == "clone"), "voice");
             if (clone) {
-                auto path = field(q, "reference") + ".pcm";
-                auto size = fs::file_size(path);
-                check(size >= 96000 && size <= 2880000 && size % 4 == 0, "reference PCM length");
-                ref.resize(size / 4);
-                check(bool(std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(ref.data()), size)),
-                      "reference PCM read");
+                if (!read_reference_pcm(q, ref)) {
+                    std::cout << serialize(O{{"type", "speech.error"}, {"code", "invalid_speech_audio"}}) << std::endl;
+                    return 1;
+                }
             } else {
                 id = cfg.at("spk_id").as_object().at(voice).to_number<unsigned>();
             }

@@ -41,17 +41,38 @@ def write_header(path, header, payload):
         f.truncate(f.tell() + payload)
 
 
-def failed_batch(root, key):
-    # Bypass model.open to exercise exception unwinding inside an active Metal batch.
-    (root / "reference.pcm").write_bytes(struct.pack("<f", 0.1) * 24000)
-    request = dict(model=str(root), voice="clone", language="chinese", text="你好",
-                   reference=str(root / "reference"), transcript="参考", mode="icl")
-    result = subprocess.run([exe, "--qwen-tts-worker"], input=json.dumps(request) + "\n",
-                            text=True, capture_output=True, timeout=60)
-    assert result.returncode == 1, (result.returncode, result.stderr)
-    assert "autorelease pool" not in result.stderr.lower(), result.stderr
-    event = json.loads(result.stdout)
-    assert event["type"] == "speech.error" and event["message"] == "Missing " + key, event
+def reference_checks(root, key):
+    # A valid buffer reaches the intentionally missing encoder tensor.
+    # Invalid buffers must fail before any Metal batch or audio event.
+    sample = struct.pack("<f", 0.1)
+
+    def trial(pcm, frames=24000, rate=24000, valid=False):
+        (root / "reference.pcm").write_bytes(pcm)
+        request = dict(model=str(root), voice="clone", language="chinese", text="你好",
+                       reference=str(root / "reference"), reference_frames=frames, reference_sample_rate=rate,
+                       transcript="参考", mode="icl")
+        result = subprocess.run([exe, "--qwen-tts-worker"], input=json.dumps(request) + "\n",
+                                text=True, capture_output=True, timeout=60)
+        assert result.returncode == 1, (result.returncode, result.stderr)
+        assert "autorelease pool" not in result.stderr.lower(), result.stderr
+        event = json.loads(result.stdout)
+        assert event["type"] == "speech.error", event
+        if valid:
+            assert event["message"] == "Missing " + key, event
+        else:
+            assert event["code"] == "invalid_speech_audio", event
+
+    trial(sample * 24000, valid=True)
+    trial(bytes(96000))
+    trial(struct.pack("<f", -0.0001) * 24000)
+    for bad in (float("nan"), float("inf"), -float("inf")):
+        trial(sample * 23999 + struct.pack("<f", bad))
+    trial(sample * 48000)
+    trial(sample * 24001)
+    trial(sample * 24000 + b"\0")
+    # 48,001 source frames at 48 kHz give 24,000.5 output frames.
+    for size in (24000, 24001, 24002):
+        trial(sample * size, 48001, 48000, valid=size != 24002)
 
 
 for key in ("encoder.encoder.layers.0.conv.weight", "decoder.pre_conv.conv.weight",
@@ -66,7 +87,7 @@ for key in ("encoder.encoder.layers.0.conv.weight", "decoder.pre_conv.conv.weigh
         header[key + "_unknown"] = tensor
         write_header(root / component, header, payload)
         if key.startswith("encoder."):
-            failed_batch(root, key)
+            reference_checks(root, key)
         for change in ("name", "shape"):
             if change == "shape":
                 header[key] = header.pop(key + "_unknown")
@@ -75,4 +96,4 @@ for key in ("encoder.encoder.layers.0.conv.weight", "decoder.pre_conv.conv.weigh
             model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
             assert not model, (key, change)
             assert api.ks_error_code() == 400 and key.encode() in api.ks_error_message(), api.ks_error_message()
-print("Speech tensor manifests and Metal failure cleanup passed")
+print("Speech tensor manifests, reference PCM and Metal failure cleanup passed")

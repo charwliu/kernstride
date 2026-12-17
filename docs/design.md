@@ -404,7 +404,7 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 | 任务 | 调用方式 | 处理流程 |
 | --- | --- | --- |
 | CustomVoice | `--voice`、C++ 的 `voice` 或 Swift 的 `.synthesize` | 从配置读取预设音色，默认 `vivian`。按生成进度解码并连续输出 PCM。 |
-| Base 克隆 | `--reference-audio`、C++ 的 `referenceAudio` 或 Swift 的 `.cloneVoice` | 在私有目录固定 1–30 秒参考音频，读取为 24 kHz 单声道浮点样本。拒绝无效、静音和非有限输入。预设音色与声音克隆互斥。 |
+| Base 克隆 | `--reference-audio`、C++ 的 `referenceAudio` 或 Swift 的 `.cloneVoice` | 在私有目录固定 1–30 秒参考音频，读取为 24 kHz 单声道浮点样本。拒绝无效、静音和非有限输入。C++ 工作进程在推理前复核参考 PCM，所有样本须有限且至少一个样本绝对值大于 0.0001。按准备时的源帧数和采样率换算至 24 kHz，只允许向上或向下取整。异常 PCM 返回 503 `invalid_speech_audio`，不发布音频或 WAV。预设音色与声音克隆互斥。 |
 | 指定参考逐字稿 | `--reference-text` 或 `referenceText` | `icl` 使用参考音频的说话人嵌入、声学编码和逐字稿作为条件。解码后移除参考部分，只发布目标语音。跨语言合成时建议显式提供参考原文。 |
 | 省略逐字稿 | 只提供参考音频 | 若本机装有目标语言对应的离线识别资源，先在工作进程内转录，再执行 `icl-auto`，参考转录不对外发布。无对应资源时使用 `x-vector`，只注入说话人嵌入。完成事件返回实际模式。 |
 

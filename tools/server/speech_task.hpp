@@ -41,6 +41,9 @@ inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr
     }
     if (get(event, "type") == "speech.error") {
         child.check_device_denial();
+        if (get(event, "code") == "invalid_speech_audio") {
+            throw Error("invalid speech audio", 503, "invalid_speech_audio");
+        }
         if (event.contains("param") && !event.at("param").is_string()) {
             throw Error("invalid speech event", 503, "invalid_speech_event");
         }
@@ -427,6 +430,9 @@ struct SpeechTask {
                         mode = clone_mode(params, request);
                         finish_speech_worker(child, false);
                         child.close();
+                        // Bind the resampled PCM to the format pinned at preparation.
+                        request["reference_frames"] = plan->audio.audio_frames;
+                        request["reference_sample_rate"] = plan->audio.sample_rate;
                         request["mode"] = mode;
                         request["transcript"] = params.at("transcript");
                     }

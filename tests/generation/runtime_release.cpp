@@ -702,6 +702,19 @@ static void speech_release(const ks::P& root, const KSModel& model) {
         expect_error(503, "invalid_speech_audio", [&] { MediaEndpoints::checked(ks_next(&generation)); });
         check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "invalid audio leaked reservation");
     }
+    {
+        Child worker;
+        worker.pending = R"({"type":"speech.error","code":"invalid_speech_audio"})" "\n";
+        plan->output = tmp.path / "invalid-reference.wav";
+        KSGeneration generation{};
+        generation.speech = reserve();
+        generation.speech->output = &worker;
+        generation.speech->wave = std::make_unique<embedded::WaveFile>();
+        expect_error(503, "invalid_speech_audio", [&] { MediaEndpoints::checked(ks_next(&generation)); });
+        check(!fs::exists(plan->output) && !runtime.media_busy[1] && !shared_memory.data->workers[9].charge(),
+              "invalid reference published WAV or retained speech slot");
+        plan->output.clear();
+    }
     // Supply worker events directly, without depending on installed ASR assets.
     plan->qwen.reset();
     for (bool missing : {false, true}) {
