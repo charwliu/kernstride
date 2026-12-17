@@ -1,5 +1,4 @@
 #pragma once
-#include "../../src/metal/qwen/speech.hpp"
 #include "qwen_tts.hpp"
 #include "speech_text.hpp"
 

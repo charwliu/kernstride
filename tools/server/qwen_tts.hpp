@@ -1,5 +1,6 @@
 #pragma once
 #include <future>
+#include "../../src/metal/qwen/speech.hpp"
 #include "qwen_tts_tensors.hpp"
 #include "speech_text.hpp"
 
@@ -129,8 +130,15 @@ struct QwenSpeech {
     static const O& talker_config(const O& config) {
         const auto* talker = config.if_contains("talker_config");
         check(talker && talker->is_object(), "missing Qwen3-TTS talker configuration");
-        check(get(talker->as_object(), "hidden_size") == 2048, "unsupported Qwen3-TTS hidden size");
-        return talker->as_object();
+        const auto& cfg = talker->as_object();
+        check(get(cfg, "hidden_size") == 2048, "unsupported Qwen3-TTS hidden size");
+        check(get(cfg, "codec_eos_token_id") == engine::gpu::speech_codec_eos, "unsupported Qwen3-TTS codec_eos_token_id");
+        check(get(cfg, "num_code_groups") == engine::gpu::speech_code_groups, "unsupported Qwen3-TTS num_code_groups");
+        const auto* predictor = cfg.if_contains("code_predictor_config");
+        check(predictor && predictor->is_object() &&
+                  get(predictor->as_object(), "num_code_groups") == engine::gpu::speech_code_groups,
+              "unsupported Qwen3-TTS code_predictor_config.num_code_groups");
+        return cfg;
     }
 
     QwenSpeech(P model, const O& config, S binary) :
@@ -148,6 +156,8 @@ struct QwenSpeech {
         const auto cfg = object(codec / "config.json");
         check(field(cfg, "model_type") == "qwen3_tts_tokenizer_12hz" && get(cfg, "output_sample_rate") == 24000,
               "expected Qwen3-TTS 12Hz tokenizer");
+        check(get(cfg, "decode_upsample_rate") == engine::gpu::speech_samples_per_frame,
+              "unsupported Qwen3-TTS decode_upsample_rate");
         auto inspect = [](const P& directory, const Files& files, engine::DType dtype) {
             for (const auto& [name, _] : files) {
                 check(!name.ends_with(".safetensors") || name == "model.safetensors",

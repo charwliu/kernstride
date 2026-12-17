@@ -1,4 +1,4 @@
-"""Check Qwen3-TTS tensor manifests and a failed Metal batch independently."""
+"""Check Qwen3-TTS configuration, tensor manifests and a failed Metal batch independently."""
 import ctypes
 import json
 import os
@@ -17,7 +17,7 @@ api.ks_model_open.restype = ctypes.c_void_p
 api.ks_error_message.restype = ctypes.c_char_p
 
 
-def fixture(root, component):
+def link_snapshot(root, component):
     # Only metadata is needed for the rejected component. Never modify the source.
     for folder in ("", "speech_tokenizer"):
         (root / folder).mkdir(exist_ok=True)
@@ -25,6 +25,10 @@ def fixture(root, component):
             if source.name == "speech_tokenizer" or source.relative_to(base) == component:
                 continue
             (root / folder / source.name).symlink_to(source)
+
+
+def fixture(root, component):
+    link_snapshot(root, component)
     source = base / component
     with source.open("rb") as f:
         length, = struct.unpack("<Q", f.read(8))
@@ -75,6 +79,33 @@ def reference_checks(root, key):
         trial(sample * size, 48001, 48000, valid=size != 24002)
 
 
+def check_config(component, section, key, expected, wrong):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        link_snapshot(root, component)
+        config = json.loads((base / component).read_text())
+        target = config
+        for name in section:
+            target = target[name]
+        assert target[key] == expected
+        for value in (wrong, str(expected), float(expected), True, None):
+            if value is None:
+                del target[key]
+            else:
+                target[key] = value
+            (root / component).write_text(json.dumps(config))
+            model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
+            assert not model, (section, key, value)
+            assert api.ks_error_code() == 400 and key.encode() in api.ks_error_message(), api.ks_error_message()
+
+
+talker = ("talker_config",)
+check_config(Path("config.json"), talker, "codec_eos_token_id", 2150, 2151)
+check_config(Path("config.json"), talker, "num_code_groups", 16, 8)
+check_config(Path("config.json"), talker + ("code_predictor_config",), "num_code_groups", 16, 8)
+check_config(Path("speech_tokenizer/config.json"), (), "decode_upsample_rate", 1920, 960)
+
+
 for key in ("encoder.encoder.layers.0.conv.weight", "decoder.pre_conv.conv.weight",
             "speaker_encoder.blocks.0.conv.weight"):
     component = Path("model.safetensors")
@@ -96,4 +127,4 @@ for key in ("encoder.encoder.layers.0.conv.weight", "decoder.pre_conv.conv.weigh
             model = api.ks_model_open(os.fsencode(exe), os.fsencode(root), 0, b"native", b"bf16")
             assert not model, (key, change)
             assert api.ks_error_code() == 400 and key.encode() in api.ks_error_message(), api.ks_error_message()
-print("Speech tensor manifests, reference PCM and Metal failure cleanup passed")
+print("Speech configuration, tensor manifests, reference PCM and Metal failure cleanup passed")

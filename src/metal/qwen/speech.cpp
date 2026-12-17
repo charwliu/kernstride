@@ -12,7 +12,7 @@ namespace engine::gpu {
 namespace {
     using S = std::string;
     using std::to_string;
-    using Frame = std::array<unsigned, 16>;
+    using Frame = std::array<unsigned, speech_code_groups>;
     using Codes = std::vector<Frame>;
     using Cache = std::vector<AudioTensor::KV>;
     // Qwen3-TTS 12Hz, native checkpoint order. Conditioning and codec topology
@@ -191,7 +191,7 @@ namespace {
             std::iota(ids.begin(), ids.end(), 0);
             if (history) {
                 if (allowEnd) {
-                    ids.push_back(2150);
+                    ids.push_back(speech_codec_eos);
                 }
                 for (auto j : *history) {
                     v[j] *= v[j] < 0 ? 1.05f : 1 / 1.05f;
@@ -213,10 +213,10 @@ namespace {
             F sum = embedding(frame[0]), input(h, h + 2048);
             input.insert(input.end(), sum.begin(), sum.end());
             S p = "talker.code_predictor.";
-            for (unsigned g = 1; g < 16; g++) {
+            for (unsigned g = 1; g < speech_code_groups; g++) {
                 start();
                 auto x = fc(upload(input, 2048), p + "small_to_mtp_projection", true);
-                x = transformer(x, p + "model", predictor, g == 1 ? 0 : g, 16);
+                x = transformer(x, p + "model", predictor, g == 1 ? 0 : g, speech_code_groups);
                 auto logits = fc(x, p + "lm_head." + to_string(g - 1));
                 sync();
                 frame[g] = sample(logits);
@@ -251,17 +251,17 @@ namespace {
             }
             auto ids = buffer(codes.size_bytes());
             memcpy(ids->contents(), codes.data(), codes.size_bytes());
-            for (unsigned g = 0; g < 16;) {
+            for (unsigned g = 0; g < speech_code_groups;) {
                 S a = p + "quantizer.rvq_" + (g ? "rest" : "first");
                 auto values = allocate(codes.size(), 256);
-                unsigned end = g ? 16 : 1;
+                unsigned end = g ? speech_code_groups : 1;
                 for (; g < end; g++) {
                     S b = a + ".vq.layers." + to_string(g ? g - 1 : 0) + "._codebook.";
                     ensure(tensor(b + "embedding_sum").shape == std::vector<uint64_t>{2048, 256},
                            "Speech codebook extent");
                     run("audio_dequantize",
                         {ids, weight(b + "embedding_sum"), vector(b + "cluster_usage", 2048), values.buf()},
-                        {256, 16, g, unsigned(g > 1)},
+                        {256, speech_code_groups, g, unsigned(g > 1)},
                         values.n * 256);
                 }
                 auto y = fc(values, a + ".output_proj");
@@ -426,11 +426,11 @@ namespace {
         x = transformer(x, "encoder.encoder_transformer", cache, 0, x.n);
         x = conv(x, "encoder.downsample.conv", 2, 1, false, false, false, false, true);
         tap("downsample", x);
-        auto ids = allocate(x.n, 16);
-        for (unsigned g = 0; g < 16;) {
+        auto ids = allocate(x.n, speech_code_groups);
+        for (unsigned g = 0; g < speech_code_groups;) {
             S a = S("encoder.quantizer.") + (g ? "acoustic" : "semantic") + "_residual_vector_quantizer.";
             auto residual = fc(x, a + "input_proj");
-            unsigned end = g ? 16 : 1;
+            unsigned end = g ? speech_code_groups : 1;
             for (; g < end; g++) {
                 S b = a + "layers." + to_string(g ? g - 1 : 0) + ".codebook.";
                 quantize(residual, weight(b + "embed_sum"), vector(b + "cluster_usage", 2048), ids, g);
@@ -487,7 +487,7 @@ namespace {
         append(m.embedding(2149), textIndex++);
         for (auto& frame : codes) {
             auto e = m.embedding(frame[0]);
-            for (unsigned g = 1; g < 16; g++) {
+            for (unsigned g = 1; g < speech_code_groups; g++) {
                 TTS::add(e, m.embedding(frame[g], g));
             }
             append(e, textIndex++);
@@ -515,7 +515,7 @@ namespace {
             m.sync();
             Frame f{};
             f[0] = m.sample(logits, &history, step >= speech_min_frames);
-            if (f[0] == 2150) {
+            if (f[0] == speech_codec_eos) {
                 flush();
                 return;
             }
