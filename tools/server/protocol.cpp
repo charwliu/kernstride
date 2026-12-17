@@ -1,7 +1,20 @@
 #include <algorithm>
+#include <array>
+#include <boost/locale/utf.hpp>
 #include "kernstride/json.hpp"
 #include "native.hpp"
 namespace ks {
+bool control_free_utf8(std::string_view text) {
+    for (auto it = text.begin(); it != text.end();) {
+        const auto point = boost::locale::utf::utf_traits<char>::decode(it, text.end());
+        // Invalid/incomplete sequences decode above the Unicode range.
+        if (point > 0x10ffff || point < 0x20 || (point >= 0x7f && point <= 0x9f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 namespace {
     const S prompt = R"TOOLS(# Tools
 
@@ -80,8 +93,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         return a == b;
     }
     bool parameter_name(std::string_view name) {
-        return !name.empty() &&
-               std::ranges::none_of(name, [](unsigned char c) { return c == '<' || c == '>' || c < 32 || c == 127; });
+        return !name.empty() && name.find_first_of("<>") == name.npos && control_free_utf8(name);
     }
     bool function_name(const S& name) {
         static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
@@ -630,6 +642,33 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         return s;
     }
 } // namespace
+O Request::parse_body(std::string_view body, const char* error) {
+    constexpr std::array fields{"max_output_tokens", "max_completion_tokens", "max_tokens"};
+    std::array<bool, fields.size()> unsigned_literal{};
+    {
+        auto parsed = engine::json::parse(body);
+        check(bool(parsed), "JSON");
+        check(std::holds_alternative<engine::json::Value::Object>(parsed->data), error);
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const auto* value = parsed->find(fields[i]);
+            const auto* number = value ? std::get_if<engine::json::Number>(&value->data) : nullptr;
+            unsigned_literal[i] = number && number->text.find_first_not_of("0123456789") == S::npos;
+        }
+    }
+    boost::system::error_code ec;
+    auto decoded = j::parse(body, ec);
+    check(!ec && decoded.is_object(), error);
+    auto& obj = decoded.as_object();
+    // Boost promotes integers beyond uint64_t to double. Saturate only those
+    // literals so the normal field conflict and context checks retain priority.
+    for (size_t i = 0; i < fields.size(); ++i) {
+        if (unsigned_literal[i] && obj.at(fields[i]).is_double()) {
+            obj.at(fields[i]) = UINT64_MAX;
+        }
+    }
+    return std::move(obj);
+}
+
 Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile profile, const MediaControl& control,
                  const ResolveProfile& resolve) : chat(c) {
     keys(

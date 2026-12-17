@@ -451,11 +451,7 @@ KSPrepared* ks_prepare(const KSModel* m, KSTask task, const char* body, const KS
         }
 #endif
         check(m && m->model && body && !image && task == KS_CHAT, "expected chat request");
-        check(bool(engine::json::parse(body)), "JSON");
-        boost::system::error_code ec;
-        auto decoded = j::parse(body, ec);
-        check(!ec && decoded.is_object(), "JSON");
-        auto& obj = decoded.as_object();
+        auto obj = Request::parse_body(body, "JSON");
         obj["model"] = "embedded";
         obj["stream"] = true;
         return new KSPrepared{std::make_shared<embedded::Input>(m->model, obj)};

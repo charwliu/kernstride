@@ -1,5 +1,4 @@
 #pragma once
-#include <boost/locale/utf.hpp>
 #include <fcntl.h>
 #include <sys/file.h>
 #include "kernstride/json.hpp"
@@ -63,11 +62,7 @@ inline S decode_model_id(std::string_view encoded) {
         }
         id += c;
     }
-    for (auto it = id.begin(); it != id.end();) {
-        const auto point = boost::locale::utf::utf_traits<char>::decode(it, id.end());
-        // Reject malformed UTF-8 and the Unicode Cc ranges (C0, DEL and C1).
-        check(point <= 0x10ffff && point >= 0x20 && (point < 0x7f || point > 0x9f), "model id encoding");
-    }
+    check(control_free_utf8(id), "model id encoding");
     return id;
 }
 } // namespace ks

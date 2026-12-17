@@ -1500,6 +1500,10 @@ int main(int argc, char** argv) {
                        "input[0].arguments");
         invalid_option(R"({"input":[{"type":"function_call","call_id":"x","name":"a>b","arguments":"{}"}]})",
                        "input[0].name");
+        invalid_option(R"({"input":[{"type":"function_call","call_id":"x","name":"read","arguments":"{\"a\\u0085b\":1}"}]})",
+                       "input[0].arguments");
+        invalid_option(R"({"tools":[{"type":"function","name":"read","strict":false,"parameters":{"type":"object","const":{"\u009f":1}}}]})",
+                       "tools[0].parameters.const");
         invalid_option(R"({"include":["reasoning.encrypted_content"]})", "include");
         invalid_option(R"({"text":{"verbosity":"unsupported"}})", "text.verbosity");
         invalid_option(R"({"text":{"format":{"type":"text","schema":{}}}})", "text.format.schema");
@@ -1856,6 +1860,11 @@ int main(int argc, char** argv) {
         for (auto bad : {base, x, base+x+y, base+x+"<parameter=z>0</parameter>"})
             rejects([&] { mixed_call(bad); });
         auto extra = parameters(R"({"type":"object","additionalProperties":{"type":"integer"}})");
+        auto named = [&](S key) {
+            return extra.calls("<tool_call><function=read><parameter=" + key + ">3</parameter></function></tool_call>");
+        };
+        for (S key : {"a\u0080", "a\u0085", "a\u009f"}) rejects([&] { named(key); });
+        check(named("名\u00a0").size() == 1, "non-control Unicode parameter");
         check(arguments(extra, "3") == R"({"n":3})", "typed additional property");
         rejects([&] { arguments(extra, "true"); });
         auto schema = j::parse(R"({"type":"object","anyOf":[{"properties":{"x":{"type":"integer"},"y":{"type":"integer"}}},{"properties":{"x":{"type":"string"},"y":{"type":"integer"}}}]})");
@@ -1874,6 +1883,7 @@ int main(int argc, char** argv) {
         check(arguments(text, "3") == R"({"n":"3"})", "raw string argument");
         auto nested = parameters(R"({"type":"object","properties":{"n":{"type":"object"}}})");
         check(arguments(nested, R"({"a":1})") == R"({"n":{"a":1}})", "object argument");
+        check(j::parse(arguments(nested, R"({"a\u0085":1})")).at("n").at("a\u0085") == 1, "nested Unicode key");
         bool published = false;
         Output output{nested, [&](O event) {
             if (event.at("type") == "response.output_item.added") published = true;

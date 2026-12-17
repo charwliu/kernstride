@@ -38,8 +38,9 @@ inline image_grid::VisionProfile vision_profile(const O& entry) {
 using namespace std::string_literals;
 struct Error : std::runtime_error {
     int status;
-    S code;
-    Error(S field, int n = 400, S c = "invalid_request") : std::runtime_error(field), status(n), code(c) {
+    S code, param;
+    Error(S field, int n = 400, S c = "invalid_request") :
+        std::runtime_error(field), status(n), code(std::move(c)), param(std::move(field)) {
     }
 };
 inline void check(bool yes, S field, int status = 400) {
@@ -202,6 +203,7 @@ inline image_grid::VisionProfile request_profile(const O& entry, const S& first_
 bool vision_config_supported(const O&, const O&, const O&);
 S frame_identity(const A&, size_t, int64_t, int64_t);
 S base64(S, bool);
+bool control_free_utf8(std::string_view);
 struct Request {
     bool chat, stream, parallel, usage, required = false, reasoning = false;
     S model, forced;
@@ -212,6 +214,7 @@ struct Request {
     S limit_field;
     int limit;
     double temperature, top;
+    static O parse_body(std::string_view body, const char* error);
     // The second argument identifies the first media part, or is empty for text.
     using ResolveProfile = std::function<image_grid::VisionProfile(const S&, const S&)>;
     Request(const O&, bool, bool, image_grid::VisionProfile = {}, const MediaControl& = {}, const ResolveProfile& = {});

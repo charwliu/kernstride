@@ -323,6 +323,29 @@ with tempfile.TemporaryDirectory() as directory:
             assert request("models/copy", 503)["error"]["code"] == "invalid_registration"
             assert request("models/not-here", 404)["error"]["code"] == "model_not_found"
             assert request("responses", 503, {"model": "copy", "input": "hi"})["error"]["code"] == "invalid_registration"
+            # A missing model must not hide errors detected before model lookup.
+            for path, key in [("responses", "max_output_tokens"), ("chat/completions", "max_tokens"),
+                              ("chat/completions", "max_completion_tokens")]:
+                body = {"model": "not-here"}
+                if path == "responses":
+                    body["input"] = "hi"
+                else:
+                    body["messages"] = [{"role": "user", "content": "hi"}]
+                for value in [2**64 - 1, 2**64, 10**127, -(2**64), 1e30, 131073.5]:
+                    error = request(path, 400, {**body, key: value})["error"]
+                    code = "context_length_exceeded" if isinstance(value, int) and value > 0 else "invalid_request"
+                    assert (error["code"], error["param"]) == (code, key), error
+            body = dict(model="not-here", messages=[dict(role="user", content="hi")],
+                        max_tokens=2**64, max_completion_tokens=1)
+            error = request("chat/completions", 400, body)["error"]
+            assert (error["code"], error["param"]) == ("invalid_request", "max_tokens"), error
+            for name in ["a\x00b", "a\x85b"]:
+                tool = dict(type="function", name="f", parameters=dict(type="object", properties={name: {"type": "string"}}))
+                error = request("responses", 400, dict(model="not-here", input="hi", tools=[tool]))["error"]
+                assert error["param"] == error["message"] == "tools[0].parameters.properties." + name, error
+            part = {"type": "input_text", "text": "hi", "unexpected\x00field": 1}
+            error = request("responses", 400, dict(model="not-here", input=[dict(role="user", content=[part])]))["error"]
+            assert error["param"] == "input[0].content[0].unexpected\x00field", error
             item = request("models/org%2Ffixture", 200)
             assert item["id"] == model and request("models/" + model, 200) == item
             copied.unlink()

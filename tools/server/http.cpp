@@ -581,8 +581,8 @@ namespace {
             diagnostic(request_id, "request failed status=", e.status, " code=", e.code);
             O error{{"code", e.code},
                     {"type", e.status >= 500 ? "server_error" : "invalid_request_error"},
-                    {"message", e.what()},
-                    {"param", e.what()}};
+                    {"message", e.param},
+                    {"param", e.param}};
             if (!streaming) {
                 reply({{"error", error}}, e.status);
             } else if (media_stream) {
@@ -598,7 +598,6 @@ namespace {
             // before we can check the host, credentials and route.
             parser.body_limit(boost::none);
             parser.header_limit(65536);
-            boost::system::error_code ec;
             read_request(s, buffer, parser, true);
             auto& req = parser.get();
             check(req.count(http::field::host) == 1 && local_host(req[http::field::host]) &&
@@ -721,9 +720,7 @@ namespace {
                 write(data);
                 return;
             }
-            check(bool(engine::json::parse(req.body())), "JSON");
-            auto body = j::parse(req.body(), ec);
-            check(!ec && body.is_object(), "body");
+            auto body = Request::parse_body(req.body(), "body");
             O m;
             auto resolve = [&](const S& name, const S& first_media) {
                 m = registered_model(name);
@@ -742,7 +739,7 @@ namespace {
                 connected();
                 return false;
             };
-            auto& r = request.emplace(body.as_object(), chat, video, image_grid::VisionProfile{}, probe, resolve);
+            auto& r = request.emplace(body, chat, video, image_grid::VisionProfile{}, probe, resolve);
             const auto& model = r.model;
             auto descriptor = Model::resolve(m);
             const auto prepared = descriptor->prepare(r);
