@@ -631,10 +631,16 @@ static void speech_snapshot_checks(const P& root) {
 }
 
 // Reserve real CustomVoice plans, simulating completion without launching a GPU worker.
+static ks::O fixture_pcm(unsigned frames) {
+    using namespace ks;
+    return {{"type", "speech.audio"}, {"format", "pcm_s16le"}, {"channels", 1},
+            {"sample_rate", 24000}, {"start_frame", 0}, {"frames", frames}, {"audio", base64(S(frames * 2, 0), false)}};
+}
+
 static void speech_release(const ks::P& root, const KSModel& model) {
     using namespace ks;
     using namespace std::chrono_literals;
-    auto speech = std::make_shared<embedded::QwenSpeech>(root, object(root / "config.json"), "");
+    auto speech = std::make_shared<embedded::QwenSpeech>(root, object(root / "config.json"), opt.exe);
     auto plan = std::make_shared<embedded::SpeechPlan>("", KS_SPEECH_SYNTHESIZE, "test", "en", "", 1, "", speech);
     auto reserve = [&] {
         std::unique_ptr<embedded::SpeechTask> task;
@@ -775,53 +781,67 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     plan->recognize = false;
     plan->qwen = speech;
 
-    const O terminal{{"type", "speech.completed"}, {"sample_rate", 24000}, {"channels", 1}, {"frames", 1},
-                     {"voice", "vivian"}, {"model", "Qwen3-TTS"}, {"mode", "custom_voice"}};
+    const O terminal{{"type", "speech.completed"}, {"sample_rate", 24000}, {"channels", 1}, {"frames", 3840},
+                     {"voice", "vivian"}, {"model", "Qwen3-TTS"}, {"mode", "custom_voice"}, {"worker_generation", 1},
+                     {"transcript", "private"}, {"wav", "/fake.wav"}};
+    auto& worker = shared_memory.data->workers[9];
+    auto reject = [&](const O& bad, const S& code = "invalid_speech_event") {
+        plan->request["text"] = serialize(bad);
+        plan->output = tmp.path / "wrong.wav";
+        auto task = reserve();
+        expect_error(503, code, [&] { task->next(); });
+        check(!runtime.media_busy[1] && !worker.charge() && !fs::exists(plan->output) &&
+                  speech->worker.pid < 0 && !embedded::QwenSpeech::resident, "invalid speech published or retained");
+        plan->output.clear();
+    };
     for (const auto& [key, value] : O{{"model", "wrong"}, {"voice", "clone"}, {"mode", "icl-auto"}}) {
         auto bad = terminal;
         bad[key] = value;
-        Child child;
-        child.pending = serialize(pcm) + "\n" + serialize(bad) + "\n";
-        plan->output = tmp.path / "wrong.wav";
-        auto task = reserve();
-        task->output = &child;
-        task->wave = std::make_unique<embedded::WaveFile>();
-        expect_error(503, "invalid_speech_event", [&] { task->next(); });
-        check(!runtime.media_busy[1] && !fs::exists(plan->output), "mismatched speech published");
-        plan->output.clear();
+        reject(bad);
     }
-    auto complete = [&] {
-        int pair[2];
-        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "resident speech transport");
-        Child worker, peer;
-        worker.fd = pair[0];
-        peer.fd = pair[1];
-        auto audio = pcm, end = terminal;
-        audio["transcript"] = end["transcript"] = "private";
-        end["wav"] = "/fake.wav";
-        end["worker_generation"] = 3;
-        worker.pending = serialize(audio) + "\n" + serialize(end) + "\n";
+    for (unsigned frames : {1920, 3839, 3841}) {
+        auto bad = terminal;
+        bad["frames"] = frames;
+        reject(bad, "invalid_speech_audio");
+    }
+    auto missing = terminal;
+    missing.erase("worker_generation");
+    reject(missing);
+    for (const auto& value : A{0, -1, 2, 1.0, "1", nullptr}) {
+        auto bad = terminal;
+        bad["worker_generation"] = value;
+        reject(bad);
+    }
+    auto complete = [&](unsigned generation) {
+        auto end = terminal;
+        end["worker_generation"] = generation;
+        plan->request["text"] = serialize(end);
         auto task = reserve();
-        task->output = &worker;
-        check(j::parse(task->next()) == pcm, "leaked PCM metadata");
+        check(j::parse(task->next()) == fixture_pcm(3840), "leaked PCM metadata");
         auto result = j::parse(task->next()).as_object();
-        check(result.at("type") == "speech.completed" && result.at("worker_generation") == 3 &&
+        check(result.at("type") == "speech.completed" && result.at("worker_generation") == generation &&
                   !result.contains("transcript") && !result.contains("wav"), "speech completion metadata");
     };
-    auto& worker = shared_memory.data->workers[9];
-    complete();
+    complete(1);
+    reject(terminal); // Repeated generation on the same process.
+    complete(1);
+    auto skipped = terminal;
+    skipped["worker_generation"] = 3;
+    reject(skipped);
+    complete(1);
     worker.current = speech->deviceBytes;
+    speech->worker.close();
     exit_worker(speech->worker);
     runtime.status(true);
     check(!worker.charge() && !embedded::QwenSpeech::resident && speech->worker.pid < 0 && speech->worker.fd < 0,
           "dead TTS worker remained charged");
     for (bool unload : {false, true}) {
-        complete();
+        complete(1);
         worker.current = speech->deviceBytes;
         const auto start = AdmissionClock::now();
         auto waiting = runtime.queue.push("other", "backoff", start + 1s);
         runtime.queue.pressure(waiting, start);
-        complete(); // Reuse the same resident slot without releasing memory.
+        complete(2); // Reuse the same resident slot without releasing memory.
         check(runtime.queue.backing_off(waiting, start + 1ms), "unchanged TTS charge interrupted backoff");
         runtime.queue.cancel(waiting);
         check(worker.charge() && embedded::QwenSpeech::resident == speech.get(), "speech residency");
@@ -849,7 +869,6 @@ static void speech_release(const ks::P& root, const KSModel& model) {
             plan.reset();
             speech.reset();
         } else {
-            speech->worker.start({"--slow-release"});
             std::jthread evict([] {
                 std::unique_lock lock(runtime.mutex);
                 evict_idle_speech(lock);
@@ -1478,6 +1497,18 @@ static void startup_replies(const std::shared_ptr<Model>& fixture) {
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if (argc == 2 && S(argv[1]) == "--qwen-tts-worker") {
+        S line;
+        while (std::getline(std::cin, line)) {
+            // Match the declared total so only the Qwen-specific checks can reject it.
+            auto end = j::parse(field(j::parse(line).as_object(), "text")).as_object();
+            auto audio = fixture_pcm(end.at("frames").to_number<unsigned>());
+            audio["transcript"] = "private";
+            std::cout << serialize(audio) << '\n' << serialize(end) << std::endl;
+        }
+        std::this_thread::sleep_for(300ms); // Keep eviction observable during shutdown.
+        return 0;
+    }
     if (argc == 1 && std::getenv("KS_TEST_SPEECH")) return speech_worker(std::getenv("KS_TEST_SPEECH"));
     if (argc == 3 && S(argv[1]) == "--drop-reply") {
         S line;

@@ -75,6 +75,8 @@ struct QwenSpeech {
     // The admission mutex protects residency, media_busy and the retry queue together.
     static inline const QwenSpeech* resident = nullptr;
     mutable Child worker;
+    // Only the active speech task advances this counter. A new process starts at zero.
+    mutable uint64_t completed_generations = 0;
     // Caller holds runtime.mutex and has confirmed that the worker exited.
     static void release_reservation() {
         resident = nullptr;

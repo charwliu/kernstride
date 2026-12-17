@@ -1,4 +1,5 @@
 #pragma once
+#include "../../src/metal/qwen/speech.hpp"
 #include "qwen_tts.hpp"
 #include "speech_text.hpp"
 
@@ -445,6 +446,7 @@ struct SpeechTask {
                                       {"LOCK", std::to_string(shared_memory.lock)},
                                       {"SLOT", "9"}},
                                      plan->qwen->executable);
+                        plan->qwen->completed_generations = 0;
                     }
                     speech_transport([&] { worker.send(serialize(request), &cancelled); });
                     output = &worker;
@@ -490,7 +492,15 @@ struct SpeechTask {
                         require_speech_event(get(obj, "model") == "Qwen3-TTS" && get(obj, "mode") == V(mode));
                         result["model"] = "Qwen3-TTS";
                         result["mode"] = mode;
+                        // EOS consumes one step, so at most step_limit - 1 frames can complete.
+                        const auto acoustic = frames / engine::gpu::speech_samples_per_frame;
+                        check_pcm(frames % engine::gpu::speech_samples_per_frame == 0 &&
+                                  acoustic >= engine::gpu::speech_min_frames && acoustic < engine::gpu::speech_step_limit);
                         copy_counter("worker_generation");
+                        require_speech_event(result.contains("worker_generation") &&
+                                             plan->qwen->completed_generations != UINT64_MAX &&
+                                             result.at("worker_generation").to_number<uint64_t>() ==
+                                                 plan->qwen->completed_generations + 1);
                         plan->qwen->verify();
                         SharedMemory::Lease ledger(shared_memory, 0);
                         auto& slot = shared_memory.data->workers[9];
@@ -505,6 +515,7 @@ struct SpeechTask {
                     if (wave) {
                         wave->publish(plan->output, frames, rate, cancelled, service_end);
                     }
+                    if (plan->qwen) ++plan->qwen->completed_generations;
                     finish(true);
                     return event.c_str();
                 }

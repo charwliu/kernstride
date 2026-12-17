@@ -503,18 +503,18 @@ namespace {
             m.start();
             auto y = m.decode(codes, stream, pending);
             m.sync();
-            ensure(y.c == 1 && y.n == 1920 * n, "Invalid waveform shape");
-            emit({y.data() + (n - pending) * 1920, pending * 1920});
+            ensure(y.c == 1 && y.n == speech_samples_per_frame * n, "Invalid waveform shape");
+            emit({y.data() + (n - pending) * speech_samples_per_frame, pending * speech_samples_per_frame});
             pending = 0;
         };
-        for (unsigned step = 0; step < 8192; step++) {
+        for (unsigned step = 0; step < speech_step_limit; step++) {
             m.start();
             auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, 8704);
             pos += x.n;
             auto logits = m.fc(x, "talker.codec_head");
             m.sync();
             Frame f{};
-            f[0] = m.sample(logits, &history, step >= 2);
+            f[0] = m.sample(logits, &history, step >= speech_min_frames);
             if (f[0] == 2150) {
                 flush();
                 return;
