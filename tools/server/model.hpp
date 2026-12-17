@@ -125,6 +125,9 @@ inline uint32_t effective_prefill_rows(uint32_t n, uint32_t requested) {
 inline uint32_t expert_rows(const O& entry) {
     return effective_prefill_rows(expert_slots(entry), opt.prefill_rows);
 }
+inline constexpr unsigned minimum_expert_slots(std::string_view mode, unsigned rows) {
+    return 8 * (mode == "native" ? 1u : mode == "mtp" ? 9u : rows);
+}
 // Check actual shard ranges before subtracting anything from the cold budget.
 inline uint64_t streamed_savings(const P& root, const O& entry) {
     if (!opt.expert_mib) {
@@ -135,8 +138,8 @@ inline uint64_t streamed_savings(const P& root, const O& entry) {
 #endif
     auto bits = entry.at("descriptor").at("bits").to_number<unsigned>();
     check((bits == 4 || bits == 8) && fs::is_directory(root), "expected Q4 or Q8 checkpoint");
-    const unsigned rows = opt.mode == "native" ? 1u : opt.mode == "mtp" ? 9u : unsigned(opt.rows);
-    check(expert_slots(entry) >= 8 * rows, "expert pool smaller than verification working set");
+    check(expert_slots(entry) >= minimum_expert_slots(opt.mode, opt.rows),
+          "expert pool smaller than verification working set");
     auto source = engine::read_safetensors_index(root);
     check(bool(source), "expert shard index");
     uint64_t total = 0;

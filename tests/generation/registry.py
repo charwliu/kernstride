@@ -397,6 +397,44 @@ with tempfile.TemporaryDirectory() as directory:
                 return dict(report, sessions=[worker], mode=mode, shared_expert_bytes=pool,
                             device_limit_bytes=pool + 5, reserved_bytes=pool + 2 * MiB, budget_bytes=pool + 2 * MiB)
 
+            # MTP publishes the requested warmup width before dispatch, but generates at most three rows.
+            for phase, limit in (("verify", 3), ("warming_verify", 8), ("recovering", 8)):
+                for width in (limit, limit + 1, 16):
+                    worker = dict(running, phase=phase, command="verify_adaptive", batch_width=width,
+                                  pinned_source="cold" if phase == "verify" else "", position=0)
+                    runtime_status(dict(report, mode="mtp", sessions=[worker]), width == limit)
+            for phase, limit in (("verify", 3), ("warming_verify", 8)):
+                for width in (limit, limit + 1):
+                    diagnostic = dict(failed, failure=phase, command="verify_adaptive", batch_width=width)
+                    runtime_status(dict(closed, mode="mtp", sessions=[diagnostic]), width == limit)
+
+            # The smallest possible service-wide DFlash2 configuration is 4, 8 or 16 rows.
+            for width, required_rows in ((4, 4), (5, 8), (8, 8), (9, 16), (16, 16)):
+                for rows in (4, 8, 16):
+                    worker = dict(running, phase="verify", command="verify_adaptive", batch_width=width,
+                                  position=0, pinned_source="cold", expert_slots=8 * rows, prefill_row_limit=rows)
+                    status = expert_report(worker, 54 * rows // 4, "dflash2")
+                    runtime_status(status, rows >= required_rows)
+                    diagnostic = dict(failed, failure="verify", command="verify_adaptive", batch_width=width)
+                    runtime_status(dict(status, sessions=[diagnostic], device_bytes=2), rows >= required_rows)
+            wide = dict(running, phase="verify", command="verify_adaptive", batch_width=16, position=0,
+                        pinned_source="cold", expert_slots=128, prefill_row_limit=16)
+            small = dict(session, slot=1, identity="b" * 64, expert_slots=67, prefill_row_limit=8)
+            pair = dict(expert_report(wide, 216, "dflash2"), device_bytes=4, device_limit_bytes=216 * MiB + 6)
+            for width in (8, 16):
+                verifying = dict(wide, batch_width=width)
+                for order in ([verifying, small], [small, verifying]):
+                    runtime_status(dict(pair, sessions=order), width == 8)
+
+            # Every missing visual group consumes at least one uncached token, plus one output per request.
+            for width in (27, 28, 127, 128, 512):
+                vision = dict(running, phase="vision", command="vision.encode", batch_width=width,
+                              capacity=128, position=0, pinned_source="cold")
+                runtime_status(dict(report, sessions=[vision]), width < 128)
+                runtime_status(dict(report, sessions=[dict(vision, **snapshot)]), width < 28)
+                diagnostic = dict(failed, failure="vision", command="vision.encode", capacity=128, batch_width=width)
+                runtime_status(dict(closed, sessions=[diagnostic]), width < 128)
+
             # The Q4/Q8 models share a service limit, but small pools cap each independently.
             for mib, left, right, ok in (
                 (0, 16, 16, True), (0, 16, 64, False), (0, 0, 16, False),

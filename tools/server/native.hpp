@@ -123,9 +123,10 @@ inline void keys(const O& o, S list, const S& prefix = {}) {
         check(!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " "), prefix + S(k));
     }
 }
+inline constexpr unsigned default_verify_rows = 8;
 struct Options {
-    int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = 8, ram = 512, disk = 0, global = 32768,
-        features = 128, visual_disk = 1024, write_mib = 8192;
+    int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = default_verify_rows, ram = 512, disk = 0,
+        global = 32768, features = 128, visual_disk = 1024, write_mib = 8192;
     bool video = false;
     S mode = "native", kv = "bf16", scope = fs::current_path().string(), key = env("KERNSTRIDE_API_KEY"), exe, host;
     P capture, plans, expert_pack;

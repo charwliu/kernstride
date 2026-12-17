@@ -410,8 +410,6 @@ namespace {
         const auto rows = bounded("prefill_row_limit", slots && slots < 256 ? slots / 8 : 2048);
         const auto pool = report.at("shared_expert_bytes").to_number<uint64_t>();
         const auto& mode = report.at("mode");
-        // The report omits the configured DFlash2 width. Four rows is the minimum.
-        const unsigned minimum = mode == "native" ? 8 : mode == "mtp" ? 72 : 32;
         if (!failure.empty()) {
             // Resident::close clears the allocation but retains the denied sample and failure diagnostics.
             check(!bounded("reserved_bytes") && !bounded("device_bytes") && !bounded("device_peak_bytes") &&
@@ -446,8 +444,8 @@ namespace {
             const auto completed = reads / stride;
             // A failed slot loses its slot count, but its original model had to fit.
             const auto available = expert_slot_count(pool, bits);
-            if ((pool && available < minimum) || (failure.empty() && slots != available) ||
-                reads % stride || completed > misses || packed > 3 * completed) {
+            if ((failure.empty() && slots != available) || reads % stride || completed > misses ||
+                packed > 3 * completed) {
                 return false;
             }
             if (!completed) {
@@ -507,14 +505,18 @@ namespace {
         // An EOG draft can reduce the physical dispatch to one row, but starting
         // verification still requires space for an anchor and a proposal.
         const auto verify_end = std::max<uint64_t>(1, at) + std::max<uint64_t>(2, width);
+        // Startup and teardown can still expose the warmup request before graph dispatch.
+        const auto adaptive_limit = mode == "mtp" && current != "verify" ? default_verify_rows :
+                                    verification_rows(mode.as_string(), 16, false);
         check((width == 0 && (matches(Command::none) || matches(Command::pin) || matches(Command::resume) ||
                               matches(Command::save))) ||
                   (width == 1 && (matches(Command::select) || matches(Command::decode))) ||
                   (verify_end <= uint64_t(capacity) &&
                    ((mode == "mtp" && width == 2 && matches(Command::pair)) ||
-                    (mode != "native" && width > 0 && width <= 16 && matches(Command::adaptive)))) ||
+                    (width > 0 && width <= adaptive_limit && matches(Command::adaptive)))) ||
                   (width > 0 && width <= prefix_limit && prefix_end <= uint64_t(capacity) && matches(Command::prefix)) ||
-                  (width > 0 && width <= MediaLimits::visualTokens && matches(Command::encode)),
+                  (width > 0 && width <= MediaLimits::visualTokens && at + width < uint64_t(capacity) &&
+                   matches(Command::encode)),
               error);
     }
 
@@ -583,7 +585,7 @@ namespace {
         std::array<bool, max_language_sessions> seen{};
         const auto& sessions = report.at("sessions").as_array();
         std::map<S, ExpertLayouts> layouts;
-        uint32_t max_rows = 0;
+        uint32_t max_rows = 0, max_verify = 0;
         for (const auto& value : sessions) {
             check(value.is_object(), error);
             const auto& entry = value.as_object();
@@ -596,7 +598,21 @@ namespace {
             check(!media_models.contains(entry.at("model").as_string()), error);
             validate_resources(entry);
             validate_worker(entry, report, layouts);
+            if (entry.at("command") == "verify_adaptive") {
+                max_verify = std::max(max_verify, entry.at("batch_width").to_number<uint32_t>());
+            }
             max_rows = std::max(max_rows, entry.at("prefill_row_limit").to_number<uint32_t>());
+        }
+        // DFlash2 shares one configured width across workers. Even a clipped dispatch
+        // implies a lower bound for every layout, including released failed slots.
+        if (pool) {
+            const unsigned rows = max_verify <= 4 ? 4 : max_verify <= 8 ? 8 : 16;
+            const auto minimum = minimum_expert_slots(report.at("mode").as_string(), rows);
+            for (const auto& [identity, possible] : layouts) {
+                check((possible.q4 && expert_slot_count(pool, 4) >= minimum) ||
+                          (possible.q8 && expert_slot_count(pool, 8) >= minimum),
+                      error);
+            }
         }
         // A nonzero service limit may be clipped by each model's expert pool.
         // If any explicit limit fits, the largest observed limit also fits.
