@@ -403,16 +403,16 @@ namespace {
         const auto slots = bounded("expert_slots", 40 * 256);
         const auto rows = bounded("prefill_row_limit", slots && slots < 256 ? slots / 8 : 2048);
         const auto pool = report.at("shared_expert_bytes").to_number<uint64_t>();
+        const auto& mode = report.at("mode");
+        // The report omits the configured DFlash2 width. Four rows is the minimum.
+        const unsigned minimum = mode == "native" ? 8 : mode == "mtp" ? 72 : 32;
         if (!failure.empty()) {
             // Resident::close clears the allocation but retains the denied sample and failure diagnostics.
             check(!bounded("reserved_bytes") && !bounded("device_bytes") && !bounded("device_peak_bytes") &&
                       !position && !slots && !rows,
                   error);
         } else if (pool) {
-            const auto& mode = report.at("mode");
-            // DFlash2 does not report its configured verification width here. Four rows is the minimum.
-            const unsigned minimum = mode == "native" ? 8 : mode == "mtp" ? 72 : 32;
-            check(slots >= minimum && (slots >= 256 || rows), error);
+            check(slots >= 256 || rows, error);
         } else {
             check(!slots, error);
         }
@@ -438,8 +438,10 @@ namespace {
         auto matches_layout = [&](unsigned bits) {
             const auto stride = expert_slot_bytes(bits);
             const auto completed = reads / stride;
-            if ((failure.empty() && slots != expert_slot_count(pool, bits)) || reads % stride ||
-                completed > misses || packed > 3 * completed) {
+            // A failed slot loses its slot count, but its original model had to fit.
+            const auto available = expert_slot_count(pool, bits);
+            if ((pool && available < minimum) || (failure.empty() && slots != available) ||
+                reads % stride || completed > misses || packed > 3 * completed) {
                 return false;
             }
             if (!completed) {
@@ -463,7 +465,6 @@ namespace {
         const auto& command = text("command");
         const auto width = bounded("batch_width", UINT32_MAX);
         const auto& current = failure.empty() ? phase : failure;
-        const auto& mode = report.at("mode");
         check(mode != "native" || (current != "warming_verify" && stage != "warming_verify"), error);
 
         using Memory = engine::runtime::WorkerMemory;
@@ -483,12 +484,15 @@ namespace {
             }
             return op == Command::none ? current == "ready" || current == "idle" : current == progress.stage();
         };
+        // Warmup reserves at least one row. Generation also keeps the final input
+        // token for selection, after any prefix restored from the pinned cursor.
+        const auto prefix_end = at + width + (current == "prefill" ? 2 : 1);
         check((width == 0 && (matches(Command::none) || matches(Command::pin) || matches(Command::resume) ||
                               matches(Command::save))) ||
                   (width == 1 && (matches(Command::select) || matches(Command::decode))) ||
                   (mode == "mtp" && width == 2 && matches(Command::pair)) ||
                   (mode != "native" && width > 0 && width <= 16 && matches(Command::adaptive)) ||
-                  (width > 0 && width <= 2048 && matches(Command::prefix)) ||
+                  (width > 0 && width <= 2048 && prefix_end <= uint64_t(capacity) && matches(Command::prefix)) ||
                   (width > 0 && width <= MediaLimits::visualTokens && matches(Command::encode)),
               error);
     }
@@ -556,7 +560,9 @@ namespace {
         };
         const auto& media_models = report.at("media_models").as_object();
         std::array<bool, max_language_sessions> seen{};
-        for (const auto& value : report.at("sessions").as_array()) {
+        const auto& sessions = report.at("sessions").as_array();
+        uint32_t max_rows = 0;
+        for (const auto& value : sessions) {
             check(value.is_object(), error);
             const auto& entry = value.as_object();
             const auto slot = entry.if_contains("slot");
@@ -568,7 +574,18 @@ namespace {
             check(!media_models.contains(entry.at("model").as_string()), error);
             validate_resources(entry);
             validate_worker(entry, report);
+            max_rows = std::max(max_rows, entry.at("prefill_row_limit").to_number<uint32_t>());
         }
+        // A nonzero service limit may be clipped by each model's expert pool.
+        // If any explicit limit fits, the largest observed limit also fits.
+        auto consistent_rows = [&](uint32_t requested) {
+            return std::ranges::all_of(sessions, [&](const V& entry) {
+                const auto slots = entry.at("expert_slots").to_number<uint32_t>();
+                return !entry.at("failure").as_string().empty() ||
+                       entry.at("prefill_row_limit").to_number<uint32_t>() == effective_prefill_rows(slots, requested);
+            });
+        };
+        check(consistent_rows(0) || consistent_rows(max_rows), error);
         const auto& media = report.at("media").as_object();
         for (auto key : {"image", "speech"}) {
             const auto worker = media.if_contains(key);

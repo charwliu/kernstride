@@ -116,13 +116,14 @@ inline uint32_t expert_slots(const O& entry) {
     }
     return expert_slot_count(uint64_t(opt.expert_mib) << 20, entry.at("descriptor").at("bits").to_number<unsigned>());
 }
-inline uint32_t expert_rows(const O& entry) {
-    auto n = expert_slots(entry);
-    const unsigned requested = opt.prefill_rows;
+inline uint32_t effective_prefill_rows(uint32_t n, uint32_t requested) {
     if (n && n < 256) {
         return requested ? std::min(requested, n / 8) : n / 8;
     }
     return requested;
+}
+inline uint32_t expert_rows(const O& entry) {
+    return effective_prefill_rows(expert_slots(entry), opt.prefill_rows);
 }
 // Check actual shard ranges before subtracting anything from the cold budget.
 inline uint64_t streamed_savings(const P& root, const O& entry) {

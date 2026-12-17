@@ -340,6 +340,20 @@ with tempfile.TemporaryDirectory() as directory:
                     worker["pinned_source"] = "cold"
                 runtime_status(dict(report, mode=mode, sessions=[worker]), ok)
 
+            # Generation keeps one input token for selection and at least one output token.
+            prefix = dict(running, phase="prefill", command="consume_prefix", capacity=128, position=0,
+                          pinned_source="cold")
+            for width in (126, 127, 128, 512):
+                runtime_status(dict(report, sessions=[dict(prefix, batch_width=width)]), width == 126)
+            restored = dict(prefix, **snapshot)
+            for width in (26, 27):
+                runtime_status(dict(report, sessions=[dict(restored, batch_width=width)]), width == 26)
+            warm = dict(prefix, phase="warming_prefill", pinned_source="")
+            for width in (127, 128):
+                runtime_status(dict(report, sessions=[dict(warm, batch_width=width)]), width == 127)
+            diagnostic = dict(failed, failure="prefill", command="consume_prefix", capacity=128, batch_width=512)
+            runtime_status(dict(closed, sessions=[diagnostic]), False)
+
             # Validate pool geometry even before any language worker has been admitted.
             for pool, ok in ((0, True), (1, False), (13 << 20, False), (14 << 20, True),
                              ((14 << 20) + 1, False), (32640 << 20, True), (32641 << 20, False)):
@@ -356,6 +370,34 @@ with tempfile.TemporaryDirectory() as directory:
                 pool = mib << 20
                 return dict(report, sessions=[worker], mode=mode, shared_expert_bytes=pool,
                             device_limit_bytes=pool + 5, reserved_bytes=pool + 2 * MiB, budget_bytes=pool + 2 * MiB)
+
+            # The Q4/Q8 models share a service limit, but small pools cap each independently.
+            for mib, left, right, ok in (
+                (0, 16, 16, True), (0, 16, 64, False), (0, 0, 16, False),
+                (432, 0, 16, True), (432, 0, 8, False), (432, 64, 16, True), (432, 64, 15, False),
+                (216, 16, 8, True), (216, 12, 8, True), (216, 6, 6, True), (216, 6, 8, False),
+            ):
+                a = dict(session, expert_slots=mib * 256 // 432, prefill_row_limit=left)
+                b = dict(session, slot=1, model="beta", identity="b" * 64, expert_slots=mib * 256 // 816,
+                         prefill_row_limit=right)
+                pair = dict(expert_report(a, mib), device_bytes=4, device_limit_bytes=(mib << 20) + 6)
+                for order in ([a, b], [b, a]):
+                    runtime_status(dict(pair, sessions=order), ok)
+            mixed = dict(report, sessions=[dict(session, prefill_row_limit=32), dict(failed, slot=1)])
+            runtime_status(mixed, True)
+
+            # A failed model still had to fit the working set before its worker could read experts.
+            for mode, minimum in (("native", 8), ("mtp", 72), ("dflash2", 32)):
+                for layer in (432, 816):
+                    stride = layer * MiB // 256
+                    retained = dict(failed, expert_misses=1, expert_read_bytes=stride, expert_staging_bound=stride)
+                    threshold = (minimum * layer + 255) // 256
+                    for mib in (threshold - 1, threshold):
+                        runtime_status(dict(expert_report(retained, mib, mode), device_bytes=2), mib == threshold)
+            q8 = 816 * MiB // 256
+            q8_history = dict(failed, expert_misses=1, expert_read_bytes=q8, expert_staging_bound=q8)
+            runtime_status(dict(expert_report(q8_history, 14), device_bytes=2), False)
+            runtime_status(dict(expert_report(failed, 14), device_bytes=2), True)
 
             for patch in (dict(expert_cross_session_hits=1), dict(expert_evictions=1), dict(expert_overlap_ns=1)):
                 runtime_status(expert_report(dict(session, expert_slots=256, **patch), 432), False)
