@@ -11,6 +11,16 @@ struct QwenSpeech {
     // The admission mutex protects residency, media_busy and the retry queue together.
     static inline const QwenSpeech* resident = nullptr;
     mutable Child worker;
+    // Caller holds runtime.mutex and has confirmed that the worker exited.
+    static void release_reservation() {
+        resident = nullptr;
+        {
+            SharedMemory::Lease ledger(shared_memory, 0);
+            shared_memory.data->workers[9] = {};
+        }
+        runtime.queue.released();
+        runtime.changed.notify_all();
+    }
     // Caller holds runtime.mutex. Only idle workers can be replaced.
     static void evict(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {}) {
         if (resident) {
@@ -33,12 +43,7 @@ struct QwenSpeech {
                 (*ticket)->reclaiming = false;
             }
             runtime.media_busy[1] = false;
-            {
-                SharedMemory::Lease ledger(shared_memory, 0);
-                shared_memory.data->workers[9] = {};
-            }
-            runtime.queue.released();
-            runtime.changed.notify_all();
+            release_reservation();
         }
     }
     ~QwenSpeech() {

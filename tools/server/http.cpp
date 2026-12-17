@@ -76,6 +76,22 @@ namespace {
                 throw Error("device memory budget", 503, failure_code);
             }
         }
+        // Called only by the transport owner, or under the admission lock while idle.
+        bool reap_exited() {
+            if (pid <= 0) {
+                return false;
+            }
+            pid_t result;
+            do {
+                result = waitpid(pid, nullptr, WNOHANG);
+            } while (result < 0 && errno == EINTR);
+            if (result != pid && !(result < 0 && errno == ECHILD)) {
+                return false;
+            }
+            pid = -1;
+            close();
+            return true;
+        }
         ~Child() {
             close();
         }
@@ -237,11 +253,17 @@ namespace {
             // Only containers can hide duplicate keys during Boost.JSON parsing.
             require_reply(!ec && (!(v.is_object() || v.is_array()) || engine::json::parse(raw)));
             if (v.is_object() && v.as_object().contains("worker_failure")) {
+                require_reply(v.as_object().size() == 1 && v.at("worker_failure") == true);
                 check_device_denial();
                 failure_code = "worker_execution_failed";
                 throw Error("worker execution failed", 503, failure_code);
             }
             return v;
+        }
+        V generation_part(bool prefill) {
+            auto part = receive();
+            require_reply(part.is_string() || part.is_array() || (prefill && part.is_null()));
+            return part;
         }
     };
     struct Lock {
@@ -432,6 +454,41 @@ namespace {
         auto [ptr, ec] = std::from_chars(authority.data() + colon + 1, end, port);
         return ec == std::errc{} && ptr == end && port > 0 && port <= 65535;
     }
+    // Keep the 30 s inactivity timeout, but never block shutdown on an unfinished upload.
+    void read_request(Socket& socket, boost::beast::flat_buffer& buffer,
+                      http::request_parser<http::string_body>& parser, bool header) {
+        parser.eager(!header);
+        auto idle = AdmissionClock::now() + std::chrono::seconds(30);
+        const char* field = header ? "headers" : "body";
+        while (header ? !parser.is_header_done() : !parser.is_done()) {
+            check_drain();
+            if (buffer.size()) {
+                boost::system::error_code ec;
+                buffer.consume(parser.put(buffer.data(), ec));
+                if (ec == http::error::body_limit) {
+                    throw Error("body", 413);
+                }
+                if (!ec) {
+                    continue;
+                }
+                check(ec == http::error::need_more, field);
+            }
+            pollfd p{socket.native_handle(), POLLIN, 0};
+            check(AdmissionClock::now() < idle, field);
+            int ready = poll(&p, 1, 100);
+            if (ready < 0 && errno == EINTR) {
+                continue;
+            }
+            check(ready >= 0, field);
+            if (ready) {
+                boost::system::error_code ec;
+                auto n = socket.read_some(buffer.prepare(8192), ec);
+                check(!ec && n, field);
+                buffer.commit(n);
+                idle = AdmissionClock::now() + std::chrono::seconds(30);
+            }
+        }
+    }
     void handle(Socket s, MediaEndpoints& media) {
         const auto request_id = uid("req_");
         const auto request_header = "X-Request-ID: " + request_id + "\r\n";
@@ -471,11 +528,7 @@ namespace {
             parser.body_limit(httpBodyLimit);
             parser.header_limit(65536);
             boost::system::error_code ec;
-            http::read_header(s, buffer, parser, ec);
-            if (ec == http::error::body_limit) {
-                throw Error("body", 413);
-            }
-            check(!ec, "headers");
+            read_request(s, buffer, parser, true);
             auto& req = parser.get();
             check(req.count(http::field::host) == 1 && local_host(req[http::field::host]) &&
                       !req.count(http::field::origin),
@@ -556,7 +609,7 @@ namespace {
             if (check_upload_headers()) {
                 write("HTTP/1.1 100 Continue\r\n\r\n");
             }
-            http::read(s, buffer, parser);
+            read_request(s, buffer, parser, false);
             if (media_request) {
                 auto input = MediaEndpoints::parse(S(req[http::field::content_type]), req.body());
                 if (auto stream = input.if_contains("stream")) {
@@ -660,7 +713,7 @@ namespace {
                     // user-visible events have been issued before this boundary.
                     V part;
                     for (;;) {
-                        part = child.receive();
+                        part = child.generation_part(true);
                         connected();
                         child.check_service();
                         if (!part.is_null()) {
@@ -702,7 +755,7 @@ namespace {
                             break;
                         }
                         out.push(str(part));
-                        part = child.receive();
+                        part = child.generation_part(false);
                     }
                     permit.healthy = true;
                     break;
@@ -950,6 +1003,12 @@ int serve() {
 
 namespace ks {
 namespace {
+    void reap_idle_speech() {
+        using Speech = embedded::QwenSpeech;
+        if (!runtime.media_busy[1] && Speech::resident && Speech::resident->worker.reap_exited()) {
+            Speech::release_reservation();
+        }
+    }
     bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket) {
         using Speech = embedded::QwenSpeech;
         // All admission paths hold runtime.mutex.

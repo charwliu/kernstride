@@ -1158,8 +1158,17 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     auto physical = counter(details, "max_physical_rows");
     require_accounting(rows ? rows <= physical && depth < rows : physical == 0 && depth == 0);
     auto batches = counter(details, "verification_batches");
-    require_accounting(batches < count && (batches ? rows > 0 : draft == 0));
-    auto result = finish(int(count), stopped, int(reasoning), details);
+    require_accounting(batches < count && (batches ? rows > 0 && r.temperature == 0 && batches + 1 < uint64_t(budget)
+                                                   : !draft && !rows));
+    // Each verification round consumes an anchor after the initial selection.
+    // A pair matching the end token counts one acceptance without a bonus selection.
+    // Verification is entered only when at least two selections remain.
+    const bool mayMatchEnd = stopped && count < uint64_t(budget);
+    require_accounting(accepted <= count - 1 - batches + uint64_t(mayMatchEnd));
+    O usage{{"draft_tokens", draft}, {"accepted_draft_tokens", accepted}, {"rejected_draft_tokens", draft - accepted},
+            {"verification_batches", batches}, {"max_valid_rows", rows}, {"max_physical_rows", physical},
+            {"max_draft_depth", depth}};
+    auto result = finish(int(count), stopped, int(reasoning), std::move(usage));
     next = position;
     return result;
 }

@@ -608,9 +608,12 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                             batch.draft_depth < batch.valid_rows,
                         ErrorCode::numerical,
                         "Invalid verification shape");
-                physical = std::max(physical, batch.physical_rows);
-                valid = std::max(valid, batch.valid_rows);
-                depth = std::max(depth, batch.draft_depth);
+                // An adaptive fallback may consume just the anchor without running verification.
+                if (after.verification_batches > before.verification_batches) {
+                    physical = std::max(physical, batch.physical_rows);
+                    valid = std::max(valid, batch.valid_rows);
+                    depth = std::max(depth, batch.draft_depth);
+                }
                 if (audit_root && !trace.accepted.empty()) {
                     require(trace.tokens.size() == batch.valid_rows && trace.tokens.size() == trace.parents.size() &&
                                 trace.accepted.size() == batch.steps.size(),

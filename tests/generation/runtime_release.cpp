@@ -14,6 +14,12 @@ static void expect_error(int status, const S& code, F action) {
     throw Error("expected " + code);
 }
 
+static void exit_worker(Child& child) {
+    child.start({"--exit-now"});
+    siginfo_t info{};
+    check(waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT) == 0, "worker exit fixture");
+}
+
 static void worker_errors() {
     Child worker;
     worker.slot = 0;
@@ -30,6 +36,12 @@ static void worker_errors() {
         expect_error(503, "invalid_worker_reply", [&] { worker.receive(); });
         check(S(worker.failure_code) == "invalid_worker_reply", "malformed worker diagnostic");
     }
+    for (auto raw : {"true", "42", "{}", R"({"worker_failure":false})", "null"}) {
+        worker.pending = S(raw) + "\n";
+        expect_error(503, "invalid_worker_reply", [&] { worker.generation_part(false); });
+    }
+    worker.pending = "null\n\"ok\"\n";
+    check(worker.generation_part(true).is_null() && worker.generation_part(false) == "ok", "prefill handshake");
     worker.slot = 9;
     auto& speech = shared_memory.data->workers[9];
     for (auto bytes : {4096, 0}) {
@@ -426,6 +438,12 @@ static void speech_release(const ks::P& root, const KSModel& model) {
                   !result.contains("transcript") && !result.contains("wav"), "speech completion metadata");
     };
     auto& worker = shared_memory.data->workers[9];
+    complete();
+    worker.current = speech->deviceBytes;
+    exit_worker(speech->worker);
+    runtime.status(true);
+    check(!worker.charge() && !embedded::QwenSpeech::resident && speech->worker.pid < 0 && speech->worker.fd < 0,
+          "dead TTS worker remained charged");
     for (bool unload : {false, true}) {
         complete();
         worker.current = speech->deviceBytes;
@@ -599,6 +617,9 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if (argc == 2 && S(argv[1]) == "--exit-now") {
+        return 0;
+    }
     if (argc == 2 && S(argv[1]) == "--slow-release") {
         char c;
         while (::read(STDIN_FILENO, &c, 1) > 0) {}
@@ -676,6 +697,19 @@ int main(int argc, char** argv) try {
     check(!denied(), "stale device denial on reuse");
     runtime.release();
     opt.exe = fs::canonical(argv[0]).string();
+    install();
+    slot.last = AdmissionClock::now();
+    slot.committed = 128;
+    auto generation = slot.generation;
+    shared_memory.data->workers[0].current = 1ULL << 29;
+    exit_worker(slot.child);
+    slot.busy = true;
+    runtime.status(true);
+    check(slot.model && slot.child.pid > 0, "reaped active worker");
+    slot.busy = false;
+    runtime.report();
+    check(!slot.model && !slot.committed && slot.generation > generation && slot.child.fd < 0 &&
+              !shared_memory.data->workers[0].charge(), "dead language slot retained state");
     install();
     slot.child.start({"--slow-release"});
     {

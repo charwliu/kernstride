@@ -61,7 +61,7 @@ struct Lease {
     std::unique_ptr<Runtime::Permit> permit;
     std::mutex mutex;
     std::atomic<bool> cancelled{false};
-    bool started = false;
+    bool started = false, prefill = true;
     std::deque<S> events;
     std::unique_ptr<Output> output;
     S current;
@@ -694,11 +694,12 @@ const char* ks_next(KSGeneration* g) {
                 }
                 check(bool(l.permit), "finished", 410);
                 auto& child = l.permit->slot.child;
-                auto part = child.receive();
+                auto part = child.generation_part(l.prefill);
                 if (part.is_null()) {
                     child.send("go");
                     continue;
                 }
+                l.prefill = false;
                 if (part.is_array()) {
                     l.output->finish_worker(part.as_array(), l.input->prepared.budget, l.permit->next);
                     l.permit->healthy = true;

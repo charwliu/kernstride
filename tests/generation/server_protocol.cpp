@@ -1587,6 +1587,22 @@ int main(int argc, char** argv) {
             auto noBatch = details;
             noBatch["verification_batches"] = 0;
             invalid({3, false, 12, 1, noBatch});
+            for (auto name : {"draft_tokens", "accepted_draft_tokens", "rejected_draft_tokens"}) noBatch[name] = 0;
+            invalid({3, false, 12, 1, noBatch});
+            auto tooMany = details;
+            tooMany["verification_batches"] = 2;
+            invalid({3, false, 12, 1, tooMany});
+            invalid({3, true, 12, 1, tooMany});
+            tooMany["accepted_draft_tokens"] = 0;
+            tooMany["rejected_draft_tokens"] = 4;
+            invalid({3, false, 12, 1, tooMany});
+            auto overAccepted = details;
+            overAccepted["accepted_draft_tokens"] = overAccepted["rejected_draft_tokens"] = 2;
+            invalid({3, false, 12, 1, overAccepted});
+            invalid({3, true, 12, 1, overAccepted});
+            request.temperature = 0.5;
+            invalid(record);
+            request.temperature = 0;
             auto noRows = details;
             for (auto key : {"max_valid_rows", "max_physical_rows", "max_draft_depth"}) noRows[key] = 0;
             invalid({3, false, 12, 1, noRows});
@@ -1601,7 +1617,11 @@ int main(int argc, char** argv) {
             inflated["accepted_draft_tokens"] = 3;
             inflated["rejected_draft_tokens"] = 1;
             invalid({3, false, 12, 1, inflated});
-            auto result = out.finish_worker(record, 3, next);
+            auto extra = record;
+            extra.at(4).as_object()["worker_private"] = "internal";
+            auto result = out.finish_worker(extra, 3, next);
+            check(!serialize(result).contains("worker_private") && !serialize(emitted).contains("worker_private"),
+                  "worker metadata escaped into usage");
             check(next == 12 && result.at("usage").at("total_tokens") == 13 && out.terminal, "validated commit");
             before = emitted.size();
             out.failed({});
@@ -1611,6 +1631,16 @@ int main(int argc, char** argv) {
 
             auto zero = details;
             for (auto& field : zero) field.value() = 0;
+            auto pair = details;
+            pair["draft_tokens"] = 1;
+            pair["rejected_draft_tokens"] = 0;
+            pair["max_draft_depth"] = 1;
+            pair["max_valid_rows"] = pair["max_physical_rows"] = 2;
+            Output eog{request, [](O) {}, 10, 0};
+            eog.start();
+            eog.finish_worker(A{2, true, 11, 0, pair}, 3, next);
+            check(next == 11, "matched end token needs no bonus position");
+            request.temperature = 0.5;
             Output immediate{request, [](O) {}, 10, 10};
             immediate.start();
             auto stopped = immediate.finish_worker(A{1, true, 10, 0, zero}, 3, next);

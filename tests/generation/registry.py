@@ -331,6 +331,20 @@ with tempfile.TemporaryDirectory() as directory:
             assert request("models/" + model, 503)["error"]["code"] == "invalid_registration"
             control.rename(saved)
             control.write_text("keep")
+            # Keep a partial upload open past the shared drain deadline.
+            with socket.create_connection(("127.0.0.1", port), timeout=8) as upload:
+                upload.sendall((f"POST /v1/responses HTTP/1.1\r\nHost: {host}\r\n"
+                                "Authorization: Bearer registry-test\r\nContent-Length: 10\r\n"
+                                "Expect: 100-continue\r\n\r\n").encode())
+                stream = upload.makefile("rb")
+                assert stream.readline().startswith(b"HTTP/1.1 100 ") and stream.readline() == b"\r\n"
+                upload.sendall(b"{")
+                server.terminate()
+                assert stream.readline().startswith(b"HTTP/1.1 503 ")
+                headers = http.client.parse_headers(stream)
+                assert json.loads(stream.read(int(headers["Content-Length"])))["error"]["code"] == "shutdown"
+                assert server.wait(timeout=2) == 0
+                stream.close()
         finally:
             server.terminate()
             server.wait(timeout=10)

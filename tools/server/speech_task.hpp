@@ -412,10 +412,7 @@ struct SpeechTask {
                     }
                     check(!cancelled, "cancelled", 499);
                     auto& worker = plan->qwen->worker;
-                    if (worker.pid > 0 && waitpid(worker.pid, nullptr, WNOHANG) == worker.pid) {
-                        worker.pid = -1;
-                        worker.close();
-                    }
+                    worker.reap_exited();
                     if (worker.pid < 0) {
                         worker.start({"--qwen-tts-worker"},
                                      {{"SHARED", std::to_string(shared_memory.fd)},

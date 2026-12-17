@@ -4,6 +4,7 @@
 
 using SharedMemory = engine::runtime::WorkerMemory;
 auto& shared_memory = engine::runtime::memory;
+void reap_idle_speech();
 enum class Eviction { language, speech };
 bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {});
 struct Resident {
@@ -236,6 +237,17 @@ struct Runtime {
     bool media_busy[2]{};
     bool verifying_media[2]{};
     double media_queue_ms[2]{}, media_memory_ms[2]{};
+    // Embedded callers have no periodic reaper. Sweep before accounting as well.
+    void reap_exited() {
+        for (auto& slot : slots) {
+            if (slot.model && !slot.busy && slot.child.reap_exited()) {
+                slot.close();
+                queue.released();
+                changed.notify_all();
+            }
+        }
+        reap_idle_speech();
+    }
     bool unavailable(const S& digest, const S& target) const {
         if (digest == "@speech") {
             return media_busy[1] || verifying_media[1];
@@ -256,6 +268,7 @@ struct Runtime {
         const auto start = Clock::now(), end = wait.count() ? start + wait : Clock::time_point::max();
         const S name = speech ? "@speech" : "@image";
         std::unique_lock lock(mutex);
+        reap_exited();
         Clock::duration memory{};
         const std::function<void()> validate = [&] {
             connected();
@@ -539,6 +552,7 @@ struct Runtime {
         check(temporary <= maximum && model->bytes <= maximum - temporary, "media memory budget", 503);
 
         std::unique_lock lock(mutex);
+        reap_exited();
         auto label = field(model->entry, "id");
         auto identity = model->digest;
         const auto capacity = model->entry.at("context").to_number<uint64_t>();
@@ -762,6 +776,7 @@ struct Runtime {
     }
     V report() {
         std::lock_guard lock(mutex);
+        reap_exited();
         A sessions;
         uint64_t hits;
         {
@@ -857,6 +872,7 @@ struct Runtime {
     }
     V status(bool expire = false) {
         std::unique_lock lock(mutex);
+        reap_exited();
         O result;
         for (auto& s : slots) {
             if (s.model) {
