@@ -368,7 +368,9 @@ with tempfile.TemporaryDirectory() as directory:
                                    (432, 128, False), (432, 0, False), (816, 256, True), (32640, 10240, True)):
                 runtime_status(expert_report(dict(session, expert_slots=slots, prefill_row_limit=1), mib), ok)
             worker = dict(session, expert_slots=128, prefill_row_limit=16, expert_hits=2, expert_cross_session_hits=2,
-                          expert_evictions=1, expert_misses=1, expert_independent_gpu_ns=100, expert_overlap_ns=100)
+                          expert_evictions=1, expert_misses=1, expert_read_bytes=432 * MiB // 256,
+                          expert_staging_bound=432 * MiB // 256, expert_load_ns=100,
+                          expert_independent_gpu_ns=100, expert_overlap_ns=100)
             runtime_status(expert_report(worker, 216), True)
             # Misses precede the asynchronous reads. All completion counters use the same layout.
             for mib in (432, 816):
@@ -388,12 +390,24 @@ with tempfile.TemporaryDirectory() as directory:
                               dict(expert_disk_unavailable=1, expert_worker_disk_bytes=1)):
                     runtime_status(expert_report(dict(one, **patch), mib), False)
                 pending = dict(one, expert_read_bytes=0, expert_staging_bound=0)
-                for key in ("expert_disk_unavailable", "expert_worker_disk_bytes", "expert_packed_planes", "expert_load_ns"):
+                for key in ("expert_disk_unavailable", "expert_worker_disk_bytes", "expert_packed_planes", "expert_load_ns",
+                            "expert_wait_ns", "expert_gpu_unavailable", "expert_independent_gpu_ns", "expert_overlap_ns"):
                     runtime_status(expert_report(dict(pending, **{key: 1}), mib), False)
+                # Waiting includes synchronization and may outlast the host load.
+                timed = dict(one, expert_load_ns=100, expert_wait_ns=120)
+                for gpu, overlap, ok in ((300, 100, True), (300, 101, False), (50, 50, True), (50, 51, False)):
+                    sample = dict(timed, expert_independent_gpu_ns=gpu, expert_overlap_ns=overlap)
+                    runtime_status(expert_report(sample, mib), ok)
+                for unavailable, gpu, ok in ((1, 0, True), (1, 1, False), (2, 0, False), (2**64 - 1, 0, False)):
+                    sample = dict(timed, expert_misses=2, expert_gpu_unavailable=unavailable,
+                                  expert_independent_gpu_ns=gpu)
+                    runtime_status(expert_report(sample, mib), ok)
                 for completed, unavailable, ok in ((4, 0, False), (5, 1, True), (5, 2, False), (6, 2, True)):
                     batch = dict(one, expert_misses=6, expert_read_bytes=completed * stride,
                                  expert_staging_bound=8 * stride, expert_disk_unavailable=unavailable)
                     runtime_status(expert_report(batch, mib), ok)
+                    gpu_batch = dict(batch, expert_disk_unavailable=0, expert_gpu_unavailable=unavailable)
+                    runtime_status(expert_report(gpu_batch, mib), ok)
                 # A failed slot loses its slot count, but still reports its previous reads.
                 retained = dict(failed, expert_misses=1, expert_read_bytes=stride, expert_staging_bound=stride)
                 runtime_status(dict(expert_report(retained, mib), device_bytes=2), True)

@@ -424,12 +424,14 @@ namespace {
         const auto reads = bounded("expert_read_bytes", maximum);
         const auto staging = bounded("expert_staging_bound", maximum);
         const auto packed = bounded("expert_packed_planes", maximum);
-        const auto unavailable = bounded("expert_disk_unavailable", maximum);
+        const auto disk_unavailable = bounded("expert_disk_unavailable", maximum);
         const auto disk = bounded("expert_worker_disk_bytes", maximum);
-        bounded("expert_load_ns", reads ? maximum : 0);
-        bounded("expert_overlap_ns", bounded("expert_independent_gpu_ns", maximum));
-        bounded("expert_gpu_unavailable", maximum);
-        bounded("expert_wait_ns", maximum);
+        // The worker publishes reads before joining the load and sampling GPU windows.
+        const auto load = bounded("expert_load_ns", reads ? maximum : 0);
+        bounded("expert_wait_ns", reads ? maximum : 0);
+        const auto gpu = bounded("expert_independent_gpu_ns", reads ? maximum : 0);
+        bounded("expert_overlap_ns", std::min(load, gpu));
+        const auto gpu_unavailable = bounded("expert_gpu_unavailable", maximum);
 
         // Misses are published before I/O. Only completed batches publish all three
         // projections, their staging peak and one disk sample under the ledger lock.
@@ -441,7 +443,7 @@ namespace {
                 return false;
             }
             if (!completed) {
-                return !staging && !unavailable && !disk;
+                return !staging && !disk_unavailable && !disk && !gpu_unavailable;
             }
             // Double buffering requires at least one batch with five or more misses.
             const bool pipeline = staging == 8 * stride;
@@ -449,7 +451,12 @@ namespace {
                 return false;
             }
             const auto max_batches = completed - (pipeline ? 4 : 0);
-            return unavailable <= max_batches && (!disk || unavailable < max_batches);
+            // Each batch has one disk sample and at most one GPU window. A nonzero
+            // measurement needs a successful sample in addition to any failures.
+            auto fits = [max_batches](uint64_t unavailable, uint64_t measured) {
+                return unavailable <= max_batches && (!measured || unavailable < max_batches);
+            };
+            return fits(disk_unavailable, disk) && fits(gpu_unavailable, gpu);
         };
         // The report omits bit width. Slot count and statistics must fit the same layout.
         check(matches_layout(4) || matches_layout(8), error);
