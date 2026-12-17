@@ -31,8 +31,8 @@ SOFTWARE.
 */
 
 inline void tensor_reference_routing_top8(const device float* logits, device float* probabilities,
-                                         device float* weights, device uint* ids, device atomic_uint* status,
-                                         constant RoutingParams& p, uint3 group, uint lane, uint width, uint3 size) {
+                                          device float* weights, device uint* ids, device atomic_uint* status,
+                                          constant RoutingParams& p, uint3 group, uint lane, uint width, uint3 size) {
     if (width != 32 || size.x != 32 || size.y != 1 || size.z != 1 || p.count != 256 || p.selected != 8 ||
         p.policy != 0 || group.x != 0 || group.y != 0 || group.z != 0) {
         if (lane == 0) {
@@ -111,10 +111,11 @@ inline void tensor_reference_routing_top8(const device float* logits, device flo
     }
 }
 
-kernel void tensor_qwen_routing_f32_msl400_v1(
-    const device float* logits [[buffer(0)]], device float* probabilities [[buffer(1)]],
-    device float* weights [[buffer(2)]], device uint* ids [[buffer(3)]], device atomic_uint* status [[buffer(4)]],
-    constant RoutingParams& p [[buffer(5)]], uint3 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]], uint3 size [[threads_per_threadgroup]]) {
+kernel void
+tensor_qwen_routing_f32_msl400_v1(const device float* logits [[buffer(0)]], device float* probabilities [[buffer(1)]],
+                                  device float* weights [[buffer(2)]], device uint* ids [[buffer(3)]],
+                                  device atomic_uint* status [[buffer(4)]], constant RoutingParams& p [[buffer(5)]],
+                                  uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                  uint width [[threads_per_simdgroup]], uint3 size [[threads_per_threadgroup]]) {
     tensor_reference_routing_top8(logits, probabilities, weights, ids, status, p, group, lane, width, size);
 }

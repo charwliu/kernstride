@@ -1,7 +1,7 @@
 /** @file @brief Reusable floating-point tensor kernels for Metal command graphs. */
 
-#include <metal_simdgroup_matrix>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include <metal_simdgroup_matrix>
 
 #include "kernels/gguf_sgmatrix.h"
 #include "kernels/split_reduce.h"
@@ -31,13 +31,13 @@ inline void tensor_repeat_row_f32_impl(const device float* input, device float* 
 }
 
 kernel void tensor_repeat_row_f32(const device float* input [[buffer(0)]], device float* output [[buffer(1)]],
-                                        constant uint2& shape [[buffer(2)]], uint3 index [[thread_position_in_grid]]) {
+                                  constant uint2& shape [[buffer(2)]], uint3 index [[thread_position_in_grid]]) {
     tensor_repeat_row_f32_impl<false>(input, output, shape, index);
 }
 
-kernel void tensor_repeat_row_bf16_rounded_f32(
-    const device float* input [[buffer(0)]], device float* output [[buffer(1)]],
-    constant uint2& shape [[buffer(2)]], uint3 index [[thread_position_in_grid]]) {
+kernel void
+tensor_repeat_row_bf16_rounded_f32(const device float* input [[buffer(0)]], device float* output [[buffer(1)]],
+                                   constant uint2& shape [[buffer(2)]], uint3 index [[thread_position_in_grid]]) {
     tensor_repeat_row_f32_impl<true>(input, output, shape, index);
 }
 
@@ -49,7 +49,8 @@ inline float tensor_gdn_reduce_state_dot(float4 partial) {
     return (sum.x + sum.y) + (sum.z + sum.w);
 }
 
-template <class Input> struct TensorGdnProjectedRow {
+template <class Input>
+struct TensorGdnProjectedRow {
     const device Input* qkv;
     const device Input* z;
     const device Input* alpha;
@@ -59,7 +60,8 @@ template <class Input> struct TensorGdnProjectedRow {
 
 using TensorGdnRow = TensorGdnProjectedRow<float>;
 
-template<class T> struct TensorGdnReplayStorage {
+template <class T>
+struct TensorGdnReplayStorage {
     device T* keys;
     device T* values;
     device float2* gates;
@@ -107,8 +109,7 @@ inline float2 tensor_gdn_bf16_gates(float alpha, float beta, float bias, float l
     const float sum = 1.f + exponential;
     const float logarithm = sum == 1.f ? exponential : exponential * (precise::log(sum) / (sum - 1.f));
     const float softplus = tensor_gdn_bf16_round(max(shifted, 0.f) + tensor_gdn_bf16_round(logarithm));
-    return float2(precise::exp(-(precise::exp(log_decay) * softplus)),
-                  tensor_bf16_sigmoid(beta));
+    return float2(precise::exp(-(precise::exp(log_decay) * softplus)), tensor_bf16_sigmoid(beta));
 }
 
 inline float tensor_gate_sigmoid_fp32(float x) {
@@ -122,8 +123,8 @@ inline float tensor_gdn_silu_bf16(float sum) {
 
 inline float2 tensor_tiled_gdn_gates(float alpha, float beta, float bias, float decay_scale) {
     const float shifted = float(bfloat(float(bfloat(alpha)) + bias));
-    const float softplus = float(bfloat(max(shifted, 0.f) +
-        fast::log2(1.f + fast::exp2(-1.44269504089f * abs(shifted))) * 0.69314718056f));
+    const float softplus = float(
+        bfloat(max(shifted, 0.f) + fast::log2(1.f + fast::exp2(-1.44269504089f * abs(shifted))) * 0.69314718056f));
     return float2(fast::exp(decay_scale * softplus), float(bfloat(tensor_gate_sigmoid_fp32(float(bfloat(beta))))));
 }
 
@@ -132,8 +133,9 @@ inline float2 tensor_gdn_gates_fp32(float alpha, float beta, float bias, float l
 }
 
 template <bool Fp32 = false>
-inline void tensor_gdn_prefill_qkv_bf16_impl(const device float* qkv, const device float* history,
-    const device uchar* weights, device bfloat* output, uint2 p, uint2 group, uint lane) {
+inline void
+tensor_gdn_prefill_qkv_bf16_impl(const device float* qkv, const device float* history, const device uchar* weights,
+                                 device bfloat* output, uint2 p, uint2 group, uint lane) {
     const uint col = group.x * 128;
     float value[4];
     float squares = 0.f;
@@ -142,35 +144,42 @@ inline void tensor_gdn_prefill_qkv_bf16_impl(const device float* qkv, const devi
         float sum = 0.f;
         for (uint tap = 0; tap < 4; ++tap) {
             const uint step = group.y + tap;
-            const float sample = step < 3 ? history[3 * channel + step]
-                                          : qkv[ulong(step - 3) * p.y + channel];
+            const float sample = step < 3 ? history[3 * channel + step] : qkv[ulong(step - 3) * p.y + channel];
             sum += float(bfloat(sample)) * tensor_graph_bf16(weights, 4 * channel + tap);
         }
         value[i] = Fp32 ? tensor_gdn_silu_bf16(sum) : tensor_gdn_bf16_convolved(sum);
-        if constexpr (Fp32) squares += simd_sum(value[i] * value[i]);
-        else squares = float(bfloat(squares + float(bfloat(value[i] * value[i]))));
+        if constexpr (Fp32) {
+            squares += simd_sum(value[i] * value[i]);
+        } else {
+            squares = float(bfloat(squares + float(bfloat(value[i] * value[i]))));
+        }
     }
-    const float inverse = group.x < 2 * p.x ? (Fp32 ? rsqrt(squares / 128.f + 1e-6f) : tensor_gdn_bf16_l2(squares)) : 1.f;
+    const float inverse =
+        group.x < 2 * p.x ? (Fp32 ? rsqrt(squares / 128.f + 1e-6f) : tensor_gdn_bf16_l2(squares)) : 1.f;
     const float query_scale = float(bfloat(0x1.6a09e6p-4f));
     for (uint i = 0; i < 4; ++i) {
         const float normalized = float(bfloat(value[i] * inverse));
         const uint channel = col + (Fp32 ? i * 32 + lane : lane * 4 + i);
-        const float scale = Fp32 ? (group.x < p.x ? 0.0078125f : group.x < 2 * p.x ? 0.08838834765f : 1.f)
+        const float scale = Fp32 ? (group.x < p.x       ? 0.0078125f
+                                    : group.x < 2 * p.x ? 0.08838834765f
+                                                        : 1.f)
                                  : (group.x < p.x ? query_scale : 1.f);
         output[ulong(group.y) * p.y + channel] = bfloat(normalized * scale);
     }
 }
 
-kernel void tensor_gdn_prep_bf16(
-    const device float* qkv [[buffer(0)]], const device float* history [[buffer(1)]],
-    const device uchar* weights [[buffer(2)]], device bfloat* output [[buffer(3)]],
-    const device float* alpha [[buffer(4)]], const device float* beta [[buffer(5)]],
-    const device uchar* bias [[buffer(6)]], const device uchar* log_decay [[buffer(7)]],
-    device float2* gates [[buffer(8)]], device atomic_uint* status [[buffer(9)]],
-    constant uint4& p [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    if (p.w) tensor_gdn_prefill_qkv_bf16_impl<true>(qkv, history, weights, output, p.xy, group, lane);
-    else tensor_gdn_prefill_qkv_bf16_impl(qkv, history, weights, output, p.xy, group, lane);
+kernel void tensor_gdn_prep_bf16(const device float* qkv [[buffer(0)]], const device float* history [[buffer(1)]],
+                                 const device uchar* weights [[buffer(2)]], device bfloat* output [[buffer(3)]],
+                                 const device float* alpha [[buffer(4)]], const device float* beta [[buffer(5)]],
+                                 const device uchar* bias [[buffer(6)]], const device uchar* log_decay [[buffer(7)]],
+                                 device float2* gates [[buffer(8)]], device atomic_uint* status [[buffer(9)]],
+                                 constant uint4& p [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    if (p.w) {
+        tensor_gdn_prefill_qkv_bf16_impl<true>(qkv, history, weights, output, p.xy, group, lane);
+    } else {
+        tensor_gdn_prefill_qkv_bf16_impl(qkv, history, weights, output, p.xy, group, lane);
+    }
     if (group.x == 0) {
         for (uint head = lane; head < p.z; head += 32) {
             const ulong offset = ulong(group.y) * p.z + head;
@@ -183,13 +192,12 @@ kernel void tensor_gdn_prep_bf16(
     }
 }
 
-kernel void tensor_gdn_scan_bf16(
-    const device bfloat4* qkv [[buffer(0)]], const device float2* gates [[buffer(1)]],
-    device float4* banks [[buffer(2)]], device float* output [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]], const device uint* active [[buffer(5)]],
-    const device float* projected [[buffer(6)]], device float* history [[buffer(7)]],
-    constant uint& tokens [[buffer(8)]],
-    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void tensor_gdn_scan_bf16(const device bfloat4* qkv [[buffer(0)]], const device float2* gates [[buffer(1)]],
+                                 device float4* banks [[buffer(2)]], device float* output [[buffer(3)]],
+                                 device atomic_uint* status [[buffer(4)]], const device uint* active [[buffer(5)]],
+                                 const device float* projected [[buffer(6)]], device float* history [[buffer(7)]],
+                                 constant uint& tokens [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
     constexpr uint block = 12;
     // Each group handles 16 value rows, eight lanes per register-resident state row.
     const uint lane = tid % 8, local_row = tid / 8, head = group.y;
@@ -197,7 +205,9 @@ kernel void tensor_gdn_scan_bf16(
     // commit the next one without a separate launch or a cross-group hazard.
     if (tid < 32) {
         const uint channel = head * 256 + group.x * 32 + tid;
-        for (uint i = 0; i < 3; ++i) history[3 * channel + i] = projected[(tokens - 3 + i) * 8192 + channel];
+        for (uint i = 0; i < 3; ++i) {
+            history[3 * channel + i] = projected[(tokens - 3 + i) * 8192 + channel];
+        }
     }
     const uint row = head * 128 + group.x * 16 + local_row;
     const uint q_base = (head / 2) * 32;
@@ -211,7 +221,7 @@ kernel void tensor_gdn_scan_bf16(
     threadgroup float result[block * 16];
     for (uint start = 0; start < tokens; start += block) {
         const uint count = min(block, tokens - start);
-        #pragma unroll
+#pragma unroll
         for (uint i = tid; i < block * 32; i += 128) {
             const uint t = i / 32, col = i % 32;
             if (t < count) {
@@ -229,26 +239,26 @@ kernel void tensor_gdn_scan_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float4 next_key[4];
-        #pragma unroll
+#pragma unroll
         for (uint d = 0; d < 4; ++d) {
             next_key[d] = float4(k[d * 8 + lane]);
         }
         float2 next_gate = step_gate[0];
         float next_value = float(v[local_row / 4][local_row % 4]);
-        #pragma unroll
+#pragma unroll
         for (uint t = 0; t < block; ++t) {
             if (t >= count) {
                 break;
             }
             float4 key[4];
-            #pragma unroll
+#pragma unroll
             for (uint d = 0; d < 4; ++d) {
                 key[d] = next_key[d];
             }
             const float2 gate = next_gate;
             const float value = next_value;
             if (t + 1 < count) {
-                #pragma unroll
+#pragma unroll
                 for (uint d = 0; d < 4; ++d) {
                     next_key[d] = float4(k[(t + 1) * 32 + d * 8 + lane]);
                 }
@@ -256,7 +266,7 @@ kernel void tensor_gdn_scan_bf16(
                 next_value = float(v[(t + 1) * 4 + local_row / 4][local_row % 4]);
             }
             float2 dot_key = 0.f;
-            #pragma unroll
+#pragma unroll
             for (uint d = 0; d < 4; ++d) {
                 state[d] *= gate.x;
                 dot_key = fma(state[d].xy, key[d].xy, dot_key);
@@ -268,7 +278,7 @@ kernel void tensor_gdn_scan_bf16(
             prediction += simd_shuffle_xor(prediction, 1);
             const float delta = (value - prediction) * gate.y;
             float2 dot_query = 0.f;
-            #pragma unroll
+#pragma unroll
             for (uint d = 0; d < 4; ++d) {
                 const float4 query = float4(q[t * 32 + d * 8 + lane]);
                 state[d] = fma(key[d], float4(delta), state[d]);
@@ -293,7 +303,7 @@ kernel void tensor_gdn_scan_bf16(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    #pragma unroll
+#pragma unroll
     for (uint d = 0; d < 4; ++d) {
         if (!all(isfinite(state[d]))) {
             atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
@@ -302,10 +312,10 @@ kernel void tensor_gdn_scan_bf16(
     }
 }
 
-kernel void tensor_gdn_output_gate_bf16(
-    const device float* delta [[buffer(0)]], const device float* z [[buffer(1)]],
-    const device uchar* gain [[buffer(2)]], device bfloat* output [[buffer(3)]],
-    constant uint& fp32 [[buffer(4)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void tensor_gdn_output_gate_bf16(const device float* delta [[buffer(0)]], const device float* z [[buffer(1)]],
+                                        const device uchar* gain [[buffer(2)]], device bfloat* output [[buffer(3)]],
+                                        constant uint& fp32 [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
     const ulong base = ulong(row) * 128;
     float values[4];
     float squares = 0.f;
@@ -314,8 +324,7 @@ kernel void tensor_gdn_output_gate_bf16(
         values[i] = float(bfloat(delta[base + d]));
         squares += fp32 ? simd_sum(values[i] * values[i]) : values[i] * values[i];
     }
-    const float inverse = fp32 ? rsqrt(squares / 128.f + 1e-6f)
-                               : precise::rsqrt(simd_sum(squares) / 128.f + 1e-6f);
+    const float inverse = fp32 ? rsqrt(squares / 128.f + 1e-6f) : precise::rsqrt(simd_sum(squares) / 128.f + 1e-6f);
     for (uint i = 0; i < 4; ++i) {
         const uint d = fp32 ? i * 32 + lane : lane * 4 + i;
         const float scaled = values[i] * inverse;
@@ -333,20 +342,19 @@ inline float tensor_gdn_dot4(float4 x, float4 y) {
 }
 
 inline float tensor_gdn_reduce_bf16_state_dot(const thread float (&part)[8]) {
-    float sum = ((part[0] + part[1]) + (part[2] + part[3])) +
-                ((part[4] + part[5]) + (part[6] + part[7]));
+    float sum = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
     sum += simd_shuffle_xor(sum, 1);
     sum += simd_shuffle_xor(sum, 2);
     return sum;
 }
 
 template <bool Bf16>
-inline void tensor_gdn_update_state(thread float4 (&state)[8], const thread float4 (&key)[8],
-                                     float input, float2 gate) {
+inline void
+tensor_gdn_update_state(thread float4 (&state)[8], const thread float4 (&key)[8], float input, float2 gate) {
     float prediction;
     if constexpr (Bf16) {
         float partial[8];
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 8; ++i) {
             state[i] *= gate.x;
             partial[i] = tensor_gdn_dot4(state[i], key[i]);
@@ -354,7 +362,7 @@ inline void tensor_gdn_update_state(thread float4 (&state)[8], const thread floa
         prediction = tensor_gdn_reduce_bf16_state_dot(partial);
     } else {
         float4 partial = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 8; ++i) {
             state[i] *= gate.x;
             partial = fma(state[i], key[i], partial);
@@ -362,25 +370,26 @@ inline void tensor_gdn_update_state(thread float4 (&state)[8], const thread floa
         prediction = tensor_gdn_reduce_state_dot(partial);
     }
     const float delta = (input - prediction) * gate.y;
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 8; ++i) {
         state[i] = fma(key[i], float4(delta), state[i]);
     }
 }
 
-inline void tensor_gdn_fold_tape(thread float4 (&state)[8], const device float* keys,
-                                  const device float* values, const device float2* gates,
-                                  uint query_heads, uint value_heads, uint head, uint row,
-                                  uint lane_offset, uint keep) {
+inline void tensor_gdn_fold_tape(thread float4 (&state)[8], const device float* keys, const device float* values,
+                                 const device float2* gates, uint query_heads, uint value_heads, uint head, uint row,
+                                 uint lane_offset, uint keep) {
     const uint key_head = head / (value_heads / query_heads);
     for (uint step = 0; step < keep; ++step) {
-        const auto key_row = reinterpret_cast<const device float4*>(keys) +
-                             (step * query_heads + key_head) * 32 + lane_offset;
+        const auto key_row =
+            reinterpret_cast<const device float4*>(keys) + (step * query_heads + key_head) * 32 + lane_offset;
         float4 key[8];
-        #pragma unroll
-        for (uint i = 0; i < 8; ++i) key[i] = key_row[i];
-        tensor_gdn_update_state<true>(state, key, values[(step * value_heads + head) * 128 + row],
-                                      gates[step * value_heads + head]);
+#pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            key[i] = key_row[i];
+        }
+        tensor_gdn_update_state<true>(
+            state, key, values[(step * value_heads + head) * 128 + row], gates[step * value_heads + head]);
     }
 }
 
@@ -392,7 +401,9 @@ inline void tensor_tiled_gdn_update_lane(thread float4& state, float4 key, float
         prediction += state[i] * key[i];
     }
     const float difference = (value - simd_sum(prediction)) * gate.y;
-    for (uint i = 0; i < 4; ++i) state[i] += key[i] * difference;
+    for (uint i = 0; i < 4; ++i) {
+        state[i] += key[i] * difference;
+    }
 }
 
 struct TensorGdnPending {
@@ -401,14 +412,16 @@ struct TensorGdnPending {
     float2 gates;
 };
 
-template<class T>
-inline void tensor_tiled_gdn_fold_lane(thread float4& state, const device T* keys, const device T* values,
-                                        const device float2* gates, uint3 heads, uint head, uint row,
-                                        uint lane, uint keep, uint path = 0,
-                                        threadgroup const TensorGdnPending* pending = nullptr) {
+template <class T>
+inline void
+tensor_tiled_gdn_fold_lane(thread float4& state, const device T* keys, const device T* values,
+                           const device float2* gates, uint3 heads, uint head, uint row, uint lane, uint keep,
+                           uint path = 0, threadgroup const TensorGdnPending* pending = nullptr) {
     if (pending) {
-        for (uint i = 0; i < keep; ++i)
-            tensor_tiled_gdn_update_lane(state, float4(pending[i].keys[lane]), float(pending[i].values[row]), pending[i].gates);
+        for (uint i = 0; i < keep; ++i) {
+            tensor_tiled_gdn_update_lane(
+                state, float4(pending[i].keys[lane]), float(pending[i].values[row]), pending[i].gates);
+        }
         return;
     }
     const uint key_head = head / heads.y;
@@ -416,17 +429,17 @@ inline void tensor_tiled_gdn_fold_lane(thread float4& state, const device T* key
         const uint step = path ? ctz(path) : i;
         path &= path - 1;
         const auto key = reinterpret_cast<const device vec<T, 4>*>(keys) + (step * heads.x + key_head) * 32;
-        tensor_tiled_gdn_update_lane(state, float4(key[lane]), float(values[(step * heads.z + head) * 128 + row]),
-                                      gates[step * heads.z + head]);
+        tensor_tiled_gdn_update_lane(
+            state, float4(key[lane]), float(values[(step * heads.z + head) * 128 + row]), gates[step * heads.z + head]);
     }
 }
 
 // A Splash decode chain assigns one SIMD group to each recurrent state row.
 template <uint Steps>
-inline void tensor_tiled_gdn_decode_scan(
-    threadgroup float (&qkv)[Steps][3][128], threadgroup float2 (&gates)[Steps],
-    threadgroup float (&delta)[Steps][128], const device float4* initial, device float4* memory,
-    uint steps, uint head, uint simd, uint lane, device atomic_uint* status) {
+inline void tensor_tiled_gdn_decode_scan(threadgroup float (&qkv)[Steps][3][128], threadgroup float2 (&gates)[Steps],
+                                         threadgroup float (&delta)[Steps][128], const device float4* initial,
+                                         device float4* memory, uint steps, uint head, uint simd, uint lane,
+                                         device atomic_uint* status) {
     bool valid = true;
     for (uint row = simd; row < 128; row += 16) {
         const uint offset = (head * 128 + row) * 32 + lane;
@@ -436,12 +449,16 @@ inline void tensor_tiled_gdn_decode_scan(
             tensor_tiled_gdn_update_lane(state, key, qkv[step][2][row], gates[step]);
             const auto query = reinterpret_cast<threadgroup const float4*>(qkv[step][0])[lane];
             const float output = simd_sum(tensor_gdn_dot4(state, query));
-            if (lane == 0) delta[step][row] = float(bfloat(output));
+            if (lane == 0) {
+                delta[step][row] = float(bfloat(output));
+            }
         }
         memory[offset] = state;
         valid &= all(isfinite(state));
     }
-    if (!valid) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+    if (!valid) {
+        atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+    }
 }
 
 // A retained chain publishes the committed state, then advances a register
@@ -449,25 +466,30 @@ inline void tensor_tiled_gdn_decode_scan(
 // branch of the native tree entry; accepting a tape never stores speculative
 // state in the committed bank.
 template <uint Steps, class Delta, class T>
-inline void tensor_tiled_gdn_retained_chain(
-    threadgroup float (&qkv)[Steps][3][128], threadgroup float2 (&gates)[Steps],
-    threadgroup Delta (&delta)[Steps][128], const device float4* initial, device float4* memory,
-    const device T* retained_keys, const device T* retained_values, const device float2* retained_gates,
-    uint3 heads, uint head, uint simd, uint lane, uint steps, uint keep, device atomic_uint* status, uint pending_path = 0,
-    threadgroup const TensorGdnPending* pending = nullptr) {
+inline void
+tensor_tiled_gdn_retained_chain(threadgroup float (&qkv)[Steps][3][128], threadgroup float2 (&gates)[Steps],
+                                threadgroup Delta (&delta)[Steps][128], const device float4* initial,
+                                device float4* memory, const device T* retained_keys, const device T* retained_values,
+                                const device float2* retained_gates, uint3 heads, uint head, uint simd, uint lane,
+                                uint steps, uint keep, device atomic_uint* status, uint pending_path = 0,
+                                threadgroup const TensorGdnPending* pending = nullptr) {
     for (uint row = simd; row < 128; row += 16) {
         const uint offset = (head * 128 + row) * 32 + lane;
         float4 state = initial[offset];
-        tensor_tiled_gdn_fold_lane(state, retained_keys, retained_values, retained_gates, heads,
-                                  head, row, lane, keep, pending_path, pending);
+        tensor_tiled_gdn_fold_lane(
+            state, retained_keys, retained_values, retained_gates, heads, head, row, lane, keep, pending_path, pending);
         memory[offset] = state;
-        if (!all(isfinite(state))) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        if (!all(isfinite(state))) {
+            atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        }
         for (uint step = 0; step < steps; ++step) {
             const auto key = reinterpret_cast<threadgroup const float4*>(qkv[step][1])[lane];
             tensor_tiled_gdn_update_lane(state, key, qkv[step][2][row], gates[step]);
             const auto query = reinterpret_cast<threadgroup const float4*>(qkv[step][0])[lane];
             const float result = simd_sum(tensor_gdn_dot4(state, query));
-            if (!lane) delta[step][row] = Delta(bfloat(result));
+            if (!lane) {
+                delta[step][row] = Delta(bfloat(result));
+            }
         }
     }
 }
@@ -487,8 +509,10 @@ inline TensorGdnTreeSlot tensor_gdn_tree_slot(device float* storage, uint q, uin
     auto history = storage + bank * (3 * channels + inputs + keys + values + rows * v * 2);
     auto projected = history + 3 * channels;
     auto k = projected + inputs;
-    return {history, reinterpret_cast<device bfloat*>(projected),
-            {reinterpret_cast<device bfloat*>(k), reinterpret_cast<device bfloat*>(k + keys),
+    return {history,
+            reinterpret_cast<device bfloat*>(projected),
+            {reinterpret_cast<device bfloat*>(k),
+             reinterpret_cast<device bfloat*>(k + keys),
              reinterpret_cast<device float2*>(k + keys + values)}};
 }
 
@@ -511,15 +535,20 @@ inline float3 tensor_gdn_tree_history(TensorGdnTreeSlot previous, uint path, uin
 
 template <uint Steps, bool Bf16, bool Fp32, class Input>
 inline float tensor_gdn_convolve_channel(const thread TensorGdnProjectedRow<Input> (&rows)[Steps],
-                                         const device float* history, const device uchar* weights,
-                                         uint channel, uint step, const device uint4* tree, float3 carry, bool use_carry) {
+                                         const device float* history, const device uchar* weights, uint channel,
+                                         uint step, const device uint4* tree, float3 carry, bool use_carry) {
     const uint depth = tree ? tree[step].z : step;
     float sum = 0.f;
     for (uint tap = 0; tap < 3; ++tap) {
         const uint source = tap + depth;
         uint row = step;
-        if (tree && source >= 3) for (uint n = tap; n < 3; ++n) row = tree[row].y;
-        const float x = source < 3 ? (use_carry ? carry[source] : history[channel * 3 + source]) : float(rows[tree ? row : source - 3].qkv[channel]);
+        if (tree && source >= 3) {
+            for (uint n = tap; n < 3; ++n) {
+                row = tree[row].y;
+            }
+        }
+        const float x = source < 3 ? (use_carry ? carry[source] : history[channel * 3 + source])
+                                   : float(rows[tree ? row : source - 3].qkv[channel]);
         sum += (Bf16 ? tensor_gdn_bf16_round(x) : x) * tensor_graph_bf16(weights, channel * 4 + tap);
     }
     const float x = rows[step].qkv[channel];
@@ -531,44 +560,54 @@ inline float tensor_gdn_convolve_channel(const thread TensorGdnProjectedRow<Inpu
 // recurrent outputs, and gates stay in threadgroup memory.
 template <uint Steps, bool Bf16 = false, bool Fp32 = false, bool Retained = false, bool Table16 = false,
           bool Tree = false, bool SimdScan = false, class Input, class Decay, class Delta, class T = float>
-inline void tensor_gdn_verify(
-    const thread TensorGdnProjectedRow<Input> (&rows)[Steps], const device uchar* conv, const device float* history,
-    const device uchar* dt, const device Decay* decay_weights, const device uchar* norm, const device float4* initial,
-    device float4* memory, device atomic_uint* status,
-    uint4 p, uint head, uint simd, uint lane, threadgroup float (&qkv)[Steps][3][128],
-    threadgroup Delta (&delta)[Steps][128], threadgroup float2 (&gates)[Steps], TensorGdnReplayStorage<T> replay,
-    uint steps = Steps, const device T* retained_keys = nullptr, const device T* retained_values = nullptr,
-    const device float2* retained_gates = nullptr, uint keep = 0,
-    device bfloat* table = nullptr, device float* sums = nullptr,
-    const device uint4* tree = nullptr, bool plain = false, uint pending_path = 0,
-    device bfloat* next_inputs = nullptr, TensorGdnTreeSlot previous = {}, device float* next_history = nullptr,
-    threadgroup TensorGdnPending* pending = nullptr) {
+inline void
+tensor_gdn_verify(const thread TensorGdnProjectedRow<Input> (&rows)[Steps], const device uchar* conv,
+                  const device float* history, const device uchar* dt, const device Decay* decay_weights,
+                  const device uchar* norm, const device float4* initial, device float4* memory,
+                  device atomic_uint* status, uint4 p, uint head, uint simd, uint lane,
+                  threadgroup float (&qkv)[Steps][3][128], threadgroup Delta (&delta)[Steps][128],
+                  threadgroup float2 (&gates)[Steps], TensorGdnReplayStorage<T> replay, uint steps = Steps,
+                  const device T* retained_keys = nullptr, const device T* retained_values = nullptr,
+                  const device float2* retained_gates = nullptr, uint keep = 0, device bfloat* table = nullptr,
+                  device float* sums = nullptr, const device uint4* tree = nullptr, bool plain = false,
+                  uint pending_path = 0, device bfloat* next_inputs = nullptr, TensorGdnTreeSlot previous = {},
+                  device float* next_history = nullptr, threadgroup TensorGdnPending* pending = nullptr) {
     const uint key_head = head / p.y, q_width = p.x * 128;
     if (pending && simd < keep) {
         uint mask = pending_path;
-        for (uint i = 0; i < simd; ++i) mask &= mask - 1;
+        for (uint i = 0; i < simd; ++i) {
+            mask &= mask - 1;
+        }
         const uint slot = ctz(mask);
         threadgroup auto& item = pending[simd];
         item.keys[lane] = reinterpret_cast<const device bfloat4*>(retained_keys)[(slot * p.x + key_head) * 32 + lane];
-        for (uint d = lane; d < 128; d += 32) item.values[d] = bfloat(retained_values[(slot * p.z + head) * 128 + d]);
-        if (!lane) item.gates = retained_gates[slot * p.z + head];
+        for (uint d = lane; d < 128; d += 32) {
+            item.values[d] = bfloat(retained_values[(slot * p.z + head) * 128 + d]);
+        }
+        if (!lane) {
+            item.gates = retained_gates[slot * p.z + head];
+        }
     }
     for (uint job = simd; job < steps * 3; job += 16) {
         const uint step = job / 3, part = job % 3;
         const uint base = part == 2 ? 2 * q_width + head * 128 : part * q_width + key_head * 128;
         float samples[4], squares = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 4; ++i) {
             const uint d = Bf16 && !Fp32 ? lane * 4 + i : lane + i * 32;
-            if (next_inputs && (part == 2 || head % p.y == 0))
+            if (next_inputs && (part == 2 || head % p.y == 0)) {
                 next_inputs[step * (2 * q_width + p.z * 128) + base + d] = bfloat(rows[step].qkv[base + d]);
+            }
             float3 carry = 0;
             if (next_history && tree[step].z < 3) {
                 const uint c = base + d;
                 carry = pending_path ? tensor_gdn_tree_history(previous, pending_path, (2 * p.x + p.z) * 128, c)
                                      : float3(history[3 * c], history[3 * c + 1], history[3 * c + 2]);
-                if (!step && (part == 2 || head % p.y == 0))
-                    for (uint t = 0; t < 3; ++t) next_history[3 * c + t] = carry[t];
+                if (!step && (part == 2 || head % p.y == 0)) {
+                    for (uint t = 0; t < 3; ++t) {
+                        next_history[3 * c + t] = carry[t];
+                    }
+                }
             }
             samples[i] = tensor_gdn_convolve_channel<Steps, Bf16, Fp32>(
                 rows, history, conv, base + d, step, Tree ? tree : nullptr, carry, next_history != nullptr);
@@ -580,17 +619,20 @@ inline void tensor_gdn_verify(
                 squares += samples[i] * samples[i];
             }
         }
-        const float factor = part < 2 ?
-            (Fp32 ? rsqrt(squares / 128.f + 1e-6f) :
-             Bf16 ? tensor_gdn_bf16_l2(squares) : 1.f / sqrt(simd_sum(squares) + 1e-6f)) : 1.f;
-        #pragma unroll
+        const float factor = part < 2 ? (Fp32   ? rsqrt(squares / 128.f + 1e-6f)
+                                         : Bf16 ? tensor_gdn_bf16_l2(squares)
+                                                : 1.f / sqrt(simd_sum(squares) + 1e-6f))
+                                      : 1.f;
+#pragma unroll
         for (uint i = 0; i < 4; ++i) {
             const uint d = Bf16 && !Fp32 ? lane * 4 + i : lane + i * 32;
             float value = samples[i] * factor;
             if constexpr (Bf16) {
                 value = tensor_gdn_bf16_round(value);
                 if constexpr (Fp32) {
-                    if (part < 2) value = tensor_gdn_bf16_round(value * (part == 0 ? 0.0078125f : 0.08838834765f));
+                    if (part < 2) {
+                        value = tensor_gdn_bf16_round(value * (part == 0 ? 0.0078125f : 0.08838834765f));
+                    }
                 } else if (part == 0) {
                     value = tensor_gdn_bf16_round(value * float(bfloat(0x1.6a09e6p-4f)));
                 }
@@ -618,7 +660,8 @@ inline void tensor_gdn_verify(
             if constexpr (Fp32) {
                 gates[lane] = tensor_gdn_gates_fp32(alpha, b, bias, log_decay);
             } else if constexpr (Bf16) {
-                gates[lane] = tensor_gdn_bf16_gates(tensor_gdn_bf16_round(alpha), tensor_gdn_bf16_round(b), bias, log_decay);
+                gates[lane] =
+                    tensor_gdn_bf16_gates(tensor_gdn_bf16_round(alpha), tensor_gdn_bf16_round(b), bias, log_decay);
             } else {
                 gates[lane] = tensor_gdn_shifted_gates_f32(a, b, log_decay);
             }
@@ -638,19 +681,45 @@ inline void tensor_gdn_verify(
         static_assert(Retained && Bf16 && Fp32);
         // Each row starts from its parent's FP32 state. Keep a single live
         // state on chains, and only save parent states when a sibling needs them.
-        const bool chain = simd_all(lane >= steps ||
-            (tree[min(lane, steps - 1)].x & ((2u << lane) - 1u)) == ((2u << lane) - 1u));
+        const bool chain =
+            simd_all(lane >= steps || (tree[min(lane, steps - 1)].x & ((2u << lane) - 1u)) == ((2u << lane) - 1u));
         if (chain) {
-            tensor_tiled_gdn_retained_chain(qkv, gates, delta, initial, memory,
-                retained_keys, retained_values, retained_gates, p.xyz, head, simd, lane, steps, keep, status, pending_path, pending);
+            tensor_tiled_gdn_retained_chain(qkv,
+                                            gates,
+                                            delta,
+                                            initial,
+                                            memory,
+                                            retained_keys,
+                                            retained_values,
+                                            retained_gates,
+                                            p.xyz,
+                                            head,
+                                            simd,
+                                            lane,
+                                            steps,
+                                            keep,
+                                            status,
+                                            pending_path,
+                                            pending);
         } else {
             for (uint row = simd; row < 128; row += 16) {
                 const uint offset = (head * 128 + row) * 32 + lane;
                 float4 committed = initial[offset];
-                tensor_tiled_gdn_fold_lane(committed, retained_keys, retained_values, retained_gates,
-                                           p.xyz, head, row, lane, keep, pending_path, pending);
+                tensor_tiled_gdn_fold_lane(committed,
+                                           retained_keys,
+                                           retained_values,
+                                           retained_gates,
+                                           p.xyz,
+                                           head,
+                                           row,
+                                           lane,
+                                           keep,
+                                           pending_path,
+                                           pending);
                 memory[offset] = committed;
-                if (!all(isfinite(committed))) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+                if (!all(isfinite(committed))) {
+                    atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+                }
                 float4 path[Steps];
                 for (uint step = 0; step < steps; ++step) {
                     float4 state = tree[step].z ? path[tree[step].y] : committed;
@@ -659,43 +728,64 @@ inline void tensor_gdn_verify(
                     path[step] = state;
                     const auto query = reinterpret_cast<threadgroup const float4*>(qkv[step][0])[lane];
                     const float reduced = simd_sum(tensor_gdn_dot4(state, query));
-                    if (!lane) delta[step][row] = Delta(bfloat(reduced));
+                    if (!lane) {
+                        delta[step][row] = Delta(bfloat(reduced));
+                    }
                 }
             }
         }
     } else if constexpr (Retained && Bf16 && Fp32) {
-        tensor_tiled_gdn_retained_chain(qkv, gates, delta, initial, memory,
-            retained_keys, retained_values, retained_gates, p.xyz, head, simd, lane, steps, keep, status, pending_path, pending);
+        tensor_tiled_gdn_retained_chain(qkv,
+                                        gates,
+                                        delta,
+                                        initial,
+                                        memory,
+                                        retained_keys,
+                                        retained_values,
+                                        retained_gates,
+                                        p.xyz,
+                                        head,
+                                        simd,
+                                        lane,
+                                        steps,
+                                        keep,
+                                        status,
+                                        pending_path,
+                                        pending);
     } else {
         const uint row = simd * 8 + lane / 4, component = lane % 4;
         constexpr uint stride = Bf16 ? 1 : 4;
         const uint lane_offset = Bf16 ? component * 8 : component;
         const uint offset = (head * 128 + row) * 32 + lane_offset;
         float4 state[8];
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 8; ++i) {
             state[i] = initial[offset + i * stride];
         }
         if constexpr (Retained) {
             static_assert(Bf16 && Fp32);
-            tensor_gdn_fold_tape(state, retained_keys, retained_values, retained_gates, p.x, p.z, head, row,
-                                 lane_offset, keep);
-            #pragma unroll
-            for (uint i = 0; i < 8; ++i) memory[offset + i * stride] = state[i];
+            tensor_gdn_fold_tape(
+                state, retained_keys, retained_values, retained_gates, p.x, p.z, head, row, lane_offset, keep);
+#pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                memory[offset + i * stride] = state[i];
+            }
         }
         bool valid = true;
-        #pragma unroll
+#pragma unroll
         for (uint step = 0; step < steps; ++step) {
             const auto query = reinterpret_cast<threadgroup const float4*>(qkv[step][0]) + lane_offset;
             const auto prepared_key = reinterpret_cast<threadgroup const float4*>(qkv[step][1]) + lane_offset;
             float4 key[8];
-            #pragma unroll
-            for (uint i = 0; i < 8; ++i) key[i] = prepared_key[i * stride];
+#pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                key[i] = prepared_key[i * stride];
+            }
             tensor_gdn_update_state<Bf16>(state, key, qkv[step][2][row], gates[step]);
             float result;
             if constexpr (Bf16) {
                 float partial[8];
-                #pragma unroll
+#pragma unroll
                 for (uint i = 0; i < 8; ++i) {
                     valid &= all(isfinite(state[i]));
                     partial[i] = tensor_gdn_dot4(state[i], query[i]);
@@ -703,7 +793,7 @@ inline void tensor_gdn_verify(
                 result = tensor_gdn_bf16_round(tensor_gdn_reduce_bf16_state_dot(partial));
             } else {
                 float4 partial = 0.f;
-                #pragma unroll
+#pragma unroll
                 for (uint i = 0; i < 8; ++i) {
                     valid &= all(isfinite(state[i]));
                     partial = fma(state[i], query[i * stride], partial);
@@ -715,8 +805,10 @@ inline void tensor_gdn_verify(
             }
         }
         if constexpr (!Retained) {
-            #pragma unroll
-            for (uint i = 0; i < 8; ++i) memory[offset + i * stride] = state[i];
+#pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                memory[offset + i * stride] = state[i];
+            }
         }
         if (!valid) {
             atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
@@ -741,8 +833,11 @@ inline void tensor_gdn_verify(
             if constexpr (Fp32) {
                 const float normalized = float(bfloat(scaled * weight));
                 const float gated = float(bfloat(normalized * tensor_gate_sigmoid_fp32(float(bfloat(gate[d])))));
-                if constexpr (Table16) delta[simd][d] = Delta(gated);
-                else out[d] = gated;
+                if constexpr (Table16) {
+                    delta[simd][d] = Delta(gated);
+                } else {
+                    out[d] = gated;
+                }
             } else if constexpr (Bf16) {
                 const float normalized = tensor_gdn_bf16_round(tensor_gdn_bf16_round(scaled) * weight);
                 out[d] = tensor_gdn_bf16_round(normalized * tensor_gdn_precise_sigmoid(tensor_gdn_bf16_round(gate[d])));
@@ -756,8 +851,9 @@ inline void tensor_gdn_verify(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (plain) {
             device bfloat* output = table;
-            for (uint i = simd * 32 + lane; i < steps * 128; i += 512)
+            for (uint i = simd * 32 + lane; i < steps * 128; i += 512) {
                 output[(i / 128 * p.z + head) * 128 + i % 128] = bfloat(delta[i / 128][i % 128]);
+            }
             return;
         }
         if (simd < 8) {
@@ -772,17 +868,17 @@ inline void tensor_gdn_verify(
 }
 
 template <bool Bf16, uint FixedWidth = 0, bool Fp32 = false, class Decay = uchar>
-kernel void tensor_gdn_verify_packed(
-    const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
-    const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
-    const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
-    const device uchar* dt [[buffer(6)]], const device Decay* log_decay [[buffer(7)]],
-    const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
-    const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
-    device float* out [[buffer(12)]], device float* keys [[buffer(13)]],
-    device float* values [[buffer(14)]], device float2* replay_gates [[buffer(15)]],
-    constant uint4& p [[buffer(16)]], uint head [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_gdn_verify_packed(const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
+                         const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
+                         const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
+                         const device uchar* dt [[buffer(6)]], const device Decay* log_decay [[buffer(7)]],
+                         const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
+                         const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
+                         device float* out [[buffer(12)]], device float* keys [[buffer(13)]],
+                         device float* values [[buffer(14)]], device float2* replay_gates [[buffer(15)]],
+                         constant uint4& p [[buffer(16)]], uint head [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint max_steps = FixedWidth ? FixedWidth : 9;
     const uint steps = FixedWidth ? FixedWidth : p.w;
     const uint channels = (2 * p.x + p.z) * 128, stride = p.z * 128;
@@ -794,58 +890,81 @@ kernel void tensor_gdn_verify_packed(
     threadgroup float delta[max_steps][128];
     threadgroup float2 gates[max_steps];
     const uint bank = active[head], bank_size = p.z * 128 * 32;
-    tensor_gdn_verify<max_steps, Bf16, Fp32, false, false, false, is_same_v<Decay, float>>(
-                                       rows, conv, history, dt, log_decay, norm, banks + bank * bank_size,
-                                       banks + (bank ^ 1) * bank_size, status,
-                                       p, head, simd, lane, qkv, delta, gates, {keys, values, replay_gates}, steps);
+    tensor_gdn_verify<max_steps, Bf16, Fp32, false, false, false, is_same_v<Decay, float>>(rows,
+                                                                                           conv,
+                                                                                           history,
+                                                                                           dt,
+                                                                                           log_decay,
+                                                                                           norm,
+                                                                                           banks + bank * bank_size,
+                                                                                           banks +
+                                                                                               (bank ^ 1) * bank_size,
+                                                                                           status,
+                                                                                           p,
+                                                                                           head,
+                                                                                           simd,
+                                                                                           lane,
+                                                                                           qkv,
+                                                                                           delta,
+                                                                                           gates,
+                                                                                           {keys, values, replay_gates},
+                                                                                           steps);
 }
 
 template [[host_name("tensor_gdn_verify_packed_bf16")]]
-kernel void tensor_gdn_verify_packed<true>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device uchar*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, device float*, device float*,
-    device float2*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_verify_packed<true>(const device float*, const device float*, const device float*, const device float*,
+                               const device uchar*, const device float*, const device uchar*, const device uchar*,
+                               const device uchar*, device float4*, const device uint*, device atomic_uint*,
+                               device float*, device float*, device float*, device float2*, constant uint4&, uint, uint,
+                               uint);
 template [[host_name("tensor_gdn_verify_packed_f32")]]
-kernel void tensor_gdn_verify_packed<false>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device uchar*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, device float*, device float*,
-    device float2*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_verify_packed<false>(const device float*, const device float*, const device float*, const device float*,
+                                const device uchar*, const device float*, const device uchar*, const device uchar*,
+                                const device uchar*, device float4*, const device uint*, device atomic_uint*,
+                                device float*, device float*, device float*, device float2*, constant uint4&, uint,
+                                uint, uint);
 template [[host_name("tensor_gdn_verify_four_bf16")]]
-kernel void tensor_gdn_verify_packed<true, 4>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device uchar*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, device float*, device float*,
-    device float2*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_verify_packed<true, 4>(const device float*, const device float*, const device float*, const device float*,
+                                  const device uchar*, const device float*, const device uchar*, const device uchar*,
+                                  const device uchar*, device float4*, const device uint*, device atomic_uint*,
+                                  device float*, device float*, device float*, device float2*, constant uint4&, uint,
+                                  uint, uint);
 
 template [[host_name("tensor_gdn_verify_packed_fp32_norm")]]
-kernel void tensor_gdn_verify_packed<true, 0, true>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device uchar*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, device float*, device float*,
-    device float2*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_verify_packed<true, 0, true>(const device float*, const device float*, const device float*,
+                                        const device float*, const device uchar*, const device float*,
+                                        const device uchar*, const device uchar*, const device uchar*, device float4*,
+                                        const device uint*, device atomic_uint*, device float*, device float*,
+                                        device float*, device float2*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_tiled_gdn_verify_packed")]]
-kernel void tensor_gdn_verify_packed<true, 0, true, float>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device float*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, device float*, device float*,
-    device float2*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_verify_packed<true, 0, true, float>(const device float*, const device float*, const device float*,
+                                               const device float*, const device uchar*, const device float*,
+                                               const device uchar*, const device float*, const device uchar*,
+                                               device float4*, const device uint*, device atomic_uint*, device float*,
+                                               device float*, device float*, device float2*, constant uint4&, uint,
+                                               uint, uint);
 
-kernel void tensor_gdn_verify_four_retained(
-    const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
-    const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
-    const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
-    const device uchar* dt [[buffer(6)]], const device uchar* log_decay [[buffer(7)]],
-    const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
-    const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
-    device float* out [[buffer(12)]], device float* keys [[buffer(13)]], device float* values [[buffer(14)]],
-    device float2* gates [[buffer(15)]], const device float* retained_keys [[buffer(16)]],
-    const device float* retained_values [[buffer(17)]], const device float2* retained_gates [[buffer(18)]],
-    const device uint& retained [[buffer(19)]], constant uint4& p [[buffer(20)]],
-    uint head [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_gdn_verify_four_retained(const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
+                                const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
+                                const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
+                                const device uchar* dt [[buffer(6)]], const device uchar* log_decay [[buffer(7)]],
+                                const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
+                                const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
+                                device float* out [[buffer(12)]], device float* keys [[buffer(13)]],
+                                device float* values [[buffer(14)]], device float2* gates [[buffer(15)]],
+                                const device float* retained_keys [[buffer(16)]],
+                                const device float* retained_values [[buffer(17)]],
+                                const device float2* retained_gates [[buffer(18)]],
+                                const device uint& retained [[buffer(19)]], constant uint4& p [[buffer(20)]],
+                                uint head [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint rows = 4;
     const uint channels = (2 * p.x + p.z) * 128, stride = p.z * 128;
     TensorGdnRow inputs[rows];
@@ -856,26 +975,46 @@ kernel void tensor_gdn_verify_four_retained(
     threadgroup float delta[rows][128];
     threadgroup float2 coefficients[rows];
     auto memory = banks + active[head] * p.z * 128 * 32;
-    tensor_gdn_verify<rows, true, true, true>(inputs, conv, history, dt, log_decay, norm, memory, memory, status,
-        p, head, simd, lane, qkv, delta, coefficients, {keys, values, gates}, rows, retained_keys, retained_values,
-        retained_gates, min(retained, rows));
+    tensor_gdn_verify<rows, true, true, true>(inputs,
+                                              conv,
+                                              history,
+                                              dt,
+                                              log_decay,
+                                              norm,
+                                              memory,
+                                              memory,
+                                              status,
+                                              p,
+                                              head,
+                                              simd,
+                                              lane,
+                                              qkv,
+                                              delta,
+                                              coefficients,
+                                              {keys, values, gates},
+                                              rows,
+                                              retained_keys,
+                                              retained_values,
+                                              retained_gates,
+                                              min(retained, rows));
 }
 
 template <bool Retained, bool Tree, class Input, uint rows = 8>
-kernel void tensor_gdn_verify_short_table16(
-    const device Input* projected [[buffer(0)]], const device Input* z [[buffer(1)]],
-    const device Input* alpha [[buffer(2)]], const device Input* beta [[buffer(3)]],
-    const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
-    const device uchar* dt [[buffer(6)]], const device float* decay [[buffer(7)]],
-    const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
-    const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
-    device bfloat* table [[buffer(12)]], device float* sums [[buffer(13)]], device float* keys [[buffer(14)]],
-    device float* values [[buffer(15)]], device float2* gates [[buffer(16)]],
-    const device float* kept_keys [[buffer(17)]], const device float* kept_values [[buffer(18)]],
-    const device float2* kept_gates [[buffer(19)]], const device uint* keep [[buffer(20)]],
-    const device uint4* tree [[buffer(21)]], constant uint4& p [[buffer(22)]],
-    constant uint& plain [[buffer(23)]], uint head [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_gdn_verify_short_table16(const device Input* projected [[buffer(0)]], const device Input* z [[buffer(1)]],
+                                const device Input* alpha [[buffer(2)]], const device Input* beta [[buffer(3)]],
+                                const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
+                                const device uchar* dt [[buffer(6)]], const device float* decay [[buffer(7)]],
+                                const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
+                                const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
+                                device bfloat* table [[buffer(12)]], device float* sums [[buffer(13)]],
+                                device float* keys [[buffer(14)]], device float* values [[buffer(15)]],
+                                device float2* gates [[buffer(16)]], const device float* kept_keys [[buffer(17)]],
+                                const device float* kept_values [[buffer(18)]],
+                                const device float2* kept_gates [[buffer(19)]], const device uint* keep [[buffer(20)]],
+                                const device uint4* tree [[buffer(21)]], constant uint4& p [[buffer(22)]],
+                                constant uint& plain [[buffer(23)]], uint head [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     // Recurrent results and gated outputs are already rounded to BF16.
     // Compact the wide scratch to stay below 32 KiB per threadgroup.
     using Scratch = metal::conditional_t<rows == 16, bfloat, float>;
@@ -895,17 +1034,62 @@ kernel void tensor_gdn_verify_short_table16(
     const uint bank = active[head], bank_size = p.z * 128 * 32;
     auto memory = banks + bank * bank_size;
     auto destination = Retained ? memory : banks + (bank ^ 1) * bank_size;
-    tensor_gdn_verify<rows, true, true, Retained, true, Tree, !Retained>(inputs, conv, history, dt, decay, norm, memory,
-        destination, status, p, head, simd, lane, qkv, delta, coefficients, {keys, values, gates}, p.w,
-        kept_keys, kept_values, kept_gates, Retained ? min(*keep, Tree ? 16u : rows) : 0, table, sums, tree, plain != 0);
+    tensor_gdn_verify<rows, true, true, Retained, true, Tree, !Retained>(inputs,
+                                                                         conv,
+                                                                         history,
+                                                                         dt,
+                                                                         decay,
+                                                                         norm,
+                                                                         memory,
+                                                                         destination,
+                                                                         status,
+                                                                         p,
+                                                                         head,
+                                                                         simd,
+                                                                         lane,
+                                                                         qkv,
+                                                                         delta,
+                                                                         coefficients,
+                                                                         {keys, values, gates},
+                                                                         p.w,
+                                                                         kept_keys,
+                                                                         kept_values,
+                                                                         kept_gates,
+                                                                         Retained ? min(*keep, Tree ? 16u : rows) : 0,
+                                                                         table,
+                                                                         sums,
+                                                                         tree,
+                                                                         plain != 0);
 }
 
-#define TENSOR_GDN_TABLE16_SIGNATURE(Input) \
-    (const device Input*, const device Input*, const device Input*, const device Input*, \
-     const device uchar*, const device float*, const device uchar*, const device float*, const device uchar*, \
-     device float4*, const device uint*, device atomic_uint*, device bfloat*, device float*, device float*, \
-     device float*, device float2*, const device float*, const device float*, const device float2*, \
-     const device uint*, const device uint4*, constant uint4&, constant uint&, uint, uint, uint)
+#define TENSOR_GDN_TABLE16_SIGNATURE(Input)                                                                            \
+    (const device Input*,                                                                                              \
+     const device Input*,                                                                                              \
+     const device Input*,                                                                                              \
+     const device Input*,                                                                                              \
+     const device uchar*,                                                                                              \
+     const device float*,                                                                                              \
+     const device uchar*,                                                                                              \
+     const device float*,                                                                                              \
+     const device uchar*,                                                                                              \
+     device float4*,                                                                                                   \
+     const device uint*,                                                                                               \
+     device atomic_uint*,                                                                                              \
+     device bfloat*,                                                                                                   \
+     device float*,                                                                                                    \
+     device float*,                                                                                                    \
+     device float*,                                                                                                    \
+     device float2*,                                                                                                   \
+     const device float*,                                                                                              \
+     const device float*,                                                                                              \
+     const device float2*,                                                                                             \
+     const device uint*,                                                                                               \
+     const device uint4*,                                                                                              \
+     constant uint4&,                                                                                                  \
+     constant uint&,                                                                                                   \
+     uint,                                                                                                             \
+     uint,                                                                                                             \
+     uint)
 template [[host_name("tensor_gdn_verify_short_table16")]]
 kernel void tensor_gdn_verify_short_table16<false, false, float> TENSOR_GDN_TABLE16_SIGNATURE(float);
 template [[host_name("tensor_gdn_verify_short_retained_table16")]]
@@ -913,26 +1097,30 @@ kernel void tensor_gdn_verify_short_table16<true, false, float> TENSOR_GDN_TABLE
 template [[host_name("tensor_gdn_verify_tree_table16")]]
 kernel void tensor_gdn_verify_short_table16<true, true, float> TENSOR_GDN_TABLE16_SIGNATURE(float);
 template [[host_name("tensor_gdn_verify_short_table16_bf16")]]
-kernel void tensor_gdn_verify_short_table16<false, false, bfloat> TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
+kernel void tensor_gdn_verify_short_table16<false, false, bfloat>
+    TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
 template [[host_name("tensor_gdn_verify_short_retained_table16_bf16")]]
-kernel void tensor_gdn_verify_short_table16<true, false, bfloat> TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
+kernel void tensor_gdn_verify_short_table16<true, false, bfloat>
+    TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
 template [[host_name("tensor_gdn_verify_tree_table16_bf16")]]
-kernel void tensor_gdn_verify_short_table16<true, true, bfloat> TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
+kernel void tensor_gdn_verify_short_table16<true, true, bfloat>
+    TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
 template [[host_name("tensor_gdn_verify_tree_table16_r16_bf16")]]
-kernel void tensor_gdn_verify_short_table16<true, true, bfloat, 16> TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
+kernel void tensor_gdn_verify_short_table16<true, true, bfloat, 16>
+    TENSOR_GDN_TABLE16_SIGNATURE(bfloat);
 #undef TENSOR_GDN_TABLE16_SIGNATURE
 
 template <uint Rows>
-kernel void tensor_gdn_tree_tape(
-    const device bfloat* projected [[buffer(0)]], const device uchar* conv [[buffer(1)]],
-    const device float* history [[buffer(2)]], const device uchar* dt [[buffer(3)]],
-    const device float* decay [[buffer(4)]], const device uchar* norm [[buffer(5)]],
-    device float4* banks [[buffer(6)]], const device uint* active [[buffer(7)]],
-    device atomic_uint* status [[buffer(8)]], device bfloat* output [[buffer(9)]],
-    device float* storage [[buffer(10)]], const device uint& decision [[buffer(11)]],
-    const device uint4* tree [[buffer(12)]], constant uint4& p [[buffer(13)]],
-    uint head [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_gdn_tree_tape(const device bfloat* projected [[buffer(0)]], const device uchar* conv [[buffer(1)]],
+                     const device float* history [[buffer(2)]], const device uchar* dt [[buffer(3)]],
+                     const device float* decay [[buffer(4)]], const device uchar* norm [[buffer(5)]],
+                     device float4* banks [[buffer(6)]], const device uint* active [[buffer(7)]],
+                     device atomic_uint* status [[buffer(8)]], device bfloat* output [[buffer(9)]],
+                     device float* storage [[buffer(10)]], const device uint& decision [[buffer(11)]],
+                     const device uint4* tree [[buffer(12)]], constant uint4& p [[buffer(13)]],
+                     uint head [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
     const uint path = decision & 65535u, bank = decision >> 31;
     const auto prev = tensor_gdn_tree_slot(storage, p.x, p.z, bank);
     const auto next = tensor_gdn_tree_slot(storage, p.x, p.z, bank ^ 1);
@@ -951,59 +1139,106 @@ kernel void tensor_gdn_tree_tape(
     auto memory = banks + active[head] * p.z * 128 * 32;
     // Only the narrow specialization has room to stage the preceding path.
     threadgroup TensorGdnPending pending[Rows == 8 ? 16 : 1];
-    tensor_gdn_verify<Rows, true, true, true, true, true>(inputs, conv, history, dt, decay, norm, memory,
-        memory, status, p, head, simd, lane, qkv, delta, gates, next.replay, p.w,
-        prev.replay.keys, prev.replay.values, prev.replay.gates, popcount(path), output, nullptr, tree,
-        true, path, next.inputs, prev, next.history, Rows == 8 ? pending : nullptr);
+    tensor_gdn_verify<Rows, true, true, true, true, true>(inputs,
+                                                          conv,
+                                                          history,
+                                                          dt,
+                                                          decay,
+                                                          norm,
+                                                          memory,
+                                                          memory,
+                                                          status,
+                                                          p,
+                                                          head,
+                                                          simd,
+                                                          lane,
+                                                          qkv,
+                                                          delta,
+                                                          gates,
+                                                          next.replay,
+                                                          p.w,
+                                                          prev.replay.keys,
+                                                          prev.replay.values,
+                                                          prev.replay.gates,
+                                                          popcount(path),
+                                                          output,
+                                                          nullptr,
+                                                          tree,
+                                                          true,
+                                                          path,
+                                                          next.inputs,
+                                                          prev,
+                                                          next.history,
+                                                          Rows == 8 ? pending : nullptr);
 }
 
-#define TENSOR_GDN_TREE_TAPE_SIGNATURE \
-    (const device bfloat*, const device uchar*, const device float*, const device uchar*, const device float*, \
-     const device uchar*, device float4*, const device uint*, device atomic_uint*, device bfloat*, device float*, \
-     const device uint&, const device uint4*, constant uint4&, uint, uint, uint)
+#define TENSOR_GDN_TREE_TAPE_SIGNATURE                                                                                 \
+    (const device bfloat*,                                                                                             \
+     const device uchar*,                                                                                              \
+     const device float*,                                                                                              \
+     const device uchar*,                                                                                              \
+     const device float*,                                                                                              \
+     const device uchar*,                                                                                              \
+     device float4*,                                                                                                   \
+     const device uint*,                                                                                               \
+     device atomic_uint*,                                                                                              \
+     device bfloat*,                                                                                                   \
+     device float*,                                                                                                    \
+     const device uint&,                                                                                               \
+     const device uint4*,                                                                                              \
+     constant uint4&,                                                                                                  \
+     uint,                                                                                                             \
+     uint,                                                                                                             \
+     uint)
 template [[host_name("tensor_gdn_tree_tape_8")]]
-kernel void tensor_gdn_tree_tape<8> TENSOR_GDN_TREE_TAPE_SIGNATURE;
+kernel void tensor_gdn_tree_tape<8>
+    TENSOR_GDN_TREE_TAPE_SIGNATURE;
 template [[host_name("tensor_gdn_tree_tape_16")]]
-kernel void tensor_gdn_tree_tape<16> TENSOR_GDN_TREE_TAPE_SIGNATURE;
+kernel void tensor_gdn_tree_tape<16>
+    TENSOR_GDN_TREE_TAPE_SIGNATURE;
 #undef TENSOR_GDN_TREE_TAPE_SIGNATURE
 
-kernel void tensor_gdn_materialize_tree(
-    device float* storage [[buffer(0)]], const device uint& decision [[buffer(1)]],
-    device float* history [[buffer(2)]], device float4* banks [[buffer(3)]],
-    const device uint* active [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant uint3& p [[buffer(6)]], uint head [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_gdn_materialize_tree(device float* storage [[buffer(0)]], const device uint& decision [[buffer(1)]],
+                            device float* history [[buffer(2)]], device float4* banks [[buffer(3)]],
+                            const device uint* active [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                            constant uint3& p [[buffer(6)]], uint head [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint path = decision & 65535u;
-    if (!path) return;
+    if (!path) {
+        return;
+    }
     const auto slot = tensor_gdn_tree_slot(storage, p.x, p.z, decision >> 31);
     const uint channels = (2 * p.x + p.z) * 128;
     for (uint d = head * 512 + sg * 32 + lane; d < channels; d += p.z * 512) {
         const float3 carry = tensor_gdn_tree_history(slot, path, channels, d);
-        for (uint t = 0; t < 3; ++t) history[3 * d + t] = carry[t];
+        for (uint t = 0; t < 3; ++t) {
+            history[3 * d + t] = carry[t];
+        }
     }
     auto memory = banks + (active[head] * p.z + head) * 128 * 32;
     for (uint row = sg; row < 128; row += 16) {
         const uint offset = row * 32 + lane;
         float4 state = memory[offset];
-        tensor_tiled_gdn_fold_lane(state, slot.replay.keys, slot.replay.values, slot.replay.gates,
-                                   p, head, row, lane, popcount(path), path);
-        if (!all(isfinite(state))) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        tensor_tiled_gdn_fold_lane(
+            state, slot.replay.keys, slot.replay.values, slot.replay.gates, p, head, row, lane, popcount(path), path);
+        if (!all(isfinite(state))) {
+            atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        }
         memory[offset] = state;
     }
 }
 
 kernel void tensor_gdn_verify_pair_f32(
-    const device float* qkv0 [[buffer(0)]], const device float* z0 [[buffer(1)]],
-    const device float* a0 [[buffer(2)]], const device float* b0 [[buffer(3)]], device float* y0 [[buffer(4)]],
-    const device float* qkv1 [[buffer(5)]], const device float* z1 [[buffer(6)]],
-    const device float* a1 [[buffer(7)]], const device float* b1 [[buffer(8)]], device float* y1 [[buffer(9)]],
-    const device uchar* conv [[buffer(10)]], const device float* history [[buffer(11)]],
+    const device float* qkv0 [[buffer(0)]], const device float* z0 [[buffer(1)]], const device float* a0 [[buffer(2)]],
+    const device float* b0 [[buffer(3)]], device float* y0 [[buffer(4)]], const device float* qkv1 [[buffer(5)]],
+    const device float* z1 [[buffer(6)]], const device float* a1 [[buffer(7)]], const device float* b1 [[buffer(8)]],
+    device float* y1 [[buffer(9)]], const device uchar* conv [[buffer(10)]], const device float* history [[buffer(11)]],
     const device uchar* dt [[buffer(12)]], const device uchar* log_decay [[buffer(13)]],
     const device uchar* norm [[buffer(14)]], device float4* banks [[buffer(15)]],
     const device uint* active [[buffer(16)]], device atomic_uint* status [[buffer(17)]],
-    device float* keys [[buffer(18)]], device float* values [[buffer(19)]],
-    device float2* replay_gates [[buffer(20)]], constant uint4& p [[buffer(21)]],
-    uint head [[threadgroup_position_in_grid]],
+    device float* keys [[buffer(18)]], device float* values [[buffer(19)]], device float2* replay_gates [[buffer(20)]],
+    constant uint4& p [[buffer(21)]], uint head [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     alignas(16) threadgroup float qkv[2][3][128];
     threadgroup float delta[2][128];
@@ -1011,27 +1246,55 @@ kernel void tensor_gdn_verify_pair_f32(
     const TensorGdnRow rows[]{{qkv0, z0, a0, b0, y0}, {qkv1, z1, a1, b1, y1}};
     const uint bank = active[head], bank_size = p.z * 128 * 32;
     if (p.w) {
-        tensor_gdn_verify<2, true>(rows, conv, history, dt, log_decay, norm, banks + bank * bank_size,
-                                   banks + (bank ^ 1) * bank_size, status,
-                                   p, head, simd, lane, qkv, delta, gates, {keys, values, replay_gates});
+        tensor_gdn_verify<2, true>(rows,
+                                   conv,
+                                   history,
+                                   dt,
+                                   log_decay,
+                                   norm,
+                                   banks + bank * bank_size,
+                                   banks + (bank ^ 1) * bank_size,
+                                   status,
+                                   p,
+                                   head,
+                                   simd,
+                                   lane,
+                                   qkv,
+                                   delta,
+                                   gates,
+                                   {keys, values, replay_gates});
     } else {
-        tensor_gdn_verify<2>(rows, conv, history, dt, log_decay, norm, banks + bank * bank_size,
-                             banks + (bank ^ 1) * bank_size, status,
-                             p, head, simd, lane, qkv, delta, gates, {keys, values, replay_gates});
+        tensor_gdn_verify<2>(rows,
+                             conv,
+                             history,
+                             dt,
+                             log_decay,
+                             norm,
+                             banks + bank * bank_size,
+                             banks + (bank ^ 1) * bank_size,
+                             status,
+                             p,
+                             head,
+                             simd,
+                             lane,
+                             qkv,
+                             delta,
+                             gates,
+                             {keys, values, replay_gates});
     }
 }
 
-kernel void tensor_gdn_verify_three_f32(
-    const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
-    const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
-    const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
-    const device uchar* dt [[buffer(6)]], const device uchar* log_decay [[buffer(7)]],
-    const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
-    const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
-    device float* out [[buffer(12)]], device float* keys_out [[buffer(13)]],
-    device float* v_out [[buffer(14)]], device float2* gates_out [[buffer(15)]],
-    constant uint4& p [[buffer(16)]], uint head [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_gdn_verify_three_f32(const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
+                            const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
+                            const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
+                            const device uchar* dt [[buffer(6)]], const device uchar* log_decay [[buffer(7)]],
+                            const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
+                            const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
+                            device float* out [[buffer(12)]], device float* keys_out [[buffer(13)]],
+                            device float* v_out [[buffer(14)]], device float2* gates_out [[buffer(15)]],
+                            constant uint4& p [[buffer(16)]], uint head [[threadgroup_position_in_grid]],
+                            uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint stride = (2 * p.x + p.z) * 128, values = p.z * 128;
     const TensorGdnRow rows[]{
         {projected, z, alpha, beta, out},
@@ -1042,69 +1305,116 @@ kernel void tensor_gdn_verify_three_f32(
     threadgroup float2 gates[3];
     const uint bank = active[head], bank_size = p.z * 128 * 32;
     if (p.w) {
-        tensor_gdn_verify<3, true>(rows, conv, history, dt, log_decay, norm, banks + bank * bank_size,
-                                   banks + (bank ^ 1) * bank_size, status,
-                                   p, head, simd, lane, qkv, delta, gates, {keys_out, v_out, gates_out});
+        tensor_gdn_verify<3, true>(rows,
+                                   conv,
+                                   history,
+                                   dt,
+                                   log_decay,
+                                   norm,
+                                   banks + bank * bank_size,
+                                   banks + (bank ^ 1) * bank_size,
+                                   status,
+                                   p,
+                                   head,
+                                   simd,
+                                   lane,
+                                   qkv,
+                                   delta,
+                                   gates,
+                                   {keys_out, v_out, gates_out});
     } else {
-        tensor_gdn_verify<3>(rows, conv, history, dt, log_decay, norm, banks + bank * bank_size,
-                             banks + (bank ^ 1) * bank_size, status,
-                             p, head, simd, lane, qkv, delta, gates, {keys_out, v_out, gates_out});
+        tensor_gdn_verify<3>(rows,
+                             conv,
+                             history,
+                             dt,
+                             log_decay,
+                             norm,
+                             banks + bank * bank_size,
+                             banks + (bank ^ 1) * bank_size,
+                             status,
+                             p,
+                             head,
+                             simd,
+                             lane,
+                             qkv,
+                             delta,
+                             gates,
+                             {keys_out, v_out, gates_out});
     }
 }
 
 template <bool Bf16, bool Fp32 = false, class Decay = uchar, bool SimdScan = false>
-kernel void tensor_gdn_decode_row(
-    const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
-    const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
-    const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
-    const device uchar* dt [[buffer(6)]], const device Decay* decay [[buffer(7)]],
-    const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
-    const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
-    device float* out [[buffer(12)]], constant uint4& p [[buffer(13)]],
-    uint head [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_gdn_decode_row(const device float* projected [[buffer(0)]], const device float* z [[buffer(1)]],
+                      const device float* alpha [[buffer(2)]], const device float* beta [[buffer(3)]],
+                      const device uchar* conv [[buffer(4)]], const device float* history [[buffer(5)]],
+                      const device uchar* dt [[buffer(6)]], const device Decay* decay [[buffer(7)]],
+                      const device uchar* norm [[buffer(8)]], device float4* banks [[buffer(9)]],
+                      const device uint* active [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
+                      device float* out [[buffer(12)]], constant uint4& p [[buffer(13)]],
+                      uint head [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     const TensorGdnRow rows[]{{projected, z, alpha, beta, out}};
     alignas(16) threadgroup float qkv[1][3][128];
     threadgroup float delta[1][128];
     threadgroup float2 gates[1];
     auto memory = banks + active[head] * p.z * 128 * 32;
-    tensor_gdn_verify<1, Bf16, Fp32, false, false, false, SimdScan>(
-                               rows, conv, history, dt, decay, norm, memory, memory, status,
-                               p, head, simd, lane, qkv, delta, gates, {nullptr, nullptr, nullptr});
+    tensor_gdn_verify<1, Bf16, Fp32, false, false, false, SimdScan>(rows,
+                                                                    conv,
+                                                                    history,
+                                                                    dt,
+                                                                    decay,
+                                                                    norm,
+                                                                    memory,
+                                                                    memory,
+                                                                    status,
+                                                                    p,
+                                                                    head,
+                                                                    simd,
+                                                                    lane,
+                                                                    qkv,
+                                                                    delta,
+                                                                    gates,
+                                                                    {nullptr, nullptr, nullptr});
 }
 
 template [[host_name("tensor_gdn_decode_bf16")]]
-kernel void tensor_gdn_decode_row<true>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device uchar*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_decode_row<true>(const device float*, const device float*, const device float*, const device float*,
+                            const device uchar*, const device float*, const device uchar*, const device uchar*,
+                            const device uchar*, device float4*, const device uint*, device atomic_uint*, device float*,
+                            constant uint4&, uint, uint, uint);
 template [[host_name("tensor_gdn_decode_f32")]]
-kernel void tensor_gdn_decode_row<false>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device uchar*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_decode_row<false>(const device float*, const device float*, const device float*, const device float*,
+                             const device uchar*, const device float*, const device uchar*, const device uchar*,
+                             const device uchar*, device float4*, const device uint*, device atomic_uint*,
+                             device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_gdn_decode_fp32_norm")]]
-kernel void tensor_gdn_decode_row<true, true>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device uchar*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_decode_row<true, true>(const device float*, const device float*, const device float*, const device float*,
+                                  const device uchar*, const device float*, const device uchar*, const device uchar*,
+                                  const device uchar*, device float4*, const device uint*, device atomic_uint*,
+                                  device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_tiled_gdn_decode")]]
-kernel void tensor_gdn_decode_row<true, true, float>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device float*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, constant uint4&, uint, uint, uint);
+kernel void tensor_gdn_decode_row<true, true, float>(const device float*, const device float*, const device float*,
+                                                     const device float*, const device uchar*, const device float*,
+                                                     const device uchar*, const device float*, const device uchar*,
+                                                     device float4*, const device uint*, device atomic_uint*,
+                                                     device float*, constant uint4&, uint, uint, uint);
 template [[host_name("tensor_tiled_gdn_decode_simd")]]
-kernel void tensor_gdn_decode_row<true, true, float, true>(
-    const device float*, const device float*, const device float*, const device float*,
-    const device uchar*, const device float*, const device uchar*, const device float*, const device uchar*,
-    device float4*, const device uint*, device atomic_uint*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_gdn_decode_row<true, true, float, true>(const device float*, const device float*, const device float*,
+                                               const device float*, const device uchar*, const device float*,
+                                               const device uchar*, const device float*, const device uchar*,
+                                               device float4*, const device uint*, device atomic_uint*, device float*,
+                                               constant uint4&, uint, uint, uint);
 
 template <bool Bf16>
-kernel void tensor_gdn_commit_history_row(
-    const device float* qkv [[buffer(0)]], device float* history [[buffer(1)]],
-    constant uint& channels [[buffer(2)]], uint col [[thread_position_in_grid]]) {
+kernel void tensor_gdn_commit_history_row(const device float* qkv [[buffer(0)]], device float* history [[buffer(1)]],
+                                          constant uint& channels [[buffer(2)]], uint col [[thread_position_in_grid]]) {
     if (col < channels) {
         auto h = history + 3 * col;
         h[0] = h[1];
@@ -1119,9 +1429,9 @@ template [[host_name("tensor_gdn_commit_history_f32")]]
 kernel void tensor_gdn_commit_history_row<false>(const device float*, device float*, constant uint&, uint);
 
 template <bool Bf16>
-inline void tensor_gdn_commit_partial(
-    const device float4* keys, const device float* values, const device float2* gates,
-    device float4* memory, device atomic_uint* status, uint4 p, uint head, uint tid, uint keep) {
+inline void
+tensor_gdn_commit_partial(const device float4* keys, const device float* values, const device float2* gates,
+                          device float4* memory, device atomic_uint* status, uint4 p, uint head, uint tid, uint keep) {
     constexpr uint stride = Bf16 ? 1 : 4;
     const uint row = tid / 4, component = tid % 4;
     const uint lane_offset = Bf16 ? component * 8 : component;
@@ -1129,21 +1439,21 @@ inline void tensor_gdn_commit_partial(
     memory += vector_row * 32 + lane_offset;
     const uint key_head = head / (p.y / p.x);
     float4 state[8];
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 8; ++i) {
         state[i] = memory[i * stride];
     }
     for (uint step = 0; step < keep; ++step) {
         const auto prepared = keys + (step * p.x + key_head) * 32 + lane_offset;
         float4 key[8];
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 8; ++i) {
             key[i] = prepared[i * stride];
         }
         tensor_gdn_update_state<Bf16>(state, key, values[step * p.y * 128 + vector_row], gates[step * p.y + head]);
     }
     bool valid = true;
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 8; ++i) {
         valid &= all(isfinite(state[i]));
         memory[i * stride] = state[i];
@@ -1154,15 +1464,14 @@ inline void tensor_gdn_commit_partial(
 }
 
 // A threadgroup owns both the recurrent state and the bank selector of one head.
-kernel void tensor_gdn_commit_f32(
-    const device float* qkv0 [[buffer(0)]], const device float* qkv1 [[buffer(1)]],
-    const device float* qkv2 [[buffer(2)]], const device float4* keys [[buffer(3)]],
-    const device float* values [[buffer(4)]], const device float2* gates [[buffer(5)]],
-    device float* history [[buffer(6)]], device float4* banks [[buffer(7)]],
-    device uint* active [[buffer(8)]], const device uint& decision [[buffer(9)]],
-    device atomic_uint* status [[buffer(10)]], constant uint4& p [[buffer(11)]],
-    constant uint& bf16 [[buffer(12)]],
-    uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void tensor_gdn_commit_f32(const device float* qkv0 [[buffer(0)]], const device float* qkv1 [[buffer(1)]],
+                                  const device float* qkv2 [[buffer(2)]], const device float4* keys [[buffer(3)]],
+                                  const device float* values [[buffer(4)]], const device float2* gates [[buffer(5)]],
+                                  device float* history [[buffer(6)]], device float4* banks [[buffer(7)]],
+                                  device uint* active [[buffer(8)]], const device uint& decision [[buffer(9)]],
+                                  device atomic_uint* status [[buffer(10)]], constant uint4& p [[buffer(11)]],
+                                  constant uint& bf16 [[buffer(12)]], uint head [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
     const uint keep = min(decision + p.w, p.z);
     if (!keep) {
         return;
@@ -1194,14 +1503,14 @@ kernel void tensor_gdn_commit_f32(
 }
 
 template <bool Bf16, class Input, bool SimdScan = false>
-kernel void tensor_gdn_commit_packed(
-    const device Input* qkv [[buffer(0)]], const device float4* keys [[buffer(1)]],
-    const device float* values [[buffer(2)]], const device float2* gates [[buffer(3)]],
-    device float* history [[buffer(4)]], device float4* banks [[buffer(5)]],
-    device uint* active [[buffer(6)]], const device uint& decision [[buffer(7)]],
-    device atomic_uint* status [[buffer(8)]], constant uint4& p [[buffer(9)]],
-    uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_gdn_commit_packed(const device Input* qkv [[buffer(0)]], const device float4* keys [[buffer(1)]],
+                         const device float* values [[buffer(2)]], const device float2* gates [[buffer(3)]],
+                         device float* history [[buffer(4)]], device float4* banks [[buffer(5)]],
+                         device uint* active [[buffer(6)]], const device uint& decision [[buffer(7)]],
+                         device atomic_uint* status [[buffer(8)]], constant uint4& p [[buffer(9)]],
+                         uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     const uint keep = min(decision + p.w, p.z);
     if (!keep) {
         return;
@@ -1217,12 +1526,21 @@ kernel void tensor_gdn_commit_packed(
             for (uint row = simd; row < 128; row += 16) {
                 auto address = memory + (head * 128 + row) * 32 + lane;
                 float4 state = *address;
-                tensor_tiled_gdn_fold_lane(state, reinterpret_cast<const device float*>(keys), values, gates,
-                                             uint3(p.x, p.y / p.x, p.y), head, row, lane, keep);
+                tensor_tiled_gdn_fold_lane(state,
+                                           reinterpret_cast<const device float*>(keys),
+                                           values,
+                                           gates,
+                                           uint3(p.x, p.y / p.x, p.y),
+                                           head,
+                                           row,
+                                           lane,
+                                           keep);
                 valid &= all(isfinite(state));
                 *address = state;
             }
-            if (!valid) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+            if (!valid) {
+                atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+            }
         } else {
             tensor_gdn_commit_partial<Bf16>(keys, values, gates, memory, status, p, head, tid, keep);
         }
@@ -1240,108 +1558,142 @@ kernel void tensor_gdn_commit_packed(
 }
 
 template [[host_name("tensor_gdn_commit_packed_bf16")]]
-kernel void tensor_gdn_commit_packed<true, float>(
-    const device float*, const device float4*, const device float*, const device float2*, device float*,
-    device float4*, device uint*, const device uint&, device atomic_uint*, constant uint4&, uint, uint, uint, uint);
+kernel void
+tensor_gdn_commit_packed<true, float>(const device float*, const device float4*, const device float*,
+                                      const device float2*, device float*, device float4*, device uint*,
+                                      const device uint&, device atomic_uint*, constant uint4&, uint, uint, uint, uint);
 template [[host_name("tensor_gdn_commit_packed_f32")]]
-kernel void tensor_gdn_commit_packed<false, float>(
-    const device float*, const device float4*, const device float*, const device float2*, device float*,
-    device float4*, device uint*, const device uint&, device atomic_uint*, constant uint4&, uint, uint, uint, uint);
+kernel void tensor_gdn_commit_packed<false, float>(const device float*, const device float4*, const device float*,
+                                                   const device float2*, device float*, device float4*, device uint*,
+                                                   const device uint&, device atomic_uint*, constant uint4&, uint, uint,
+                                                   uint, uint);
 
 template [[host_name("tensor_gdn_commit_fused_bf16")]]
-kernel void tensor_gdn_commit_packed<true, bfloat, true>(
-    const device bfloat*, const device float4*, const device float*, const device float2*, device float*,
-    device float4*, device uint*, const device uint&, device atomic_uint*, constant uint4&, uint, uint, uint, uint);
+kernel void tensor_gdn_commit_packed<true, bfloat, true>(const device bfloat*, const device float4*,
+                                                         const device float*, const device float2*, device float*,
+                                                         device float4*, device uint*, const device uint&,
+                                                         device atomic_uint*, constant uint4&, uint, uint, uint, uint);
 template [[host_name("tensor_tiled_gdn_commit_packed")]]
-kernel void tensor_gdn_commit_packed<true, float, true>(
-    const device float*, const device float4*, const device float*, const device float2*, device float*,
-    device float4*, device uint*, const device uint&, device atomic_uint*, constant uint4&, uint, uint, uint, uint);
+kernel void tensor_gdn_commit_packed<true, float, true>(const device float*, const device float4*, const device float*,
+                                                        const device float2*, device float*, device float4*,
+                                                        device uint*, const device uint&, device atomic_uint*,
+                                                        constant uint4&, uint, uint, uint, uint);
 
 template <class Input>
-kernel void tensor_gdn_publish_retained(
-    const device Input* qkv [[buffer(0)]], const device float* keys [[buffer(1)]],
-    const device float* values [[buffer(2)]], const device float2* gates [[buffer(3)]],
-    device float* history [[buffer(4)]], device float* retained_keys [[buffer(5)]],
-    device float* retained_values [[buffer(6)]], device float2* retained_gates [[buffer(7)]],
-    device uint& retained [[buffer(8)]], const device uint& committed [[buffer(9)]],
-    const device uint* path [[buffer(10)]], constant uint4& p [[buffer(11)]], uint2 i [[thread_position_in_grid]]) {
+kernel void
+tensor_gdn_publish_retained(const device Input* qkv [[buffer(0)]], const device float* keys [[buffer(1)]],
+                            const device float* values [[buffer(2)]], const device float2* gates [[buffer(3)]],
+                            device float* history [[buffer(4)]], device float* retained_keys [[buffer(5)]],
+                            device float* retained_values [[buffer(6)]], device float2* retained_gates [[buffer(7)]],
+                            device uint& retained [[buffer(8)]], const device uint& committed [[buffer(9)]],
+                            const device uint* path [[buffer(10)]], constant uint4& p [[buffer(11)]],
+                            uint2 i [[thread_position_in_grid]]) {
     const uint row_stride = is_same_v<Input, bfloat> ? ((p.x + p.y + 2 * (p.y / 128) + 255u) & ~255u) : p.x;
     const uint keep = min(committed, p.z);
-    if (all(i == 0)) retained = keep;
+    if (all(i == 0)) {
+        retained = keep;
+    }
     if (i.y < keep) {
         const uint row = p.w ? path[i.y] : i.y;
         const uint keys_width = (p.x - p.y) / 2;
-        if (i.x < keys_width) retained_keys[i.y * keys_width + i.x] = keys[row * keys_width + i.x];
-        if (i.x < p.y) retained_values[i.y * p.y + i.x] = values[row * p.y + i.x];
+        if (i.x < keys_width) {
+            retained_keys[i.y * keys_width + i.x] = keys[row * keys_width + i.x];
+        }
+        if (i.x < p.y) {
+            retained_values[i.y * p.y + i.x] = values[row * p.y + i.x];
+        }
         const uint heads = p.y / 128;
-        if (i.x < heads) retained_gates[i.y * heads + i.x] = gates[row * heads + i.x];
+        if (i.x < heads) {
+            retained_gates[i.y * heads + i.x] = gates[row * heads + i.x];
+        }
     }
     if (i.y == 0 && i.x < p.x) {
         const auto h = history + 3 * i.x;
         for (uint tap = 0; tap < 3; ++tap) {
             const uint source = keep + tap;
-            const float x = source < 3 ? h[source] : float(qkv[ulong(p.w ? path[source - 3] : source - 3) * row_stride + i.x]);
+            const float x =
+                source < 3 ? h[source] : float(qkv[ulong(p.w ? path[source - 3] : source - 3) * row_stride + i.x]);
             h[tap] = tensor_gdn_bf16_round(x);
         }
     }
 }
 
-#define TENSOR_GDN_RETAINED_SIGNATURE(Input) \
-    (const device Input*, const device float*, const device float*, const device float2*, \
-     device float*, device float*, device float*, device float2*, device uint&, const device uint&, \
-     const device uint*, constant uint4&, uint2)
+#define TENSOR_GDN_RETAINED_SIGNATURE(Input)                                                                           \
+    (const device Input*,                                                                                              \
+     const device float*,                                                                                              \
+     const device float*,                                                                                              \
+     const device float2*,                                                                                             \
+     device float*,                                                                                                    \
+     device float*,                                                                                                    \
+     device float*,                                                                                                    \
+     device float2*,                                                                                                   \
+     device uint&,                                                                                                     \
+     const device uint&,                                                                                               \
+     const device uint*,                                                                                               \
+     constant uint4&,                                                                                                  \
+     uint2)
 template [[host_name("tensor_gdn_publish_retained")]]
 kernel void tensor_gdn_publish_retained<float> TENSOR_GDN_RETAINED_SIGNATURE(float);
 template [[host_name("tensor_gdn_publish_retained_bf16")]]
-kernel void tensor_gdn_publish_retained<bfloat> TENSOR_GDN_RETAINED_SIGNATURE(bfloat);
+kernel void tensor_gdn_publish_retained<bfloat>
+    TENSOR_GDN_RETAINED_SIGNATURE(bfloat);
 #undef TENSOR_GDN_RETAINED_SIGNATURE
 
-kernel void tensor_gdn_fold_retained(
-    const device float* keys [[buffer(0)]], const device float* values [[buffer(1)]],
-    const device float2* gates [[buffer(2)]], device float4* banks [[buffer(3)]],
-    const device uint* active [[buffer(4)]], const device uint& retained [[buffer(5)]],
-    device atomic_uint* status [[buffer(6)]], constant uint3& p [[buffer(7)]],
-    uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_gdn_fold_retained(const device float* keys [[buffer(0)]], const device float* values [[buffer(1)]],
+                         const device float2* gates [[buffer(2)]], device float4* banks [[buffer(3)]],
+                         const device uint* active [[buffer(4)]], const device uint& retained [[buffer(5)]],
+                         device atomic_uint* status [[buffer(6)]], constant uint3& p [[buffer(7)]],
+                         uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint keep = min(retained, p.z);
-    if (keep == 0) return;
+    if (keep == 0) {
+        return;
+    }
     bool valid = true;
     const uint row = tid / 4, offset = (tid % 4) * 8;
     auto memory = banks + ((active[head] * p.y + head) * 128 + row) * 32 + offset;
     float4 state[8];
-    for (uint i = 0; i < 8; ++i) state[i] = memory[i];
+    for (uint i = 0; i < 8; ++i) {
+        state[i] = memory[i];
+    }
     tensor_gdn_fold_tape(state, keys, values, gates, p.x, p.y, head, row, offset, keep);
     for (uint i = 0; i < 8; ++i) {
         valid &= all(isfinite(state[i]));
         memory[i] = state[i];
     }
-    if (!valid) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+    if (!valid) {
+        atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+    }
 }
 
 
-kernel void tensor_tiled_gdn_fold_retained(
-    const device float* keys [[buffer(0)]], const device float* values [[buffer(1)]],
-    const device float2* gates [[buffer(2)]], device float4* banks [[buffer(3)]],
-    const device uint* active [[buffer(4)]], const device uint& retained [[buffer(5)]],
-    device atomic_uint* status [[buffer(6)]], constant uint3& p [[buffer(7)]],
-    uint head [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_tiled_gdn_fold_retained(const device float* keys [[buffer(0)]], const device float* values [[buffer(1)]],
+                               const device float2* gates [[buffer(2)]], device float4* banks [[buffer(3)]],
+                               const device uint* active [[buffer(4)]], const device uint& retained [[buffer(5)]],
+                               device atomic_uint* status [[buffer(6)]], constant uint3& p [[buffer(7)]],
+                               uint head [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
     const uint keep = min(retained, p.z);
-    if (!keep) return;
+    if (!keep) {
+        return;
+    }
     auto memory = banks + (active[head] * p.y + head) * 128 * 32;
     const uint3 heads(p.x, p.y / p.x, p.y);
     for (uint row = sg; row < 128; row += 16) {
         const uint offset = row * 32 + lane;
         float4 state = memory[offset];
         tensor_tiled_gdn_fold_lane(state, keys, values, gates, heads, head, row, lane, keep);
-        if (!all(isfinite(state))) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        if (!all(isfinite(state))) {
+            atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        }
         memory[offset] = state;
     }
 }
 
 // A SIMD lane owns two adjacent columns of an 8×8 accumulator.
 inline uint2 tensor_mma_result_coordinates(uint lane) {
-    return uint2(((lane / 4) & 2) * 2 + (lane % 2) * 2,
-                 ((lane / 4) & 4) + (lane / 2) % 4);
+    return uint2(((lane / 4) & 2) * 2 + (lane % 2) * 2, ((lane / 4) & 4) + (lane / 2) % 4);
 }
 
 #include "tensor_causal_gqa.metal"
@@ -1369,26 +1721,29 @@ inline float tensor_affine_coefficient(const device uchar* data, ulong index, ui
     return as_type<float>(reinterpret_cast<const device TensorAffineWord*>(data)[index].value);
 }
 
-inline float tensor_affine_row_value(const device uchar* codes, const device uchar* scales,
-                                     const device uchar* biases, uint row, uint column, uint4 shape, uint format) {
+inline float tensor_affine_row_value(const device uchar* codes, const device uchar* scales, const device uchar* biases,
+                                     uint row, uint column, uint4 shape, uint format) {
     const uint bits = shape.w, stride = shape.y * bits / 8;
     const uint bit = column * bits, shift = bit % 8;
     const auto word = codes + ulong(row) * stride + bit / 8;
     uint packed = word[0];
-    if (shift + bits > 8) packed |= uint(word[1]) << 8;
+    if (shift + bits > 8) {
+        packed |= uint(word[1]) << 8;
+    }
     const uint code = (packed >> shift) & ((1u << bits) - 1);
     const ulong i = ulong(row) * (shape.y / shape.z) + column / shape.z;
-    return fma(float(code), tensor_affine_coefficient(scales, i, format),
-                            tensor_affine_coefficient(biases, i, format));
+    return fma(float(code), tensor_affine_coefficient(scales, i, format), tensor_affine_coefficient(biases, i, format));
 }
 
-kernel void tensor_gather_affine_rows_f32(
-    const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
-    const device uchar* biases [[buffer(2)]], const device uint* indices [[buffer(3)]],
-    device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant uint4& shape [[buffer(6)]], constant uint& format [[buffer(7)]],
-    uint2 i [[thread_position_in_grid]]) {
-    if (i.x >= shape.y) return;
+kernel void
+tensor_gather_affine_rows_f32(const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
+                              const device uchar* biases [[buffer(2)]], const device uint* indices [[buffer(3)]],
+                              device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                              constant uint4& shape [[buffer(6)]], constant uint& format [[buffer(7)]],
+                              uint2 i [[thread_position_in_grid]]) {
+    if (i.x >= shape.y) {
+        return;
+    }
     const uint row = indices[i.y];
     const float value = row < shape.x ? tensor_affine_row_value(codes, scales, biases, row, i.x, shape, format) : NAN;
     output[ulong(i.y) * shape.y + i.x] = value;
@@ -1396,21 +1751,29 @@ kernel void tensor_gather_affine_rows_f32(
 }
 
 // Each source buffer supplies the shards backed by one mapped byte range.
-kernel void tensor_gather_sharded_affine_f32(
-    const device uchar* bytes [[buffer(0)]], const device ulong4* shards [[buffer(1)]],
-    const device uint* indices [[buffer(2)]], device float* output [[buffer(3)]], device atomic_uint* status [[buffer(4)]],
-    constant uint4& shape [[buffer(5)]], constant uint2& source [[buffer(6)]],
-    constant float& scale [[buffer(7)]], uint2 i [[thread_position_in_grid]]) {
-    if (i.x >= shape.y) return;
+kernel void
+tensor_gather_sharded_affine_f32(const device uchar* bytes [[buffer(0)]], const device ulong4* shards [[buffer(1)]],
+                                 const device uint* indices [[buffer(2)]], device float* output [[buffer(3)]],
+                                 device atomic_uint* status [[buffer(4)]], constant uint4& shape [[buffer(5)]],
+                                 constant uint2& source [[buffer(6)]], constant float& scale [[buffer(7)]],
+                                 uint2 i [[thread_position_in_grid]]) {
+    if (i.x >= shape.y) {
+        return;
+    }
     const uint global_row = indices[i.y], shard = global_row / shape.x;
     if (shard >= source.y) {
-        if (source.x == 0 && i.x == 0) tensor_graph_check(NAN, status);
+        if (source.x == 0 && i.x == 0) {
+            tensor_graph_check(NAN, status);
+        }
         return;
     }
     const ulong4 entry = shards[shard];
-    if (entry.w != source.x) return;
-    const float value = tensor_affine_row_value(bytes + entry.x, bytes + entry.y, bytes + entry.z,
-                                               global_row % shape.x, i.x, shape, 0) * scale;
+    if (entry.w != source.x) {
+        return;
+    }
+    const float value = tensor_affine_row_value(
+                            bytes + entry.x, bytes + entry.y, bytes + entry.z, global_row % shape.x, i.x, shape, 0) *
+                        scale;
     output[ulong(i.y) * shape.y + i.x] = value;
     tensor_graph_check(value, status);
 }
@@ -1436,17 +1799,17 @@ inline void tensor_affine_codes(const device uchar* source, thread float4& first
         second.z = float(((low >> 30) | (high << 2)) & mask);
         second.w = float((high >> 3) & mask);
     } else if constexpr (Bits == 6) {
-        second = float4((low >> 24) & mask, ((low >> 30) | (high << 2)) & mask,
-                        (high >> 4) & mask, (high >> 10) & mask);
+        second =
+            float4((low >> 24) & mask, ((low >> 30) | (high << 2)) & mask, (high >> 4) & mask, (high >> 10) & mask);
     } else {
         second = float4((uint4(high) >> uint4(0, 8, 16, 24)) & mask);
     }
 }
 
 template <uint Bits>
-inline void tensor_affine_dequantize16_bf16(const device uchar* source, float4 scale, float4 bias,
-                                            threadgroup bfloat4* target) {
-    #pragma unroll
+inline void
+tensor_affine_dequantize16_bf16(const device uchar* source, float4 scale, float4 bias, threadgroup bfloat4* target) {
+#pragma unroll
     for (uint i = 0; i < 2; ++i) {
         float4 low, high;
         tensor_affine_codes<Bits>(source + i * Bits, low, high);
@@ -1490,10 +1853,10 @@ inline float tensor_affine_bf16_swiglu(float gate, float up) {
 // Cache the activation and its sum across both affine projections. Each dot
 // retains the block order and SIMD reduction used by tensor_affine_rows.
 template <uint Bits, uint Batches>
-inline void tensor_affine_swiglu_rows(TensorAffineWeights gate, TensorAffineWeights up,
-                                      const thread TensorAffineBatch<Batches>& io, device atomic_uint* status,
-                                      constant TensorAffineParams& p, uint row, uint expert, uint lane,
-                                      bool bf16_activations = false) {
+inline void
+tensor_affine_swiglu_rows(TensorAffineWeights gate, TensorAffineWeights up, const thread TensorAffineBatch<Batches>& io,
+                          device atomic_uint* status, constant TensorAffineParams& p, uint row, uint expert, uint lane,
+                          bool bf16_activations = false) {
     constexpr uint rows = 2;
     if (row >= p.rows) {
         return;
@@ -1543,8 +1906,7 @@ inline void tensor_affine_swiglu_rows(TensorAffineWeights gate, TensorAffineWeig
             if (lane == 0) {
                 tensor_graph_check(g, status);
                 tensor_graph_check(u, status);
-                io.y[t][row + r] = bf16_activations ? tensor_affine_bf16_swiglu(g, u)
-                                                   : tensor_graph_swiglu_value(g, u);
+                io.y[t][row + r] = bf16_activations ? tensor_affine_bf16_swiglu(g, u) : tensor_graph_swiglu_value(g, u);
             }
         }
     }
@@ -1552,12 +1914,11 @@ inline void tensor_affine_swiglu_rows(TensorAffineWeights gate, TensorAffineWeig
 
 template <uint Bits, uint Batches, bool Split = false, bool Gathered = Batches == 8,
           uint RowsPerSimd = Batches == 8 ? 2 : 4>
-inline void tensor_affine_rows(const device uchar* packed, const device uchar* scales,
-                               const device uchar* biases, const device float4* x, device float* output,
-                               device atomic_uint* status, constant TensorAffineParams& p,
-                               uint row, uint expert, uint lane, const device float4* x1 = nullptr,
-                               device float* y1 = nullptr, const thread TensorAffineBatch<Batches>* wide = nullptr,
-                               uint active = Batches) {
+inline void tensor_affine_rows(const device uchar* packed, const device uchar* scales, const device uchar* biases,
+                               const device float4* x, device float* output, device atomic_uint* status,
+                               constant TensorAffineParams& p, uint row, uint expert, uint lane,
+                               const device float4* x1 = nullptr, device float* y1 = nullptr,
+                               const thread TensorAffineBatch<Batches>* wide = nullptr, uint active = Batches) {
     constexpr uint rows_per_simd = RowsPerSimd;
     if (row >= p.rows) {
         return;
@@ -1621,11 +1982,10 @@ inline void tensor_affine_rows(const device uchar* packed, const device uchar* s
 }
 
 template <uint Bits, uint Batches, bool Routed, bool Split = false>
-inline void tensor_affine_project(const device uchar* packed, const device uchar* scales,
-                                  const device uchar* biases, const device float4* inputs,
-                                  device float* output, device atomic_uint* status, const device uint* ids,
-                                  constant TensorAffineParams& p, uint3 grid, uint simd, uint lane,
-                                  const device float4* x1 = nullptr, device float* y1 = nullptr) {
+inline void tensor_affine_project(const device uchar* packed, const device uchar* scales, const device uchar* biases,
+                                  const device float4* inputs, device float* output, device atomic_uint* status,
+                                  const device uint* ids, constant TensorAffineParams& p, uint3 grid, uint simd,
+                                  uint lane, const device float4* x1 = nullptr, device float* y1 = nullptr) {
     const uint row = (grid.x * 4 + simd) * 4;
     const uint slot = grid.y * p.slots + grid.z;
     const uint expert = Routed ? ids[slot] : 0;
@@ -1636,8 +1996,8 @@ inline void tensor_affine_project(const device uchar* packed, const device uchar
 
 template <uint Bits>
 inline void tensor_affine_project_rows(const device uchar* w, const device uchar* s, const device uchar* b,
-                                      const device float4* x, device float* y, device atomic_uint* status,
-                                      constant TensorAffineParams& p, uint2 group, uint simd, uint lane) {
+                                       const device float4* x, device float* y, device atomic_uint* status,
+                                       constant TensorAffineParams& p, uint2 group, uint simd, uint lane) {
     const uint row = (group.x * 4 + simd) * 4;
     const uint token = group.y * 4, stride = p.columns / 4;
     x += ulong(token) * stride;
@@ -1653,12 +2013,16 @@ inline void tensor_affine_project_rows(const device uchar* w, const device uchar
 }
 
 #define TENSOR_AFFINE_PROJECT_ROWS(Bits)                                                                               \
-    kernel void tensor_affine_project_rows_q##Bits(                                                           \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                      \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], device float* y [[buffer(4)]],        \
-        device atomic_uint* status [[buffer(5)]], constant TensorAffineParams& p [[buffer(6)]],                        \
-        uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],                    \
-        uint lane [[thread_index_in_simdgroup]]) {                                                                    \
+    kernel void tensor_affine_project_rows_q##Bits(const device uchar* w [[buffer(0)]],                                \
+                                                   const device uchar* s [[buffer(1)]],                                \
+                                                   const device uchar* b [[buffer(2)]],                                \
+                                                   const device float4* x [[buffer(3)]],                               \
+                                                   device float* y [[buffer(4)]],                                      \
+                                                   device atomic_uint* status [[buffer(5)]],                           \
+                                                   constant TensorAffineParams& p [[buffer(6)]],                       \
+                                                   uint2 group [[threadgroup_position_in_grid]],                       \
+                                                   uint simd [[simdgroup_index_in_threadgroup]],                       \
+                                                   uint lane [[thread_index_in_simdgroup]]) {                          \
         tensor_affine_project_rows<Bits>(w, s, b, x, y, status, p, group, simd, lane);                                 \
     }
 TENSOR_AFFINE_PROJECT_ROWS(4)
@@ -1667,8 +2031,8 @@ TENSOR_AFFINE_PROJECT_ROWS(6)
 TENSOR_AFFINE_PROJECT_ROWS(8)
 #undef TENSOR_AFFINE_PROJECT_ROWS
 
-inline uint tensor_affine_matching_route(const device uint* source_ids, const device uint* other_ids,
-                                         uint slot, uint slots) {
+inline uint
+tensor_affine_matching_route(const device uint* source_ids, const device uint* other_ids, uint slot, uint slots) {
     const auto expert = source_ids[slot];
     for (uint i = 0; i < slot; ++i) {
         if (source_ids[i] == expert) {
@@ -1684,11 +2048,11 @@ inline uint tensor_affine_matching_route(const device uint* source_ids, const de
 }
 
 template <uint Bits>
-inline void tensor_affine_routed_pair(const device uchar* packed, const device uchar* scales,
-                                      const device uchar* biases, const device float4* x0, device float* y0,
-                                      device atomic_uint* status, const device float4* x1, device float* y1,
-                                      const device uint* ids0, const device uint* ids1,
-                                      constant TensorAffineParams& p, uint3 grid, uint simd, uint lane) {
+inline void
+tensor_affine_routed_pair(const device uchar* packed, const device uchar* scales, const device uchar* biases,
+                          const device float4* x0, device float* y0, device atomic_uint* status,
+                          const device float4* x1, device float* y1, const device uint* ids0, const device uint* ids1,
+                          constant TensorAffineParams& p, uint3 grid, uint simd, uint lane) {
     const uint row = (grid.x * 4 + simd) * 4, slot = grid.z;
     const bool second = grid.y != 0;
     const auto source_ids = second ? ids1 : ids0;
@@ -1704,27 +2068,32 @@ inline void tensor_affine_routed_pair(const device uchar* packed, const device u
     if (match == p.slots) {
         tensor_affine_rows<Bits, 1>(packed, scales, biases, x, y, status, p, row, expert, lane);
     } else {
-        tensor_affine_rows<Bits, 2, true>(packed, scales, biases, x, y, status, p, row, expert, lane,
-                                          x1 + match * input_stride, y1 + match * p.rows);
+        tensor_affine_rows<Bits, 2, true>(
+            packed, scales, biases, x, y, status, p, row, expert, lane, x1 + match * input_stride, y1 + match * p.rows);
     }
 }
 
-#define TENSOR_AFFINE_PROJECT(Bits)                                                                                  \
-    kernel void tensor_affine_project_q##Bits(                                                                \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                     \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], device float* y [[buffer(4)]],       \
-        device atomic_uint* status [[buffer(5)]], const device uint* ids [[buffer(6)]],                               \
-        constant TensorAffineParams& p [[buffer(7)]], uint3 grid [[threadgroup_position_in_grid]],                    \
-        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                      \
-        if (p.routed) {                                                                                             \
-            tensor_affine_project<Bits, 1, true>(w, s, b, x, y, status, ids, p, grid, simd, lane);                  \
-        } else if (p.tokens == 1) {                                                                                 \
-            tensor_affine_project<Bits, 1, false>(w, s, b, x, y, status, ids, p, grid, simd, lane);                 \
-        } else if (p.tokens == 2) {                                                                                 \
-            tensor_affine_project<Bits, 2, false>(w, s, b, x, y, status, ids, p, grid, simd, lane);                 \
-        } else {                                                                                                    \
-            tensor_affine_project<Bits, 4, false>(w, s, b, x, y, status, ids, p, grid, simd, lane);                 \
-        }                                                                                                           \
+#define TENSOR_AFFINE_PROJECT(Bits)                                                                                    \
+    kernel void tensor_affine_project_q##Bits(const device uchar* w [[buffer(0)]],                                     \
+                                              const device uchar* s [[buffer(1)]],                                     \
+                                              const device uchar* b [[buffer(2)]],                                     \
+                                              const device float4* x [[buffer(3)]],                                    \
+                                              device float* y [[buffer(4)]],                                           \
+                                              device atomic_uint* status [[buffer(5)]],                                \
+                                              const device uint* ids [[buffer(6)]],                                    \
+                                              constant TensorAffineParams& p [[buffer(7)]],                            \
+                                              uint3 grid [[threadgroup_position_in_grid]],                             \
+                                              uint simd [[simdgroup_index_in_threadgroup]],                            \
+                                              uint lane [[thread_index_in_simdgroup]]) {                               \
+        if (p.routed) {                                                                                                \
+            tensor_affine_project<Bits, 1, true>(w, s, b, x, y, status, ids, p, grid, simd, lane);                     \
+        } else if (p.tokens == 1) {                                                                                    \
+            tensor_affine_project<Bits, 1, false>(w, s, b, x, y, status, ids, p, grid, simd, lane);                    \
+        } else if (p.tokens == 2) {                                                                                    \
+            tensor_affine_project<Bits, 2, false>(w, s, b, x, y, status, ids, p, grid, simd, lane);                    \
+        } else {                                                                                                       \
+            tensor_affine_project<Bits, 4, false>(w, s, b, x, y, status, ids, p, grid, simd, lane);                    \
+        }                                                                                                              \
     }
 TENSOR_AFFINE_PROJECT(4)
 TENSOR_AFFINE_PROJECT(5)
@@ -1732,15 +2101,20 @@ TENSOR_AFFINE_PROJECT(6)
 TENSOR_AFFINE_PROJECT(8)
 #undef TENSOR_AFFINE_PROJECT
 
-#define TENSOR_AFFINE_PAIR(Bits)                                                                                    \
-    kernel void tensor_affine_pair_q##Bits(                                                                  \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                   \
-        const device uchar* b [[buffer(2)]], const device float4* x0 [[buffer(3)]],                                 \
-        device float* y0 [[buffer(4)]], device atomic_uint* status [[buffer(5)]],                                   \
-        const device float4* x1 [[buffer(6)]], device float* y1 [[buffer(7)]],                                      \
-        constant TensorAffineParams& p [[buffer(8)]], uint3 grid [[threadgroup_position_in_grid]],                  \
-        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                    \
-        tensor_affine_project<Bits, 2, false, true>(w, s, b, x0, y0, status, nullptr, p, grid, simd, lane, x1, y1); \
+#define TENSOR_AFFINE_PAIR(Bits)                                                                                       \
+    kernel void tensor_affine_pair_q##Bits(const device uchar* w [[buffer(0)]],                                        \
+                                           const device uchar* s [[buffer(1)]],                                        \
+                                           const device uchar* b [[buffer(2)]],                                        \
+                                           const device float4* x0 [[buffer(3)]],                                      \
+                                           device float* y0 [[buffer(4)]],                                             \
+                                           device atomic_uint* status [[buffer(5)]],                                   \
+                                           const device float4* x1 [[buffer(6)]],                                      \
+                                           device float* y1 [[buffer(7)]],                                             \
+                                           constant TensorAffineParams& p [[buffer(8)]],                               \
+                                           uint3 grid [[threadgroup_position_in_grid]],                                \
+                                           uint simd [[simdgroup_index_in_threadgroup]],                               \
+                                           uint lane [[thread_index_in_simdgroup]]) {                                  \
+        tensor_affine_project<Bits, 2, false, true>(w, s, b, x0, y0, status, nullptr, p, grid, simd, lane, x1, y1);    \
     }
 TENSOR_AFFINE_PAIR(4)
 TENSOR_AFFINE_PAIR(5)
@@ -1749,33 +2123,44 @@ TENSOR_AFFINE_PAIR(8)
 #undef TENSOR_AFFINE_PAIR
 
 // One row per SIMD exposes more threadgroups for small outputs with long dot products.
-kernel void tensor_affine_pair_q8_narrow(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
-    const device uchar* b [[buffer(2)]], const device float4* x0 [[buffer(3)]],
-    device float* y0 [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    const device float4* x1 [[buffer(6)]], device float* y1 [[buffer(7)]],
-    constant TensorAffineParams& p [[buffer(8)]], uint grid [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_pair_q8_narrow(const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
+                             const device uchar* b [[buffer(2)]], const device float4* x0 [[buffer(3)]],
+                             device float* y0 [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                             const device float4* x1 [[buffer(6)]], device float* y1 [[buffer(7)]],
+                             constant TensorAffineParams& p [[buffer(8)]], uint grid [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     tensor_affine_rows<8, 2, true, false, 1>(w, s, b, x0, y0, status, p, grid * 4 + simd, 0, lane, x1, y1);
 }
 
-#define TENSOR_AFFINE_BATCH8(Bits)                                                                                  \
-    kernel void tensor_affine_batch8_q##Bits(                                                                \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                   \
-        const device uchar* b [[buffer(2)]], device atomic_uint* status [[buffer(3)]],                              \
-        const device float4* x0 [[buffer(4)]], const device float4* x1 [[buffer(5)]],                               \
-        const device float4* x2 [[buffer(6)]], const device float4* x3 [[buffer(7)]],                               \
-        const device float4* x4 [[buffer(8)]], const device float4* x5 [[buffer(9)]],                               \
-        const device float4* x6 [[buffer(10)]], const device float4* x7 [[buffer(11)]],                             \
-        device float* y0 [[buffer(12)]], device float* y1 [[buffer(13)]],                                           \
-        device float* y2 [[buffer(14)]], device float* y3 [[buffer(15)]],                                           \
-        device float* y4 [[buffer(16)]], device float* y5 [[buffer(17)]],                                           \
-        device float* y6 [[buffer(18)]], device float* y7 [[buffer(19)]],                                           \
-        constant TensorAffineParams& p [[buffer(20)]], uint grid [[threadgroup_position_in_grid]],                  \
-        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                    \
-        const TensorAffineBatch<8> io{{x0, x1, x2, x3, x4, x5, x6, x7}, {y0, y1, y2, y3, y4, y5, y6, y7}};            \
-        tensor_affine_rows<Bits, 8>(w, s, b, nullptr, nullptr, status, p, 8*grid + 2*simd, 0, lane,                 \
-                                     nullptr, nullptr, &io);                                                        \
+#define TENSOR_AFFINE_BATCH8(Bits)                                                                                     \
+    kernel void tensor_affine_batch8_q##Bits(const device uchar* w [[buffer(0)]],                                      \
+                                             const device uchar* s [[buffer(1)]],                                      \
+                                             const device uchar* b [[buffer(2)]],                                      \
+                                             device atomic_uint* status [[buffer(3)]],                                 \
+                                             const device float4* x0 [[buffer(4)]],                                    \
+                                             const device float4* x1 [[buffer(5)]],                                    \
+                                             const device float4* x2 [[buffer(6)]],                                    \
+                                             const device float4* x3 [[buffer(7)]],                                    \
+                                             const device float4* x4 [[buffer(8)]],                                    \
+                                             const device float4* x5 [[buffer(9)]],                                    \
+                                             const device float4* x6 [[buffer(10)]],                                   \
+                                             const device float4* x7 [[buffer(11)]],                                   \
+                                             device float* y0 [[buffer(12)]],                                          \
+                                             device float* y1 [[buffer(13)]],                                          \
+                                             device float* y2 [[buffer(14)]],                                          \
+                                             device float* y3 [[buffer(15)]],                                          \
+                                             device float* y4 [[buffer(16)]],                                          \
+                                             device float* y5 [[buffer(17)]],                                          \
+                                             device float* y6 [[buffer(18)]],                                          \
+                                             device float* y7 [[buffer(19)]],                                          \
+                                             constant TensorAffineParams& p [[buffer(20)]],                            \
+                                             uint grid [[threadgroup_position_in_grid]],                               \
+                                             uint simd [[simdgroup_index_in_threadgroup]],                             \
+                                             uint lane [[thread_index_in_simdgroup]]) {                                \
+        const TensorAffineBatch<8> io{{x0, x1, x2, x3, x4, x5, x6, x7}, {y0, y1, y2, y3, y4, y5, y6, y7}};             \
+        tensor_affine_rows<Bits, 8>(                                                                                   \
+            w, s, b, nullptr, nullptr, status, p, 8 * grid + 2 * simd, 0, lane, nullptr, nullptr, &io);                \
     }
 TENSOR_AFFINE_BATCH8(4)
 TENSOR_AFFINE_BATCH8(5)
@@ -1783,24 +2168,30 @@ TENSOR_AFFINE_BATCH8(6)
 TENSOR_AFFINE_BATCH8(8)
 #undef TENSOR_AFFINE_BATCH8
 
-#define TENSOR_AFFINE_BATCH3(Bits)                                                                                 \
-    kernel void tensor_affine_batch3_q##Bits(                                                               \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                   \
-        const device uchar* b [[buffer(2)]], device atomic_uint* status [[buffer(3)]],                              \
-        const device float4* x0 [[buffer(4)]], const device float4* x1 [[buffer(5)]],                                 \
-        const device float4* x2 [[buffer(6)]], device float* y0 [[buffer(7)]], device float* y1 [[buffer(8)]],        \
-        device float* y2 [[buffer(9)]], constant TensorAffineParams& p [[buffer(10)]],                               \
-        uint grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],                   \
-        uint lane [[thread_index_in_simdgroup]]) {                                                                 \
-        const TensorAffineBatch<3> io{{x0, x1, x2}, {y0, y1, y2}};                                                   \
-        const uint tile = grid * 4 + simd;                                                                         \
-        if (Bits == 8 && p.columns >= 4096 && p.rows <= 256) {                                                      \
-            tensor_affine_rows<Bits, 3, false, true, 1>(w, s, b, nullptr, nullptr, status, p, tile, 0, lane,         \
-                                                       nullptr, nullptr, &io);                                      \
-        } else {                                                                                                   \
-            tensor_affine_rows<Bits, 3, false, true>(w, s, b, nullptr, nullptr, status, p, tile * 4, 0, lane,        \
-                                                     nullptr, nullptr, &io);                                      \
-        }                                                                                                          \
+#define TENSOR_AFFINE_BATCH3(Bits)                                                                                     \
+    kernel void tensor_affine_batch3_q##Bits(const device uchar* w [[buffer(0)]],                                      \
+                                             const device uchar* s [[buffer(1)]],                                      \
+                                             const device uchar* b [[buffer(2)]],                                      \
+                                             device atomic_uint* status [[buffer(3)]],                                 \
+                                             const device float4* x0 [[buffer(4)]],                                    \
+                                             const device float4* x1 [[buffer(5)]],                                    \
+                                             const device float4* x2 [[buffer(6)]],                                    \
+                                             device float* y0 [[buffer(7)]],                                           \
+                                             device float* y1 [[buffer(8)]],                                           \
+                                             device float* y2 [[buffer(9)]],                                           \
+                                             constant TensorAffineParams& p [[buffer(10)]],                            \
+                                             uint grid [[threadgroup_position_in_grid]],                               \
+                                             uint simd [[simdgroup_index_in_threadgroup]],                             \
+                                             uint lane [[thread_index_in_simdgroup]]) {                                \
+        const TensorAffineBatch<3> io{{x0, x1, x2}, {y0, y1, y2}};                                                     \
+        const uint tile = grid * 4 + simd;                                                                             \
+        if (Bits == 8 && p.columns >= 4096 && p.rows <= 256) {                                                         \
+            tensor_affine_rows<Bits, 3, false, true, 1>(                                                               \
+                w, s, b, nullptr, nullptr, status, p, tile, 0, lane, nullptr, nullptr, &io);                           \
+        } else {                                                                                                       \
+            tensor_affine_rows<Bits, 3, false, true>(                                                                  \
+                w, s, b, nullptr, nullptr, status, p, tile * 4, 0, lane, nullptr, nullptr, &io);                       \
+        }                                                                                                              \
     }
 TENSOR_AFFINE_BATCH3(4)
 TENSOR_AFFINE_BATCH3(5)
@@ -1825,9 +2216,8 @@ inline float4 tensor_affine_q8_decode_planes(uint word) {
 
 template <uint Columns, uint Tokens, uint Rows, bool Bf16, bool PackedCoefficients = false,
           bool InterleavedWeights = false, bool PlanarDecode = false, uint BoundRows>
-inline void tensor_affine_short_q8_tile(
-    TensorAffineWeights weights, const thread TensorAffineBatch<BoundRows>& io, device atomic_uint* status,
-    uint row, uint lane) {
+inline void tensor_affine_short_q8_tile(TensorAffineWeights weights, const thread TensorAffineBatch<BoundRows>& io,
+                                        device atomic_uint* status, uint row, uint lane) {
     const auto codes = reinterpret_cast<const device uchar4*>(weights.words);
     const auto scale = reinterpret_cast<const device ushort*>(weights.scales);
     const auto bias = reinterpret_cast<const device ushort*>(weights.biases);
@@ -1836,13 +2226,13 @@ inline void tensor_affine_short_q8_tile(
         const uint block = 32 * k + lane, group = 4 * k + lane / 8;
         float4 x0[Tokens], x1[Tokens];
         float input_sum[Tokens];
-        #pragma unroll
+#pragma unroll
         for (uint t = 0; t < Tokens; ++t) {
             x0[t] = io.x[t][block * 2];
             x1[t] = io.x[t][block * 2 + 1];
             input_sum[t] = dot(x0[t] + x1[t], float4(1.f));
         }
-        #pragma unroll
+#pragma unroll
         for (uint r = 0; r < Rows; ++r) {
             const uint word = (row + r) * (Columns / 4) + block * 2;
             const uint coeff = (row + r) * (Columns / 64) + group;
@@ -1853,8 +2243,8 @@ inline void tensor_affine_short_q8_tile(
                 uint packed;
                 if constexpr (InterleavedWeights) {
                     // A record contains 256 Q8 codes followed by four packed G64 coefficients.
-                    const auto record = reinterpret_cast<const device uint2*>(codes) +
-                                        ((row + r) * (Columns / 256) + k) * 34;
+                    const auto record =
+                        reinterpret_cast<const device uint2*>(codes) + ((row + r) * (Columns / 256) + k) * 34;
                     packed_codes = record[lane];
                     packed = reinterpret_cast<const device uint*>(record + 32)[lane / 8];
                 } else {
@@ -1879,7 +2269,7 @@ inline void tensor_affine_short_q8_tile(
                 s = as_type<float>(uint(scale[coeff]) << 16);
                 b = as_type<float>(uint(bias[coeff]) << 16);
             }
-            #pragma unroll
+#pragma unroll
             for (uint t = 0; t < Tokens; ++t) {
                 const float dot_product = dot(lo, x0[t]) + dot(hi, x1[t]);
                 sum[r][t] += fma(s, dot_product, b * input_sum[t]);
@@ -1887,25 +2277,25 @@ inline void tensor_affine_short_q8_tile(
         }
     };
     if constexpr (PlanarDecode) {
-        #pragma unroll 1
+#pragma unroll 1
         for (uint k = 0; k < Columns / 256; ++k) {
             accumulate_block(k);
         }
     } else if constexpr (InterleavedWeights) {
-        // Keep two 256-code records in flight without extending the ordered sum across eight.
-        #pragma unroll 2
+// Keep two 256-code records in flight without extending the ordered sum across eight.
+#pragma unroll 2
         for (uint k = 0; k < Columns / 256; ++k) {
             accumulate_block(k);
         }
     } else {
-        #pragma unroll
+#pragma unroll
         for (uint k = 0; k < Columns / 256; ++k) {
             accumulate_block(k);
         }
     }
-    #pragma unroll
+#pragma unroll
     for (uint r = 0; r < Rows; ++r) {
-        #pragma unroll
+#pragma unroll
         for (uint t = 0; t < Tokens; ++t) {
             const float reduced = simd_sum(sum[r][t]);
             if (lane == 0) {
@@ -1918,25 +2308,24 @@ inline void tensor_affine_short_q8_tile(
 }
 
 template <uint Columns, uint Tokens, bool Bf16, bool PackedCoefficients = false, uint BoundRows>
-inline void tensor_affine_short_q8_impl(
-    TensorAffineWeights weights, const thread TensorAffineBatch<BoundRows>& io, device atomic_uint* status,
-    uint tile, uint tile_rows, uint simd, uint lane) {
+inline void tensor_affine_short_q8_impl(TensorAffineWeights weights, const thread TensorAffineBatch<BoundRows>& io,
+                                        device atomic_uint* status, uint tile, uint tile_rows, uint simd, uint lane) {
     if (tile_rows == 2) {
-        tensor_affine_short_q8_tile<Columns, Tokens, 1, Bf16, PackedCoefficients>(weights, io, status,
-                                                                                tile * 2 + simd, lane);
+        tensor_affine_short_q8_tile<Columns, Tokens, 1, Bf16, PackedCoefficients>(
+            weights, io, status, tile * 2 + simd, lane);
     } else if (tile_rows == 4) {
-        tensor_affine_short_q8_tile<Columns, Tokens, 2, Bf16, PackedCoefficients>(weights, io, status,
-                                                                                tile * 4 + simd * 2, lane);
+        tensor_affine_short_q8_tile<Columns, Tokens, 2, Bf16, PackedCoefficients>(
+            weights, io, status, tile * 4 + simd * 2, lane);
     } else {
-        tensor_affine_short_q8_tile<Columns, Tokens, 4, Bf16, PackedCoefficients>(weights, io, status,
-                                                                                tile * 8 + simd * 4, lane);
+        tensor_affine_short_q8_tile<Columns, Tokens, 4, Bf16, PackedCoefficients>(
+            weights, io, status, tile * 8 + simd * 4, lane);
     }
 }
 
 template <uint Columns, bool Bf16>
-inline void tensor_affine_short_q8_rows(
-    TensorAffineWeights weights, const thread TensorAffineBatch<3>& io, device atomic_uint* status,
-    uint tokens, uint tile, uint tile_rows, uint simd, uint lane) {
+inline void
+tensor_affine_short_q8_rows(TensorAffineWeights weights, const thread TensorAffineBatch<3>& io,
+                            device atomic_uint* status, uint tokens, uint tile, uint tile_rows, uint simd, uint lane) {
     if (tokens == 1) {
         tensor_affine_short_q8_impl<Columns, 1, Bf16>(weights, io, status, tile, tile_rows, simd, lane);
     } else if (tokens == 2) {
@@ -1949,19 +2338,19 @@ inline void tensor_affine_short_q8_rows(
 // Each grid range owns one matrix. Within that range each SIMD group reads
 // each Q8 block once and applies it to the independent rows.
 kernel void tensor_affine_short_q8(
-    const device float4* x0 [[buffer(0)]], const device float4* x1 [[buffer(1)]],
-    const device float4* x2 [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    const device uchar* w0 [[buffer(4)]], const device uchar* s0 [[buffer(5)]], const device uchar* b0 [[buffer(6)]],
-    device float* y00 [[buffer(7)]], device float* y01 [[buffer(8)]], device float* y02 [[buffer(9)]],
-    const device uchar* w1 [[buffer(10)]], const device uchar* s1 [[buffer(11)]], const device uchar* b1 [[buffer(12)]],
-    device float* y10 [[buffer(13)]], device float* y11 [[buffer(14)]], device float* y12 [[buffer(15)]],
-    const device uchar* w2 [[buffer(16)]], const device uchar* s2 [[buffer(17)]], const device uchar* b2 [[buffer(18)]],
-    device float* y20 [[buffer(19)]], device float* y21 [[buffer(20)]], device float* y22 [[buffer(21)]],
-    const device uchar* w3 [[buffer(22)]], const device uchar* s3 [[buffer(23)]], const device uchar* b3 [[buffer(24)]],
-    device float* y30 [[buffer(25)]], device float* y31 [[buffer(26)]], device float* y32 [[buffer(27)]],
-    constant uint4& boundaries [[buffer(28)]], constant uint4& tile_rows [[buffer(29)]],
-    constant uint4& shape [[buffer(30)]], uint group [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const device float4* x0 [[buffer(0)]], const device float4* x1 [[buffer(1)]], const device float4* x2 [[buffer(2)]],
+    device atomic_uint* status [[buffer(3)]], const device uchar* w0 [[buffer(4)]],
+    const device uchar* s0 [[buffer(5)]], const device uchar* b0 [[buffer(6)]], device float* y00 [[buffer(7)]],
+    device float* y01 [[buffer(8)]], device float* y02 [[buffer(9)]], const device uchar* w1 [[buffer(10)]],
+    const device uchar* s1 [[buffer(11)]], const device uchar* b1 [[buffer(12)]], device float* y10 [[buffer(13)]],
+    device float* y11 [[buffer(14)]], device float* y12 [[buffer(15)]], const device uchar* w2 [[buffer(16)]],
+    const device uchar* s2 [[buffer(17)]], const device uchar* b2 [[buffer(18)]], device float* y20 [[buffer(19)]],
+    device float* y21 [[buffer(20)]], device float* y22 [[buffer(21)]], const device uchar* w3 [[buffer(22)]],
+    const device uchar* s3 [[buffer(23)]], const device uchar* b3 [[buffer(24)]], device float* y30 [[buffer(25)]],
+    device float* y31 [[buffer(26)]], device float* y32 [[buffer(27)]], constant uint4& boundaries [[buffer(28)]],
+    constant uint4& tile_rows [[buffer(29)]], constant uint4& shape [[buffer(30)]],
+    uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     const uint matrix = (group >= boundaries.x) + (group >= boundaries.y) + (group >= boundaries.z);
     const uint tile = matrix == 0 ? group : group - boundaries[matrix - 1];
     const TensorAffineWeights weights[]{{w0, s0, b0}, {w1, s1, b1}, {w2, s2, b2}, {w3, s3, b3}};
@@ -1970,23 +2359,27 @@ kernel void tensor_affine_short_q8(
     const bool bf16_result = (shape.z >> matrix) & 1u;
     if (shape.x == 2048) {
         if (bf16_result) {
-            tensor_affine_short_q8_rows<2048, true>(weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
+            tensor_affine_short_q8_rows<2048, true>(
+                weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
         } else {
-            tensor_affine_short_q8_rows<2048, false>(weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
+            tensor_affine_short_q8_rows<2048, false>(
+                weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
         }
     } else if (bf16_result) {
-        tensor_affine_short_q8_rows<4096, true>(weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
+        tensor_affine_short_q8_rows<4096, true>(
+            weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
     } else {
-        tensor_affine_short_q8_rows<4096, false>(weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
+        tensor_affine_short_q8_rows<4096, false>(
+            weights[matrix], io, status, shape.y, tile, tile_rows[matrix], simd, lane);
     }
 }
 
-kernel void tensor_affine_short_q8_packed(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], const device uchar* b [[buffer(2)]],
-    const device float4* input [[buffer(3)]], device float* output [[buffer(4)]],
-    device atomic_uint* status [[buffer(5)]], constant uint2& shape [[buffer(6)]],
-    uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_short_q8_packed(const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
+                              const device uchar* b [[buffer(2)]], const device float4* input [[buffer(3)]],
+                              device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                              constant uint2& shape [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                              uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const auto x = input + ulong(group.y) * (shape.x / 4);
     auto y = output + ulong(group.y) * shape.y;
     const TensorAffineBatch<3> io{{x, x, x}, {y, y, y}};
@@ -1999,42 +2392,37 @@ kernel void tensor_affine_short_q8_packed(
 }
 
 template <uint Rows, bool SingleSimd, bool SplitActivations>
-inline void tensor_affine_q8_k2048_segment(
-    const device uchar* weights, device float* output, uint width, uint tile,
-    const device float4* x0, const device float4* x1, const device float4* x2, const device float4* x3,
-    device atomic_uint* status, uint simd, uint lane) {
+inline void tensor_affine_q8_k2048_segment(const device uchar* weights, device float* output, uint width, uint tile,
+                                           const device float4* x0, const device float4* x1, const device float4* x2,
+                                           const device float4* x3, device atomic_uint* status, uint simd, uint lane) {
     if constexpr (SplitActivations) {
         // Two SIMD groups reuse the same weight tile and write disjoint activation rows.
         const bool second_pair = simd != 0;
-        const TensorAffineBatch<2> io{{second_pair ? x2 : x0, second_pair ? x3 : x1},
-                                     {output + (second_pair ? 2 * width : 0),
-                                      output + (second_pair ? 3 * width : width)}};
+        const TensorAffineBatch<2> io{
+            {second_pair ? x2 : x0, second_pair ? x3 : x1},
+            {output + (second_pair ? 2 * width : 0), output + (second_pair ? 3 * width : width)}};
         tensor_affine_short_q8_tile<2048, 2, Rows, false, true, true, true>(
             {weights, weights, weights}, io, status, tile * Rows, lane);
     } else {
         const TensorAffineBatch<4> io{{x0, x1, x2, x3},
-                                     {output, output + width, output + 2 * width, output + 3 * width}};
+                                      {output, output + width, output + 2 * width, output + 3 * width}};
         const uint first_row = (SingleSimd ? tile : tile * 2 + simd) * Rows;
         tensor_affine_short_q8_tile<2048, 4, Rows, false, true, true, SingleSimd>(
             {weights, weights, weights}, io, status, first_row, lane);
     }
 }
 
-template <bool PackedCoefficients, bool FixedWidth = false, bool DirectSegments = false,
-          bool SingleSimd = false, bool SplitActivations = false>
+template <bool PackedCoefficients, bool FixedWidth = false, bool DirectSegments = false, bool SingleSimd = false,
+          bool SplitActivations = false>
 kernel void tensor_affine_short_q8_four_kernel(
-    const device float4* x0 [[buffer(0)]], const device float4* x1 [[buffer(1)]],
-    const device float4* x2 [[buffer(2)]], const device float4* x3 [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]],
+    const device float4* x0 [[buffer(0)]], const device float4* x1 [[buffer(1)]], const device float4* x2 [[buffer(2)]],
+    const device float4* x3 [[buffer(3)]], device atomic_uint* status [[buffer(4)]],
     const device uchar* w0 [[buffer(5)]], const device uchar* s0 [[buffer(6)]], const device uchar* b0 [[buffer(7)]],
-    device float* y0 [[buffer(8)]],
-    const device uchar* w1 [[buffer(9)]], const device uchar* s1 [[buffer(10)]], const device uchar* b1 [[buffer(11)]],
-    device float* y1 [[buffer(12)]],
-    const device uchar* w2 [[buffer(13)]], const device uchar* s2 [[buffer(14)]], const device uchar* b2 [[buffer(15)]],
-    device float* y2 [[buffer(16)]],
+    device float* y0 [[buffer(8)]], const device uchar* w1 [[buffer(9)]], const device uchar* s1 [[buffer(10)]],
+    const device uchar* b1 [[buffer(11)]], device float* y1 [[buffer(12)]], const device uchar* w2 [[buffer(13)]],
+    const device uchar* s2 [[buffer(14)]], const device uchar* b2 [[buffer(15)]], device float* y2 [[buffer(16)]],
     const device uchar* w3 [[buffer(17)]], const device uchar* s3 [[buffer(18)]], const device uchar* b3 [[buffer(19)]],
-    device float* y3 [[buffer(20)]],
-    constant uint4& boundaries [[buffer(21)]], constant uint4& widths [[buffer(22)]],
+    device float* y3 [[buffer(20)]], constant uint4& boundaries [[buffer(21)]], constant uint4& widths [[buffer(22)]],
     constant uint4& tile_rows [[buffer(23)]], constant uint& columns [[buffer(24)]],
     uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -2064,83 +2452,83 @@ kernel void tensor_affine_short_q8_four_kernel(
     const TensorAffineBatch<4> io{{x0, x1, x2, x3}, {y, y + width, y + 2 * width, y + 3 * width}};
     if constexpr (FixedWidth) {
         if (width > 256) {
-            tensor_affine_short_q8_tile<2048, 4, 4, false, true, true>(weights[matrix], io, status,
-                                                                    tile * 8 + simd * 4, lane);
+            tensor_affine_short_q8_tile<2048, 4, 4, false, true, true>(
+                weights[matrix], io, status, tile * 8 + simd * 4, lane);
         } else {
-            tensor_affine_short_q8_tile<2048, 4, 1, false, true, true>(weights[matrix], io, status,
-                                                                    tile * 2 + simd, lane);
+            tensor_affine_short_q8_tile<2048, 4, 1, false, true, true>(
+                weights[matrix], io, status, tile * 2 + simd, lane);
         }
     } else if (columns == 2048) {
-        tensor_affine_short_q8_impl<2048, 4, false, PackedCoefficients>(weights[matrix], io, status, tile,
-                                                                 tile_rows[matrix], simd, lane);
+        tensor_affine_short_q8_impl<2048, 4, false, PackedCoefficients>(
+            weights[matrix], io, status, tile, tile_rows[matrix], simd, lane);
     } else {
-        tensor_affine_short_q8_impl<4096, 4, false, PackedCoefficients>(weights[matrix], io, status, tile,
-                                                                 tile_rows[matrix], simd, lane);
+        tensor_affine_short_q8_impl<4096, 4, false, PackedCoefficients>(
+            weights[matrix], io, status, tile, tile_rows[matrix], simd, lane);
     }
 }
 
 template [[host_name("tensor_affine_short_q8_four")]]
-kernel void tensor_affine_short_q8_four_kernel<false>(
-    const device float4*, const device float4*, const device float4*, const device float4*, device atomic_uint*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    constant uint4&, constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
+kernel void
+tensor_affine_short_q8_four_kernel<false>(const device float4*, const device float4*, const device float4*,
+                                          const device float4*, device atomic_uint*, const device uchar*,
+                                          const device uchar*, const device uchar*, device float*, const device uchar*,
+                                          const device uchar*, const device uchar*, device float*, const device uchar*,
+                                          const device uchar*, const device uchar*, device float*, const device uchar*,
+                                          const device uchar*, const device uchar*, device float*, constant uint4&,
+                                          constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
 
 template [[host_name("tensor_affine_short_q8_four_packed_coefficients")]]
-kernel void tensor_affine_short_q8_four_kernel<true>(
-    const device float4*, const device float4*, const device float4*, const device float4*, device atomic_uint*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    constant uint4&, constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
+kernel void
+tensor_affine_short_q8_four_kernel<true>(const device float4*, const device float4*, const device float4*,
+                                         const device float4*, device atomic_uint*, const device uchar*,
+                                         const device uchar*, const device uchar*, device float*, const device uchar*,
+                                         const device uchar*, const device uchar*, device float*, const device uchar*,
+                                         const device uchar*, const device uchar*, device float*, const device uchar*,
+                                         const device uchar*, const device uchar*, device float*, constant uint4&,
+                                         constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
 
 template [[host_name("tensor_affine_short_q8_four_packed_coefficients_k2048")]]
-kernel void tensor_affine_short_q8_four_kernel<true, true>(
-    const device float4*, const device float4*, const device float4*, const device float4*, device atomic_uint*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    constant uint4&, constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
+kernel void
+tensor_affine_short_q8_four_kernel<true, true>(const device float4*, const device float4*, const device float4*,
+                                               const device float4*, device atomic_uint*, const device uchar*,
+                                               const device uchar*, const device uchar*, device float*,
+                                               const device uchar*, const device uchar*, const device uchar*,
+                                               device float*, const device uchar*, const device uchar*,
+                                               const device uchar*, device float*, const device uchar*,
+                                               const device uchar*, const device uchar*, device float*, constant uint4&,
+                                               constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
 
 template [[host_name("tensor_affine_short_q8_four_packed_coefficients_k2048_segments")]]
 kernel void tensor_affine_short_q8_four_kernel<true, true, true>(
     const device float4*, const device float4*, const device float4*, const device float4*, device atomic_uint*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
+    const device uchar*, const device uchar*, const device uchar*, device float*, const device uchar*,
+    const device uchar*, const device uchar*, device float*, const device uchar*, const device uchar*,
+    const device uchar*, device float*, const device uchar*, const device uchar*, const device uchar*, device float*,
     constant uint4&, constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
 
 template [[host_name("tensor_affine_short_q8_four_packed_coefficients_k2048_simd32")]]
 kernel void tensor_affine_short_q8_four_kernel<true, true, true, true>(
     const device float4*, const device float4*, const device float4*, const device float4*, device atomic_uint*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
+    const device uchar*, const device uchar*, const device uchar*, device float*, const device uchar*,
+    const device uchar*, const device uchar*, device float*, const device uchar*, const device uchar*,
+    const device uchar*, device float*, const device uchar*, const device uchar*, const device uchar*, device float*,
     constant uint4&, constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
 
 template [[host_name("tensor_affine_short_q8_four_packed_coefficients_k2048_ordered_dot")]]
 kernel void tensor_affine_short_q8_four_kernel<true, true, true, false, true>(
     const device float4*, const device float4*, const device float4*, const device float4*, device atomic_uint*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
-    const device uchar*, const device uchar*, const device uchar*, device float*,
+    const device uchar*, const device uchar*, const device uchar*, device float*, const device uchar*,
+    const device uchar*, const device uchar*, device float*, const device uchar*, const device uchar*,
+    const device uchar*, device float*, const device uchar*, const device uchar*, const device uchar*, device float*,
     constant uint4&, constant uint4&, constant uint4&, constant uint&, uint, uint, uint);
 
 kernel void tensor_affine_short_q8_four_rows(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
-    const device uchar* b [[buffer(2)]], const device float4* x0 [[buffer(3)]], const device float4* x1 [[buffer(4)]],
-    const device float4* x2 [[buffer(5)]], const device float4* x3 [[buffer(6)]],
-    device atomic_uint* status [[buffer(7)]], device float* y0 [[buffer(8)]], device float* y1 [[buffer(9)]],
-    device float* y2 [[buffer(10)]], device float* y3 [[buffer(11)]], constant uint2& shape [[buffer(12)]],
-    uint tile [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], const device uchar* b [[buffer(2)]],
+    const device float4* x0 [[buffer(3)]], const device float4* x1 [[buffer(4)]], const device float4* x2 [[buffer(5)]],
+    const device float4* x3 [[buffer(6)]], device atomic_uint* status [[buffer(7)]], device float* y0 [[buffer(8)]],
+    device float* y1 [[buffer(9)]], device float* y2 [[buffer(10)]], device float* y3 [[buffer(11)]],
+    constant uint2& shape [[buffer(12)]], uint tile [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const TensorAffineBatch<4> io{{x0, x1, x2, x3}, {y0, y1, y2, y3}};
     if (shape.x == 2048) {
         tensor_affine_short_q8_impl<2048, 4, false>({w, s, b}, io, status, tile, shape.y, simd, lane);
@@ -2149,16 +2537,22 @@ kernel void tensor_affine_short_q8_four_rows(
     }
 }
 
-#define TENSOR_AFFINE_ROUTED_PAIR(Bits)                                                                             \
-    kernel void tensor_affine_routed_pair_q##Bits(                                                           \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                   \
-        const device uchar* b [[buffer(2)]], const device float4* x0 [[buffer(3)]],                                 \
-        device float* y0 [[buffer(4)]], device atomic_uint* status [[buffer(5)]],                                   \
-        const device float4* x1 [[buffer(6)]], device float* y1 [[buffer(7)]],                                      \
-        const device uint* i0 [[buffer(8)]], const device uint* i1 [[buffer(9)]],                                   \
-        constant TensorAffineParams& p [[buffer(10)]], uint3 grid [[threadgroup_position_in_grid]],                 \
-        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                    \
-        tensor_affine_routed_pair<Bits>(w, s, b, x0, y0, status, x1, y1, i0, i1, p, grid, simd, lane);              \
+#define TENSOR_AFFINE_ROUTED_PAIR(Bits)                                                                                \
+    kernel void tensor_affine_routed_pair_q##Bits(const device uchar* w [[buffer(0)]],                                 \
+                                                  const device uchar* s [[buffer(1)]],                                 \
+                                                  const device uchar* b [[buffer(2)]],                                 \
+                                                  const device float4* x0 [[buffer(3)]],                               \
+                                                  device float* y0 [[buffer(4)]],                                      \
+                                                  device atomic_uint* status [[buffer(5)]],                            \
+                                                  const device float4* x1 [[buffer(6)]],                               \
+                                                  device float* y1 [[buffer(7)]],                                      \
+                                                  const device uint* i0 [[buffer(8)]],                                 \
+                                                  const device uint* i1 [[buffer(9)]],                                 \
+                                                  constant TensorAffineParams& p [[buffer(10)]],                       \
+                                                  uint3 grid [[threadgroup_position_in_grid]],                         \
+                                                  uint simd [[simdgroup_index_in_threadgroup]],                        \
+                                                  uint lane [[thread_index_in_simdgroup]]) {                           \
+        tensor_affine_routed_pair<Bits>(w, s, b, x0, y0, status, x1, y1, i0, i1, p, grid, simd, lane);                 \
     }
 TENSOR_AFFINE_ROUTED_PAIR(4)
 TENSOR_AFFINE_ROUTED_PAIR(5)
@@ -2167,10 +2561,10 @@ TENSOR_AFFINE_ROUTED_PAIR(8)
 #undef TENSOR_AFFINE_ROUTED_PAIR
 
 template <uint Bits>
-inline void tensor_affine_swiglu_pair(
-    TensorAffineWeights gate, TensorAffineWeights up, const device float4* x0, const device float4* x1,
-    device float* y0, device float* y1, const device uint* ids0, const device uint* ids1,
-    device atomic_uint* status, constant TensorAffineParams& p, uint3 grid, uint simd, uint lane) {
+inline void tensor_affine_swiglu_pair(TensorAffineWeights gate, TensorAffineWeights up, const device float4* x0,
+                                      const device float4* x1, device float* y0, device float* y1,
+                                      const device uint* ids0, const device uint* ids1, device atomic_uint* status,
+                                      constant TensorAffineParams& p, uint3 grid, uint simd, uint lane) {
     const uint row = (grid.x * 4 + simd) * 2, slot = grid.z;
     const bool second = grid.y != 0;
     const auto ids = second ? ids1 : ids0;
@@ -2190,10 +2584,9 @@ inline void tensor_affine_swiglu_pair(
 }
 
 template <uint Bits, uint Count>
-inline void tensor_affine_swiglu_gather(
-    TensorAffineWeights gate, TensorAffineWeights up, const device float4* input, device float* output,
-    const device uint* indices, device atomic_uint* status, constant TensorAffineParams& p,
-    uint row, uint lane, uint4 tile) {
+inline void tensor_affine_swiglu_gather(TensorAffineWeights gate, TensorAffineWeights up, const device float4* input,
+                                        device float* output, const device uint* indices, device atomic_uint* status,
+                                        constant TensorAffineParams& p, uint row, uint lane, uint4 tile) {
     TensorAffineBatch<Count> io;
     for (uint t = 0; t < Count; ++t) {
         const uint route = p.routed ? indices[tile.y + t] : t;
@@ -2203,41 +2596,62 @@ inline void tensor_affine_swiglu_gather(
     tensor_affine_swiglu_rows<Bits>(gate, up, io, status, p, row, tile.x, lane);
 }
 
-#define TENSOR_AFFINE_SWIGLU(Bits)                                                                                \
-    kernel void tensor_affine_swiglu_pair_q##Bits(                                                           \
-        const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]],                                 \
-        const device uchar* gb [[buffer(2)]], const device uchar* uw [[buffer(3)]],                                 \
-        const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],                                 \
-        const device float4* x0 [[buffer(6)]], const device float4* x1 [[buffer(7)]],                                \
-        device float* y0 [[buffer(8)]], device float* y1 [[buffer(9)]],                                             \
-        const device uint* ids0 [[buffer(10)]], const device uint* ids1 [[buffer(11)]],                               \
-        device atomic_uint* status [[buffer(12)]], constant TensorAffineParams& p [[buffer(13)]],                    \
-        uint3 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],                   \
-        uint lane [[thread_index_in_simdgroup]]) {                                                                 \
-        tensor_affine_swiglu_pair<Bits>({gw, gs, gb}, {uw, us, ub}, x0, x1, y0, y1, ids0, ids1,                       \
-                                        status, p, grid, simd, lane);                                               \
-    }                                                                                                              \
-    kernel void tensor_affine_swiglu_grouped_q##Bits(                                                       \
-        const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]],                                 \
-        const device uchar* gb [[buffer(2)]], const device uchar* uw [[buffer(3)]],                                 \
-        const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],                                 \
-        const device float4* x [[buffer(6)]], device float* y [[buffer(7)]],                                         \
-        const device uint* indices [[buffer(8)]], const device uint4* tiles [[buffer(9)]],                           \
-        device atomic_uint* status [[buffer(10)]], constant TensorAffineParams& p [[buffer(11)]],                    \
-        uint2 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],                   \
-        uint lane [[thread_index_in_simdgroup]]) {                                                                 \
-        if (p.routed && grid.y >= tiles[0].x) {                                                                     \
-            return;                                                                                               \
-        }                                                                                                         \
-        const uint4 tile = p.routed ? tiles[grid.y + 1] : uint4(0, 0, p.tokens, 0);                                   \
-        const uint row = (grid.x * 4 + simd) * 2;                                                                  \
-        const TensorAffineWeights gate{gw, gs, gb}, up{uw, us, ub};                                                 \
-        switch (tile.z) {                                                                                          \
-        case 1: tensor_affine_swiglu_gather<Bits, 1>(gate, up, x, y, indices, status, p, row, lane, tile); break;    \
-        case 2: tensor_affine_swiglu_gather<Bits, 2>(gate, up, x, y, indices, status, p, row, lane, tile); break;    \
-        case 3: tensor_affine_swiglu_gather<Bits, 3>(gate, up, x, y, indices, status, p, row, lane, tile); break;    \
-        case 4: tensor_affine_swiglu_gather<Bits, 4>(gate, up, x, y, indices, status, p, row, lane, tile); break;    \
-        }                                                                                                         \
+#define TENSOR_AFFINE_SWIGLU(Bits)                                                                                     \
+    kernel void tensor_affine_swiglu_pair_q##Bits(const device uchar* gw [[buffer(0)]],                                \
+                                                  const device uchar* gs [[buffer(1)]],                                \
+                                                  const device uchar* gb [[buffer(2)]],                                \
+                                                  const device uchar* uw [[buffer(3)]],                                \
+                                                  const device uchar* us [[buffer(4)]],                                \
+                                                  const device uchar* ub [[buffer(5)]],                                \
+                                                  const device float4* x0 [[buffer(6)]],                               \
+                                                  const device float4* x1 [[buffer(7)]],                               \
+                                                  device float* y0 [[buffer(8)]],                                      \
+                                                  device float* y1 [[buffer(9)]],                                      \
+                                                  const device uint* ids0 [[buffer(10)]],                              \
+                                                  const device uint* ids1 [[buffer(11)]],                              \
+                                                  device atomic_uint* status [[buffer(12)]],                           \
+                                                  constant TensorAffineParams& p [[buffer(13)]],                       \
+                                                  uint3 grid [[threadgroup_position_in_grid]],                         \
+                                                  uint simd [[simdgroup_index_in_threadgroup]],                        \
+                                                  uint lane [[thread_index_in_simdgroup]]) {                           \
+        tensor_affine_swiglu_pair<Bits>(                                                                               \
+            {gw, gs, gb}, {uw, us, ub}, x0, x1, y0, y1, ids0, ids1, status, p, grid, simd, lane);                      \
+    }                                                                                                                  \
+    kernel void tensor_affine_swiglu_grouped_q##Bits(const device uchar* gw [[buffer(0)]],                             \
+                                                     const device uchar* gs [[buffer(1)]],                             \
+                                                     const device uchar* gb [[buffer(2)]],                             \
+                                                     const device uchar* uw [[buffer(3)]],                             \
+                                                     const device uchar* us [[buffer(4)]],                             \
+                                                     const device uchar* ub [[buffer(5)]],                             \
+                                                     const device float4* x [[buffer(6)]],                             \
+                                                     device float* y [[buffer(7)]],                                    \
+                                                     const device uint* indices [[buffer(8)]],                         \
+                                                     const device uint4* tiles [[buffer(9)]],                          \
+                                                     device atomic_uint* status [[buffer(10)]],                        \
+                                                     constant TensorAffineParams& p [[buffer(11)]],                    \
+                                                     uint2 grid [[threadgroup_position_in_grid]],                      \
+                                                     uint simd [[simdgroup_index_in_threadgroup]],                     \
+                                                     uint lane [[thread_index_in_simdgroup]]) {                        \
+        if (p.routed && grid.y >= tiles[0].x) {                                                                        \
+            return;                                                                                                    \
+        }                                                                                                              \
+        const uint4 tile = p.routed ? tiles[grid.y + 1] : uint4(0, 0, p.tokens, 0);                                    \
+        const uint row = (grid.x * 4 + simd) * 2;                                                                      \
+        const TensorAffineWeights gate{gw, gs, gb}, up{uw, us, ub};                                                    \
+        switch (tile.z) {                                                                                              \
+        case 1:                                                                                                        \
+            tensor_affine_swiglu_gather<Bits, 1>(gate, up, x, y, indices, status, p, row, lane, tile);                 \
+            break;                                                                                                     \
+        case 2:                                                                                                        \
+            tensor_affine_swiglu_gather<Bits, 2>(gate, up, x, y, indices, status, p, row, lane, tile);                 \
+            break;                                                                                                     \
+        case 3:                                                                                                        \
+            tensor_affine_swiglu_gather<Bits, 3>(gate, up, x, y, indices, status, p, row, lane, tile);                 \
+            break;                                                                                                     \
+        case 4:                                                                                                        \
+            tensor_affine_swiglu_gather<Bits, 4>(gate, up, x, y, indices, status, p, row, lane, tile);                 \
+            break;                                                                                                     \
+        }                                                                                                              \
     }
 TENSOR_AFFINE_SWIGLU(4)
 TENSOR_AFFINE_SWIGLU(5)
@@ -2276,7 +2690,7 @@ inline void tensor_affine_q4_window_down_codes(const device uchar* w, thread flo
 
 inline float tensor_affine_q4_window_input(const device float4* x, uint block, thread float4 (&scaled)[4]) {
     float sum = 0.f;
-    #pragma unroll
+#pragma unroll
     for (uint j = 0; j < 4; ++j) {
         const float4 input = x[block * 4 + j];
         sum += dot(input, float4(1.f));
@@ -2302,16 +2716,16 @@ inline void tensor_affine_q4_window_rows(const thread TensorAffineWeights (&matr
             float4 a[4];
             const float sum = tensor_affine_q4_window_input(x, block, a);
             const uint group = (block * 16) >> group_shift;
-            #pragma unroll
+#pragma unroll
             for (uint m = 0; m < Projections; ++m) {
-                #pragma unroll
+#pragma unroll
                 for (uint r = 0; r < Rows; ++r) {
                     const auto source = first_row + r;
                     const auto i = source * groups + group;
-                    const float scale = Columns ? tensor_graph_bf16(matrices[m].scales, i) :
-                                                  tensor_affine_coefficient(matrices[m].scales, i, p.format);
-                    const float bias = Columns ? tensor_graph_bf16(matrices[m].biases, i) :
-                                                 tensor_affine_coefficient(matrices[m].biases, i, p.format);
+                    const float scale = Columns ? tensor_graph_bf16(matrices[m].scales, i)
+                                                : tensor_affine_coefficient(matrices[m].scales, i, p.format);
+                    const float bias = Columns ? tensor_graph_bf16(matrices[m].biases, i)
+                                               : tensor_affine_coefficient(matrices[m].biases, i, p.format);
                     float4 codes[4];
                     tensor_affine_q4_window_codes(matrices[m].words + source * stride + block * 8, codes);
                     const float code_dot = tensor_affine_q4_window_dot(codes, a);
@@ -2320,9 +2734,9 @@ inline void tensor_affine_q4_window_rows(const thread TensorAffineWeights (&matr
             }
         }
     }
-    #pragma unroll
+#pragma unroll
     for (uint m = 0; m < Projections; ++m) {
-        #pragma unroll
+#pragma unroll
         for (uint r = 0; r < Rows; ++r) {
             const float value = simd_sum(result[m][r]);
             result[m][r] = expert < p.experts ? value : NAN;
@@ -2333,31 +2747,31 @@ inline void tensor_affine_q4_window_rows(const thread TensorAffineWeights (&matr
 // Decode each expert's weight block once. Every route keeps the same lane's
 // FP32 accumulation sequence and the same SIMD reduction as the one-row path.
 template <uint Routes, uint Rows, uint Projections, uint Columns, bool AlignedCoefficients>
-inline void tensor_affine_q4_window_group(const thread TensorAffineWeights (&matrices)[Projections],
-                                         const thread TensorAffineBatch<Routes>& io,
-                                         uint expert, uint row, uint lane, constant TensorAffineParams& p,
-                                         thread float (&result)[Projections][Rows][Routes]) {
+inline void
+tensor_affine_q4_window_group(const thread TensorAffineWeights (&matrices)[Projections],
+                              const thread TensorAffineBatch<Routes>& io, uint expert, uint row, uint lane,
+                              constant TensorAffineParams& p, thread float (&result)[Projections][Rows][Routes]) {
     constexpr uint groups = Columns / 64, stride = Columns / 2;
     for (uint chunk = 0; chunk < Columns / 512; ++chunk) {
         const uint block = 32 * chunk + lane;
         float4 a[Routes][4];
         float sums[Routes];
-        #pragma unroll
+#pragma unroll
         for (uint t = 0; t < Routes; ++t) {
             sums[t] = tensor_affine_q4_window_input(io.x[t], block, a[t]);
         }
-        #pragma unroll
+#pragma unroll
         for (uint m = 0; m < Projections; ++m) {
-            #pragma unroll
+#pragma unroll
             for (uint r = 0; r < Rows; ++r) {
                 const ulong source = ulong(expert) * p.rows + row + r;
                 const auto i = source * groups + block / 4;
                 const float scale = AlignedCoefficients
-                    ? float(reinterpret_cast<const device bfloat*>(matrices[m].scales)[i])
-                    : tensor_graph_bf16(matrices[m].scales, i);
+                                        ? float(reinterpret_cast<const device bfloat*>(matrices[m].scales)[i])
+                                        : tensor_graph_bf16(matrices[m].scales, i);
                 const float bias = AlignedCoefficients
-                    ? float(reinterpret_cast<const device bfloat*>(matrices[m].biases)[i])
-                    : tensor_graph_bf16(matrices[m].biases, i);
+                                       ? float(reinterpret_cast<const device bfloat*>(matrices[m].biases)[i])
+                                       : tensor_graph_bf16(matrices[m].biases, i);
                 float4 codes[4];
                 const auto weights = matrices[m].words + source * stride + block * 8;
                 if constexpr (Projections == 1) {
@@ -2365,18 +2779,18 @@ inline void tensor_affine_q4_window_group(const thread TensorAffineWeights (&mat
                 } else {
                     tensor_affine_q4_window_codes(weights, codes);
                 }
-                #pragma unroll
+#pragma unroll
                 for (uint t = 0; t < Routes; ++t) {
                     result[m][r][t] += fma(scale, tensor_affine_q4_window_dot(codes, a[t]), bias * sums[t]);
                 }
             }
         }
     }
-    #pragma unroll
+#pragma unroll
     for (uint m = 0; m < Projections; ++m) {
-        #pragma unroll
+#pragma unroll
         for (uint r = 0; r < Rows; ++r) {
-            #pragma unroll
+#pragma unroll
             for (uint t = 0; t < Routes; ++t) {
                 result[m][r][t] = simd_sum(result[m][r][t]);
             }
@@ -2387,42 +2801,35 @@ inline void tensor_affine_q4_window_group(const thread TensorAffineWeights (&mat
 // Window MoE keeps routed and shared activations in one row. The shared
 // gate and shared SwiGLU occupy the first two kinds of blocks in the grid.
 kernel void tensor_affine_window_moe_swiglu(
-    const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]],
-    const device uchar* gb [[buffer(2)]], const device uchar* uw [[buffer(3)]],
-    const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],
-    const device uchar* sgw [[buffer(6)]], const device uchar* sgs [[buffer(7)]],
-    const device uchar* sgb [[buffer(8)]], const device uchar* suw [[buffer(9)]],
-    const device uchar* sus [[buffer(10)]], const device uchar* sub [[buffer(11)]],
-    const device uchar* rw [[buffer(12)]], const device uchar* rs [[buffer(13)]],
-    const device uchar* rb [[buffer(14)]],
+    const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]], const device uchar* gb [[buffer(2)]],
+    const device uchar* uw [[buffer(3)]], const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],
+    const device uchar* sgw [[buffer(6)]], const device uchar* sgs [[buffer(7)]], const device uchar* sgb [[buffer(8)]],
+    const device uchar* suw [[buffer(9)]], const device uchar* sus [[buffer(10)]],
+    const device uchar* sub [[buffer(11)]], const device uchar* rw [[buffer(12)]],
+    const device uchar* rs [[buffer(13)]], const device uchar* rb [[buffer(14)]],
     const device float4* x0 [[buffer(15)]], const device float4* x1 [[buffer(16)]],
-    const device float4* x2 [[buffer(17)]], const device uint* i0 [[buffer(18)]],
-    const device uint* i1 [[buffer(19)]], const device uint* i2 [[buffer(20)]],
-    device float* active [[buffer(21)]], device float* shared_gate [[buffer(22)]],
-    device atomic_uint* status [[buffer(23)]],
-    const device float4* x3 [[buffer(24)]], const device uint* i3 [[buffer(25)]],
-    constant TensorAffineParams& routed [[buffer(26)]],
-    constant TensorAffineParams& shared [[buffer(27)]],
-    constant TensorAffineParams& gate [[buffer(28)]],
-    constant uint& bf16_activations [[buffer(29)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    const device float4* x2 [[buffer(17)]], const device uint* i0 [[buffer(18)]], const device uint* i1 [[buffer(19)]],
+    const device uint* i2 [[buffer(20)]], device float* active [[buffer(21)]], device float* shared_gate [[buffer(22)]],
+    device atomic_uint* status [[buffer(23)]], const device float4* x3 [[buffer(24)]],
+    const device uint* i3 [[buffer(25)]], constant TensorAffineParams& routed [[buffer(26)]],
+    constant TensorAffineParams& shared [[buffer(27)]], constant TensorAffineParams& gate [[buffer(28)]],
+    constant uint& bf16_activations [[buffer(29)]], uint2 grid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint token = grid.x, tile = grid.y, tiles = routed.rows / 4;
     const auto x = tensor_select_row(x0, x1, x2, x3, token);
     const uint stride = (routed.slots + 1) * routed.rows;
     auto y = active + token * stride;
     if (tile == 0) {
         if (simd == 0) {
-            tensor_affine_rows<8, 1, false, false, 1>(rw, rs, rb, x, shared_gate + token, status,
-                                                     gate, 0, 0, lane);
+            tensor_affine_rows<8, 1, false, false, 1>(rw, rs, rb, x, shared_gate + token, status, gate, 0, 0, lane);
         }
         return;
     }
     const uint row = ((tile - 1) % tiles) * 4 + simd * 2;
     if (tile <= tiles) {
         const TensorAffineBatch<1> io{{x}, {y + routed.slots * routed.rows}};
-        tensor_affine_swiglu_rows<8, 1>({sgw, sgs, sgb}, {suw, sus, sub}, io, status, shared, row, 0, lane,
-                                       bf16_activations != 0);
+        tensor_affine_swiglu_rows<8, 1>(
+            {sgw, sgs, sgb}, {suw, sus, sub}, io, status, shared, row, 0, lane, bf16_activations != 0);
         return;
     }
     const uint slot = (tile - 1) / tiles - 1;
@@ -2446,15 +2853,15 @@ kernel void tensor_affine_window_moe_swiglu(
 }
 
 template <uint Rows>
-inline void tensor_affine_window_shared_down(TensorAffineWeights w, const device float4* x,
-                                             constant TensorAffineParams& p, uint row, uint lane,
-                                             thread float (&sum)[Rows]) {
+inline void
+tensor_affine_window_shared_down(TensorAffineWeights w, const device float4* x, constant TensorAffineParams& p,
+                                 uint row, uint lane, thread float (&sum)[Rows]) {
     const uint groups = p.columns / p.group_size;
     for (uint block = lane; block < p.columns / 8; block += 32) {
         const float4 lo = x[block * 2], hi = x[block * 2 + 1];
         const float input_sum = dot(lo + hi, float4(1.f));
         const uint group = (block * 8) >> ctz(p.group_size);
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < Rows; ++i) {
             const ulong index = ulong(row + i) * groups + group;
             const float scale = tensor_affine_coefficient(w.scales, index, p.format);
@@ -2464,21 +2871,21 @@ inline void tensor_affine_window_shared_down(TensorAffineWeights w, const device
             sum[i] += fma(scale, dot(q0, lo) + dot(q1, hi), bias * input_sum);
         }
     }
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < Rows; ++i) {
         sum[i] = simd_sum(sum[i]);
     }
 }
 
 template <bool Gate, uint Routes, bool AlignedCoefficients>
-inline void tensor_affine_window_group_tile(
-    const thread TensorAffineWeights (&matrices)[Gate ? 2 : 1],
-    const device float4* x0, const device float4* x1, const device float4* x2, const device float4* x3,
-    device float* output, const device uint* indices, uint4 tile, uint row, uint lane,
-    constant TensorAffineParams& p, device atomic_uint* status, bool bf16) {
+inline void
+tensor_affine_window_group_tile(const thread TensorAffineWeights (&matrices)[Gate ? 2 : 1], const device float4* x0,
+                                const device float4* x1, const device float4* x2, const device float4* x3,
+                                device float* output, const device uint* indices, uint4 tile, uint row, uint lane,
+                                constant TensorAffineParams& p, device atomic_uint* status, bool bf16) {
     constexpr uint rows = Gate ? 2 : 4;
     TensorAffineBatch<Routes> io;
-    #pragma unroll
+#pragma unroll
     for (uint t = 0; t < Routes; ++t) {
         const uint route = indices[tile.y + t];
         const uint token = route / p.slots;
@@ -2490,9 +2897,9 @@ inline void tensor_affine_window_group_tile(
     tensor_affine_q4_window_group<Routes, rows, Gate ? 2 : 1, Gate ? 2048 : 512, AlignedCoefficients>(
         matrices, io, tile.x, row, lane, p, result);
     if (lane == 0) {
-        #pragma unroll
+#pragma unroll
         for (uint r = 0; r < rows; ++r) {
-            #pragma unroll
+#pragma unroll
             for (uint t = 0; t < Routes; ++t) {
                 const float value = result[0][r][t];
                 tensor_graph_check(value, status);
@@ -2509,16 +2916,20 @@ inline void tensor_affine_window_group_tile(
 }
 
 template <bool Gate, bool AlignedCoefficients = false>
-inline void tensor_affine_window_group_dispatch(
-    const thread TensorAffineWeights (&matrices)[Gate ? 2 : 1],
-    const device float4* x0, const device float4* x1, const device float4* x2, const device float4* x3,
-    device float* output, const device uint* indices, uint4 tile, uint row, uint lane,
-    constant TensorAffineParams& p, device atomic_uint* status, bool bf16) {
+inline void
+tensor_affine_window_group_dispatch(const thread TensorAffineWeights (&matrices)[Gate ? 2 : 1], const device float4* x0,
+                                    const device float4* x1, const device float4* x2, const device float4* x3,
+                                    device float* output, const device uint* indices, uint4 tile, uint row, uint lane,
+                                    constant TensorAffineParams& p, device atomic_uint* status, bool bf16) {
     switch (tile.z) {
-    case 1: tensor_affine_window_group_tile<Gate, 1, AlignedCoefficients>(
-        matrices, x0, x1, x2, x3, output, indices, tile, row, lane, p, status, bf16); break;
-    case 2: tensor_affine_window_group_tile<Gate, 2, AlignedCoefficients>(
-        matrices, x0, x1, x2, x3, output, indices, tile, row, lane, p, status, bf16); break;
+    case 1:
+        tensor_affine_window_group_tile<Gate, 1, AlignedCoefficients>(
+            matrices, x0, x1, x2, x3, output, indices, tile, row, lane, p, status, bf16);
+        break;
+    case 2:
+        tensor_affine_window_group_tile<Gate, 2, AlignedCoefficients>(
+            matrices, x0, x1, x2, x3, output, indices, tile, row, lane, p, status, bf16);
+        break;
     }
 }
 
@@ -2529,16 +2940,17 @@ kernel void tensor_affine_grouped_window_moe_swiglu(
     const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]], const device uchar* gb [[buffer(2)]],
     const device uchar* uw [[buffer(3)]], const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],
     const device uchar* sgw [[buffer(6)]], const device uchar* sgs [[buffer(7)]], const device uchar* sgb [[buffer(8)]],
-    const device uchar* suw [[buffer(9)]], const device uchar* sus [[buffer(10)]], const device uchar* sub [[buffer(11)]],
-    const device uchar* rw [[buffer(12)]], const device uchar* rs [[buffer(13)]], const device uchar* rb [[buffer(14)]],
+    const device uchar* suw [[buffer(9)]], const device uchar* sus [[buffer(10)]],
+    const device uchar* sub [[buffer(11)]], const device uchar* rw [[buffer(12)]],
+    const device uchar* rs [[buffer(13)]], const device uchar* rb [[buffer(14)]],
     const device float4* x0 [[buffer(15)]], const device float4* x1 [[buffer(16)]],
     const device float4* x2 [[buffer(17)]], const device float4* x3 [[buffer(18)]],
     const device uint* indices [[buffer(19)]], const device uint4* tiles [[buffer(20)]],
-    device float* active [[buffer(21)]], device float* shared_gate [[buffer(22)]], device atomic_uint* status [[buffer(23)]],
-    constant TensorAffineParams& routed [[buffer(24)]], constant TensorAffineParams& shared [[buffer(25)]],
-    constant TensorAffineParams& gate [[buffer(26)]], constant uint& bf16 [[buffer(27)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    device float* active [[buffer(21)]], device float* shared_gate [[buffer(22)]],
+    device atomic_uint* status [[buffer(23)]], constant TensorAffineParams& routed [[buffer(24)]],
+    constant TensorAffineParams& shared [[buffer(25)]], constant TensorAffineParams& gate [[buffer(26)]],
+    constant uint& bf16 [[buffer(27)]], uint2 grid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint tile = grid.y, count = tiles[0].x;
     const uint row = grid.x * 4 + simd * 2;
     if (tile < count) {
@@ -2556,37 +2968,53 @@ kernel void tensor_affine_grouped_window_moe_swiglu(
             }
         } else {
             const TensorAffineBatch<1> io{{x}, {active + (token * (routed.slots + 1) + routed.slots) * routed.rows}};
-            tensor_affine_swiglu_rows<8, 1>({sgw, sgs, sgb}, {suw, sus, sub}, io, status, shared, row, 0, lane, bf16 != 0);
+            tensor_affine_swiglu_rows<8, 1>(
+                {sgw, sgs, sgb}, {suw, sus, sub}, io, status, shared, row, 0, lane, bf16 != 0);
         }
     }
 }
 
-using TensorAffineGroupedWindowSwiGLU = void(
-    const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,
-    const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,
-    const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,
-    const device float4*, const device float4*, const device float4*, const device float4*, const device uint*,
-    const device uint4*, device float*, device float*, device atomic_uint*, constant TensorAffineParams&,
-    constant TensorAffineParams&, constant TensorAffineParams&, constant uint&, uint2, uint, uint);
-template [[host_name("tensor_affine_grouped_window_moe_swiglu")]] kernel TensorAffineGroupedWindowSwiGLU
-    tensor_affine_grouped_window_moe_swiglu<false>;
-template [[host_name("tensor_affine_grouped_window_moe_swiglu_aligned")]] kernel TensorAffineGroupedWindowSwiGLU
-    tensor_affine_grouped_window_moe_swiglu<true>;
+using TensorAffineGroupedWindowSwiGLU =
+    void(const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,
+         const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,
+         const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,
+         const device float4*, const device float4*, const device float4*, const device float4*, const device uint*,
+         const device uint4*, device float*, device float*, device atomic_uint*, constant TensorAffineParams&,
+         constant TensorAffineParams&, constant TensorAffineParams&, constant uint&, uint2, uint, uint);
+template [[host_name("tensor_affine_grouped_window_moe_swiglu")]]
+kernel TensorAffineGroupedWindowSwiGLU tensor_affine_grouped_window_moe_swiglu<false>;
+template [[host_name("tensor_affine_grouped_window_moe_swiglu_aligned")]]
+kernel TensorAffineGroupedWindowSwiGLU tensor_affine_grouped_window_moe_swiglu<true>;
 
 template <bool AlignedCoefficients>
-kernel void tensor_affine_grouped_window_moe_down(
-    const device uchar* rw [[buffer(0)]], const device uchar* rs [[buffer(1)]], const device uchar* rb [[buffer(2)]],
-    const device uchar* sw [[buffer(3)]], const device uchar* ss [[buffer(4)]], const device uchar* sb [[buffer(5)]],
-    const device float4* active [[buffer(6)]], const device uint* indices [[buffer(7)]],
-    const device uint4* tiles [[buffer(8)]], device float* partial [[buffer(9)]], device atomic_uint* status [[buffer(10)]],
-    constant TensorAffineParams& routed [[buffer(11)]], constant TensorAffineParams& shared [[buffer(12)]],
-    constant uint& bf16 [[buffer(13)]], uint2 grid [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_grouped_window_moe_down(const device uchar* rw [[buffer(0)]], const device uchar* rs [[buffer(1)]],
+                                      const device uchar* rb [[buffer(2)]], const device uchar* sw [[buffer(3)]],
+                                      const device uchar* ss [[buffer(4)]], const device uchar* sb [[buffer(5)]],
+                                      const device float4* active [[buffer(6)]],
+                                      const device uint* indices [[buffer(7)]], const device uint4* tiles [[buffer(8)]],
+                                      device float* partial [[buffer(9)]], device atomic_uint* status [[buffer(10)]],
+                                      constant TensorAffineParams& routed [[buffer(11)]],
+                                      constant TensorAffineParams& shared [[buffer(12)]],
+                                      constant uint& bf16 [[buffer(13)]], uint2 grid [[threadgroup_position_in_grid]],
+                                      uint simd [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
     const uint tile = grid.y, count = tiles[0].x, row = grid.x * 16 + simd * 4;
     if (tile < count) {
         const TensorAffineWeights matrices[]{{rw, rs, rb}};
-        tensor_affine_window_group_dispatch<false, AlignedCoefficients>(
-            matrices, active, active, active, active, partial, indices, tiles[tile + 1], row, lane, routed, status, bf16 != 0);
+        tensor_affine_window_group_dispatch<false, AlignedCoefficients>(matrices,
+                                                                        active,
+                                                                        active,
+                                                                        active,
+                                                                        active,
+                                                                        partial,
+                                                                        indices,
+                                                                        tiles[tile + 1],
+                                                                        row,
+                                                                        lane,
+                                                                        routed,
+                                                                        status,
+                                                                        bf16 != 0);
     } else if (tile - count < 4) {
         const uint slot = (tile - count) * (routed.slots + 1) + routed.slots;
         float value[4] = {};
@@ -2600,22 +3028,23 @@ kernel void tensor_affine_grouped_window_moe_down(
     }
 }
 
-using TensorAffineGroupedWindowDown = void(
-    const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,
-    const device uchar*, const device float4*, const device uint*, const device uint4*, device float*,
-    device atomic_uint*, constant TensorAffineParams&, constant TensorAffineParams&, constant uint&, uint2, uint, uint);
-template [[host_name("tensor_affine_grouped_window_moe_down")]] kernel TensorAffineGroupedWindowDown
-    tensor_affine_grouped_window_moe_down<false>;
-template [[host_name("tensor_affine_grouped_window_moe_down_aligned")]] kernel TensorAffineGroupedWindowDown
-    tensor_affine_grouped_window_moe_down<true>;
+using TensorAffineGroupedWindowDown = void(const device uchar*, const device uchar*, const device uchar*,
+                                           const device uchar*, const device uchar*, const device uchar*,
+                                           const device float4*, const device uint*, const device uint4*, device float*,
+                                           device atomic_uint*, constant TensorAffineParams&,
+                                           constant TensorAffineParams&, constant uint&, uint2, uint, uint);
+template [[host_name("tensor_affine_grouped_window_moe_down")]]
+kernel TensorAffineGroupedWindowDown tensor_affine_grouped_window_moe_down<false>;
+template [[host_name("tensor_affine_grouped_window_moe_down_aligned")]]
+kernel TensorAffineGroupedWindowDown tensor_affine_grouped_window_moe_down<true>;
 
 inline float tensor_hc_injection(float raw);
 inline float tensor_hc_round_injection(float raw);
 inline float tensor_hc_bf16_residual(float residual, float branch, float injection);
 
 template <typename Partials>
-inline float tensor_affine_window_merge(Partials partial, uint stride, const device float* probabilities,
-                                        uint slots, float shared_gate, bool bf16) {
+inline float tensor_affine_window_merge(Partials partial, uint stride, const device float* probabilities, uint slots,
+                                        float shared_gate, bool bf16) {
     const float shared = partial[slots * stride];
     if (bf16) {
         // Preserve the BF16 activation boundaries of the compatible layers.
@@ -2638,14 +3067,14 @@ inline float tensor_affine_window_merge(Partials partial, uint stride, const dev
     return sum + tensor_graph_sigmoid(shared_gate) * shared;
 }
 
-inline void tensor_affine_window_store(device float* output, const device float* injection, float branch,
-                                       uint row, uint width, uint2 flags, device atomic_uint* status) {
+inline void tensor_affine_window_store(device float* output, const device float* injection, float branch, uint row,
+                                       uint width, uint2 flags, device atomic_uint* status) {
     if (flags.y) {
         for (uint stream = 0; stream < 4; ++stream) {
             const uint index = stream * width + row;
-            const float result = flags.x
-                ? tensor_hc_bf16_residual(output[index], branch, tensor_hc_round_injection(injection[stream]))
-                : output[index] + branch * tensor_hc_injection(injection[stream]);
+            const float result =
+                flags.x ? tensor_hc_bf16_residual(output[index], branch, tensor_hc_round_injection(injection[stream]))
+                        : output[index] + branch * tensor_hc_injection(injection[stream]);
             output[index] = result;
             tensor_graph_check(result, status);
         }
@@ -2656,12 +3085,10 @@ inline void tensor_affine_window_store(device float* output, const device float*
 
 kernel void tensor_affine_grouped_window_moe_merge(
     const device float* partial [[buffer(0)]], const device float* shared_gate [[buffer(1)]],
-    const device float* p0 [[buffer(2)]], const device float* p1 [[buffer(3)]],
-    const device float* p2 [[buffer(4)]], const device float* p3 [[buffer(5)]],
-    device float* y0 [[buffer(6)]], device float* y1 [[buffer(7)]],
-    device float* y2 [[buffer(8)]], device float* y3 [[buffer(9)]],
-    const device float* g0 [[buffer(10)]], const device float* g1 [[buffer(11)]],
-    const device float* g2 [[buffer(12)]], const device float* g3 [[buffer(13)]],
+    const device float* p0 [[buffer(2)]], const device float* p1 [[buffer(3)]], const device float* p2 [[buffer(4)]],
+    const device float* p3 [[buffer(5)]], device float* y0 [[buffer(6)]], device float* y1 [[buffer(7)]],
+    device float* y2 [[buffer(8)]], device float* y3 [[buffer(9)]], const device float* g0 [[buffer(10)]],
+    const device float* g1 [[buffer(11)]], const device float* g2 [[buffer(12)]], const device float* g3 [[buffer(13)]],
     device atomic_uint* status [[buffer(14)]], constant uint4& shape [[buffer(15)]],
     uint2 i [[thread_position_in_grid]]) {
     const uint width = shape.x, slots = shape.y, token = i.y;
@@ -2674,22 +3101,18 @@ kernel void tensor_affine_grouped_window_moe_merge(
 }
 
 kernel void tensor_affine_window_moe_down(
-    const device uchar* rw [[buffer(0)]], const device uchar* rs [[buffer(1)]],
-    const device uchar* rb [[buffer(2)]], const device uchar* sw [[buffer(3)]],
-    const device uchar* ss [[buffer(4)]], const device uchar* sb [[buffer(5)]],
+    const device uchar* rw [[buffer(0)]], const device uchar* rs [[buffer(1)]], const device uchar* rb [[buffer(2)]],
+    const device uchar* sw [[buffer(3)]], const device uchar* ss [[buffer(4)]], const device uchar* sb [[buffer(5)]],
     const device float4* active [[buffer(6)]], const device float* shared_gate [[buffer(7)]],
-    const device uint* i0 [[buffer(8)]], const device uint* i1 [[buffer(9)]],
-    const device uint* i2 [[buffer(10)]], const device float* p0 [[buffer(11)]],
-    const device float* p1 [[buffer(12)]], const device float* p2 [[buffer(13)]],
+    const device uint* i0 [[buffer(8)]], const device uint* i1 [[buffer(9)]], const device uint* i2 [[buffer(10)]],
+    const device float* p0 [[buffer(11)]], const device float* p1 [[buffer(12)]], const device float* p2 [[buffer(13)]],
     device float* y0 [[buffer(14)]], device float* y1 [[buffer(15)]], device float* y2 [[buffer(16)]],
-    device atomic_uint* status [[buffer(17)]],
-    const device uint* i3 [[buffer(18)]], const device float* p3 [[buffer(19)]], device float* y3 [[buffer(20)]],
-    const device float* g0 [[buffer(21)]], const device float* g1 [[buffer(22)]],
-    const device float* g2 [[buffer(23)]], const device float* g3 [[buffer(24)]],
-    constant TensorAffineParams& routed [[buffer(25)]],
-    constant TensorAffineParams& shared [[buffer(26)]], constant uint2& flags [[buffer(27)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint slot [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    device atomic_uint* status [[buffer(17)]], const device uint* i3 [[buffer(18)]],
+    const device float* p3 [[buffer(19)]], device float* y3 [[buffer(20)]], const device float* g0 [[buffer(21)]],
+    const device float* g1 [[buffer(22)]], const device float* g2 [[buffer(23)]], const device float* g3 [[buffer(24)]],
+    constant TensorAffineParams& routed [[buffer(25)]], constant TensorAffineParams& shared [[buffer(26)]],
+    constant uint2& flags [[buffer(27)]], uint2 grid [[threadgroup_position_in_grid]],
+    uint slot [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint token = grid.x, row = grid.y * 4;
     const bool bf16_activations = flags.x != 0;
     const auto x = active + (token * (routed.slots + 1) + slot) * (routed.columns / 4);
@@ -2717,22 +3140,22 @@ kernel void tensor_affine_window_moe_down(
         const auto probability = tensor_select_row(p0, p1, p2, p3, token);
         const auto y = tensor_select_row(y0, y1, y2, y3, token);
         const auto injection = tensor_select_row(g0, g1, g2, g3, token);
-        const float branch = tensor_affine_window_merge(partial + lane, 4, probability, routed.slots,
-                                                         shared_gate[token], bf16_activations);
+        const float branch = tensor_affine_window_merge(
+            partial + lane, 4, probability, routed.slots, shared_gate[token], bf16_activations);
         tensor_affine_window_store(y, injection, branch, row + lane, routed.rows, flags, status);
     }
 }
 
-kernel void tensor_affine_q4_window_swiglu(
-    const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]],
-    const device uchar* gb [[buffer(2)]], const device uchar* uw [[buffer(3)]],
-    const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],
-    const device float4* x0 [[buffer(6)]], const device float4* x1 [[buffer(7)]],
-    device float* y0 [[buffer(8)]], device float* y1 [[buffer(9)]],
-    const device uint* i0 [[buffer(10)]], const device uint* i1 [[buffer(11)]],
-    device atomic_uint* status [[buffer(12)]], constant TensorAffineParams& p [[buffer(13)]],
-    constant uint& split [[buffer(14)]], uint3 grid [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_q4_window_swiglu(const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]],
+                               const device uchar* gb [[buffer(2)]], const device uchar* uw [[buffer(3)]],
+                               const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],
+                               const device float4* x0 [[buffer(6)]], const device float4* x1 [[buffer(7)]],
+                               device float* y0 [[buffer(8)]], device float* y1 [[buffer(9)]],
+                               const device uint* i0 [[buffer(10)]], const device uint* i1 [[buffer(11)]],
+                               device atomic_uint* status [[buffer(12)]], constant TensorAffineParams& p [[buffer(13)]],
+                               constant uint& split [[buffer(14)]], uint3 grid [[threadgroup_position_in_grid]],
+                               uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint token = split ? 0 : grid.x, route = token * p.slots + grid.z;
     const bool second = split && grid.x != 0;
     const uint expert = (second ? i1 : i0)[route];
@@ -2751,14 +3174,16 @@ kernel void tensor_affine_q4_window_swiglu(
     }
 }
 
-kernel void tensor_affine_q4_window_down(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], const device uchar* b [[buffer(2)]],
-    const device float4* x0 [[buffer(3)]], const device uint* i0 [[buffer(4)]], const device float* p0 [[buffer(5)]],
-    device float* y0 [[buffer(6)]], const device float4* x1 [[buffer(7)]], const device uint* i1 [[buffer(8)]],
-    const device float* p1 [[buffer(9)]], device float* y1 [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
-    constant TensorAffineParams& p [[buffer(12)]], constant uint& split [[buffer(13)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint slot [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_q4_window_down(const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
+                             const device uchar* b [[buffer(2)]], const device float4* x0 [[buffer(3)]],
+                             const device uint* i0 [[buffer(4)]], const device float* p0 [[buffer(5)]],
+                             device float* y0 [[buffer(6)]], const device float4* x1 [[buffer(7)]],
+                             const device uint* i1 [[buffer(8)]], const device float* p1 [[buffer(9)]],
+                             device float* y1 [[buffer(10)]], device atomic_uint* status [[buffer(11)]],
+                             constant TensorAffineParams& p [[buffer(12)]], constant uint& split [[buffer(13)]],
+                             uint2 grid [[threadgroup_position_in_grid]], uint slot [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
     const uint token = split ? 0 : grid.x, route = token * p.slots + slot, row = grid.y * 4;
     const bool second = split && grid.x != 0;
     const uint expert = (second ? i1 : i0)[route];
@@ -2786,9 +3211,9 @@ kernel void tensor_affine_q4_window_down(
 }
 
 template <bool Pack>
-inline void tensor_graph_transfer_rows(
-    device uint* matrix, device uint* r0, device uint* r1, device uint* r2, device uint* r3,
-    device uint* r4, device uint* r5, device uint* r6, device uint* r7, uint columns, uint2 element) {
+inline void tensor_graph_transfer_rows(device uint* matrix, device uint* r0, device uint* r1, device uint* r2,
+                                       device uint* r3, device uint* r4, device uint* r5, device uint* r6,
+                                       device uint* r7, uint columns, uint2 element) {
     if (element.x >= columns) {
         return;
     }
@@ -2802,13 +3227,19 @@ inline void tensor_graph_transfer_rows(
     }
 }
 
-#define TENSOR_TRANSFER_ROWS(Name, Pack) \
-    kernel void tensor_##Name(device uint* matrix [[buffer(0)]], device uint* r0 [[buffer(1)]], \
-        device uint* r1 [[buffer(2)]], device uint* r2 [[buffer(3)]], device uint* r3 [[buffer(4)]], \
-        device uint* r4 [[buffer(5)]], device uint* r5 [[buffer(6)]], device uint* r6 [[buffer(7)]], \
-        device uint* r7 [[buffer(8)]], constant uint& columns [[buffer(9)]], \
-        uint2 element [[thread_position_in_grid]]) { \
-        tensor_graph_transfer_rows<Pack>(matrix, r0, r1, r2, r3, r4, r5, r6, r7, columns, element); \
+#define TENSOR_TRANSFER_ROWS(Name, Pack)                                                                               \
+    kernel void tensor_##Name(device uint* matrix [[buffer(0)]],                                                       \
+                              device uint* r0 [[buffer(1)]],                                                           \
+                              device uint* r1 [[buffer(2)]],                                                           \
+                              device uint* r2 [[buffer(3)]],                                                           \
+                              device uint* r3 [[buffer(4)]],                                                           \
+                              device uint* r4 [[buffer(5)]],                                                           \
+                              device uint* r5 [[buffer(6)]],                                                           \
+                              device uint* r6 [[buffer(7)]],                                                           \
+                              device uint* r7 [[buffer(8)]],                                                           \
+                              constant uint& columns [[buffer(9)]],                                                    \
+                              uint2 element [[thread_position_in_grid]]) {                                             \
+        tensor_graph_transfer_rows<Pack>(matrix, r0, r1, r2, r3, r4, r5, r6, r7, columns, element);                    \
     }
 TENSOR_TRANSFER_ROWS(pack_rows, true)
 TENSOR_TRANSFER_ROWS(unpack_rows, false)
@@ -2816,9 +3247,9 @@ TENSOR_TRANSFER_ROWS(unpack_rows, false)
 
 // tiles[0].x holds the tile count. Subsequent records hold
 // (expert, first index, route count). Each route retains its original slot.
-inline void tensor_group_expert_routes_impl(
-    const device uint* ids, device uint* indices, device uint4* tiles, device atomic_uint* status,
-    uint4 shape, uint thread_id, threadgroup atomic_uint* counts, threadgroup uint* starts) {
+inline void tensor_group_expert_routes_impl(const device uint* ids, device uint* indices, device uint4* tiles,
+                                            device atomic_uint* status, uint4 shape, uint thread_id,
+                                            threadgroup atomic_uint* counts, threadgroup uint* starts) {
     uint ranks[32];
     const uint routes = shape.x, experts = shape.y, tile_width = shape.z;
     atomic_store_explicit(counts + thread_id, 0u, memory_order_relaxed);
@@ -2854,10 +3285,10 @@ inline void tensor_group_expert_routes_impl(
     }
 }
 
-kernel void tensor_group_expert_routes(
-    const device uint* ids [[buffer(0)]], device uint* indices [[buffer(1)]],
-    device uint4* tiles [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint4& shape [[buffer(4)]], uint thread_id [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_group_expert_routes(const device uint* ids [[buffer(0)]], device uint* indices [[buffer(1)]],
+                           device uint4* tiles [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                           constant uint4& shape [[buffer(4)]], uint thread_id [[thread_index_in_threadgroup]]) {
     threadgroup atomic_uint counts[256];
     threadgroup uint starts[256];
     tensor_group_expert_routes_impl(ids, indices, tiles, status, shape, thread_id, counts, starts);
@@ -2867,7 +3298,7 @@ kernel void tensor_group_expert_routes(
 // without a threadgroup histogram. Records keep the original output slots.
 template <uint TileWidth>
 inline void tensor_group_small_expert_routes_impl(uint expert, device uint* indices, device uint4* tiles,
-                                            device atomic_uint* status, uint2 shape, uint lane) {
+                                                  device atomic_uint* status, uint2 shape, uint lane) {
     const bool valid = expert < shape.y;
     uint rank = 0, count = 0, owner = lane;
     for (uint i = 0; i < shape.x; ++i) {
@@ -2899,32 +3330,35 @@ inline void tensor_group_small_expert_routes_impl(uint expert, device uint* indi
     }
 }
 
-kernel void tensor_group_small_expert_routes(
-    const device uint* ids [[buffer(0)]], device uint* indices [[buffer(1)]],
-    device uint4* tiles [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint4& shape [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
-    tensor_group_small_expert_routes_impl<4>(lane < shape.x ? ids[lane] : UINT_MAX, indices, tiles, status, shape.xy, lane);
+kernel void
+tensor_group_small_expert_routes(const device uint* ids [[buffer(0)]], device uint* indices [[buffer(1)]],
+                                 device uint4* tiles [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                 constant uint4& shape [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
+    tensor_group_small_expert_routes_impl<4>(
+        lane < shape.x ? ids[lane] : UINT_MAX, indices, tiles, status, shape.xy, lane);
 }
 
-kernel void tensor_group_window_expert_routes(
-    const device uint* i0 [[buffer(0)]], const device uint* i1 [[buffer(1)]],
-    const device uint* i2 [[buffer(2)]], const device uint* i3 [[buffer(3)]],
-    device uint* indices [[buffer(4)]], device uint4* tiles [[buffer(5)]], device atomic_uint* status [[buffer(6)]],
-    constant uint2& shape [[buffer(7)]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_group_window_expert_routes(const device uint* i0 [[buffer(0)]], const device uint* i1 [[buffer(1)]],
+                                  const device uint* i2 [[buffer(2)]], const device uint* i3 [[buffer(3)]],
+                                  device uint* indices [[buffer(4)]], device uint4* tiles [[buffer(5)]],
+                                  device atomic_uint* status [[buffer(6)]], constant uint2& shape [[buffer(7)]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
     const uint routes = shape.x * 4;
     const uint expert = lane < routes ? tensor_select_row(i0, i1, i2, i3, lane / shape.x)[lane % shape.x] : UINT_MAX;
     // Two routes per SIMD tile keep the unpacked weights and both FP32 dots in registers.
     tensor_group_small_expert_routes_impl<2>(expert, indices, tiles, status, uint2(routes, shape.y), lane);
 }
 
-template<bool Native>
-kernel void tensor_group_expert_routes_inverse(
-    const device uint* ids [[buffer(0)]], device uint* indices [[buffer(1)]],
-    device uint* tiles [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    device uint* inverse [[buffer(4)]], constant uint4& shape [[buffer(6)]],
-    device uint* grid [[buffer(5)]], constant uint& columns [[buffer(7)]],
-    uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <bool Native>
+kernel void
+tensor_group_expert_routes_inverse(const device uint* ids [[buffer(0)]], device uint* indices [[buffer(1)]],
+                                   device uint* tiles [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                   device uint* inverse [[buffer(4)]], constant uint4& shape [[buffer(6)]],
+                                   device uint* grid [[buffer(5)]], constant uint& columns [[buffer(7)]],
+                                   uint thread_id [[thread_index_in_threadgroup]],
+                                   uint simd [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
     threadgroup atomic_uint counts[256];
     threadgroup uint starts[256];
     threadgroup uint2 simd_totals[8];
@@ -2963,7 +3397,9 @@ kernel void tensor_group_expert_routes_inverse(
             grid[2] = columns >> 16;
             grid[5] = columns & 65535u;
             grid[4] = grid[7] = 1;
-            for (uint i = 8; i < 20; ++i) grid[i] = 0;
+            for (uint i = 8; i < 20; ++i) {
+                grid[i] = 0;
+            }
             for (uint i = 0; i < shared; ++i) {
                 const uint at = 3 * (routed + i), row = i * tile_width;
                 tiles[at] = experts;
@@ -2981,7 +3417,9 @@ kernel void tensor_group_expert_routes_inverse(
         tiles[at] = thread_id;
         tiles[at + (Native ? 2 : 1)] = start.x + row;
         tiles[at + (Native ? 1 : 2)] = min(tile_width, count - row);
-        if constexpr (!Native) tiles[at + 3] = 0;
+        if constexpr (!Native) {
+            tiles[at + 3] = 0;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Restore route-slot order through the inverse map, regardless of scatter order within an expert.
@@ -2996,18 +3434,20 @@ kernel void tensor_group_expert_routes_inverse(
 }
 template [[host_name("tensor_group_expert_routes_inverse")]]
 kernel void tensor_group_expert_routes_inverse<false>(const device uint*, device uint*, device uint*,
-    device atomic_uint*, device uint*, constant uint4&, device uint*, constant uint&, uint, uint, uint);
+                                                      device atomic_uint*, device uint*, constant uint4&, device uint*,
+                                                      constant uint&, uint, uint, uint);
 
 template [[host_name("tensor_group_expert_routes_grid")]]
-kernel void tensor_group_expert_routes_inverse<true>(const device uint*, device uint*, device uint*,
-    device atomic_uint*, device uint*, constant uint4&, device uint*, constant uint&, uint, uint, uint);
+kernel void
+tensor_group_expert_routes_inverse<true>(const device uint*, device uint*, device uint*, device atomic_uint*,
+                                         device uint*, constant uint4&, device uint*, constant uint&, uint, uint, uint);
 
 
 template <uint Bits, uint Count>
-inline void tensor_affine_gather_tile(
-    const device uchar* w, const device uchar* s, const device uchar* b,
-    const device float4* x, device float* y, device atomic_uint* status,
-    const device uint* indices, constant TensorAffineParams& p, uint row, uint lane, uint4 tile) {
+inline void
+tensor_affine_gather_tile(const device uchar* w, const device uchar* s, const device uchar* b, const device float4* x,
+                          device float* y, device atomic_uint* status, const device uint* indices,
+                          constant TensorAffineParams& p, uint row, uint lane, uint4 tile) {
     TensorAffineBatch<Count> io;
     for (uint t = 0; t < Count; ++t) {
         const uint slot = indices[tile.y + min(t, tile.z - 1)];
@@ -3015,8 +3455,8 @@ inline void tensor_affine_gather_tile(
         io.x[t] = x + input * (p.columns / 4);
         io.y[t] = y + slot * p.rows;
     }
-    tensor_affine_rows<Bits, Count, false, true>(w, s, b, x, y, status, p, row, tile.x, lane,
-                                                nullptr, nullptr, &io, tile.z);
+    tensor_affine_rows<Bits, Count, false, true>(
+        w, s, b, x, y, status, p, row, tile.x, lane, nullptr, nullptr, &io, tile.z);
 }
 
 inline void tensor_affine_q6_aligned_codes(const device ushort* source, thread float4& first, thread float4& second) {
@@ -3032,10 +3472,10 @@ inline void tensor_affine_q6_aligned_codes(const device ushort* source, thread f
 
 // Each lane still accumulates the same sequence of eight-code blocks.
 template <uint Tokens, uint Rows = 4, uint Bits = 8, bool AlignedQ6 = false>
-inline void tensor_affine_ordered_tile(const device uchar* packed, const device uchar* scales,
-                                  const device uchar* biases, const device float4* input, device float* output,
-                                  device atomic_uint* status, constant TensorAffineParams& p,
-                                  uint2 grid, uint simd, uint lane) {
+inline void
+tensor_affine_ordered_tile(const device uchar* packed, const device uchar* scales, const device uchar* biases,
+                           const device float4* input, device float* output, device atomic_uint* status,
+                           constant TensorAffineParams& p, uint2 grid, uint simd, uint lane) {
     constexpr uint tokens = Tokens, rows = Rows;
     const uint row = (grid.x * 4 + simd) * rows;
     const uint start = grid.y * tokens;
@@ -3056,7 +3496,7 @@ inline void tensor_affine_ordered_tile(const device uchar* packed, const device 
         const uint group = (block * 8) >> group_shift;
         float4 q0[rows], q1[rows];
         float scale[rows], bias[rows];
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (uint r = 0; r < rows; ++r) {
             const uint target = min(row + r, p.rows - 1);
             const auto codes = w + (target - row) * weight_stride + block * Bits;
@@ -3071,21 +3511,21 @@ inline void tensor_affine_ordered_tile(const device uchar* packed, const device 
                 bias[r] = tensor_affine_coefficient(biases, index, Bits == 6 ? 0 : p.format);
             }
         }
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (uint t = 0; t < tokens; ++t) {
             const uint source = min(t, active - 1) * input_stride + block * 2;
             const float4 first = x[source], second = x[source + 1];
             const float input_sum = dot(first + second, float4(1.f));
-            #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
             for (uint r = 0; r < rows; ++r) {
                 const float codes = dot(q0[r], first) + dot(q1[r], second);
                 sums[t][r] += fma(scale[r], codes, bias[r] * input_sum);
             }
         }
     }
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (uint r = 0; r < rows; ++r) {
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (uint t = 0; t < tokens; ++t) {
             float value = simd_sum(sums[t][r]);
             if (lane == 0 && row + r < p.rows && t < active) {
@@ -3100,21 +3540,23 @@ inline void tensor_affine_ordered_tile(const device uchar* packed, const device 
     }
 }
 
-kernel void tensor_affine_matmul_q8_narrow(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
-    const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]],
-    device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant TensorAffineParams& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_matmul_q8_narrow(const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
+                               const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]],
+                               device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                               constant TensorAffineParams& p [[buffer(6)]],
+                               uint2 tile [[threadgroup_position_in_grid]],
+                               uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     tensor_affine_ordered_tile<4, 1>(w, s, b, x, y, status, p, tile, simd, lane);
 }
 
-kernel void tensor_affine_short_q6_ordered(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
-    const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]],
-    device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant TensorAffineParams& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_short_q6_ordered(const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
+                               const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]],
+                               device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                               constant TensorAffineParams& p [[buffer(6)]],
+                               uint2 tile [[threadgroup_position_in_grid]],
+                               uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     if (p.tokens <= 4) {
         tensor_affine_ordered_tile<4, 4, 6>(w, s, b, x, y, status, p, tile, simd, lane);
     } else {
@@ -3123,24 +3565,23 @@ kernel void tensor_affine_short_q6_ordered(
 }
 
 kernel void tensor_affine_q6_ordered_four_aligned(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
-    const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]],
-    device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], const device uchar* b [[buffer(2)]],
+    const device float4* x [[buffer(3)]], device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
     constant TensorAffineParams& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     tensor_affine_ordered_tile<4, 4, 6, true>(w, s, b, x, y, status, p, tile, simd, lane);
 }
 
 template <uint Bits, uint Count>
-inline void tensor_affine_dense_tile(
-    const device uchar* w, const device uchar* s, const device uchar* b, const device float4* x,
-    device float* y, device atomic_uint* status, constant TensorAffineParams& p, uint2 tile, uint simd, uint lane) {
+inline void tensor_affine_dense_tile(const device uchar* w, const device uchar* s, const device uchar* b,
+                                     const device float4* x, device float* y, device atomic_uint* status,
+                                     constant TensorAffineParams& p, uint2 tile, uint simd, uint lane) {
     constexpr uint rows = Count == 8 ? 2 : 4;
     const uint base = tile.y * Count, row = (tile.x * 4 + simd) * rows;
     const uint count = min(Count, p.tokens - base);
     if (count == Count) {
-        tensor_affine_rows<Bits, Count, false, false>(w, s, b, x + base * (p.columns / 4), y + base * p.rows,
-                                                     status, p, row, 0, lane);
+        tensor_affine_rows<Bits, Count, false, false>(
+            w, s, b, x + base * (p.columns / 4), y + base * p.rows, status, p, row, 0, lane);
     } else {
         TensorAffineBatch<Count> io;
         for (uint t = 0; t < Count; ++t) {
@@ -3148,51 +3589,60 @@ inline void tensor_affine_dense_tile(
             io.x[t] = x + token * (p.columns / 4);
             io.y[t] = y + token * p.rows;
         }
-        tensor_affine_rows<Bits, Count, false, true>(w, s, b, x, y, status, p, row, 0, lane,
-                                                     nullptr, nullptr, &io, count);
+        tensor_affine_rows<Bits, Count, false, true>(
+            w, s, b, x, y, status, p, row, 0, lane, nullptr, nullptr, &io, count);
     }
 }
 
-#define TENSOR_AFFINE_MATRIX(Bits) \
-    kernel void tensor_affine_matmul_q##Bits( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], \
-        device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        constant TensorAffineParams& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]], \
-        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
-        if constexpr (Bits == 8) {                                                                                  \
-            if (p.tokens <= 4) {                                                                                    \
-                tensor_affine_ordered_tile<4>(w, s, b, x, y, status, p, tile, simd, lane);                            \
-            } else {                                                                                               \
-                tensor_affine_ordered_tile<8>(w, s, b, x, y, status, p, tile, simd, lane);                            \
-            }                                                                                                      \
-        } else if (p.tokens <= 4) {                                                                                 \
-            tensor_affine_dense_tile<Bits, 4>(w, s, b, x, y, status, p, tile, simd, lane);                            \
-        } else {                                                                                                    \
-            tensor_affine_dense_tile<Bits, 8>(w, s, b, x, y, status, p, tile, simd, lane);                            \
-        }                                                                                                           \
-    }                                                                                                               \
-    kernel void tensor_affine_grouped_q##Bits( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], \
-        device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        const device uint* indices [[buffer(6)]], const device uint4* tiles [[buffer(7)]], \
-        constant TensorAffineParams& p [[buffer(8)]], uint2 grid [[threadgroup_position_in_grid]], \
-        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
-        if (grid.y >= tiles[0].x) { \
-            return; \
-        } \
-        const auto tile = tiles[grid.y + 1]; \
-        const uint row = (grid.x * 4 + simd) * 4; \
-        if (tile.z == 1) { \
-            tensor_affine_gather_tile<Bits, 1>(w, s, b, x, y, status, indices, p, row, lane, tile); \
-        } else if (tile.z == 2) { \
-            tensor_affine_gather_tile<Bits, 2>(w, s, b, x, y, status, indices, p, row, lane, tile); \
-        } else if (tile.z == 3) { \
-            tensor_affine_gather_tile<Bits, 3>(w, s, b, x, y, status, indices, p, row, lane, tile); \
-        } else { \
-            tensor_affine_gather_tile<Bits, 4>(w, s, b, x, y, status, indices, p, row, lane, tile); \
-        } \
+#define TENSOR_AFFINE_MATRIX(Bits)                                                                                     \
+    kernel void tensor_affine_matmul_q##Bits(const device uchar* w [[buffer(0)]],                                      \
+                                             const device uchar* s [[buffer(1)]],                                      \
+                                             const device uchar* b [[buffer(2)]],                                      \
+                                             const device float4* x [[buffer(3)]],                                     \
+                                             device float* y [[buffer(4)]],                                            \
+                                             device atomic_uint* status [[buffer(5)]],                                 \
+                                             constant TensorAffineParams& p [[buffer(6)]],                             \
+                                             uint2 tile [[threadgroup_position_in_grid]],                              \
+                                             uint simd [[simdgroup_index_in_threadgroup]],                             \
+                                             uint lane [[thread_index_in_simdgroup]]) {                                \
+        if constexpr (Bits == 8) {                                                                                     \
+            if (p.tokens <= 4) {                                                                                       \
+                tensor_affine_ordered_tile<4>(w, s, b, x, y, status, p, tile, simd, lane);                             \
+            } else {                                                                                                   \
+                tensor_affine_ordered_tile<8>(w, s, b, x, y, status, p, tile, simd, lane);                             \
+            }                                                                                                          \
+        } else if (p.tokens <= 4) {                                                                                    \
+            tensor_affine_dense_tile<Bits, 4>(w, s, b, x, y, status, p, tile, simd, lane);                             \
+        } else {                                                                                                       \
+            tensor_affine_dense_tile<Bits, 8>(w, s, b, x, y, status, p, tile, simd, lane);                             \
+        }                                                                                                              \
+    }                                                                                                                  \
+    kernel void tensor_affine_grouped_q##Bits(const device uchar* w [[buffer(0)]],                                     \
+                                              const device uchar* s [[buffer(1)]],                                     \
+                                              const device uchar* b [[buffer(2)]],                                     \
+                                              const device float4* x [[buffer(3)]],                                    \
+                                              device float* y [[buffer(4)]],                                           \
+                                              device atomic_uint* status [[buffer(5)]],                                \
+                                              const device uint* indices [[buffer(6)]],                                \
+                                              const device uint4* tiles [[buffer(7)]],                                 \
+                                              constant TensorAffineParams& p [[buffer(8)]],                            \
+                                              uint2 grid [[threadgroup_position_in_grid]],                             \
+                                              uint simd [[simdgroup_index_in_threadgroup]],                            \
+                                              uint lane [[thread_index_in_simdgroup]]) {                               \
+        if (grid.y >= tiles[0].x) {                                                                                    \
+            return;                                                                                                    \
+        }                                                                                                              \
+        const auto tile = tiles[grid.y + 1];                                                                           \
+        const uint row = (grid.x * 4 + simd) * 4;                                                                      \
+        if (tile.z == 1) {                                                                                             \
+            tensor_affine_gather_tile<Bits, 1>(w, s, b, x, y, status, indices, p, row, lane, tile);                    \
+        } else if (tile.z == 2) {                                                                                      \
+            tensor_affine_gather_tile<Bits, 2>(w, s, b, x, y, status, indices, p, row, lane, tile);                    \
+        } else if (tile.z == 3) {                                                                                      \
+            tensor_affine_gather_tile<Bits, 3>(w, s, b, x, y, status, indices, p, row, lane, tile);                    \
+        } else {                                                                                                       \
+            tensor_affine_gather_tile<Bits, 4>(w, s, b, x, y, status, indices, p, row, lane, tile);                    \
+        }                                                                                                              \
     }
 TENSOR_AFFINE_MATRIX(4)
 TENSOR_AFFINE_MATRIX(5)
@@ -3200,15 +3650,14 @@ TENSOR_AFFINE_MATRIX(6)
 TENSOR_AFFINE_MATRIX(8)
 #undef TENSOR_AFFINE_MATRIX
 
-template <uint Bits, bool Routed, bool Aligned = false, uint Rows = 32, bool Staged = false,
-          bool Partial = false, uint Tokens = 32, bool Compact = false, bool DenseBf16 = false>
-inline void tensor_affine_mma_tile(
-    const device uchar* w, const device uchar* scales, const device uchar* biases,
-    const device float4* input, device float* output, device atomic_uint* status,
-    const device uint* indices, constant TensorAffineParams& p, uint4 tile, uint column,
-    uint thread_id, uint simd, threadgroup bfloat* a, threadgroup bfloat* b,
-    threadgroup float* result, threadgroup uint* input_rows, threadgroup uint* output_rows,
-    uint first_k = 0, uint last_k = 0) {
+template <uint Bits, bool Routed, bool Aligned = false, uint Rows = 32, bool Staged = false, bool Partial = false,
+          uint Tokens = 32, bool Compact = false, bool DenseBf16 = false>
+inline void tensor_affine_mma_tile(const device uchar* w, const device uchar* scales, const device uchar* biases,
+                                   const device float4* input, device float* output, device atomic_uint* status,
+                                   const device uint* indices, constant TensorAffineParams& p, uint4 tile, uint column,
+                                   uint thread_id, uint simd, threadgroup bfloat* a, threadgroup bfloat* b,
+                                   threadgroup float* result, threadgroup uint* input_rows,
+                                   threadgroup uint* output_rows, uint first_k = 0, uint last_k = 0) {
     constexpr uint tokens = Routed ? 16 : Tokens, rows = Rows, depth = 32, pitch = 40;
     constexpr uint token_fragments = Routed ? 2 : tokens / 16;
     constexpr uint fragments = rows / 16;
@@ -3216,9 +3665,9 @@ inline void tensor_affine_mma_tile(
     using Operand = simdgroup_matrix<bfloat, 8, 8>;
     const uint token_quad = (simd / 2) * (tokens / 2), row_quad = (simd % 2) * (rows / 2);
     simdgroup_float8x8 sums[token_fragments][fragments];
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < token_fragments; ++i) {
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < fragments; ++j) {
             sums[i][j] = make_filled_simdgroup_matrix<float, 8>(0.f);
         }
@@ -3253,8 +3702,10 @@ inline void tensor_affine_mma_tile(
             for (uint i = thread_id * 4; i < rows * depth; i += threads * 4) {
                 const uint row = i / depth, k = i % depth;
                 const ulong source = ulong(column + row) * p.columns + base + k;
-                const bfloat4 values(bfloat(tensor_graph_bf16(w, source)), bfloat(tensor_graph_bf16(w, source + 1)),
-                                     bfloat(tensor_graph_bf16(w, source + 2)), bfloat(tensor_graph_bf16(w, source + 3)));
+                const bfloat4 values(bfloat(tensor_graph_bf16(w, source)),
+                                     bfloat(tensor_graph_bf16(w, source + 1)),
+                                     bfloat(tensor_graph_bf16(w, source + 2)),
+                                     bfloat(tensor_graph_bf16(w, source + 3)));
                 *reinterpret_cast<threadgroup bfloat4*>(b + row * pitch + k) = values;
             }
         } else if constexpr (Aligned) {
@@ -3287,20 +3738,20 @@ inline void tensor_affine_mma_tile(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
+#pragma unroll
         for (uint k = 0; k < depth; k += 8) {
             Operand lhs[token_fragments], rhs[fragments];
-            #pragma unroll
+#pragma unroll
             for (uint j = 0; j < token_fragments; ++j) {
                 simdgroup_load(lhs[j], a + (token_quad + j * 8) * pitch + k, pitch);
             }
-            #pragma unroll
+#pragma unroll
             for (uint j = 0; j < fragments; ++j) {
                 simdgroup_load(rhs[j], b + (row_quad + j * 8) * pitch + k, pitch, ulong2(0), true);
             }
-            #pragma unroll
+#pragma unroll
             for (uint i = 0; i < token_fragments; ++i) {
-                #pragma unroll
+#pragma unroll
                 for (uint j = 0; j < fragments; ++j) {
                     simdgroup_multiply_accumulate(sums[i][j], lhs[i], rhs[j], sums[i][j]);
                 }
@@ -3312,14 +3763,14 @@ inline void tensor_affine_mma_tile(
     }
     if constexpr (Aligned) {
         const uint2 lane = tensor_mma_result_coordinates(thread_id % 32);
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < token_fragments; ++i) {
             const uint token = token_quad + i * 8 + lane.y;
             if (token >= tile.z) {
                 continue;
             }
             const ulong row = ulong(tile.y + token) * p.rows;
-            #pragma unroll
+#pragma unroll
             for (uint j = 0; j < fragments; ++j) {
                 float2 value(sums[i][j].thread_elements()[0], sums[i][j].thread_elements()[1]);
                 if constexpr (!Partial) {
@@ -3348,9 +3799,9 @@ inline void tensor_affine_mma_tile(
         }
         return;
     }
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 2; ++i) {
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < 2; ++j) {
             simdgroup_store(sums[i][j], result + (token_quad + i * 8) * rows + row_quad + j * 8, rows);
         }
@@ -3370,36 +3821,74 @@ inline void tensor_affine_mma_tile(
     }
 }
 
-#define TENSOR_AFFINE_MMA(Bits) \
-    kernel void tensor_affine_matmul_mma_q##Bits( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], \
-        device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        constant TensorAffineParams& p [[buffer(6)]], uint2 grid [[threadgroup_position_in_grid]], \
-        uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) { \
-        const uint start = grid.y * 32; \
-        threadgroup bfloat a[32 * 40], weights[32 * 40]; \
-        threadgroup float result[32 * 32]; \
-        threadgroup uint input_rows[32], output_rows[32]; \
-        tensor_affine_mma_tile<Bits, false>(w, s, b, x, y, status, nullptr, p, \
-                                           uint4(0, start, min(32u, p.tokens - start), 0), grid.x * 32, \
-                                           thread_id, simd, a, weights, result, input_rows, output_rows); \
-    } \
-    kernel void tensor_affine_grouped_mma_q##Bits( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], \
-        device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        const device uint* indices [[buffer(6)]], const device uint4* tiles [[buffer(7)]], \
-        constant TensorAffineParams& p [[buffer(8)]], uint2 grid [[threadgroup_position_in_grid]], \
-        uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) { \
-        if (grid.y >= tiles[0].x) { \
-            return; \
-        } \
-        threadgroup bfloat a[16 * 40], weights[32 * 40]; \
-        threadgroup float result[16 * 32]; \
-        threadgroup uint input_rows[16], output_rows[16]; \
-        tensor_affine_mma_tile<Bits, true>(w, s, b, x, y, status, indices, p, tiles[grid.y + 1], grid.x * 32, \
-                                          thread_id, simd, a, weights, result, input_rows, output_rows); \
+#define TENSOR_AFFINE_MMA(Bits)                                                                                        \
+    kernel void tensor_affine_matmul_mma_q##Bits(const device uchar* w [[buffer(0)]],                                  \
+                                                 const device uchar* s [[buffer(1)]],                                  \
+                                                 const device uchar* b [[buffer(2)]],                                  \
+                                                 const device float4* x [[buffer(3)]],                                 \
+                                                 device float* y [[buffer(4)]],                                        \
+                                                 device atomic_uint* status [[buffer(5)]],                             \
+                                                 constant TensorAffineParams& p [[buffer(6)]],                         \
+                                                 uint2 grid [[threadgroup_position_in_grid]],                          \
+                                                 uint thread_id [[thread_index_in_threadgroup]],                       \
+                                                 uint simd [[simdgroup_index_in_threadgroup]]) {                       \
+        const uint start = grid.y * 32;                                                                                \
+        threadgroup bfloat a[32 * 40], weights[32 * 40];                                                               \
+        threadgroup float result[32 * 32];                                                                             \
+        threadgroup uint input_rows[32], output_rows[32];                                                              \
+        tensor_affine_mma_tile<Bits, false>(w,                                                                         \
+                                            s,                                                                         \
+                                            b,                                                                         \
+                                            x,                                                                         \
+                                            y,                                                                         \
+                                            status,                                                                    \
+                                            nullptr,                                                                   \
+                                            p,                                                                         \
+                                            uint4(0, start, min(32u, p.tokens - start), 0),                            \
+                                            grid.x * 32,                                                               \
+                                            thread_id,                                                                 \
+                                            simd,                                                                      \
+                                            a,                                                                         \
+                                            weights,                                                                   \
+                                            result,                                                                    \
+                                            input_rows,                                                                \
+                                            output_rows);                                                              \
+    }                                                                                                                  \
+    kernel void tensor_affine_grouped_mma_q##Bits(const device uchar* w [[buffer(0)]],                                 \
+                                                  const device uchar* s [[buffer(1)]],                                 \
+                                                  const device uchar* b [[buffer(2)]],                                 \
+                                                  const device float4* x [[buffer(3)]],                                \
+                                                  device float* y [[buffer(4)]],                                       \
+                                                  device atomic_uint* status [[buffer(5)]],                            \
+                                                  const device uint* indices [[buffer(6)]],                            \
+                                                  const device uint4* tiles [[buffer(7)]],                             \
+                                                  constant TensorAffineParams& p [[buffer(8)]],                        \
+                                                  uint2 grid [[threadgroup_position_in_grid]],                         \
+                                                  uint thread_id [[thread_index_in_threadgroup]],                      \
+                                                  uint simd [[simdgroup_index_in_threadgroup]]) {                      \
+        if (grid.y >= tiles[0].x) {                                                                                    \
+            return;                                                                                                    \
+        }                                                                                                              \
+        threadgroup bfloat a[16 * 40], weights[32 * 40];                                                               \
+        threadgroup float result[16 * 32];                                                                             \
+        threadgroup uint input_rows[16], output_rows[16];                                                              \
+        tensor_affine_mma_tile<Bits, true>(w,                                                                          \
+                                           s,                                                                          \
+                                           b,                                                                          \
+                                           x,                                                                          \
+                                           y,                                                                          \
+                                           status,                                                                     \
+                                           indices,                                                                    \
+                                           p,                                                                          \
+                                           tiles[grid.y + 1],                                                          \
+                                           grid.x * 32,                                                                \
+                                           thread_id,                                                                  \
+                                           simd,                                                                       \
+                                           a,                                                                          \
+                                           weights,                                                                    \
+                                           result,                                                                     \
+                                           input_rows,                                                                 \
+                                           output_rows);                                                               \
     }
 
 TENSOR_AFFINE_MMA(4)
@@ -3408,11 +3897,11 @@ TENSOR_AFFINE_MMA(6)
 TENSOR_AFFINE_MMA(8)
 #undef TENSOR_AFFINE_MMA
 
-kernel void tensor_matmul_bf16_split_k(
-    const device uchar* weights [[buffer(0)]], const device float4* input [[buffer(1)]],
-    device float* partial [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant TensorAffineParams& p [[buffer(4)]], uint3 grid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_matmul_bf16_split_k(const device uchar* weights [[buffer(0)]], const device float4* input [[buffer(1)]],
+                           device float* partial [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                           constant TensorAffineParams& p [[buffer(4)]], uint3 grid [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     const uint start = grid.y * 32;
     const uint depth = p.columns / p.experts;
     const uint first = grid.z * depth;
@@ -3420,23 +3909,57 @@ kernel void tensor_matmul_bf16_split_k(
     threadgroup float result[32 * 32];
     threadgroup uint input_rows[32], output_rows[32];
     tensor_affine_mma_tile<8, false, false, 32, false, true, 32, false, true>(
-        weights, nullptr, nullptr, input, partial + ulong(grid.z) * p.tokens * p.rows, status, nullptr, p,
-        uint4(0, start, min(32u, p.tokens - start), 0), grid.x * 32, tid, simd, a, b, result,
-        input_rows, output_rows, first, first + depth);
+        weights,
+        nullptr,
+        nullptr,
+        input,
+        partial + ulong(grid.z) * p.tokens * p.rows,
+        status,
+        nullptr,
+        p,
+        uint4(0, start, min(32u, p.tokens - start), 0),
+        grid.x * 32,
+        tid,
+        simd,
+        a,
+        b,
+        result,
+        input_rows,
+        output_rows,
+        first,
+        first + depth);
 }
 
-#define TENSOR_AFFINE_ALIGNED(Bits, Rows, Suffix) \
-    kernel void tensor_affine_matmul_mma_bf16_q##Bits##Suffix( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], \
-        device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        constant TensorAffineParams& p [[buffer(6)]], uint2 grid [[threadgroup_position_in_grid]], \
-        uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) { \
-        const uint start = grid.y * 32; \
-        threadgroup bfloat a[32 * 40], weights[Rows * 40]; \
-        tensor_affine_mma_tile<Bits, false, true, Rows>(w, s, b, x, y, status, nullptr, p, \
-                                                uint4(0, start, min(32u, p.tokens - start), 0), grid.x * Rows, \
-                                                thread_id, simd, a, weights, nullptr, nullptr, nullptr); \
+#define TENSOR_AFFINE_ALIGNED(Bits, Rows, Suffix)                                                                      \
+    kernel void tensor_affine_matmul_mma_bf16_q##Bits##Suffix(const device uchar* w [[buffer(0)]],                     \
+                                                              const device uchar* s [[buffer(1)]],                     \
+                                                              const device uchar* b [[buffer(2)]],                     \
+                                                              const device float4* x [[buffer(3)]],                    \
+                                                              device float* y [[buffer(4)]],                           \
+                                                              device atomic_uint* status [[buffer(5)]],                \
+                                                              constant TensorAffineParams& p [[buffer(6)]],            \
+                                                              uint2 grid [[threadgroup_position_in_grid]],             \
+                                                              uint thread_id [[thread_index_in_threadgroup]],          \
+                                                              uint simd [[simdgroup_index_in_threadgroup]]) {          \
+        const uint start = grid.y * 32;                                                                                \
+        threadgroup bfloat a[32 * 40], weights[Rows * 40];                                                             \
+        tensor_affine_mma_tile<Bits, false, true, Rows>(w,                                                             \
+                                                        s,                                                             \
+                                                        b,                                                             \
+                                                        x,                                                             \
+                                                        y,                                                             \
+                                                        status,                                                        \
+                                                        nullptr,                                                       \
+                                                        p,                                                             \
+                                                        uint4(0, start, min(32u, p.tokens - start), 0),                \
+                                                        grid.x * Rows,                                                 \
+                                                        thread_id,                                                     \
+                                                        simd,                                                          \
+                                                        a,                                                             \
+                                                        weights,                                                       \
+                                                        nullptr,                                                       \
+                                                        nullptr,                                                       \
+                                                        nullptr);                                                      \
     }
 TENSOR_AFFINE_ALIGNED(4, 32, )
 TENSOR_AFFINE_ALIGNED(5, 32, )
@@ -3444,19 +3967,18 @@ TENSOR_AFFINE_ALIGNED(6, 32, )
 TENSOR_AFFINE_ALIGNED(8, 32, )
 #undef TENSOR_AFFINE_ALIGNED
 
-kernel void tensor_affine_pack_bf16(const device float4* input [[buffer(0)]],
-                                            device bfloat4* output [[buffer(1)]],
-                                            constant uint& vectors [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+kernel void tensor_affine_pack_bf16(const device float4* input [[buffer(0)]], device bfloat4* output [[buffer(1)]],
+                                    constant uint& vectors [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < vectors) {
         output[i] = bfloat4(input[i]);
     }
 }
 
-kernel void tensor_affine_gather_g32_bf16(
-    const device uchar* table [[buffer(0)]], const device uint* indices [[buffer(1)]],
-    const device float& scale [[buffer(2)]], device bfloat* output [[buffer(3)]],
-    constant uint& bits [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_gather_g32_bf16(const device uchar* table [[buffer(0)]], const device uint* indices [[buffer(1)]],
+                              const device float& scale [[buffer(2)]], device bfloat* output [[buffer(3)]],
+                              constant uint& bits [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
     const uint codes = bits * 16;
     const auto source = table + ulong(indices[row]) * (codes + 16);
     for (uint part = 0; part < 4; ++part) {
@@ -3469,27 +3991,47 @@ kernel void tensor_affine_gather_g32_bf16(
 }
 
 kernel void tensor_round_bf16_f32(const device float* input [[buffer(0)]], device float* output [[buffer(1)]],
-                                constant uint2& shape [[buffer(2)]], uint2 i [[thread_position_in_grid]]) {
+                                  constant uint2& shape [[buffer(2)]], uint2 i [[thread_position_in_grid]]) {
     if (i.x < shape.x) {
         output[ulong(i.y) * shape.y + i.x] = float(bfloat(input[ulong(i.y) * shape.x + i.x]));
     }
 }
 
-#define TENSOR_AFFINE_STAGED_Q8(Name, Rows, Tokens, Split, Compact) \
-    kernel void Name( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], \
-        device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        constant TensorAffineParams& p [[buffer(6)]], uint3 grid [[threadgroup_position_in_grid]], \
-        uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) { \
-        const uint start = grid.y * Tokens; \
-        const uint part = Split ? p.columns / p.experts : p.columns; \
-        const uint first = grid.z * part; \
-        threadgroup bfloat a[Tokens * 40], weights[Rows * 40]; \
-        tensor_affine_mma_tile<8, false, true, Rows, true, Split, Tokens, Compact>(w, s, b, x, \
-            y + ulong(grid.z) * p.tokens * p.rows, status, nullptr, p, \
-            uint4(0, start, min(uint(Tokens), p.tokens - start), 0), grid.x * Rows, \
-            thread_id, simd, a, weights, nullptr, nullptr, nullptr, first, first + part); \
+#define TENSOR_AFFINE_STAGED_Q8(Name, Rows, Tokens, Split, Compact)                                                    \
+    kernel void Name(const device uchar* w [[buffer(0)]],                                                              \
+                     const device uchar* s [[buffer(1)]],                                                              \
+                     const device uchar* b [[buffer(2)]],                                                              \
+                     const device float4* x [[buffer(3)]],                                                             \
+                     device float* y [[buffer(4)]],                                                                    \
+                     device atomic_uint* status [[buffer(5)]],                                                         \
+                     constant TensorAffineParams& p [[buffer(6)]],                                                     \
+                     uint3 grid [[threadgroup_position_in_grid]],                                                      \
+                     uint thread_id [[thread_index_in_threadgroup]],                                                   \
+                     uint simd [[simdgroup_index_in_threadgroup]]) {                                                   \
+        const uint start = grid.y * Tokens;                                                                            \
+        const uint part = Split ? p.columns / p.experts : p.columns;                                                   \
+        const uint first = grid.z * part;                                                                              \
+        threadgroup bfloat a[Tokens * 40], weights[Rows * 40];                                                         \
+        tensor_affine_mma_tile<8, false, true, Rows, true, Split, Tokens, Compact>(                                    \
+            w,                                                                                                         \
+            s,                                                                                                         \
+            b,                                                                                                         \
+            x,                                                                                                         \
+            y + ulong(grid.z) * p.tokens * p.rows,                                                                     \
+            status,                                                                                                    \
+            nullptr,                                                                                                   \
+            p,                                                                                                         \
+            uint4(0, start, min(uint(Tokens), p.tokens - start), 0),                                                   \
+            grid.x * Rows,                                                                                             \
+            thread_id,                                                                                                 \
+            simd,                                                                                                      \
+            a,                                                                                                         \
+            weights,                                                                                                   \
+            nullptr,                                                                                                   \
+            nullptr,                                                                                                   \
+            nullptr,                                                                                                   \
+            first,                                                                                                     \
+            first + part);                                                                                             \
     }
 TENSOR_AFFINE_STAGED_Q8(tensor_affine_matmul_mma_bf16_q8_m64, 64, 64, false, false)
 TENSOR_AFFINE_STAGED_Q8(tensor_affine_matmul_mma_bf16_q8_compact, 32, 32, false, true)
@@ -3498,27 +4040,30 @@ TENSOR_AFFINE_STAGED_Q8(tensor_affine_matmul_mma_bf16_q8_splitk, 32, 32, true, f
 
 // A 128-token panel shares one decoded weight tile across four SIMD groups.
 // Each group reads its 32 activation rows directly from the packed BF16 input.
-kernel void tensor_affine_q8_prefill_m128(
-    const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
-    const device uchar* biases [[buffer(2)]], device bfloat* input [[buffer(3)]],
-    device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant uint4& p [[buffer(6)]], uint2 grid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_affine_q8_prefill_m128(const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
+                              const device uchar* biases [[buffer(2)]], device bfloat* input [[buffer(3)]],
+                              device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                              constant uint4& p [[buffer(6)]], uint2 grid [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     constexpr uint M = 32, N = 64, K = 64;
     const uint token = grid.y * 128 + simd * M, column = grid.x * N;
     const uint active = token < p.z ? min(M, p.z - token) : 0;
     threadgroup bfloat staged[N * K];
-    auto a = tensor(input + ulong(min(token, p.z - 1)) * p.y, dextents<int, 2>{int(p.y), int(max(active, 1u))},
+    auto a = tensor(input + ulong(min(token, p.z - 1)) * p.y,
+                    dextents<int, 2>{int(p.y), int(max(active, 1u))},
                     array<int, 2>{1, int(p.y)});
     tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> b(staged, dextents<int, 2>{K, N}, array<int, 2>{1, K});
     auto rhs = b.slice<K, N>(0, 0);
     auto lhs = a.slice<K, M>(0, 0);
-    constexpr auto shape = matmul2d_descriptor(M, N, K, false, true, false,
-                                                matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto shape =
+        matmul2d_descriptor(M, N, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<shape, execution_simdgroups<1>> op;
     auto sums = op.template get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
-    for (uint i = 0; i < sums.get_capacity(); ++i) sums[i] = 0.f;
+    for (uint i = 0; i < sums.get_capacity(); ++i) {
+        sums[i] = 0.f;
+    }
     for (uint k = 0; k < p.y; k += K) {
         const uint row = column + tid / 2, offset = (tid & 1) * 32;
         const ulong coefficient = ulong(row) * (p.y / K) + k / K;
@@ -3533,13 +4078,21 @@ kernel void tensor_affine_q8_prefill_m128(
             auto left = a.slice<K, M>(k, 0);
             op.run(left, rhs, sums);
         }
-        if (k + K < p.y) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k + K < p.y) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    if (!active) return;
+    if (!active) {
+        return;
+    }
     for (uint i = 0; i < sums.get_capacity(); ++i) {
-        if (!sums.is_valid_element(i)) continue;
+        if (!sums.is_valid_element(i)) {
+            continue;
+        }
         const auto xy = sums.get_multidimensional_index(i);
-        if (uint(xy[1]) >= active) continue;
+        if (uint(xy[1]) >= active) {
+            continue;
+        }
         float value = float(bfloat(sums[i]));
         if (p.w) {
             value *= 0.25f;
@@ -3566,8 +4119,8 @@ inline bfloat tensor_affine_register_code(const device uchar* row, uint k) {
 // coefficients are applied to group results in FP32, outside the MMA.
 template <uint Bits>
 inline void tensor_affine_register_tile(TensorAffineWeights w, const device float* input, device float* output,
-                                         device atomic_uint* status, constant TensorAffineParams& p, uint3 grid,
-                                         uint lane, uint simd, uint2 config) {
+                                        device atomic_uint* status, constant TensorAffineParams& p, uint3 grid,
+                                        uint lane, uint simd, uint2 config) {
     const uint2 xy = tensor_mma_result_coordinates(lane);
     const uint row = (grid.x * config.x + simd) * 8 + xy.x;
     const uint token = grid.y * 8 + xy.y;
@@ -3615,15 +4168,20 @@ inline void tensor_affine_register_tile(TensorAffineWeights w, const device floa
     }
 }
 
-#define TENSOR_AFFINE_REGISTER(Bits) \
-kernel void tensor_affine_register_q##Bits( \
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], const device uchar* b [[buffer(2)]], \
-    const device float* x [[buffer(3)]], device float* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-    constant TensorAffineParams& p [[buffer(6)]], constant uint2& config [[buffer(7)]], \
-    uint3 grid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], \
-    uint simd [[simdgroup_index_in_threadgroup]]) { \
-    tensor_affine_register_tile<Bits>({w, s, b}, x, y, status, p, grid, lane, simd, config); \
-}
+#define TENSOR_AFFINE_REGISTER(Bits)                                                                                   \
+    kernel void tensor_affine_register_q##Bits(const device uchar* w [[buffer(0)]],                                    \
+                                               const device uchar* s [[buffer(1)]],                                    \
+                                               const device uchar* b [[buffer(2)]],                                    \
+                                               const device float* x [[buffer(3)]],                                    \
+                                               device float* y [[buffer(4)]],                                          \
+                                               device atomic_uint* status [[buffer(5)]],                               \
+                                               constant TensorAffineParams& p [[buffer(6)]],                           \
+                                               constant uint2& config [[buffer(7)]],                                   \
+                                               uint3 grid [[threadgroup_position_in_grid]],                            \
+                                               uint lane [[thread_index_in_simdgroup]],                                \
+                                               uint simd [[simdgroup_index_in_threadgroup]]) {                         \
+        tensor_affine_register_tile<Bits>({w, s, b}, x, y, status, p, grid, lane, simd, config);                       \
+    }
 TENSOR_AFFINE_REGISTER(4)
 TENSOR_AFFINE_REGISTER(6)
 TENSOR_AFFINE_REGISTER(8)
@@ -3644,15 +4202,17 @@ inline bfloat2 tensor_affine_register_q6_pair(const device ushort* first, const 
 // Keep the group products independent while reusing each input fragment and
 // its FP32 sum across 16 output rows.
 template <typename Input>
-kernel void tensor_affine_register_q6_wide(
-    const device ushort* weights [[buffer(0)]], const device bfloat* scales [[buffer(1)]],
-    const device bfloat* biases [[buffer(2)]], const device Input* input [[buffer(3)]],
-    device float2* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant TensorAffineParams& p [[buffer(6)]], constant uint2& config [[buffer(7)]],
-    uint3 grid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_affine_register_q6_wide(const device ushort* weights [[buffer(0)]], const device bfloat* scales [[buffer(1)]],
+                               const device bfloat* biases [[buffer(2)]], const device Input* input [[buffer(3)]],
+                               device float2* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                               constant TensorAffineParams& p [[buffer(6)]], constant uint2& config [[buffer(7)]],
+                               uint3 grid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                               uint simd [[simdgroup_index_in_threadgroup]]) {
     const uint tile = grid.x * config.x + simd;
-    if (tile * 16 >= p.rows) return;
+    if (tile * 16 >= p.rows) {
+        return;
+    }
     const uint2 xy = tensor_mma_result_coordinates(lane);
     const uint row = tile * 16 + xy.x;
     const uint token = grid.y * 8 + xy.y;
@@ -3668,9 +4228,9 @@ kernel void tensor_affine_register_q6_wide(
     float2 result[2] = {};
     for (uint g = first; g < end; ++g) {
         simdgroup_float8x8 dot[2] = {make_filled_simdgroup_matrix<float, 8>(0.f),
-                                    make_filled_simdgroup_matrix<float, 8>(0.f)};
+                                     make_filled_simdgroup_matrix<float, 8>(0.f)};
         float input_sum = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < 8; ++j) {
             const auto a_values = bfloat2(x[g * 32 + j * 4]);
             simdgroup_matrix<bfloat, 8, 8> a, b0, b1;
@@ -3689,7 +4249,7 @@ kernel void tensor_affine_register_q6_wide(
         }
         input_sum += simd_shuffle_xor(input_sum, 1);
         input_sum += simd_shuffle_xor(input_sum, 8);
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const ulong coeff = ulong(row + n * 8) * groups + g;
             const float2 scale(scales[coeff], scales[coeff + groups]);
@@ -3700,7 +4260,7 @@ kernel void tensor_affine_register_q6_wide(
     }
     if (token < p.tokens) {
         auto dst = output + ((ulong(grid.z) * p.tokens + token) * p.rows + row) / 2;
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const float2 value = result[n];
             tensor_graph_check(value.x, status);
@@ -3711,14 +4271,14 @@ kernel void tensor_affine_register_q6_wide(
 }
 
 template [[host_name("tensor_affine_register_q6_wide")]]
-kernel void tensor_affine_register_q6_wide<float2>(
-    const device ushort*, const device bfloat*, const device bfloat*, const device float2*,
-    device float2*, device atomic_uint*, constant TensorAffineParams&, constant uint2&, uint3, uint, uint);
+kernel void tensor_affine_register_q6_wide<float2>(const device ushort*, const device bfloat*, const device bfloat*,
+                                                   const device float2*, device float2*, device atomic_uint*,
+                                                   constant TensorAffineParams&, constant uint2&, uint3, uint, uint);
 
 template [[host_name("tensor_affine_register_q6_wide_bf16")]]
-kernel void tensor_affine_register_q6_wide<bfloat2>(
-    const device ushort*, const device bfloat*, const device bfloat*, const device bfloat2*,
-    device float2*, device atomic_uint*, constant TensorAffineParams&, constant uint2&, uint3, uint, uint);
+kernel void tensor_affine_register_q6_wide<bfloat2>(const device ushort*, const device bfloat*, const device bfloat*,
+                                                    const device bfloat2*, device float2*, device atomic_uint*,
+                                                    constant TensorAffineParams&, constant uint2&, uint3, uint, uint);
 
 inline bfloat2 tensor_affine_q6_panel_pair(uint2 low, uint high, uint code) {
     const uint2 hi(high, high >> 16);
@@ -3729,14 +4289,18 @@ inline bfloat2 tensor_affine_q6_panel_pair(uint2 low, uint high, uint code) {
 // Keep the group products independent while reusing each input fragment and
 // its FP32 sum across 16 output rows.
 // A 16-column panel keeps the low bits, high bits and coefficients coalesced.
-kernel void tensor_affine_register_q6_wide_panel(
-    const device uint* weights [[buffer(0)]], const device bfloat2* input [[buffer(1)]],
-    device float2* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant TensorAffineParams& p [[buffer(4)]], constant uint2& config [[buffer(5)]],
-    uint3 grid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_affine_register_q6_wide_panel(const device uint* weights [[buffer(0)]],
+                                     const device bfloat2* input [[buffer(1)]], device float2* output [[buffer(2)]],
+                                     device atomic_uint* status [[buffer(3)]],
+                                     constant TensorAffineParams& p [[buffer(4)]], constant uint2& config [[buffer(5)]],
+                                     uint3 grid [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]]) {
     const uint tile = grid.x * config.x + simd;
-    if (tile * 16 >= p.rows) return;
+    if (tile * 16 >= p.rows) {
+        return;
+    }
     const uint2 xy = tensor_mma_result_coordinates(lane);
     const uint row = tile * 16 + xy.x;
     const uint token = grid.y * 8 + xy.y;
@@ -3749,12 +4313,12 @@ kernel void tensor_affine_register_q6_wide_panel(
     float2 result[2] = {};
     for (uint g = first; g < end; ++g) {
         simdgroup_float8x8 dot[2] = {make_filled_simdgroup_matrix<float, 8>(0.f),
-                                    make_filled_simdgroup_matrix<float, 8>(0.f)};
+                                     make_filled_simdgroup_matrix<float, 8>(0.f)};
         float input_sum = 0.f;
         const auto base = panel + (g - first) * 208;
         uint2 low_codes[8][2];
         uint high_codes[8][2];
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < 8; ++j) {
             const auto low = reinterpret_cast<const device uint2*>(base + j * 24);
             const auto high = base + j * 24 + 16;
@@ -3763,7 +4327,7 @@ kernel void tensor_affine_register_q6_wide_panel(
             high_codes[j][0] = high[col];
             high_codes[j][1] = high[col + 4];
         }
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < 8; ++j) {
             const auto a_values = bfloat2(x[g * 32 + j * 4]);
             simdgroup_matrix<bfloat, 8, 8> a, b0, b1;
@@ -3781,7 +4345,7 @@ kernel void tensor_affine_register_q6_wide_panel(
         }
         input_sum += simd_shuffle_xor(input_sum, 1);
         input_sum += simd_shuffle_xor(input_sum, 8);
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const auto meta = reinterpret_cast<const device uint2*>(panel + (g - first) * 208 + 192);
             const uint2 c = meta[col + n * 4];
@@ -3793,7 +4357,7 @@ kernel void tensor_affine_register_q6_wide_panel(
     }
     if (token < p.tokens) {
         auto dst = output + ((ulong(grid.z) * p.tokens + token) * p.rows + row) / 2;
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const float2 value = result[n];
             tensor_graph_check(value.x, status);
@@ -3806,16 +4370,20 @@ kernel void tensor_affine_register_q6_wide_panel(
 // Two output fragments share each activation fragment and its sum. The
 // packed words put the 16 columns for a K fragment next to one another.
 template <bool LocalSplit>
-kernel void tensor_affine_register_q4_g64_packed(
-    const device uint2* weights [[buffer(0)]], const device float2* input [[buffer(1)]],
-    device float2* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant TensorAffineParams& p [[buffer(4)]], constant uint2& config [[buffer(5)]],
-    uint3 grid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_affine_register_q4_g64_packed(const device uint2* weights [[buffer(0)]],
+                                     const device float2* input [[buffer(1)]], device float2* output [[buffer(2)]],
+                                     device atomic_uint* status [[buffer(3)]],
+                                     constant TensorAffineParams& p [[buffer(4)]], constant uint2& config [[buffer(5)]],
+                                     uint3 grid [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]]) {
     const uint part = LocalSplit ? simd % p.experts : grid.z;
     const uint tile = grid.x * config.x + (LocalSplit ? simd / p.experts : simd);
     const bool active = tile * 16 < p.rows;
-    if (!LocalSplit && !active) return;
+    if (!LocalSplit && !active) {
+        return;
+    }
     const uint2 xy = tensor_mma_result_coordinates(lane);
     const uint groups = p.columns / 64, part_groups = groups / p.experts;
     const uint first = part * part_groups;
@@ -3825,22 +4393,22 @@ kernel void tensor_affine_register_q4_g64_packed(
     for (uint g = first; active && g < first + part_groups; ++g) {
         const auto panel = w + (g - first) * 72;
         simdgroup_float8x8 dot[2] = {make_filled_simdgroup_matrix<float, 8>(0.f),
-                                    make_filled_simdgroup_matrix<float, 8>(0.f)};
+                                     make_filled_simdgroup_matrix<float, 8>(0.f)};
         float input_sum = 0.f;
         // Issue the packed weight loads before the dependent MMA chain.
         uint2 packed_rows[8][2];
-        #pragma unroll
+#pragma unroll
         for (uint k = 0; k < 8; ++k) {
             packed_rows[k][0] = panel[k * 8];
             packed_rows[k][1] = panel[k * 8 + 4];
         }
-        #pragma unroll
+#pragma unroll
         for (uint k = 0; k < 8; ++k) {
             const auto a_values = bfloat2(x[g * 32 + k * 4]);
             simdgroup_matrix<bfloat, 8, 8> a;
             a.thread_elements()[0] = a_values.x;
             a.thread_elements()[1] = a_values.y;
-            #pragma unroll
+#pragma unroll
             for (uint n = 0; n < 2; ++n) {
                 const uint2 packed = packed_rows[k][n];
                 const auto b_values = bfloat2(float2((packed >> (xy.y * 4)) & 15u));
@@ -3853,7 +4421,7 @@ kernel void tensor_affine_register_q4_g64_packed(
         }
         input_sum += simd_shuffle_xor(input_sum, 1);
         input_sum += simd_shuffle_xor(input_sum, 8);
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const uint2 coefficients = panel[64 + n * 4];
             const float2 scale = as_type<float2>(coefficients << 16);
@@ -3866,22 +4434,24 @@ kernel void tensor_affine_register_q4_g64_packed(
     const ulong row = (ulong(LocalSplit ? 0u : part) * p.tokens + xy.y) * (p.rows / 2);
     auto dst = output + row + (active ? tile : 0u) * 8 + xy.x / 2;
     if constexpr (LocalSplit) {
-        #pragma clang fp reassociate(off)
+#pragma clang fp reassociate(off)
         // Adjacent SIMD groups hold the same columns for consecutive K
         // partitions. Preserve the external merge's left-to-right FP32 sum.
         threadgroup float2 partial[4 * 64];
         const uint at = simd * 64 + lane;
         if (live) {
-            #pragma unroll
+#pragma unroll
             for (uint n = 0; n < 2; ++n) {
-                if (part != 0) partial[at + n * 32] = result[n];
+                if (part != 0) {
+                    partial[at + n * 32] = result[n];
+                }
                 tensor_graph_check(result[n].x, status);
                 tensor_graph_check(result[n].y, status);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (part == 0 && live) {
-            #pragma unroll
+#pragma unroll
             for (uint n = 0; n < 2; ++n) {
                 float2 sum = result[n];
                 for (uint split = 1; split < p.experts; ++split) {
@@ -3893,7 +4463,7 @@ kernel void tensor_affine_register_q4_g64_packed(
             }
         }
     } else if (live) {
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const float2 value = result[n];
             tensor_graph_check(value.x, status);
@@ -3904,23 +4474,25 @@ kernel void tensor_affine_register_q4_g64_packed(
 }
 
 template [[host_name("tensor_affine_register_q4_g64_packed")]]
-kernel void tensor_affine_register_q4_g64_packed<false>(
-    const device uint2*, const device float2*, device float2*, device atomic_uint*,
-    constant TensorAffineParams&, constant uint2&, uint3, uint, uint);
+kernel void tensor_affine_register_q4_g64_packed<false>(const device uint2*, const device float2*, device float2*,
+                                                        device atomic_uint*, constant TensorAffineParams&,
+                                                        constant uint2&, uint3, uint, uint);
 
 template [[host_name("tensor_affine_register_q4_g64_local")]]
-kernel void tensor_affine_register_q4_g64_packed<true>(
-    const device uint2*, const device float2*, device float2*, device atomic_uint*,
-    constant TensorAffineParams&, constant uint2&, uint3, uint, uint);
+kernel void tensor_affine_register_q4_g64_packed<true>(const device uint2*, const device float2*, device float2*,
+                                                       device atomic_uint*, constant TensorAffineParams&,
+                                                       constant uint2&, uint3, uint, uint);
 
-kernel void tensor_affine_register_merge(const device float* partial [[buffer(0)]],
-                                                  device float* output [[buffer(1)]],
-                                                  device atomic_uint* status [[buffer(2)]],
-                                                  constant uint3& shape [[buffer(3)]],
-                                                  uint i [[thread_position_in_grid]]) {
-    if (i >= shape.x) return;
+kernel void tensor_affine_register_merge(const device float* partial [[buffer(0)]], device float* output [[buffer(1)]],
+                                         device atomic_uint* status [[buffer(2)]], constant uint3& shape [[buffer(3)]],
+                                         uint i [[thread_position_in_grid]]) {
+    if (i >= shape.x) {
+        return;
+    }
     float sum = partial[i];
-    for (uint part = 1; part < shape.y; ++part) sum += partial[ulong(part) * shape.x + i];
+    for (uint part = 1; part < shape.y; ++part) {
+        sum += partial[ulong(part) * shape.x + i];
+    }
     output[i] = shape.z ? float(bfloat(sum)) : sum;
     tensor_graph_check(sum, status);
 }
@@ -3928,18 +4500,19 @@ kernel void tensor_affine_register_merge(const device float* partial [[buffer(0)
 // BF16 input, FP16 dequantized weights and FP32 accumulation. The projection
 // is rounded once before the HC low-rank SiLU, and once on storing its result.
 template <uint Columns, bool Silu, typename Output>
-inline void tensor_affine_q8_fp16_weights_impl(
-    const device uchar* codes, const device uchar* scales, const device uchar* biases, device bfloat* input,
-    device Output* output, device atomic_uint* status, uint3 p, uint2 group, uint tid, uint simd, threadgroup half* tile) {
+inline void
+tensor_affine_q8_fp16_weights_impl(const device uchar* codes, const device uchar* scales, const device uchar* biases,
+                                   device bfloat* input, device Output* output, device atomic_uint* status, uint3 p,
+                                   uint2 group, uint tid, uint simd, threadgroup half* tile) {
     using namespace mpp::tensor_ops;
     constexpr uint Rows = 32, Depth = 64, Threads = 128;
-    constexpr auto descriptor = matmul2d_descriptor(Rows, Columns, Depth, false, true, false,
-                                                      matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto descriptor =
+        matmul2d_descriptor(Rows, Columns, Depth, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     const uint token = group.y * Rows * 4 + simd * Rows, column = group.x * Columns;
     const uint active = token < p.z ? min(Rows, p.z - token) : 0;
     const uint first = min(token, p.z - 1);
-    auto activations = tensor(input + ulong(first) * p.y, dextents<int, 2>{int(p.y), int(max(active, 1u))},
-                               array<int, 2>{1, int(p.y)});
+    auto activations = tensor(
+        input + ulong(first) * p.y, dextents<int, 2>{int(p.y), int(max(active, 1u))}, array<int, 2>{1, int(p.y)});
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> weight_tile(
         tile, dextents<int, 2>{Depth, Columns}, array<int, 2>{1, Depth});
     auto rhs = weight_tile.slice<Depth, Columns>(0, 0);
@@ -3987,17 +4560,21 @@ inline void tensor_affine_q8_fp16_weights_impl(
     }
 }
 
-#define TENSOR_AFFINE_Q8_FP16_WEIGHTS(Name, Columns, Silu, Output)                                      \
-kernel void Name(                                                                                     \
-    const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],                 \
-    const device uchar* biases [[buffer(2)]], device bfloat* input [[buffer(3)]],                       \
-    device Output* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],                    \
-    constant uint3& p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],                      \
-    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {          \
-    threadgroup half tile[Columns * 64];                                                              \
-    tensor_affine_q8_fp16_weights_impl<Columns, Silu>(codes, scales, biases, input, output, status, p,      \
-                                                group, tid, simd, tile);                              \
-}
+#define TENSOR_AFFINE_Q8_FP16_WEIGHTS(Name, Columns, Silu, Output)                                                     \
+    kernel void Name(const device uchar* codes [[buffer(0)]],                                                          \
+                     const device uchar* scales [[buffer(1)]],                                                         \
+                     const device uchar* biases [[buffer(2)]],                                                         \
+                     device bfloat* input [[buffer(3)]],                                                               \
+                     device Output* output [[buffer(4)]],                                                              \
+                     device atomic_uint* status [[buffer(5)]],                                                         \
+                     constant uint3& p [[buffer(6)]],                                                                  \
+                     uint2 group [[threadgroup_position_in_grid]],                                                     \
+                     uint tid [[thread_index_in_threadgroup]],                                                         \
+                     uint simd [[simdgroup_index_in_threadgroup]]) {                                                   \
+        threadgroup half tile[Columns * 64];                                                                           \
+        tensor_affine_q8_fp16_weights_impl<Columns, Silu>(                                                             \
+            codes, scales, biases, input, output, status, p, group, tid, simd, tile);                                  \
+    }
 TENSOR_AFFINE_Q8_FP16_WEIGHTS(tensor_affine_q8_fp16_weights_silu, 32, true, bfloat)
 TENSOR_AFFINE_Q8_FP16_WEIGHTS(tensor_affine_q8_fp16_weights, 64, false, float)
 TENSOR_AFFINE_Q8_FP16_WEIGHTS(tensor_affine_q8_fp16_weights_n32, 32, false, float)
@@ -4005,7 +4582,7 @@ TENSOR_AFFINE_Q8_FP16_WEIGHTS(tensor_affine_q8_fp16_weights_n32, 32, false, floa
 
 template <typename Output>
 inline void tensor_affine_splitk_sum_bf16_impl(const device float* partial, device Output* output,
-                                          device atomic_uint* status, uint3 p, uint i) {
+                                               device atomic_uint* status, uint3 p, uint i) {
     if (i >= p.x) {
         return;
     }
@@ -4025,26 +4602,25 @@ inline void tensor_affine_splitk_sum_bf16_impl(const device float* partial, devi
     output[i] = Output(value);
 }
 
-kernel void tensor_affine_splitk_sum_bf16(
-    const device float* partial [[buffer(0)]], device float* output [[buffer(1)]],
-    device atomic_uint* status [[buffer(2)]], constant uint3& p [[buffer(3)]],
-    uint i [[thread_position_in_grid]]) {
+kernel void tensor_affine_splitk_sum_bf16(const device float* partial [[buffer(0)]], device float* output [[buffer(1)]],
+                                          device atomic_uint* status [[buffer(2)]], constant uint3& p [[buffer(3)]],
+                                          uint i [[thread_position_in_grid]]) {
     tensor_affine_splitk_sum_bf16_impl(partial, output, status, p, i);
 }
 
-kernel void tensor_affine_splitk_sum_bf16_compact(
-    const device float* partial [[buffer(0)]], device bfloat* output [[buffer(1)]],
-    device atomic_uint* status [[buffer(2)]], constant uint3& p [[buffer(3)]],
-    uint i [[thread_position_in_grid]]) {
+kernel void
+tensor_affine_splitk_sum_bf16_compact(const device float* partial [[buffer(0)]], device bfloat* output [[buffer(1)]],
+                                      device atomic_uint* status [[buffer(2)]], constant uint3& p [[buffer(3)]],
+                                      uint i [[thread_position_in_grid]]) {
     tensor_affine_splitk_sum_bf16_impl(partial, output, status, p, i);
 }
 
 template <uint Bits, bool Gather, bool AlignedQ4>
-inline void tensor_affine_sorted_tile_bf16(
-    const device uchar* packed, const device uchar* scales, const device uchar* biases,
-    const device void* input, device bfloat* output, device atomic_uint* status,
-    const device uint* indices, uint slots, uint4 shape, uint4 tile, uint column, uint thread_id,
-    threadgroup bfloat* activations, threadgroup bfloat* weights) {
+inline void
+tensor_affine_sorted_tile_bf16(const device uchar* packed, const device uchar* scales, const device uchar* biases,
+                               const device void* input, device bfloat* output, device atomic_uint* status,
+                               const device uint* indices, uint slots, uint4 shape, uint4 tile, uint column,
+                               uint thread_id, threadgroup bfloat* activations, threadgroup bfloat* weights) {
     constexpr uint rows = 64, depth = 32, pitch = 40, threads = 128;
     using Operand = simdgroup_matrix<bfloat, 8, 8>;
     const uint simd = thread_id / 32;
@@ -4052,7 +4628,7 @@ inline void tensor_affine_sorted_tile_bf16(
     const uint packed_stride = shape.y / 8 * Bits, coeff_stride = shape.y / (AlignedQ4 ? 64 : shape.z);
     const uint activation_row = thread_id / 8, activation_column = thread_id % 8;
     ulong input_offset[2];
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 2; ++i) {
         const uint token = activation_row + i * 16;
         input_offset[i] = 0;
@@ -4065,15 +4641,15 @@ inline void tensor_affine_sorted_tile_bf16(
         }
     }
     simdgroup_float8x8 sums[2][4];
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 2; ++i) {
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < 4; ++j) {
             sums[i][j] = make_filled_simdgroup_matrix<float, 8>(0.f);
         }
     }
     for (uint base = 0; base < shape.y; base += depth) {
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 2; ++i) {
             const uint token = activation_row + i * 16, k = activation_column * 4;
             bfloat4 value = bfloat4(0);
@@ -4098,7 +4674,7 @@ inline void tensor_affine_sorted_tile_bf16(
             threadgroup bfloat4* target = reinterpret_cast<threadgroup bfloat4*>(weights + row * pitch + k);
             tensor_affine_dequantize16_bf16<4>(source, scale, bias, target);
         } else {
-            #pragma unroll
+#pragma unroll
             for (uint i = thread_id * 8; i < rows * depth; i += threads * 8) {
                 const uint row = i / depth, k = i % depth;
                 float4 low = 0.f, high = 0.f;
@@ -4117,18 +4693,18 @@ inline void tensor_affine_sorted_tile_bf16(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
+#pragma unroll
         for (uint k = 0; k < depth; k += 8) {
             Operand lhs[2];
-            #pragma unroll
+#pragma unroll
             for (uint i = 0; i < 2; ++i) {
                 simdgroup_load(lhs[i], activations + (token_quad + i * 8) * pitch + k, pitch);
             }
-            #pragma unroll
+#pragma unroll
             for (uint j = 0; j < 4; ++j) {
                 Operand rhs;
                 simdgroup_load(rhs, weights + (row_quad + j * 8) * pitch + k, pitch, ulong2(0), true);
-                #pragma unroll
+#pragma unroll
                 for (uint i = 0; i < 2; ++i) {
                     simdgroup_multiply_accumulate(sums[i][j], lhs[i], rhs, sums[i][j]);
                 }
@@ -4139,14 +4715,14 @@ inline void tensor_affine_sorted_tile_bf16(
         }
     }
     const uint2 lane = tensor_mma_result_coordinates(thread_id % 32);
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 2; ++i) {
         const uint token = token_quad + i * 8 + lane.y;
         if (token >= tile.z) {
             continue;
         }
         device bfloat* target = output + ulong(tile.y + token) * shape.x;
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < 4; ++j) {
             const uint row = column + row_quad + j * 8 + lane.x;
             const bfloat first = bfloat(sums[i][j].thread_elements()[0]);
@@ -4169,35 +4745,66 @@ inline void tensor_affine_sorted_tile_bf16(
     }
 }
 
-#define TENSOR_AFFINE_SORTED_BF16(Bits, Suffix, AlignedQ4) \
-    kernel void tensor_affine_sorted_bf16_q##Bits##Suffix( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device bfloat4* x [[buffer(3)]], \
-        device bfloat* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        const device uint4* tiles [[buffer(6)]], constant uint4& shape [[buffer(7)]], \
-        uint2 grid [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]]) { \
-        if (grid.y >= tiles[0].x) { \
-            return; \
-        } \
-        threadgroup bfloat activations[32 * 40], weights[64 * 40]; \
-        tensor_affine_sorted_tile_bf16<Bits, false, AlignedQ4>(w, s, b, x, y, status, nullptr, 1, shape, \
-                                                               tiles[grid.y + 1], grid.x * 64, thread_id, \
-                                                               activations, weights); \
-    } \
-    kernel void tensor_affine_sorted_bf16_q##Bits##Suffix##_gather( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]], \
-        device bfloat* y [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        const device uint4* tiles [[buffer(6)]], const device uint* indices [[buffer(7)]], \
-        constant uint4& shape [[buffer(8)]], constant uint& slots [[buffer(9)]], \
-        uint2 grid [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]]) { \
-        if (grid.y >= tiles[0].x) { \
-            return; \
-        } \
-        threadgroup bfloat activations[32 * 40], weights[64 * 40]; \
-        tensor_affine_sorted_tile_bf16<Bits, true, AlignedQ4>(w, s, b, x, y, status, indices, slots, shape, \
-                                                              tiles[grid.y + 1], grid.x * 64, thread_id, \
-                                                              activations, weights); \
+#define TENSOR_AFFINE_SORTED_BF16(Bits, Suffix, AlignedQ4)                                                             \
+    kernel void tensor_affine_sorted_bf16_q##Bits##Suffix(const device uchar* w [[buffer(0)]],                         \
+                                                          const device uchar* s [[buffer(1)]],                         \
+                                                          const device uchar* b [[buffer(2)]],                         \
+                                                          const device bfloat4* x [[buffer(3)]],                       \
+                                                          device bfloat* y [[buffer(4)]],                              \
+                                                          device atomic_uint* status [[buffer(5)]],                    \
+                                                          const device uint4* tiles [[buffer(6)]],                     \
+                                                          constant uint4& shape [[buffer(7)]],                         \
+                                                          uint2 grid [[threadgroup_position_in_grid]],                 \
+                                                          uint thread_id [[thread_index_in_threadgroup]]) {            \
+        if (grid.y >= tiles[0].x) {                                                                                    \
+            return;                                                                                                    \
+        }                                                                                                              \
+        threadgroup bfloat activations[32 * 40], weights[64 * 40];                                                     \
+        tensor_affine_sorted_tile_bf16<Bits, false, AlignedQ4>(w,                                                      \
+                                                               s,                                                      \
+                                                               b,                                                      \
+                                                               x,                                                      \
+                                                               y,                                                      \
+                                                               status,                                                 \
+                                                               nullptr,                                                \
+                                                               1,                                                      \
+                                                               shape,                                                  \
+                                                               tiles[grid.y + 1],                                      \
+                                                               grid.x * 64,                                            \
+                                                               thread_id,                                              \
+                                                               activations,                                            \
+                                                               weights);                                               \
+    }                                                                                                                  \
+    kernel void tensor_affine_sorted_bf16_q##Bits##Suffix##_gather(const device uchar* w [[buffer(0)]],                \
+                                                                   const device uchar* s [[buffer(1)]],                \
+                                                                   const device uchar* b [[buffer(2)]],                \
+                                                                   const device float4* x [[buffer(3)]],               \
+                                                                   device bfloat* y [[buffer(4)]],                     \
+                                                                   device atomic_uint* status [[buffer(5)]],           \
+                                                                   const device uint4* tiles [[buffer(6)]],            \
+                                                                   const device uint* indices [[buffer(7)]],           \
+                                                                   constant uint4& shape [[buffer(8)]],                \
+                                                                   constant uint& slots [[buffer(9)]],                 \
+                                                                   uint2 grid [[threadgroup_position_in_grid]],        \
+                                                                   uint thread_id [[thread_index_in_threadgroup]]) {   \
+        if (grid.y >= tiles[0].x) {                                                                                    \
+            return;                                                                                                    \
+        }                                                                                                              \
+        threadgroup bfloat activations[32 * 40], weights[64 * 40];                                                     \
+        tensor_affine_sorted_tile_bf16<Bits, true, AlignedQ4>(w,                                                       \
+                                                              s,                                                       \
+                                                              b,                                                       \
+                                                              x,                                                       \
+                                                              y,                                                       \
+                                                              status,                                                  \
+                                                              indices,                                                 \
+                                                              slots,                                                   \
+                                                              shape,                                                   \
+                                                              tiles[grid.y + 1],                                       \
+                                                              grid.x * 64,                                             \
+                                                              thread_id,                                               \
+                                                              activations,                                             \
+                                                              weights);                                                \
     }
 TENSOR_AFFINE_SORTED_BF16(4, , false)
 TENSOR_AFFINE_SORTED_BF16(5, , false)
@@ -4207,8 +4814,8 @@ TENSOR_AFFINE_SORTED_BF16(4, _aligned, true)
 #undef TENSOR_AFFINE_SORTED_BF16
 
 template <uint Bits, uint Columns, uint Threads>
-inline void tensor_stage_expert_weights(TensorAffineWeights matrix, uint4 shape, uint expert, uint column,
-                                       uint base, uint tid, threadgroup bfloat* panel) {
+inline void tensor_stage_expert_weights(TensorAffineWeights matrix, uint4 shape, uint expert, uint column, uint base,
+                                        uint tid, threadgroup bfloat* panel) {
     constexpr uint Depth = 32, Pitch = 40;
     if ((Bits == 4 || Bits == 8) && shape.z == 64 && shape.y % Depth == 0 && column + Columns <= shape.x) {
         const uint row = tid / 2, k = (tid % 2) * 16;
@@ -4243,11 +4850,11 @@ inline void tensor_stage_expert_weights(TensorAffineWeights matrix, uint4 shape,
 // Each route still sees the same K-ordered FP32 MMA, with BF16 rounding at the
 // gate and up projection boundaries. Only the SwiGLU result goes to device memory.
 template <uint Bits, uint Tokens, bool Fused>
-inline void tensor_affine_expert_tile(
-    TensorAffineWeights gate, TensorAffineWeights up, const device void* input, device bfloat* output,
-    device atomic_uint* status, const device uint* indices, uint2 options, uint4 shape, uint4 tile,
-    uint column, uint tid, threadgroup bfloat* activations, threadgroup bfloat* gate_panel,
-    threadgroup bfloat* up_panel) {
+inline void
+tensor_affine_expert_tile(TensorAffineWeights gate, TensorAffineWeights up, const device void* input,
+                          device bfloat* output, device atomic_uint* status, const device uint* indices, uint2 options,
+                          uint4 shape, uint4 tile, uint column, uint tid, threadgroup bfloat* activations,
+                          threadgroup bfloat* gate_panel, threadgroup bfloat* up_panel) {
     constexpr uint Pitch = 40, Depth = 32, Columns = Fused ? 32 : 64, SimdGroups = 4;
     constexpr uint TokenBlocks = Tokens == 8 ? 1 : 2;
     constexpr uint TokenGroups = Tokens / (TokenBlocks * 8);
@@ -4261,7 +4868,7 @@ inline void tensor_affine_expert_tile(
     const uint load_token = tid / 8, load_column = tid % 8;
     constexpr uint LoadBlocks = (Tokens + 15) / 16;
     ulong input_offsets[LoadBlocks];
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < LoadBlocks; ++i) {
         const uint token = load_token + i * 16;
         input_offsets[i] = 0;
@@ -4271,18 +4878,18 @@ inline void tensor_affine_expert_tile(
         }
     }
     simdgroup_float8x8 sums[Panels][TokenBlocks][ColumnBlocks];
-    #pragma unroll
+#pragma unroll
     for (uint p = 0; p < Panels; ++p) {
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < TokenBlocks; ++i) {
-            #pragma unroll
+#pragma unroll
             for (uint j = 0; j < ColumnBlocks; ++j) {
                 sums[p][i][j] = make_filled_simdgroup_matrix<float, 8>(0.f);
             }
         }
     }
     for (uint base = 0; base < shape.y; base += Depth) {
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < LoadBlocks; ++i) {
             const uint token = load_token + i * 16, k = load_column * 4;
             if (token < Tokens) {
@@ -4300,27 +4907,27 @@ inline void tensor_affine_expert_tile(
         }
         if constexpr (Fused) {
             const bool is_gate = tid < 64;
-            tensor_stage_expert_weights<Bits, Columns, 64>(is_gate ? gate : up, shape, tile.x, column,
-                                                          base, tid % 64, is_gate ? gate_panel : up_panel);
+            tensor_stage_expert_weights<Bits, Columns, 64>(
+                is_gate ? gate : up, shape, tile.x, column, base, tid % 64, is_gate ? gate_panel : up_panel);
         } else {
             tensor_stage_expert_weights<Bits, Columns, 128>(gate, shape, tile.x, column, base, tid, gate_panel);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
+#pragma unroll
         for (uint k = 0; k < Depth; k += 8) {
             Operand lhs[TokenBlocks];
-            #pragma unroll
+#pragma unroll
             for (uint i = 0; i < TokenBlocks; ++i) {
                 simdgroup_load(lhs[i], activations + (first_token + i * 8) * Pitch + k, Pitch);
             }
-            #pragma unroll
+#pragma unroll
             for (uint p = 0; p < Panels; ++p) {
                 const auto weights = p == 0 ? gate_panel : up_panel;
-                #pragma unroll
+#pragma unroll
                 for (uint j = 0; j < ColumnBlocks; ++j) {
                     Operand rhs;
                     simdgroup_load(rhs, weights + (first_column + j * 8) * Pitch + k, Pitch, ulong2(0), true);
-                    #pragma unroll
+#pragma unroll
                     for (uint i = 0; i < TokenBlocks; ++i) {
                         simdgroup_multiply_accumulate(sums[p][i][j], lhs[i], rhs, sums[p][i][j]);
                     }
@@ -4332,14 +4939,14 @@ inline void tensor_affine_expert_tile(
         }
     }
     const uint2 lane = tensor_mma_result_coordinates(tid % 32);
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < TokenBlocks; ++i) {
         const uint token = first_token + i * 8 + lane.y;
         if (token >= tile.z) {
             continue;
         }
         auto target = output + ulong(tile.y + token) * shape.x;
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < ColumnBlocks; ++j) {
             const uint row = column + first_column + j * 8 + lane.x;
             const auto g_elements = sums[0][i][j].thread_elements();
@@ -4351,9 +4958,10 @@ inline void tensor_affine_expert_tile(
                 tensor_graph_check(g.y, status);
                 tensor_graph_check(u.x, status);
                 tensor_graph_check(u.y, status);
-                value = options.y
-                    ? bfloat2(bfloat(tensor_affine_bf16_swiglu(g.x, u.x)), bfloat(tensor_affine_bf16_swiglu(g.y, u.y)))
-                    : bfloat2(bfloat(tensor_graph_swiglu_value(g.x, u.x)), bfloat(tensor_graph_swiglu_value(g.y, u.y)));
+                value = options.y ? bfloat2(bfloat(tensor_affine_bf16_swiglu(g.x, u.x)),
+                                            bfloat(tensor_affine_bf16_swiglu(g.y, u.y)))
+                                  : bfloat2(bfloat(tensor_graph_swiglu_value(g.x, u.x)),
+                                            bfloat(tensor_graph_swiglu_value(g.y, u.y)));
             }
             if (row + 1 < shape.x && shape.x % 2 == 0) {
                 tensor_graph_check(float(value.x), status);
@@ -4373,40 +4981,76 @@ inline void tensor_affine_expert_tile(
     }
 }
 
-#define TENSOR_EXPERT_SWIGLU(Bits, Rows) \
-    kernel void tensor_affine_expert_swiglu_q##Bits##_m##Rows( \
-        const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]], \
-        const device uchar* gb [[buffer(2)]], const device uchar* uw [[buffer(3)]], \
-        const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]], \
-        const device float4* input [[buffer(6)]], device bfloat* output [[buffer(7)]], \
-        device atomic_uint* status [[buffer(8)]], const device uint4* tiles [[buffer(9)]], \
-        const device uint* indices [[buffer(10)]], constant uint4& shape [[buffer(11)]], \
-        constant uint2& options [[buffer(12)]], uint2 grid [[threadgroup_position_in_grid]], \
-        uint tid [[thread_index_in_threadgroup]]) { \
-        if (grid.y >= tiles[0].x) return; \
-        threadgroup bfloat activations[Rows * 40], gate[32 * 40], up[32 * 40]; \
-        tensor_affine_expert_tile<Bits, Rows, true>({gw, gs, gb}, {uw, us, ub}, input, output, status, \
-            indices, options, shape, tiles[grid.y + 1], grid.x * 32, tid, activations, gate, up); \
+#define TENSOR_EXPERT_SWIGLU(Bits, Rows)                                                                               \
+    kernel void tensor_affine_expert_swiglu_q##Bits##_m##Rows(const device uchar* gw [[buffer(0)]],                    \
+                                                              const device uchar* gs [[buffer(1)]],                    \
+                                                              const device uchar* gb [[buffer(2)]],                    \
+                                                              const device uchar* uw [[buffer(3)]],                    \
+                                                              const device uchar* us [[buffer(4)]],                    \
+                                                              const device uchar* ub [[buffer(5)]],                    \
+                                                              const device float4* input [[buffer(6)]],                \
+                                                              device bfloat* output [[buffer(7)]],                     \
+                                                              device atomic_uint* status [[buffer(8)]],                \
+                                                              const device uint4* tiles [[buffer(9)]],                 \
+                                                              const device uint* indices [[buffer(10)]],               \
+                                                              constant uint4& shape [[buffer(11)]],                    \
+                                                              constant uint2& options [[buffer(12)]],                  \
+                                                              uint2 grid [[threadgroup_position_in_grid]],             \
+                                                              uint tid [[thread_index_in_threadgroup]]) {              \
+        if (grid.y >= tiles[0].x)                                                                                      \
+            return;                                                                                                    \
+        threadgroup bfloat activations[Rows * 40], gate[32 * 40], up[32 * 40];                                         \
+        tensor_affine_expert_tile<Bits, Rows, true>({gw, gs, gb},                                                      \
+                                                    {uw, us, ub},                                                      \
+                                                    input,                                                             \
+                                                    output,                                                            \
+                                                    status,                                                            \
+                                                    indices,                                                           \
+                                                    options,                                                           \
+                                                    shape,                                                             \
+                                                    tiles[grid.y + 1],                                                 \
+                                                    grid.x * 32,                                                       \
+                                                    tid,                                                               \
+                                                    activations,                                                       \
+                                                    gate,                                                              \
+                                                    up);                                                               \
     }
-#define TENSOR_EXPERT_DOWN(Bits, Rows) \
-    kernel void tensor_affine_expert_down_q##Bits##_m##Rows( \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]], \
-        const device uchar* b [[buffer(2)]], const device bfloat4* input [[buffer(3)]], \
-        device bfloat* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]], \
-        const device uint4* tiles [[buffer(6)]], constant uint4& shape [[buffer(7)]], \
-        uint2 grid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
-        if (grid.y >= tiles[0].x) return; \
-        threadgroup bfloat activations[Rows * 40], weights[64 * 40]; \
-        tensor_affine_expert_tile<Bits, Rows, false>({w, s, b}, {}, input, output, status, nullptr, \
-            uint2(0), shape, tiles[grid.y + 1], grid.x * 64, tid, activations, weights, nullptr); \
+#define TENSOR_EXPERT_DOWN(Bits, Rows)                                                                                 \
+    kernel void tensor_affine_expert_down_q##Bits##_m##Rows(const device uchar* w [[buffer(0)]],                       \
+                                                            const device uchar* s [[buffer(1)]],                       \
+                                                            const device uchar* b [[buffer(2)]],                       \
+                                                            const device bfloat4* input [[buffer(3)]],                 \
+                                                            device bfloat* output [[buffer(4)]],                       \
+                                                            device atomic_uint* status [[buffer(5)]],                  \
+                                                            const device uint4* tiles [[buffer(6)]],                   \
+                                                            constant uint4& shape [[buffer(7)]],                       \
+                                                            uint2 grid [[threadgroup_position_in_grid]],               \
+                                                            uint tid [[thread_index_in_threadgroup]]) {                \
+        if (grid.y >= tiles[0].x)                                                                                      \
+            return;                                                                                                    \
+        threadgroup bfloat activations[Rows * 40], weights[64 * 40];                                                   \
+        tensor_affine_expert_tile<Bits, Rows, false>({w, s, b},                                                        \
+                                                     {},                                                               \
+                                                     input,                                                            \
+                                                     output,                                                           \
+                                                     status,                                                           \
+                                                     nullptr,                                                          \
+                                                     uint2(0),                                                         \
+                                                     shape,                                                            \
+                                                     tiles[grid.y + 1],                                                \
+                                                     grid.x * 64,                                                      \
+                                                     tid,                                                              \
+                                                     activations,                                                      \
+                                                     weights,                                                          \
+                                                     nullptr);                                                         \
     }
-#define TENSOR_EXPERT_TILES(Bits) \
-    TENSOR_EXPERT_SWIGLU(Bits, 8) \
-    TENSOR_EXPERT_SWIGLU(Bits, 16) \
-    TENSOR_EXPERT_SWIGLU(Bits, 32) \
-    TENSOR_EXPERT_SWIGLU(Bits, 64) \
-    TENSOR_EXPERT_DOWN(Bits, 8) \
-    TENSOR_EXPERT_DOWN(Bits, 16) \
+#define TENSOR_EXPERT_TILES(Bits)                                                                                      \
+    TENSOR_EXPERT_SWIGLU(Bits, 8)                                                                                      \
+    TENSOR_EXPERT_SWIGLU(Bits, 16)                                                                                     \
+    TENSOR_EXPERT_SWIGLU(Bits, 32)                                                                                     \
+    TENSOR_EXPERT_SWIGLU(Bits, 64)                                                                                     \
+    TENSOR_EXPERT_DOWN(Bits, 8)                                                                                        \
+    TENSOR_EXPERT_DOWN(Bits, 16)                                                                                       \
     TENSOR_EXPERT_DOWN(Bits, 64)
 TENSOR_EXPERT_TILES(4)
 TENSOR_EXPERT_TILES(5)
@@ -4416,14 +5060,16 @@ TENSOR_EXPERT_TILES(8)
 #undef TENSOR_EXPERT_DOWN
 #undef TENSOR_EXPERT_SWIGLU
 
-kernel void tensor_gather_expert_rows_bf16(
-    const device float4* input [[buffer(0)]], const device uint* indices [[buffer(1)]],
-    device bfloat4* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint3& shape [[buffer(4)]], uint route [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_gather_expert_rows_bf16(const device float4* input [[buffer(0)]], const device uint* indices [[buffer(1)]],
+                               device bfloat4* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                               constant uint3& shape [[buffer(4)]], uint route [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
     const uint packed_route = indices[route];
     if (packed_route >= shape.z) {
-        if (tid == 0) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        if (tid == 0) {
+            atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        }
         return;
     }
     const uint columns = shape.x / 4;
@@ -4463,12 +5109,13 @@ inline float tensor_affine_expert_q4_coefficient(const device uchar* data, ulong
 }
 
 // FP32 matrix accumulation over BF16 operands, with eight independent K parts.
-template<uint Fragments>
-kernel void tensor_bf16_project_f32_eight_parts(
-    const device bfloat* input [[buffer(0)]], const device uchar* weights [[buffer(1)]],
-    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]], constant uint3& p [[buffer(4)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint part [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <uint Fragments>
+kernel void
+tensor_bf16_project_f32_eight_parts(const device bfloat* input [[buffer(0)]], const device uchar* weights [[buffer(1)]],
+                                    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                    constant uint3& p [[buffer(4)]], uint2 grid [[threadgroup_position_in_grid]],
+                                    uint part [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint Rows = Fragments * 8, Parts = 8;
     const uint2 xy = tensor_mma_result_coordinates(lane);
     const uint column = grid.x * 8 + xy.x, first = grid.y * Rows;
@@ -4477,9 +5124,7 @@ kernel void tensor_bf16_project_f32_eight_parts(
     float2 sum[Fragments][2] = {};
     // Each lane reuses two eight-element weight runs across all row fragments.
     // The single-fragment variant also accepts byte-aligned file weights.
-    const auto unpack = [](uint4 bits, uint j) {
-        return float(as_type<bfloat2>(bits[j / 2])[j % 2]);
-    };
+    const auto unpack = [](uint4 bits, uint j) { return float(as_type<bfloat2>(bits[j / 2])[j % 2]); };
     for (uint step = begin; step < end; ++step) {
         const uint wk = step * 64 + xy.y * 8, xk = step * 64 + xy.x * 8;
         const ulong w = ulong(column) * p.y + wk;
@@ -4489,20 +5134,25 @@ kernel void tensor_bf16_project_f32_eight_parts(
             b0 = runs[w / 8];
             b1 = runs[(w + p.y) / 8];
         }
-        #pragma unroll
+#pragma unroll
         for (uint f = 0; f < Fragments; ++f) {
-            if (f * 8 >= live) continue;
+            if (f * 8 >= live) {
+                continue;
+            }
             const uint row = f * 8 + xy.y;
             const auto x = input + ulong(first + min(row, live - 1)) * p.y + xk;
             const auto runs = reinterpret_cast<const device uint4*>(x);
             const uint4 a0 = row < live ? runs[0] : uint4(0);
             const uint4 a1 = row < live ? runs[1] : uint4(0);
-            #pragma unroll
+#pragma unroll
             for (uint j = 0; j < 8; ++j) {
                 const float2 a(unpack(a0, j), unpack(a1, j));
                 float2 b;
-                if constexpr (Fragments > 1) b = float2(unpack(b0, j), unpack(b1, j));
-                else b = float2(tensor_graph_bf16(weights, w + j), tensor_graph_bf16(weights, w + j + p.y));
+                if constexpr (Fragments > 1) {
+                    b = float2(unpack(b0, j), unpack(b1, j));
+                } else {
+                    b = float2(tensor_graph_bf16(weights, w + j), tensor_graph_bf16(weights, w + j + p.y));
+                }
                 simdgroup_float8x8 lhs, rhs, acc, result;
                 reinterpret_cast<thread float2&>(lhs.thread_elements()) = a;
                 reinterpret_cast<thread float2&>(rhs.thread_elements()) = b;
@@ -4513,13 +5163,19 @@ kernel void tensor_bf16_project_f32_eight_parts(
         }
     }
     threadgroup float2 partials[Parts * Fragments * 32];
-    #pragma unroll
-    for (uint f = 0; f < Fragments; ++f) partials[(part * Fragments + f) * 32 + lane] = sum[f][0] + sum[f][1];
+#pragma unroll
+    for (uint f = 0; f < Fragments; ++f) {
+        partials[(part * Fragments + f) * 32 + lane] = sum[f][0] + sum[f][1];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = part * 8 + xy.y;
-    if (part >= Fragments || row >= live) return;
+    if (part >= Fragments || row >= live) {
+        return;
+    }
     float2 result(0.f);
-    for (uint s = 0; s < Parts; ++s) result += partials[(s * Fragments + part) * 32 + lane];
+    for (uint s = 0; s < Parts; ++s) {
+        result += partials[(s * Fragments + part) * 32 + lane];
+    }
     const ulong at = ulong(first + row) * p.x + column;
     output[at] = result.x;
     output[at + 1] = result.y;
@@ -4528,15 +5184,15 @@ kernel void tensor_bf16_project_f32_eight_parts(
 }
 
 template [[host_name("tensor_bf16_project_f32_eight_parts")]]
-kernel void tensor_bf16_project_f32_eight_parts<4>(const device bfloat*, const device uchar*,
-    device float*, device atomic_uint*, constant uint3&, uint2, uint, uint);
+kernel void tensor_bf16_project_f32_eight_parts<4>(const device bfloat*, const device uchar*, device float*,
+                                                   device atomic_uint*, constant uint3&, uint2, uint, uint);
 
 template [[host_name("tensor_bf16_project_f32_eight_parts_short")]]
-kernel void tensor_bf16_project_f32_eight_parts<1>(const device bfloat*, const device uchar*,
-    device float*, device atomic_uint*, constant uint3&, uint2, uint, uint);
+kernel void tensor_bf16_project_f32_eight_parts<1>(const device bfloat*, const device uchar*, device float*,
+                                                   device atomic_uint*, constant uint3&, uint2, uint, uint);
 
 inline void tensor_dequantize32_q4_bf16(uint4 packed, float4 scale, float4 bias, threadgroup bfloat4* target) {
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 4; ++i) {
         const uint4 code(packed[i]);
         const auto low = float4((code >> uint4(0, 4, 8, 12)) & 15u);
@@ -4548,28 +5204,27 @@ inline void tensor_dequantize32_q4_bf16(uint4 packed, float4 scale, float4 bias,
 
 // Stage and consume one 32-column Q4 G64 panel per SIMD group.
 template <uint M, bool Aligned = false>
-inline auto tensor_affine_expert_q4_accumulate(TensorAffineWeights w, device bfloat* input,
-                                               uint2 shape, uint4 tile, uint column, uint lane,
-                                               threadgroup bfloat* stage0) {
+inline auto tensor_affine_expert_q4_accumulate(TensorAffineWeights w, device bfloat* input, uint2 shape, uint4 tile,
+                                               uint column, uint lane, threadgroup bfloat* stage0) {
     using namespace mpp::tensor_ops;
     constexpr uint N = 32, K = 32, Panel = N * K;
     const auto stage1 = stage0 + Panel;
     const ulong weight_row = ulong(tile.x) * shape.x + column + lane;
     const device uchar* codes = w.words + weight_row * (shape.y / 2);
     const ulong coefficients = weight_row * (shape.y / 64);
-    auto a = tensor(input + ulong(tile.y) * shape.y, dextents<int, 2>{int(shape.y), int(tile.z)},
-                    array<int, 2>{1, int(shape.y)});
-    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> b0(stage0, dextents<int, 2>{K, N},
-                                                                 array<int, 2>{1, K});
-    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> b1(stage1, dextents<int, 2>{K, N},
-                                                                 array<int, 2>{1, K});
+    auto a = tensor(
+        input + ulong(tile.y) * shape.y, dextents<int, 2>{int(shape.y), int(tile.z)}, array<int, 2>{1, int(shape.y)});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> b0(stage0, dextents<int, 2>{K, N}, array<int, 2>{1, K});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> b1(stage1, dextents<int, 2>{K, N}, array<int, 2>{1, K});
     auto rhs0 = b0.slice<K, N>(0, 0), rhs1 = b1.slice<K, N>(0, 0);
     const auto lhs = a.slice<K, M>(0, 0);
-    constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
-                                                     matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto descriptor =
+        matmul2d_descriptor(M, N, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descriptor, execution_simdgroups<1>> op;
     auto acc = op.template get_destination_cooperative_tensor<decltype(lhs), decltype(rhs0), float>();
-    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
+    for (uint i = 0; i < acc.get_capacity(); ++i) {
+        acc[i] = 0.f;
+    }
     uint4 packed = tensor_affine_expert_q4_codes<Aligned>(codes, 0);
     float4 scale(tensor_affine_expert_q4_coefficient<Aligned>(w.scales, coefficients));
     float4 bias(tensor_affine_expert_q4_coefficient<Aligned>(w.biases, coefficients));
@@ -4588,8 +5243,11 @@ inline auto tensor_affine_expert_q4_accumulate(TensorAffineWeights w, device bfl
             }
         }
         auto left = a.slice<K, M>(base, 0);
-        if (second) op.run(left, rhs1, acc);
-        else op.run(left, rhs0, acc);
+        if (second) {
+            op.run(left, rhs1, acc);
+        } else {
+            op.run(left, rhs0, acc);
+        }
     }
     return acc;
 }
@@ -4608,11 +5266,14 @@ inline void tensor_affine_expert_m32_rows(uint rows, Run run) {
 
 // Gate and up have independent accumulators for the same activation tile.
 template <bool Aligned>
-inline void tensor_affine_expert_swiglu_q4_m32_staged_impl(
-    TensorAffineWeights gate_weights, TensorAffineWeights up_weights, device bfloat* input, device bfloat* output,
-    device atomic_uint* status, const device uint4* tiles, uint2 shape, uint bf16_activations,
-    uint2 grid, uint simd, uint lane, threadgroup bfloat* staged) {
-    if (grid.y >= tiles[0].x) return;
+inline void
+tensor_affine_expert_swiglu_q4_m32_staged_impl(TensorAffineWeights gate_weights, TensorAffineWeights up_weights,
+                                               device bfloat* input, device bfloat* output, device atomic_uint* status,
+                                               const device uint4* tiles, uint2 shape, uint bf16_activations,
+                                               uint2 grid, uint simd, uint lane, threadgroup bfloat* staged) {
+    if (grid.y >= tiles[0].x) {
+        return;
+    }
     constexpr uint N = 32, Panel = N * 32;
     const uint4 tile = tiles[grid.y + 1];
     const uint column = grid.x * N;
@@ -4624,9 +5285,13 @@ inline void tensor_affine_expert_swiglu_q4_m32_staged_impl(
         if (simd == 0) {
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = 0; i < acc.get_capacity(); ++i) {
-                if (!acc.is_valid_element(i)) continue;
+                if (!acc.is_valid_element(i)) {
+                    continue;
+                }
                 const auto xy = acc.get_multidimensional_index(i);
-                if (uint(xy[1]) >= tile.z) continue;
+                if (uint(xy[1]) >= tile.z) {
+                    continue;
+                }
                 const auto gate = bfloat(acc[i]);
                 tensor_graph_check(float(gate), status);
                 staged[xy[1] * N + xy[0]] = gate;
@@ -4635,14 +5300,18 @@ inline void tensor_affine_expert_swiglu_q4_m32_staged_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd == 1) {
             for (uint i = 0; i < acc.get_capacity(); ++i) {
-                if (!acc.is_valid_element(i)) continue;
+                if (!acc.is_valid_element(i)) {
+                    continue;
+                }
                 const auto xy = acc.get_multidimensional_index(i);
-                if (uint(xy[1]) >= tile.z) continue;
+                if (uint(xy[1]) >= tile.z) {
+                    continue;
+                }
                 const float gate = float(staged[xy[1] * N + xy[0]]);
                 const float up = float(bfloat(acc[i]));
                 tensor_graph_check(up, status);
                 const auto value = bfloat(bf16_activations ? tensor_affine_bf16_swiglu(gate, up)
-                                                        : tensor_graph_swiglu_value(gate, up));
+                                                           : tensor_graph_swiglu_value(gate, up));
                 tensor_graph_check(float(value), status);
                 output[ulong(tile.y + xy[1]) * shape.x + column + xy[0]] = value;
             }
@@ -4650,43 +5319,66 @@ inline void tensor_affine_expert_swiglu_q4_m32_staged_impl(
     });
 }
 
-#define TENSOR_Q4_STAGED_SWIGLU(Suffix, Aligned) \
-    kernel void tensor_affine_expert_swiglu_q4_m32_staged##Suffix( \
-        const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]], \
-        const device uchar* gb [[buffer(2)]], const device uchar* uw [[buffer(3)]], \
-        const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]], \
-        device bfloat* input [[buffer(6)]], device bfloat* output [[buffer(7)]], \
-        device atomic_uint* status [[buffer(8)]], const device uint4* tiles [[buffer(9)]], \
-        constant uint2& shape [[buffer(10)]], constant uint& bf16_activations [[buffer(11)]], \
-        uint2 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], \
-        uint lane [[thread_index_in_simdgroup]]) { \
-        threadgroup bfloat staged[4 * 32 * 32]; \
-        tensor_affine_expert_swiglu_q4_m32_staged_impl<Aligned>({gw, gs, gb}, {uw, us, ub}, input, output, \
-            status, tiles, shape, bf16_activations, grid, simd, lane, staged); \
+#define TENSOR_Q4_STAGED_SWIGLU(Suffix, Aligned)                                                                       \
+    kernel void tensor_affine_expert_swiglu_q4_m32_staged##Suffix(const device uchar* gw [[buffer(0)]],                \
+                                                                  const device uchar* gs [[buffer(1)]],                \
+                                                                  const device uchar* gb [[buffer(2)]],                \
+                                                                  const device uchar* uw [[buffer(3)]],                \
+                                                                  const device uchar* us [[buffer(4)]],                \
+                                                                  const device uchar* ub [[buffer(5)]],                \
+                                                                  device bfloat* input [[buffer(6)]],                  \
+                                                                  device bfloat* output [[buffer(7)]],                 \
+                                                                  device atomic_uint* status [[buffer(8)]],            \
+                                                                  const device uint4* tiles [[buffer(9)]],             \
+                                                                  constant uint2& shape [[buffer(10)]],                \
+                                                                  constant uint& bf16_activations [[buffer(11)]],      \
+                                                                  uint2 grid [[threadgroup_position_in_grid]],         \
+                                                                  uint simd [[simdgroup_index_in_threadgroup]],        \
+                                                                  uint lane [[thread_index_in_simdgroup]]) {           \
+        threadgroup bfloat staged[4 * 32 * 32];                                                                        \
+        tensor_affine_expert_swiglu_q4_m32_staged_impl<Aligned>({gw, gs, gb},                                          \
+                                                                {uw, us, ub},                                          \
+                                                                input,                                                 \
+                                                                output,                                                \
+                                                                status,                                                \
+                                                                tiles,                                                 \
+                                                                shape,                                                 \
+                                                                bf16_activations,                                      \
+                                                                grid,                                                  \
+                                                                simd,                                                  \
+                                                                lane,                                                  \
+                                                                staged);                                               \
     }
 TENSOR_Q4_STAGED_SWIGLU(, false)
 TENSOR_Q4_STAGED_SWIGLU(_aligned, true)
 #undef TENSOR_Q4_STAGED_SWIGLU
 
-kernel void tensor_affine_expert_down_q4_m32_staged(
-    const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
-    const device uchar* b [[buffer(2)]], device bfloat* input [[buffer(3)]],
-    device bfloat* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    const device uint4* tiles [[buffer(6)]], constant uint4& shape [[buffer(7)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    if (grid.y >= tiles[0].x) return;
+kernel void
+tensor_affine_expert_down_q4_m32_staged(const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],
+                                        const device uchar* b [[buffer(2)]], device bfloat* input [[buffer(3)]],
+                                        device bfloat* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                                        const device uint4* tiles [[buffer(6)]], constant uint4& shape [[buffer(7)]],
+                                        uint2 grid [[threadgroup_position_in_grid]],
+                                        uint simd [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    if (grid.y >= tiles[0].x) {
+        return;
+    }
     constexpr uint N = 32, Panel = N * 32;
     const uint4 tile = tiles[grid.y + 1];
     const uint column = (grid.x * 2 + simd) * N;
     threadgroup bfloat staged[4 * Panel];
     tensor_affine_expert_m32_rows(tile.z, [&](auto rows) {
-        auto acc = tensor_affine_expert_q4_accumulate<decltype(rows)::value>({w, s, b}, input, shape.xy, tile, column,
-                                                                             lane, staged + simd * 2 * Panel);
+        auto acc = tensor_affine_expert_q4_accumulate<decltype(rows)::value>(
+            {w, s, b}, input, shape.xy, tile, column, lane, staged + simd * 2 * Panel);
         for (uint i = 0; i < acc.get_capacity(); ++i) {
-            if (!acc.is_valid_element(i)) continue;
+            if (!acc.is_valid_element(i)) {
+                continue;
+            }
             const auto xy = acc.get_multidimensional_index(i);
-            if (uint(xy[1]) >= tile.z) continue;
+            if (uint(xy[1]) >= tile.z) {
+                continue;
+            }
             const auto value = bfloat(acc[i]);
             tensor_graph_check(float(value), status);
             output[ulong(tile.y + xy[1]) * shape.x + column + xy[0]] = value;
@@ -4701,7 +5393,9 @@ inline auto tensor_expert_affine_codes32(const device uchar* codes, uint block) 
     if constexpr (Bits == 4) {
         return tensor_affine_expert_q4_codes<Aligned>(codes, block);
     } else {
-        struct Q8Block { uchar4 lanes[8]; };
+        struct Q8Block {
+            uchar4 lanes[8];
+        };
         return reinterpret_cast<const device Q8Block*>(codes)[block];
     }
 }
@@ -4723,11 +5417,14 @@ struct TensorExpertAffineRow {
     const device uchar* biases;
     ulong coefficient;
 
-    TensorExpertAffineRow(TensorAffineWeights w, uint width, ulong row)
-        : codes(w.words + row * (width / 8 * Bits)), scales(w.scales), biases(w.biases),
-          coefficient(row * (width / Group)) {}
+    TensorExpertAffineRow(TensorAffineWeights w, uint width, ulong row) :
+        codes(w.words + row * (width / 8 * Bits)), scales(w.scales), biases(w.biases),
+        coefficient(row * (width / Group)) {
+    }
 
-    auto payload(uint step) const thread { return tensor_expert_affine_codes32<Bits, Aligned>(codes, step); }
+    auto payload(uint step) const thread {
+        return tensor_expert_affine_codes32<Bits, Aligned>(codes, step);
+    }
     float2 metadata(uint step) const thread {
         const ulong index = coefficient + step / (Group / 32);
         return {tensor_affine_expert_q4_coefficient<Aligned>(scales, index),
@@ -4736,56 +5433,66 @@ struct TensorExpertAffineRow {
 };
 
 template <uint M, uint Bits, uint Group, bool Aligned>
-inline void tensor_expert_affine_fp16_stage(
-    TensorAffineWeights w, device bfloat* input, uint2 shape, uint4 tile, uint column, uint lane,
-    threadgroup half* stage) {
+inline void tensor_expert_affine_fp16_stage(TensorAffineWeights w, device bfloat* input, uint2 shape, uint4 tile,
+                                            uint column, uint lane, threadgroup half* stage) {
     using namespace mpp::tensor_ops;
     constexpr uint N = 32, K = 32, Panel = N * K;
     const TensorExpertAffineRow<Bits, Group, Aligned> weights(w, shape.y, ulong(tile.x) * shape.x + column + lane);
-    auto a = tensor(input + ulong(tile.y) * shape.y, dextents<int, 2>{int(shape.y), int(tile.z)},
-                    array<int, 2>{1, int(shape.y)});
+    auto a = tensor(
+        input + ulong(tile.y) * shape.y, dextents<int, 2>{int(shape.y), int(tile.z)}, array<int, 2>{1, int(shape.y)});
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> b0(stage, dextents<int, 2>{K, N}, array<int, 2>{1, K});
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> b1(stage + Panel, dextents<int, 2>{K, N},
-                                                              array<int, 2>{1, K});
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> b1(
+        stage + Panel, dextents<int, 2>{K, N}, array<int, 2>{1, K});
     auto rhs0 = b0.slice<K, N>(0, 0), rhs1 = b1.slice<K, N>(0, 0);
     auto lhs = a.slice<K, M>(0, 0);
-    constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
-                                                     matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto descriptor =
+        matmul2d_descriptor(M, N, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descriptor, execution_simdgroups<1>> op;
     auto acc = op.template get_destination_cooperative_tensor<decltype(lhs), decltype(rhs0), float>();
-    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
+    for (uint i = 0; i < acc.get_capacity(); ++i) {
+        acc[i] = 0.f;
+    }
     auto codes = weights.payload(0);
     auto coefficients = weights.metadata(0);
     for (uint step = 0; step < shape.y / K; ++step) {
         const bool second = step % 2;
         auto target = reinterpret_cast<threadgroup half4*>(stage + (second ? Panel : 0) + lane * K);
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 8; ++i) {
             target[i] = tensor_expert_affine_weights4<Bits>(codes, i, coefficients.x, coefficients.y);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (step + 1 < shape.y / K) {
             codes = weights.payload(step + 1);
-            if ((step + 1) % (Group / K) == 0) coefficients = weights.metadata(step + 1);
+            if ((step + 1) % (Group / K) == 0) {
+                coefficients = weights.metadata(step + 1);
+            }
         }
         lhs = a.slice<K, M>(step * K, 0);
-        if (second) op.run(lhs, rhs1, acc);
-        else op.run(lhs, rhs0, acc);
+        if (second) {
+            op.run(lhs, rhs1, acc);
+        } else {
+            op.run(lhs, rhs0, acc);
+        }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     auto parked = reinterpret_cast<threadgroup bfloat*>(stage);
     for (uint i = 0; i < acc.get_capacity(); ++i) {
-        if (!acc.is_valid_element(i)) continue;
+        if (!acc.is_valid_element(i)) {
+            continue;
+        }
         const auto xy = acc.get_multidimensional_index(i);
-        if (uint(xy[1]) < tile.z) parked[xy[1] * N + xy[0]] = bfloat(acc[i]);
+        if (uint(xy[1]) < tile.z) {
+            parked[xy[1] * N + xy[0]] = bfloat(acc[i]);
+        }
     }
 }
 
 // An expert with only one or two live routes uses one output column per lane.
 // Add each 32-element group's ordered FP32 dot before starting the next group.
 template <bool Aligned, uint Bits = 4, uint Group = 64, uint Rows = 2>
-inline void tensor_expert_affine_fp16_columns(TensorAffineWeights w, device bfloat* input, uint2 shape,
-                                              uint4 tile, uint column, uint lane, threadgroup half* stage) {
+inline void tensor_expert_affine_fp16_columns(TensorAffineWeights w, device bfloat* input, uint2 shape, uint4 tile,
+                                              uint column, uint lane, threadgroup half* stage) {
     const TensorExpertAffineRow<Bits, Group, Aligned> weights(w, shape.y, ulong(tile.x) * shape.x + column + lane);
     // Reuse one FP16 decode across the live routes, and read eight BF16 inputs
     // at a time without changing the order of the FP32 products.
@@ -4794,16 +5501,18 @@ inline void tensor_expert_affine_fp16_columns(TensorAffineWeights w, device bflo
         const auto codes = weights.payload(step);
         const auto coefficients = weights.metadata(step);
         half4 decoded[8];
-        #pragma unroll
+#pragma unroll
         for (uint chunk = 0; chunk < 8; ++chunk) {
             decoded[chunk] = tensor_expert_affine_weights4<Bits>(codes, chunk, coefficients.x, coefficients.y);
         }
-        #pragma unroll
+#pragma unroll
         for (uint row = 0; row < Rows; ++row) {
-            if (row >= tile.z) break;
+            if (row >= tile.z) {
+                break;
+            }
             const auto x = reinterpret_cast<const device uint4*>(input + ulong(tile.y + row) * shape.y) + step * 4;
             float partial = 0.f;
-            #pragma unroll
+#pragma unroll
             for (uint chunk = 0; chunk < 4; ++chunk) {
                 const uint4 pair = x[chunk];
                 const float4 a = float4(as_type<bfloat4>(pair.xy)), b = float4(as_type<bfloat4>(pair.zw));
@@ -4821,23 +5530,28 @@ inline void tensor_expert_affine_fp16_columns(TensorAffineWeights w, device bflo
         }
     }
     auto parked = reinterpret_cast<threadgroup bfloat*>(stage);
-    #pragma unroll
+#pragma unroll
     for (uint row = 0; row < Rows; ++row) {
-        if (row < tile.z) parked[row * 32 + lane] = bfloat(sums[row]);
+        if (row < tile.z) {
+            parked[row * 32 + lane] = bfloat(sums[row]);
+        }
     }
 }
 
 // For short decode batches, each SIMD lane owns a projection column.
 template <uint Bits>
-kernel void tensor_affine_fp16_weights_short(
-    const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
-    const device uchar* biases [[buffer(2)]], const device bfloat* input [[buffer(3)]],
-    device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant uint4& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_affine_fp16_weights_short(const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
+                                 const device uchar* biases [[buffer(2)]], const device bfloat* input [[buffer(3)]],
+                                 device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                                 constant uint4& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp reassociate(off)
     constexpr uint Rows = 4;
     const uint column = 128 * tile.x + tid, token = tile.y * Rows;
-    if (column >= p.x) return;
+    if (column >= p.x) {
+        return;
+    }
     const uint live = min(Rows, p.z - token);
     const auto row = codes + ulong(column) * (p.y / 8 * Bits);
     const auto x = reinterpret_cast<const device bfloat4*>(input + ulong(token) * p.y);
@@ -4846,7 +5560,7 @@ kernel void tensor_affine_fp16_weights_short(
         const ulong c = ulong(column) * (p.y / 64) + step / 2;
         const float scale = tensor_graph_bf16(scales, c), bias = tensor_graph_bf16(biases, c);
         float sum[Rows] = {};
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 4; ++i) {
             float4 first, second;
             tensor_affine_codes<Bits>(row + (step * 4 + i) * Bits, first, second);
@@ -4865,33 +5579,38 @@ kernel void tensor_affine_fp16_weights_short(
                 sum[r] = sum[r] + w1.w * a1.w;
             }
         }
-        for (uint r = 0; r < live; ++r) total[r] += sum[r];
+        for (uint r = 0; r < live; ++r) {
+            total[r] += sum[r];
+        }
     }
     for (uint r = 0; r < live; ++r) {
         const float raw = float(bfloat(total[r]));
         const float low = raw * 0.25f;
-        const float value = Bits == 6 ? total[r] : p.w ? float(bfloat(low / (1.f + fast::exp2(-1.44269504089f * low)))) : raw;
+        const float value = Bits == 6 ? total[r]
+                            : p.w     ? float(bfloat(low / (1.f + fast::exp2(-1.44269504089f * low))))
+                                      : raw;
         tensor_graph_check(value, status);
         output[ulong(token + r) * p.x + column] = value;
     }
 }
 
 template [[host_name("tensor_affine_q8_fp16_weights_short")]]
-kernel void tensor_affine_fp16_weights_short<8>(
-    const device uchar*, const device uchar*, const device uchar*, const device bfloat*, device float*,
-    device atomic_uint*, constant uint4&, uint2, uint);
+kernel void
+tensor_affine_fp16_weights_short<8>(const device uchar*, const device uchar*, const device uchar*, const device bfloat*,
+                                    device float*, device atomic_uint*, constant uint4&, uint2, uint);
 template [[host_name("tensor_affine_q6_fp16_weights_short")]]
-kernel void tensor_affine_fp16_weights_short<6>(
-    const device uchar*, const device uchar*, const device uchar*, const device bfloat*, device float*,
-    device atomic_uint*, constant uint4&, uint2, uint);
+kernel void
+tensor_affine_fp16_weights_short<6>(const device uchar*, const device uchar*, const device uchar*, const device bfloat*,
+                                    device float*, device atomic_uint*, constant uint4&, uint2, uint);
 
 // Parallelize independent 32-weight dots. Add the FP32 group results in K order.
 template <uint MaxGroups, bool Aligned>
-kernel void tensor_affine_q8_fp16_ordered_groups(
-    const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
-    const device uchar* biases [[buffer(2)]], const device bfloat* input [[buffer(3)]],
-    device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant uint4& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_affine_q8_fp16_ordered_groups(const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
+                                     const device uchar* biases [[buffer(2)]], const device bfloat* input [[buffer(3)]],
+                                     device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                                     constant uint4& p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp reassociate(off)
     constexpr uint Columns = MaxGroups == 256 ? 2 : 8, Rows = 4, Threads = 128;
     threadgroup float dots[MaxGroups][Rows][Columns];
@@ -4905,7 +5624,7 @@ kernel void tensor_affine_q8_fp16_ordered_groups(
             const ulong c = ulong(column) * (p.y / 64) + g / 2;
             const float scale = tensor_graph_bf16(scales, c), bias = tensor_graph_bf16(biases, c);
             const auto x = reinterpret_cast<const device bfloat4*>(input) + ulong(token) * (p.y / 4) + g * 8;
-            #pragma unroll
+#pragma unroll
             for (uint d = 0; d < 8; ++d) {
                 const auto source = row + 32 * g + 4 * d;
                 float4 q;
@@ -4925,13 +5644,19 @@ kernel void tensor_affine_q8_fp16_ordered_groups(
                 }
             }
         }
-        for (uint r = 0; r < live; ++r) dots[g][r][col] = sum[r];
+        for (uint r = 0; r < live; ++r) {
+            dots[g][r][col] = sum[r];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint r = tid / Columns;
-    if (r >= live || !valid) return;
+    if (r >= live || !valid) {
+        return;
+    }
     float total = 0.f;
-    for (uint g = 0; g < groups; ++g) total += dots[g][r][col];
+    for (uint g = 0; g < groups; ++g) {
+        total += dots[g][r][col];
+    }
     const float raw = float(bfloat(total));
     const float low = raw * 0.25f;
     const float value = p.w ? float(bfloat(low / (1.f + fast::exp2(-1.44269504089f * low)))) : raw;
@@ -4939,12 +5664,19 @@ kernel void tensor_affine_q8_fp16_ordered_groups(
     output[ulong(token + r) * p.x + column] = value;
 }
 
-#define TENSOR_AFFINE_Q8_ORDERED_GROUPS_IMPL(Name, Groups, Aligned)                               \
-template [[host_name(#Name)]] kernel void tensor_affine_q8_fp16_ordered_groups<Groups, Aligned>(   \
-    const device uchar*, const device uchar*, const device uchar*, const device bfloat*,         \
-    device float*, device atomic_uint*, constant uint4&, uint2, uint)
-#define TENSOR_AFFINE_Q8_ORDERED_GROUPS(Name, Groups)                                             \
-    TENSOR_AFFINE_Q8_ORDERED_GROUPS_IMPL(Name, Groups, true);                                     \
+#define TENSOR_AFFINE_Q8_ORDERED_GROUPS_IMPL(Name, Groups, Aligned)                                                    \
+    template [[host_name(#Name)]]                                                                                      \
+    kernel void tensor_affine_q8_fp16_ordered_groups<Groups, Aligned>(const device uchar*,                             \
+                                                                      const device uchar*,                             \
+                                                                      const device uchar*,                             \
+                                                                      const device bfloat*,                            \
+                                                                      device float*,                                   \
+                                                                      device atomic_uint*,                             \
+                                                                      constant uint4&,                                 \
+                                                                      uint2,                                           \
+                                                                      uint)
+#define TENSOR_AFFINE_Q8_ORDERED_GROUPS(Name, Groups)                                                                  \
+    TENSOR_AFFINE_Q8_ORDERED_GROUPS_IMPL(Name, Groups, true);                                                          \
     TENSOR_AFFINE_Q8_ORDERED_GROUPS_IMPL(Name##_unaligned, Groups, false)
 TENSOR_AFFINE_Q8_ORDERED_GROUPS(tensor_affine_q8_fp16_ordered_groups_8, 8);
 TENSOR_AFFINE_Q8_ORDERED_GROUPS(tensor_affine_q8_fp16_ordered_groups_64, 64);
@@ -4957,17 +5689,19 @@ kernel void tensor_affine_expert_swiglu_q4_q8_fp16(
     const device uchar* gw [[buffer(0)]], const device uchar* gs [[buffer(1)]], const device uchar* gb [[buffer(2)]],
     const device uchar* uw [[buffer(3)]], const device uchar* us [[buffer(4)]], const device uchar* ub [[buffer(5)]],
     const device uchar* sgw [[buffer(6)]], const device uchar* sgs [[buffer(7)]], const device uchar* sgb [[buffer(8)]],
-    const device uchar* suw [[buffer(9)]], const device uchar* sus [[buffer(10)]], const device uchar* sub [[buffer(11)]],
-    device bfloat* grouped [[buffer(12)]], device bfloat* dense [[buffer(13)]], const device uint4* tiles [[buffer(14)]],
-    device bfloat* routed_output [[buffer(15)]], device float* dense_output [[buffer(16)]],
-    device atomic_uint* status [[buffer(17)]], constant uint4& p [[buffer(18)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    const device uchar* suw [[buffer(9)]], const device uchar* sus [[buffer(10)]],
+    const device uchar* sub [[buffer(11)]], device bfloat* grouped [[buffer(12)]], device bfloat* dense [[buffer(13)]],
+    const device uint4* tiles [[buffer(14)]], device bfloat* routed_output [[buffer(15)]],
+    device float* dense_output [[buffer(16)]], device atomic_uint* status [[buffer(17)]],
+    constant uint4& p [[buffer(18)]], uint2 grid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint N = 32, Panel = N * 32;
     const uint count = tiles[0].x;
     const bool shared = grid.y >= count;
     const uint first = shared ? (grid.y - count) * 32 : 0;
-    if (shared && first >= p.z) return;
+    if (shared && first >= p.z) {
+        return;
+    }
     const uint4 tile = shared ? uint4(0, first, min(32u, p.z - first), 0) : tiles[grid.y + 1];
     const uint column = grid.x * N;
     threadgroup half stage[4 * Panel];
@@ -4975,8 +5709,7 @@ kernel void tensor_affine_expert_swiglu_q4_q8_fp16(
     if (shared) {
         const auto weights = simd == 0 ? TensorAffineWeights{sgw, sgs, sgb} : TensorAffineWeights{suw, sus, sub};
         if (p.w & 2u) {
-            tensor_expert_affine_fp16_columns<false, 8, 128, 4>(
-                weights, dense, p.xy, tile, column, lane, current);
+            tensor_expert_affine_fp16_columns<false, 8, 128, 4>(weights, dense, p.xy, tile, column, lane, current);
         } else if (p.z <= 2) {
             tensor_expert_affine_fp16_columns<false, 8, 128>(weights, dense, p.xy, tile, column, lane, current);
         } else {
@@ -5002,11 +5735,16 @@ kernel void tensor_affine_expert_swiglu_q4_q8_fp16(
                 });
             }
         };
-        if (p.w & 1u) run(true_type{});
-        else run(false_type{});
+        if (p.w & 1u) {
+            run(true_type{});
+        } else {
+            run(false_type{});
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd != 1) return;
+    if (simd != 1) {
+        return;
+    }
     const auto gate = reinterpret_cast<threadgroup bfloat*>(stage);
     const auto up = reinterpret_cast<threadgroup bfloat*>(current);
     for (uint row = 0; row < tile.z; ++row) {
@@ -5016,8 +5754,11 @@ kernel void tensor_affine_expert_swiglu_q4_q8_fp16(
         tensor_graph_check(u, status);
         tensor_graph_check(float(value), status);
         const ulong at = ulong(tile.y + row) * p.x + column + lane;
-        if (shared) dense_output[at] = float(value);
-        else routed_output[at] = value;
+        if (shared) {
+            dense_output[at] = float(value);
+        } else {
+            routed_output[at] = value;
+        }
     }
 }
 
@@ -5033,7 +5774,9 @@ kernel void tensor_affine_expert_down_q4_q8_fp16(
     const uint count = tiles[0].x;
     const bool shared = grid.y >= count;
     const uint first = shared ? (grid.y - count) * 32 : 0;
-    if (shared && first >= p.z) return;
+    if (shared && first >= p.z) {
+        return;
+    }
     const uint4 tile = shared ? uint4(0, first, min(32u, p.z - first), 0) : tiles[grid.y + 1];
     const uint column = (grid.x * 2 + simd) * N;
     threadgroup half stage[4 * Panel];
@@ -5044,8 +5787,7 @@ kernel void tensor_affine_expert_down_q4_q8_fp16(
             tensor_expert_affine_fp16_columns<false, 8, 128, 4>(
                 weights, shared_input, p.xy, tile, column, lane, current);
         } else if (p.z <= 2) {
-            tensor_expert_affine_fp16_columns<false, 8, 128>(
-                weights, shared_input, p.xy, tile, column, lane, current);
+            tensor_expert_affine_fp16_columns<false, 8, 128>(weights, shared_input, p.xy, tile, column, lane, current);
         } else {
             tensor_affine_expert_m32_rows(tile.z, [&](auto rows) {
                 tensor_expert_affine_fp16_stage<decltype(rows)::value, 8, 128, false>(
@@ -5069,8 +5811,11 @@ kernel void tensor_affine_expert_down_q4_q8_fp16(
                 });
             }
         };
-        if (p.w & 1u) run(true_type{});
-        else run(false_type{});
+        if (p.w & 1u) {
+            run(true_type{});
+        } else {
+            run(false_type{});
+        }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     auto output = shared ? shared_output : routed_output;
@@ -5083,13 +5828,12 @@ kernel void tensor_affine_expert_down_q4_q8_fp16(
 }
 
 kernel void tensor_swiglu_bf16(const device bfloat* gate [[buffer(0)]], const device bfloat* up [[buffer(1)]],
-                                      device bfloat* output [[buffer(2)]], constant uint& count [[buffer(3)]],
-                                      constant uint& bf16_activations [[buffer(4)]],
-                                      uint i [[thread_position_in_grid]]) {
+                               device bfloat* output [[buffer(2)]], constant uint& count [[buffer(3)]],
+                               constant uint& bf16_activations [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i < count) {
         const float g = float(gate[i]);
         output[i] = bfloat(bf16_activations ? tensor_affine_bf16_swiglu(g, float(up[i]))
-                                             : float(up[i]) * (g * tensor_graph_sigmoid(g)));
+                                            : float(up[i]) * (g * tensor_graph_sigmoid(g)));
     }
 }
 
@@ -5108,7 +5852,7 @@ inline float tensor_graph_sorted_expert_sum_bf16(const device bfloat* values, co
 inline float tensor_sigmoid_mean4(const device float* gates, const device float* values, uint width, uint2 i) {
     const uint base = i.y * (4 * width) + i.x;
     float sum = 0.f;
-    #pragma unroll
+#pragma unroll
     for (uint stream = 0; stream < 4; ++stream) {
         const uint index = base + stream * width;
         sum += values[index] * tensor_graph_sigmoid(gates[index]);
@@ -5116,12 +5860,12 @@ inline float tensor_sigmoid_mean4(const device float* gates, const device float*
     return sum * 0.25f;
 }
 
-kernel void tensor_stream_rms_bf16(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    device float* output [[buffer(2)]], device bfloat* packed [[buffer(3)]],
-    constant uint3& p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_stream_rms_bf16(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                       device float* output [[buffer(2)]], device bfloat* packed [[buffer(3)]],
+                       constant uint3& p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partial[8];
     const ulong base = (ulong(group.y) * p.x + group.x) * p.y;
     float squares = 0.f;
@@ -5149,18 +5893,18 @@ kernel void tensor_stream_rms_bf16(
     }
 }
 
-kernel void tensor_sigmoid_mean4_f32(
-    const device float* gates [[buffer(0)]], const device float* values [[buffer(1)]],
-    device float* output [[buffer(2)]], constant uint& width [[buffer(3)]], uint2 i [[thread_position_in_grid]]) {
+kernel void tensor_sigmoid_mean4_f32(const device float* gates [[buffer(0)]], const device float* values [[buffer(1)]],
+                                     device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
+                                     uint2 i [[thread_position_in_grid]]) {
     if (i.x < width) {
         output[i.y * width + i.x] = tensor_sigmoid_mean4(gates, values, width, i);
     }
 }
 
-kernel void tensor_sigmoid_mean4_f32_bf16(
-    const device float* gates [[buffer(0)]], const device float* values [[buffer(1)]],
-    device float* output [[buffer(2)]], device bfloat* packed [[buffer(3)]],
-    constant uint& width [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
+kernel void
+tensor_sigmoid_mean4_f32_bf16(const device float* gates [[buffer(0)]], const device float* values [[buffer(1)]],
+                              device float* output [[buffer(2)]], device bfloat* packed [[buffer(3)]],
+                              constant uint& width [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
     if (i.x < width) {
         const uint offset = i.y * width + i.x;
         const float value = tensor_sigmoid_mean4(gates, values, width, i);
@@ -5215,15 +5959,19 @@ inline void tensor_affine_mix4(const device uchar* w, const device uchar* scales
     }
 }
 
-#define TENSOR_AFFINE_MIX4(Bits)                                                                                    \
-    kernel void tensor_affine_mix4_q##Bits(                                                                  \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                   \
-        const device uchar* b [[buffer(2)]], const device float4* x [[buffer(3)]],                                  \
-        const device float* v [[buffer(4)]], device float* y [[buffer(5)]],                                         \
-        device atomic_uint* status [[buffer(6)]], constant packed_uint3& p [[buffer(7)]],                           \
-        uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],                      \
-        uint lane [[thread_index_in_simdgroup]]) {                                                                  \
-        tensor_affine_mix4<Bits, false>(w, s, b, x, v, y, nullptr, nullptr, nullptr, status, p, 4*g+simd, lane);    \
+#define TENSOR_AFFINE_MIX4(Bits)                                                                                       \
+    kernel void tensor_affine_mix4_q##Bits(const device uchar* w [[buffer(0)]],                                        \
+                                           const device uchar* s [[buffer(1)]],                                        \
+                                           const device uchar* b [[buffer(2)]],                                        \
+                                           const device float4* x [[buffer(3)]],                                       \
+                                           const device float* v [[buffer(4)]],                                        \
+                                           device float* y [[buffer(5)]],                                              \
+                                           device atomic_uint* status [[buffer(6)]],                                   \
+                                           constant packed_uint3& p [[buffer(7)]],                                     \
+                                           uint g [[threadgroup_position_in_grid]],                                    \
+                                           uint simd [[simdgroup_index_in_threadgroup]],                               \
+                                           uint lane [[thread_index_in_simdgroup]]) {                                  \
+        tensor_affine_mix4<Bits, false>(w, s, b, x, v, y, nullptr, nullptr, nullptr, status, p, 4 * g + simd, lane);   \
     }
 TENSOR_AFFINE_MIX4(4)
 TENSOR_AFFINE_MIX4(5)
@@ -5231,16 +5979,22 @@ TENSOR_AFFINE_MIX4(6)
 TENSOR_AFFINE_MIX4(8)
 #undef TENSOR_AFFINE_MIX4
 
-#define TENSOR_AFFINE_MIX4_PAIR(Bits)                                                                               \
-    kernel void tensor_affine_mix4_pair_q##Bits(                                                             \
-        const device uchar* w [[buffer(0)]], const device uchar* s [[buffer(1)]],                                   \
-        const device uchar* b [[buffer(2)]], const device float4* x0 [[buffer(3)]],                                 \
-        const device float* v0 [[buffer(4)]], device float* y0 [[buffer(5)]],                                       \
-        const device float4* x1 [[buffer(6)]], const device float* v1 [[buffer(7)]], device float* y1 [[buffer(8)]],\
-        device atomic_uint* status [[buffer(9)]], constant packed_uint3& p [[buffer(10)]],                          \
-        uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],                      \
-        uint lane [[thread_index_in_simdgroup]]) {                                                                  \
-        tensor_affine_mix4<Bits, true>(w, s, b, x0, v0, y0, x1, v1, y1, status, p, 4*g+simd, lane);                 \
+#define TENSOR_AFFINE_MIX4_PAIR(Bits)                                                                                  \
+    kernel void tensor_affine_mix4_pair_q##Bits(const device uchar* w [[buffer(0)]],                                   \
+                                                const device uchar* s [[buffer(1)]],                                   \
+                                                const device uchar* b [[buffer(2)]],                                   \
+                                                const device float4* x0 [[buffer(3)]],                                 \
+                                                const device float* v0 [[buffer(4)]],                                  \
+                                                device float* y0 [[buffer(5)]],                                        \
+                                                const device float4* x1 [[buffer(6)]],                                 \
+                                                const device float* v1 [[buffer(7)]],                                  \
+                                                device float* y1 [[buffer(8)]],                                        \
+                                                device atomic_uint* status [[buffer(9)]],                              \
+                                                constant packed_uint3& p [[buffer(10)]],                               \
+                                                uint g [[threadgroup_position_in_grid]],                               \
+                                                uint simd [[simdgroup_index_in_threadgroup]],                          \
+                                                uint lane [[thread_index_in_simdgroup]]) {                             \
+        tensor_affine_mix4<Bits, true>(w, s, b, x0, v0, y0, x1, v1, y1, status, p, 4 * g + simd, lane);                \
     }
 TENSOR_AFFINE_MIX4_PAIR(4)
 TENSOR_AFFINE_MIX4_PAIR(5)
@@ -5293,7 +6047,7 @@ inline float tensor_hc_bf16_residual(float residual, float branch, float injecti
 }
 
 inline void tensor_add_stream_residual_bf16_impl(device float* residual, float value, const device float* injection,
-                                             device atomic_uint* status, uint streams, uint width, uint2 i) {
+                                                 device atomic_uint* status, uint streams, uint width, uint2 i) {
     const ulong row = ulong(i.y) * streams;
     for (uint stream = 0; stream < streams; ++stream) {
         const float raw = float(bfloat(injection[row + stream]));
@@ -5308,13 +6062,13 @@ inline void tensor_add_stream_residual_bf16_impl(device float* residual, float v
 }
 
 template <class Input>
-kernel void tensor_affine_q8_dot_rows_fp32(
-    const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
-    const device uchar* biases [[buffer(2)]], const device Input* input [[buffer(3)]],
-    device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant uint3& p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_q8_dot_rows_fp32(const device uchar* codes [[buffer(0)]], const device uchar* scales [[buffer(1)]],
+                               const device uchar* biases [[buffer(2)]], const device Input* input [[buffer(3)]],
+                               device float* output [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                               constant uint3& p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partial[8];
     const ulong w = ulong(group.x) * p.y;
     const ulong x = ulong(group.y) * p.y;
@@ -5325,51 +6079,71 @@ kernel void tensor_affine_q8_dot_rows_fp32(
         sum += weight * float(input[x + d]);
     }
     sum = simd_sum(sum);
-    if (lane == 0) partial[sg] = sum;
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         float total = 0.f;
-        for (uint i = 0; i < 8; ++i) total += partial[i];
+        for (uint i = 0; i < 8; ++i) {
+            total += partial[i];
+        }
         tensor_graph_check(total, status);
         output[ulong(group.y) * p.x + group.x] = total;
     }
 }
 
-#define TENSOR_AFFINE_Q8_DOT_SIGNATURE(Input) \
-    (const device uchar*, const device uchar*, const device uchar*, const device Input*, device float*, \
-     device atomic_uint*, constant uint3&, uint2, uint, uint, uint)
+#define TENSOR_AFFINE_Q8_DOT_SIGNATURE(Input)                                                                          \
+    (const device uchar*,                                                                                              \
+     const device uchar*,                                                                                              \
+     const device uchar*,                                                                                              \
+     const device Input*,                                                                                              \
+     device float*,                                                                                                    \
+     device atomic_uint*,                                                                                              \
+     constant uint3&,                                                                                                  \
+     uint2,                                                                                                            \
+     uint,                                                                                                             \
+     uint,                                                                                                             \
+     uint)
 template [[host_name("tensor_affine_q8_dot_rows_fp32")]]
 kernel void tensor_affine_q8_dot_rows_fp32<float> TENSOR_AFFINE_Q8_DOT_SIGNATURE(float);
 template [[host_name("tensor_affine_q8_dot_rows_bf16")]]
-kernel void tensor_affine_q8_dot_rows_fp32<bfloat> TENSOR_AFFINE_Q8_DOT_SIGNATURE(bfloat);
+kernel void tensor_affine_q8_dot_rows_fp32<bfloat>
+    TENSOR_AFFINE_Q8_DOT_SIGNATURE(bfloat);
 #undef TENSOR_AFFINE_Q8_DOT_SIGNATURE
 
 // FP32 image rows: scalar expert gates and hyper-connection injection weights
 // are expanded when the image is prepared, before any activation is consumed.
-kernel void tensor_fp32_dot_rows_bf16(
-    const device float* weights [[buffer(0)]], const device bfloat* input [[buffer(1)]],
-    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint2& p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_fp32_dot_rows_bf16(const device float* weights [[buffer(0)]], const device bfloat* input [[buffer(1)]],
+                          device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                          constant uint2& p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partial[8];
     float sum = 0.f;
-    for (uint d = tid; d < p.y; d += 256)
+    for (uint d = tid; d < p.y; d += 256) {
         sum += float(input[ulong(group.y) * p.y + d]) * weights[ulong(group.x) * p.y + d];
+    }
     sum = simd_sum(sum);
-    if (!lane) partial[sg] = sum;
+    if (!lane) {
+        partial[sg] = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!tid) {
         float total = 0.f;
-        for (uint i = 0; i < 8; ++i) total += partial[i];
+        for (uint i = 0; i < 8; ++i) {
+            total += partial[i];
+        }
         tensor_graph_check(total, status);
         output[ulong(group.y) * p.x + group.x] = total;
     }
 }
 
-kernel void tensor_topk_selected_softmax_fp32(
-    const device float* scores [[buffer(0)]], device uint* ids [[buffer(1)]], device float* weights [[buffer(2)]],
-    constant uint2& p [[buffer(3)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_topk_selected_softmax_fp32(const device float* scores [[buffer(0)]], device uint* ids [[buffer(1)]],
+                                  device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
+                                  uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float candidates[8];
     for (uint i = 0; i < 8; ++i) {
         const uint id = i * 32 + lane;
@@ -5378,11 +6152,19 @@ kernel void tensor_topk_selected_softmax_fp32(
     float maximum = 0.f, sum = 0.f, selected[8];
     for (uint slot = 0; slot < p.y; ++slot) {
         uint index = 0;
-        for (uint i = 1; i < 8; ++i) if (candidates[i] > candidates[index]) index = i;
+        for (uint i = 1; i < 8; ++i) {
+            if (candidates[i] > candidates[index]) {
+                index = i;
+            }
+        }
         const float score = simd_max(candidates[index]);
         const uint id = simd_min(candidates[index] == score ? index * 32 + lane : UINT_MAX);
-        if (id == index * 32 + lane) candidates[index] = -INFINITY;
-        if (slot == 0) maximum = score;
+        if (id == index * 32 + lane) {
+            candidates[index] = -INFINITY;
+        }
+        if (slot == 0) {
+            maximum = score;
+        }
         if (lane == 0) {
             ids[ulong(row) * p.y + slot] = id;
             selected[slot] = fast::exp2((score - maximum) * 1.44269504089f);
@@ -5390,7 +6172,9 @@ kernel void tensor_topk_selected_softmax_fp32(
         }
     }
     if (lane == 0) {
-        for (uint slot = 0; slot < p.y; ++slot) weights[ulong(row) * p.y + slot] = selected[slot] / sum;
+        for (uint slot = 0; slot < p.y; ++slot) {
+            weights[ulong(row) * p.y + slot] = selected[slot] / sum;
+        }
     }
 }
 
@@ -5399,13 +6183,13 @@ inline float tensor_stream_factor(float dot) {
     return 2.f / (1.f + fast::exp2(-1.44269504089f * (dot * 0.25f)));
 }
 
-inline void tensor_add_stream_residual_fp32_impl(device float* residual, float value,
-                                            const device float* injection, device atomic_uint* status,
-                                            uint streams, uint width, uint2 i) {
+inline void tensor_add_stream_residual_fp32_impl(device float* residual, float value, const device float* injection,
+                                                 device atomic_uint* status, uint streams, uint width, uint2 i) {
     const ulong first = ulong(i.y) * streams;
     for (uint stream = 0; stream < streams; ++stream) {
-        const float factor = streams == 4 ? tensor_stream_factor(injection[first + stream]) :
-            2.f / (1.f + fast::exp2(-1.44269504089f * (injection[first + stream] / float(streams))));
+        const float factor =
+            streams == 4 ? tensor_stream_factor(injection[first + stream])
+                         : 2.f / (1.f + fast::exp2(-1.44269504089f * (injection[first + stream] / float(streams))));
         const ulong offset = (first + stream) * width + i.x;
         const float updated = fma(value, factor, residual[offset]);
         residual[offset] = updated;
@@ -5413,30 +6197,34 @@ inline void tensor_add_stream_residual_fp32_impl(device float* residual, float v
     }
 }
 
-kernel void tensor_add_sorted_experts_fp32(
-    const device bfloat* experts [[buffer(0)]], const device uint* inverse [[buffer(1)]],
-    const device float* weights [[buffer(2)]], const device bfloat* shared [[buffer(3)]],
-    const device float* shared_gate [[buffer(4)]], device float* residual [[buffer(5)]],
-    const device float* injection [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
-    constant uint3& p [[buffer(8)]], uint2 i [[thread_position_in_grid]]) {
-    if (i.x >= p.x) return;
+kernel void
+tensor_add_sorted_experts_fp32(const device bfloat* experts [[buffer(0)]], const device uint* inverse [[buffer(1)]],
+                               const device float* weights [[buffer(2)]], const device bfloat* shared [[buffer(3)]],
+                               const device float* shared_gate [[buffer(4)]], device float* residual [[buffer(5)]],
+                               const device float* injection [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
+                               constant uint3& p [[buffer(8)]], uint2 i [[thread_position_in_grid]]) {
+    if (i.x >= p.x) {
+        return;
+    }
     float sum = 0.f;
     const ulong row = ulong(i.y) * p.y;
     for (uint slot = 0; slot < p.y; ++slot) {
         const uint position = inverse[row + slot];
-        if (position != UINT_MAX) sum = fma(weights[row + slot], float(experts[ulong(position) * p.x + i.x]), sum);
+        if (position != UINT_MAX) {
+            sum = fma(weights[row + slot], float(experts[ulong(position) * p.x + i.x]), sum);
+        }
     }
     const float gate = 1.f / (1.f + fast::exp2(-1.44269504089f * shared_gate[i.y]));
     sum = fma(gate, float(shared[ulong(i.y) * p.x + i.x]), sum);
     tensor_add_stream_residual_fp32_impl(residual, float(bfloat(sum)), injection, status, p.z, p.x, i);
 }
 
-kernel void tensor_add_sorted_experts_bf16(
-    const device bfloat* experts [[buffer(0)]], const device uint* inverse [[buffer(1)]],
-    const device float* weights [[buffer(2)]], const device float* shared [[buffer(3)]],
-    const device float* shared_gate [[buffer(4)]], device float* residual [[buffer(5)]],
-    const device float* injection [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
-    constant uint3& p [[buffer(8)]], uint2 i [[thread_position_in_grid]]) {
+kernel void
+tensor_add_sorted_experts_bf16(const device bfloat* experts [[buffer(0)]], const device uint* inverse [[buffer(1)]],
+                               const device float* weights [[buffer(2)]], const device float* shared [[buffer(3)]],
+                               const device float* shared_gate [[buffer(4)]], device float* residual [[buffer(5)]],
+                               const device float* injection [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
+                               constant uint3& p [[buffer(8)]], uint2 i [[thread_position_in_grid]]) {
     if (i.x >= p.x) {
         return;
     }
@@ -5453,12 +6241,13 @@ kernel void tensor_add_sorted_experts_bf16(
     const ulong offset = ulong(i.y) * p.x + i.x;
     const float gate = tensor_bf16_sigmoid(float(bfloat(shared_gate[i.y])));
     const float gated_shared = float(bfloat(gate * float(bfloat(shared[offset]))));
-    tensor_add_stream_residual_bf16_impl(residual, float(bfloat(routed + gated_shared)), injection, status, p.z, p.x, i);
+    tensor_add_stream_residual_bf16_impl(
+        residual, float(bfloat(routed + gated_shared)), injection, status, p.z, p.x, i);
 }
 
 template <uint Values, bool Packed = false>
-inline float tensor_hc_q8_ordered_dot(TensorAffineWeights weights, ulong row, uint columns,
-                                      uint first, const threadgroup float* input) {
+inline float tensor_hc_q8_ordered_dot(TensorAffineWeights weights, ulong row, uint columns, uint first,
+                                      const threadgroup float* input) {
     const auto codes = weights.words + row * columns + first;
     const auto coefficient = row * (columns / 64) + first / 64;
     const float scale = tensor_graph_bf16(weights.scales, coefficient);
@@ -5472,7 +6261,7 @@ inline float tensor_hc_q8_ordered_dot(TensorAffineWeights weights, ulong row, ui
         }
     }
     float sum = 0.f, products = 0.f;
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < Values; ++i) {
         const float value = input[i];
         const float code = float(Packed ? (i < 4 ? low[i] : high[i - 4]) : codes[i]);
@@ -5485,17 +6274,19 @@ inline float tensor_hc_q8_ordered_dot(TensorAffineWeights weights, ulong row, ui
 // One threadgroup normalizes one stream, then projects eight or sixteen down rows, or
 // four inject rows from that stream. The second launch merges the four slices.
 template <bool FixedShape>
-kernel void tensor_affine_hc_norm_down_q8(
-    const device float* x0 [[buffer(0)]], const device float* x1 [[buffer(1)]], const device float* x2 [[buffer(2)]],
-    const device uchar* gain [[buffer(3)]], const device uchar* dw [[buffer(4)]],
-    const device uchar* ds [[buffer(5)]], const device uchar* db [[buffer(6)]],
-    const device uchar* iw [[buffer(7)]], const device uchar* is [[buffer(8)]], const device uchar* ib [[buffer(9)]],
-    const device float* b0 [[buffer(10)]], const device float* b1 [[buffer(11)]], const device float* b2 [[buffer(12)]],
-    const device float* g0 [[buffer(13)]], const device float* g1 [[buffer(14)]], const device float* g2 [[buffer(15)]],
-    device float* normalized [[buffer(16)]], device float* partial [[buffer(17)]],
-    device atomic_uint* status [[buffer(18)]], constant TensorAffineHcShape& p [[buffer(19)]],
-    uint3 grid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_affine_hc_norm_down_q8(const device float* x0 [[buffer(0)]], const device float* x1 [[buffer(1)]],
+                              const device float* x2 [[buffer(2)]], const device uchar* gain [[buffer(3)]],
+                              const device uchar* dw [[buffer(4)]], const device uchar* ds [[buffer(5)]],
+                              const device uchar* db [[buffer(6)]], const device uchar* iw [[buffer(7)]],
+                              const device uchar* is [[buffer(8)]], const device uchar* ib [[buffer(9)]],
+                              const device float* b0 [[buffer(10)]], const device float* b1 [[buffer(11)]],
+                              const device float* b2 [[buffer(12)]], const device float* g0 [[buffer(13)]],
+                              const device float* g1 [[buffer(14)]], const device float* g2 [[buffer(15)]],
+                              device float* normalized [[buffer(16)]], device float* partial [[buffer(17)]],
+                              device atomic_uint* status [[buffer(18)]], constant TensorAffineHcShape& p [[buffer(19)]],
+                              uint3 grid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint streams = 4, rows_per_pass = 8;
     constexpr uint passes = FixedShape ? 2 : 1;
     constexpr uint rows_per_tile = rows_per_pass * passes;
@@ -5510,17 +6301,17 @@ kernel void tensor_affine_hc_norm_down_q8(
     const auto x = tensor_select_row(x0, x1, x2, token) + base;
     const auto branch = tensor_select_row(b0, b1, b2, token);
     const auto gate = tensor_select_row(g0, g1, g2, token);
-    const float injection = p.pending ?
-        (bf16 ? tensor_hc_round_injection(gate[stream]) : tensor_hc_injection(gate[stream])) : 0.f;
+    const float injection =
+        p.pending ? (bf16 ? tensor_hc_round_injection(gate[stream]) : tensor_hc_injection(gate[stream])) : 0.f;
     threadgroup float4 row4[2048 / 4];
     auto row = reinterpret_cast<threadgroup float*>(row4);
     threadgroup float squares_per_simd[8];
     float squares = 0.f;
-    #pragma unroll
+#pragma unroll
     for (uint d = tid; d < hidden; d += threads) {
-        const float v = bf16
-            ? (p.pending ? tensor_hc_bf16_residual(x[d], branch[d], injection) : tensor_hc_round_bf16(x[d]))
-            : (p.pending ? x[d] + branch[d] * injection : x[d]);
+        const float v =
+            bf16 ? (p.pending ? tensor_hc_bf16_residual(x[d], branch[d], injection) : tensor_hc_round_bf16(x[d]))
+                 : (p.pending ? x[d] + branch[d] * injection : x[d]);
         row[d] = v;
         squares += v * v;
     }
@@ -5535,7 +6326,7 @@ kernel void tensor_affine_hc_norm_down_q8(
     }
     const float mean = total / float(hidden) + 1e-6f;
     const float inv = bf16 ? fast::rsqrt(mean) : 1.f / sqrt(mean);
-    #pragma unroll
+#pragma unroll
     for (uint d = tid; d < hidden; d += threads) {
         const float value = (row[d] * inv) * (1.f + tensor_graph_bf16(gain, base + d));
         row[d] = bf16 ? tensor_hc_round_bf16(value) : value;
@@ -5547,8 +6338,8 @@ kernel void tensor_affine_hc_norm_down_q8(
     auto stream_partials = partial + (ulong(token) * streams + stream) * (rank + streams);
     if (bf16) {
         if (!inject || simd < streams) {
-            // Both down passes read the same normalized stream. Each output retains its own ordered fold.
-            #pragma unroll
+// Both down passes read the same normalized stream. Each output retains its own ordered fold.
+#pragma unroll
             for (uint pass = 0; pass < passes; ++pass) {
                 if (inject && pass != 0) {
                     break;
@@ -5556,12 +6347,12 @@ kernel void tensor_affine_hc_norm_down_q8(
                 const uint first = inject ? simd : tile * rows_per_tile + pass * rows_per_pass + simd;
                 float sum = 0.f;
                 if (inject) {
-                    #pragma unroll
+#pragma unroll
                     for (uint d = lane * 4; d < hidden; d += 32 * 4) {
                         sum += tensor_hc_q8_ordered_dot<4, FixedShape>(w, first, columns, base + d, row + d);
                     }
                 } else {
-                    #pragma unroll
+#pragma unroll
                     for (uint d = lane * 8; d < hidden; d += 32 * 8) {
                         sum += tensor_hc_q8_ordered_dot<8, FixedShape>(w, first, columns, base + d, row + d);
                     }
@@ -5598,13 +6389,32 @@ kernel void tensor_affine_hc_norm_down_q8(
     }
 }
 
-#define TENSOR_HC_Q8_DOWN(Name, FixedShape)                                                                         \
-    template [[host_name(#Name)]] kernel void tensor_affine_hc_norm_down_q8<FixedShape>(                               \
-        const device float*, const device float*, const device float*, const device uchar*, const device uchar*,      \
-        const device uchar*, const device uchar*, const device uchar*, const device uchar*, const device uchar*,      \
-        const device float*, const device float*, const device float*, const device float*, const device float*,      \
-        const device float*, device float*, device float*, device atomic_uint*,                                       \
-        constant TensorAffineHcShape&, uint3, uint, uint, uint);
+#define TENSOR_HC_Q8_DOWN(Name, FixedShape)                                                                            \
+    template [[host_name(#Name)]]                                                                                      \
+    kernel void tensor_affine_hc_norm_down_q8<FixedShape>(const device float*,                                         \
+                                                          const device float*,                                         \
+                                                          const device float*,                                         \
+                                                          const device uchar*,                                         \
+                                                          const device uchar*,                                         \
+                                                          const device uchar*,                                         \
+                                                          const device uchar*,                                         \
+                                                          const device uchar*,                                         \
+                                                          const device uchar*,                                         \
+                                                          const device uchar*,                                         \
+                                                          const device float*,                                         \
+                                                          const device float*,                                         \
+                                                          const device float*,                                         \
+                                                          const device float*,                                         \
+                                                          const device float*,                                         \
+                                                          const device float*,                                         \
+                                                          device float*,                                               \
+                                                          device float*,                                               \
+                                                          device atomic_uint*,                                         \
+                                                          constant TensorAffineHcShape&,                               \
+                                                          uint3,                                                       \
+                                                          uint,                                                        \
+                                                          uint,                                                        \
+                                                          uint);
 TENSOR_HC_Q8_DOWN(tensor_affine_hc_norm_down_q8, false)
 TENSOR_HC_Q8_DOWN(tensor_affine_hc_norm_down_q8_bf16_r256, true)
 #undef TENSOR_HC_Q8_DOWN
@@ -5614,16 +6424,19 @@ inline float tensor_hc_join(const device float* partial, uint stride, uint row) 
 }
 
 template <bool FixedShape, bool PackedCoefficients>
-kernel void tensor_affine_hc_up_mix_q8(
-    const device float* partial [[buffer(0)]], const device float* normalized [[buffer(1)]],
-    const device uchar* uw [[buffer(2)]], const device uchar* us [[buffer(3)]], const device uchar* ub [[buffer(4)]],
-    device float* y0 [[buffer(5)]], device float* y1 [[buffer(6)]], device float* y2 [[buffer(7)]],
-    device float* i0 [[buffer(8)]], device float* i1 [[buffer(9)]], device float* i2 [[buffer(10)]],
-    device float* x0 [[buffer(11)]], device float* x1 [[buffer(12)]], device float* x2 [[buffer(13)]],
-    const device float* b0 [[buffer(14)]], const device float* b1 [[buffer(15)]], const device float* b2 [[buffer(16)]],
-    const device float* g0 [[buffer(17)]], const device float* g1 [[buffer(18)]], const device float* g2 [[buffer(19)]],
-    device atomic_uint* status [[buffer(20)]], constant TensorAffineHcShape& p [[buffer(21)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_affine_hc_up_mix_q8(const device float* partial [[buffer(0)]], const device float* normalized [[buffer(1)]],
+                           const device uchar* uw [[buffer(2)]], const device uchar* us [[buffer(3)]],
+                           const device uchar* ub [[buffer(4)]], device float* y0 [[buffer(5)]],
+                           device float* y1 [[buffer(6)]], device float* y2 [[buffer(7)]],
+                           device float* i0 [[buffer(8)]], device float* i1 [[buffer(9)]],
+                           device float* i2 [[buffer(10)]], device float* x0 [[buffer(11)]],
+                           device float* x1 [[buffer(12)]], device float* x2 [[buffer(13)]],
+                           const device float* b0 [[buffer(14)]], const device float* b1 [[buffer(15)]],
+                           const device float* b2 [[buffer(16)]], const device float* g0 [[buffer(17)]],
+                           const device float* g1 [[buffer(18)]], const device float* g2 [[buffer(19)]],
+                           device atomic_uint* status [[buffer(20)]], constant TensorAffineHcShape& p [[buffer(21)]],
+                           uint2 grid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr uint threads = PackedCoefficients ? 256 : 128;
     constexpr uint streams = 4, columns_per_tile = 16, max_chunks = 32;
     const uint hidden = FixedShape ? 2048u : p.hidden;
@@ -5662,12 +6475,12 @@ kernel void tensor_affine_hc_up_mix_q8(
         // Every output row uses the same eight inputs for this K chunk.
         const uint k = c * 8;
         float values[8], input_sum = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint j = 0; j < 8; ++j) {
             values[j] = activated[k + j];
             input_sum += values[j];
         }
-        #pragma unroll 2
+#pragma unroll 2
         for (uint first = 0; first < columns_per_tile * streams; first += threads / chunks) {
             const uint r = first + tid / chunks;
             const uint row = (r / columns_per_tile) * hidden + column + r % columns_per_tile;
@@ -5677,7 +6490,7 @@ kernel void tensor_affine_hc_up_mix_q8(
             const float4 low = tensor_affine_q8_decode_four(words.x);
             const float4 high = tensor_affine_q8_decode_four(words.y);
             float products = 0.f;
-            #pragma unroll
+#pragma unroll
             for (uint j = 0; j < 8; ++j) {
                 products = fma(values[j], j < 4 ? low[j] : high[j - 4], products);
             }
@@ -5686,9 +6499,8 @@ kernel void tensor_affine_hc_up_mix_q8(
     } else {
         for (uint r = tid / chunks; r < columns_per_tile * streams; r += threads / chunks) {
             const uint row = (r / columns_per_tile) * hidden + column + r % columns_per_tile;
-            sums[r * chunk_pitch + c] = bf16
-                ? tensor_hc_q8_ordered_dot<8>(up, row, rank, c * 8, activated + c * 8)
-                : tensor_hc_q8_dot(up, row, rank, c, tensor_hc_chunk(activated4 + c * 4));
+            sums[r * chunk_pitch + c] = bf16 ? tensor_hc_q8_ordered_dot<8>(up, row, rank, c * 8, activated + c * 8)
+                                             : tensor_hc_q8_dot(up, row, rank, c, tensor_hc_chunk(activated4 + c * 4));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5698,8 +6510,8 @@ kernel void tensor_affine_hc_up_mix_q8(
         const uint i = stream * hidden + column + d;
         float gate = 0.f;
         if constexpr (FixedShape) {
-            // Preserve the ascending FP32 fold while removing the loop overhead.
-            #pragma unroll
+// Preserve the ascending FP32 fold while removing the loop overhead.
+#pragma unroll
             for (uint j = 0; j < max_chunks; ++j) {
                 gate += sums[r * chunk_pitch + j];
             }
@@ -5721,22 +6533,41 @@ kernel void tensor_affine_hc_up_mix_q8(
             auto x = tensor_select_row(x0, x1, x2, token);
             const auto branch = tensor_select_row(b0, b1, b2, token);
             const auto raw = tensor_select_row(g0, g1, g2, token);
-            const float value = bf16
-                ? tensor_hc_bf16_residual(x[i], branch[column + d], tensor_hc_round_injection(raw[stream]))
-                : x[i] + branch[column + d] * tensor_hc_injection(raw[stream]);
+            const float value =
+                bf16 ? tensor_hc_bf16_residual(x[i], branch[column + d], tensor_hc_round_injection(raw[stream]))
+                     : x[i] + branch[column + d] * tensor_hc_injection(raw[stream]);
             x[i] = value;
             tensor_graph_check(value, status);
         }
     }
 }
 
-#define TENSOR_HC_Q8_UP(Name, FixedShape, PackedCoefficients)                                                       \
-    template [[host_name(#Name)]] kernel void tensor_affine_hc_up_mix_q8<FixedShape, PackedCoefficients>(           \
-        const device float*, const device float*, const device uchar*, const device uchar*, const device uchar*,      \
-        device float*, device float*, device float*, device float*, device float*, device float*,                    \
-        device float*, device float*, device float*, const device float*, const device float*, const device float*, \
-        const device float*, const device float*, const device float*, device atomic_uint*,                         \
-        constant TensorAffineHcShape&, uint2, uint);
+#define TENSOR_HC_Q8_UP(Name, FixedShape, PackedCoefficients)                                                          \
+    template [[host_name(#Name)]]                                                                                      \
+    kernel void tensor_affine_hc_up_mix_q8<FixedShape, PackedCoefficients>(const device float*,                        \
+                                                                           const device float*,                        \
+                                                                           const device uchar*,                        \
+                                                                           const device uchar*,                        \
+                                                                           const device uchar*,                        \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           device float*,                              \
+                                                                           const device float*,                        \
+                                                                           const device float*,                        \
+                                                                           const device float*,                        \
+                                                                           const device float*,                        \
+                                                                           const device float*,                        \
+                                                                           const device float*,                        \
+                                                                           device atomic_uint*,                        \
+                                                                           constant TensorAffineHcShape&,              \
+                                                                           uint2,                                      \
+                                                                           uint);
 TENSOR_HC_Q8_UP(tensor_affine_hc_up_mix_q8, false, false)
 TENSOR_HC_Q8_UP(tensor_affine_hc_up_mix_q8_bf16_r256, true, false)
 TENSOR_HC_Q8_UP(tensor_affine_hc_up_mix_q8_bf16_r256_packed, true, true)
@@ -5782,8 +6613,8 @@ inline float tensor_bf16_pair_dot(const device uchar* w, const device float* x, 
 }
 
 template <uint K>
-inline float2 tensor_bf16_pair_dot_two(const device uchar* w, const device float2* first,
-                                       const device float2* second, bool blocked, uint lane) {
+inline float2 tensor_bf16_pair_dot_two(const device uchar* w, const device float2* first, const device float2* second,
+                                       bool blocked, uint lane) {
     float2 result = 0.f;
     for (uint base = 0; base < K;) {
         const uint end = blocked ? base + 2048 : K;
@@ -5821,12 +6652,16 @@ inline void tensor_bf16_project_two(const device uchar* weights, const device fl
 }
 
 #define TENSOR_BF16_PROJECT_TWO(K)                                                                                     \
-    kernel void tensor_bf16_project_two_k##K##_msl400_v1(                                                       \
-        const device uchar* w [[buffer(0)]], const device float2* x0 [[buffer(1)]],                                     \
-        const device float2* x1 [[buffer(2)]], device float* y0 [[buffer(3)]], device float* y1 [[buffer(4)]],          \
-        device atomic_uint* s [[buffer(5)]], constant uint2& p [[buffer(6)]],                                           \
-        uint g [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]]) {                          \
-        tensor_bf16_project_two<K>(w, x0, x1, y0, y1, s, p, g, local);                                                  \
+    kernel void tensor_bf16_project_two_k##K##_msl400_v1(const device uchar* w [[buffer(0)]],                          \
+                                                         const device float2* x0 [[buffer(1)]],                        \
+                                                         const device float2* x1 [[buffer(2)]],                        \
+                                                         device float* y0 [[buffer(3)]],                               \
+                                                         device float* y1 [[buffer(4)]],                               \
+                                                         device atomic_uint* s [[buffer(5)]],                          \
+                                                         constant uint2& p [[buffer(6)]],                              \
+                                                         uint g [[threadgroup_position_in_grid]],                      \
+                                                         uint local [[thread_index_in_threadgroup]]) {                 \
+        tensor_bf16_project_two<K>(w, x0, x1, y0, y1, s, p, g, local);                                                 \
     }
 TENSOR_BF16_PROJECT_TWO(2048)
 TENSOR_BF16_PROJECT_TWO(4096)
@@ -5838,8 +6673,8 @@ struct TensorBf16InputsFour {
 };
 
 template <uint K>
-inline float4 tensor_bf16_pair_dot_four(const device uchar* w, const thread TensorBf16InputsFour& inputs,
-                                        bool blocked, uint lane) {
+inline float4
+tensor_bf16_pair_dot_four(const device uchar* w, const thread TensorBf16InputsFour& inputs, bool blocked, uint lane) {
     float4 result = 0.f;
     for (uint base = 0; base < K;) {
         const uint end = blocked ? base + 2048 : K;
@@ -5861,26 +6696,34 @@ inline float4 tensor_bf16_pair_dot_four(const device uchar* w, const thread Tens
     return result;
 }
 
-#define TENSOR_BF16_PROJECT_FOUR(K)                                                                                 \
-    kernel void tensor_bf16_project_four_k##K(                                                               \
-        const device uchar* w [[buffer(0)]], const device float2* x0 [[buffer(1)]],                                  \
-        const device float2* x1 [[buffer(2)]], const device float2* x2 [[buffer(3)]],                                \
-        const device float2* x3 [[buffer(4)]], device float* y0 [[buffer(5)]],                                       \
-        device float* y1 [[buffer(6)]], device float* y2 [[buffer(7)]], device float* y3 [[buffer(8)]],              \
-        device atomic_uint* status [[buffer(9)]], constant uint2& p [[buffer(10)]],                                 \
-        uint group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]]) {                  \
-        const uint row = group * 4 + local / 16;                                                                     \
-        if (row >= p.x) return;                                                                                     \
-        const TensorBf16InputsFour inputs{{x0, x1, x2, x3}};                                                         \
-        const uint lane = local % 16;                                                                              \
-        const float4 values = tensor_bf16_pair_dot_four<K>(w + ulong(row) * K * 2, inputs, p.y != 0, lane);           \
-        if (lane == 0) {                                                                                            \
-            y0[row] = values.x;                                                                                     \
-            y1[row] = values.y;                                                                                     \
-            y2[row] = values.z;                                                                                     \
-            y3[row] = values.w;                                                                                     \
-            for (uint t = 0; t < 4; ++t) tensor_graph_check(values[t], status);                                      \
-        }                                                                                                          \
+#define TENSOR_BF16_PROJECT_FOUR(K)                                                                                    \
+    kernel void tensor_bf16_project_four_k##K(const device uchar* w [[buffer(0)]],                                     \
+                                              const device float2* x0 [[buffer(1)]],                                   \
+                                              const device float2* x1 [[buffer(2)]],                                   \
+                                              const device float2* x2 [[buffer(3)]],                                   \
+                                              const device float2* x3 [[buffer(4)]],                                   \
+                                              device float* y0 [[buffer(5)]],                                          \
+                                              device float* y1 [[buffer(6)]],                                          \
+                                              device float* y2 [[buffer(7)]],                                          \
+                                              device float* y3 [[buffer(8)]],                                          \
+                                              device atomic_uint* status [[buffer(9)]],                                \
+                                              constant uint2& p [[buffer(10)]],                                        \
+                                              uint group [[threadgroup_position_in_grid]],                             \
+                                              uint local [[thread_index_in_threadgroup]]) {                            \
+        const uint row = group * 4 + local / 16;                                                                       \
+        if (row >= p.x)                                                                                                \
+            return;                                                                                                    \
+        const TensorBf16InputsFour inputs{{x0, x1, x2, x3}};                                                           \
+        const uint lane = local % 16;                                                                                  \
+        const float4 values = tensor_bf16_pair_dot_four<K>(w + ulong(row) * K * 2, inputs, p.y != 0, lane);            \
+        if (lane == 0) {                                                                                               \
+            y0[row] = values.x;                                                                                        \
+            y1[row] = values.y;                                                                                        \
+            y2[row] = values.z;                                                                                        \
+            y3[row] = values.w;                                                                                        \
+            for (uint t = 0; t < 4; ++t)                                                                               \
+                tensor_graph_check(values[t], status);                                                                 \
+        }                                                                                                              \
     }
 TENSOR_BF16_PROJECT_FOUR(2048)
 TENSOR_BF16_PROJECT_FOUR(4096)
@@ -5910,7 +6753,7 @@ inline float tensor_bf16_quad_dot256(const device uchar* weights, const device f
 }
 
 inline float2 tensor_bf16_quad_dot256_two(const device uchar* weights, const device float4* first,
-                                           const device float4* second, uint lane) {
+                                          const device float4* second, uint lane) {
     float4 lo0 = 0.f, hi0 = 0.f, lo1 = 0.f, hi1 = 0.f;
 #pragma unroll
     for (uint k = lane * 4; k < 256; k += 64) {
@@ -5955,9 +6798,9 @@ kernel void tensor_bf16_project_sigmoid_mean4_k256_msl400_v1(
 
 kernel void tensor_bf16_project_panel_silu_4x2048_msl400_v1(
     const device uchar* weights [[buffer(0)]], const device float* input [[buffer(1)]],
-    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint& rows [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]], constant uint& rows [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     const uint row = group.x * 2 + simd;
     if (row >= rows) {
         return;
@@ -5980,11 +6823,10 @@ kernel void tensor_bf16_project_panel_silu_4x2048_msl400_v1(
 
 kernel void tensor_bf16_project_sigmoid_mean4_two_k256_msl400_v1(
     const device uchar* weights [[buffer(0)]], const device float4* x0 [[buffer(1)]],
-    const device float4* x1 [[buffer(2)]], const device float* v0 [[buffer(3)]],
-    const device float* v1 [[buffer(4)]], device float* y0 [[buffer(5)]], device float* y1 [[buffer(6)]],
-    device atomic_uint* status [[buffer(7)]], constant uint& width [[buffer(8)]],
-    uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    const device float4* x1 [[buffer(2)]], const device float* v0 [[buffer(3)]], const device float* v1 [[buffer(4)]],
+    device float* y0 [[buffer(5)]], device float* y1 [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
+    constant uint& width [[buffer(8)]], uint group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint column = group * 2 + simd;
     if (column >= width) {
         return;
@@ -6019,8 +6861,8 @@ kernel void tensor_bf16_project_panel_silu_two_4x2048_msl400_v1(
     const uint column = (lane / 16) * 2048;
     const device uchar* w = weights + ulong(row) * 16384 + column * 2;
     const float2 lo = tensor_bf16_pair_dot_two<2048>(w, x0 + column / 2, x1 + column / 2, false, lane % 16);
-    const float2 hi = tensor_bf16_pair_dot_two<2048>(w + 8192, x0 + column / 2 + 2048,
-                                                   x1 + column / 2 + 2048, false, lane % 16);
+    const float2 hi =
+        tensor_bf16_pair_dot_two<2048>(w + 8192, x0 + column / 2 + 2048, x1 + column / 2 + 2048, false, lane % 16);
     const float2 first = simd_broadcast(lo, 0), second = simd_broadcast(lo, 16);
     const float2 third = simd_broadcast(hi, 0), fourth = simd_broadcast(hi, 16);
     if (lane == 0) {
@@ -6035,9 +6877,9 @@ kernel void tensor_bf16_project_panel_silu_two_4x2048_msl400_v1(
 
 kernel void tensor_bf16_project_unblocked_k8192_msl400_v1(
     const device uchar* weights [[buffer(0)]], const device float* input [[buffer(1)]],
-    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint& rows [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]], constant uint& rows [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     const uint row = group * 8 + simd * 2 + lane / 16;
     if (row < rows) {
         const float value = tensor_bf16_pair_dot<8192>(weights + ulong(row) * 16384, input, 0, lane % 16);
@@ -6074,19 +6916,26 @@ inline void tensor_bf16_paired_project(const device uchar* weights, const device
     }
 }
 
-#define TENSOR_BF16_PAIRED(K)                                                                                         \
-    kernel void tensor_bf16_matmul_pair_fma64_k##K##_msl400_v1(                                                 \
-        const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],        \
-        device atomic_uint* s [[buffer(3)]], constant TensorBf16ExpertParams& p [[buffer(4)]],                           \
-        uint3 g [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]],                          \
-        uint width [[threads_per_simdgroup]]) {                                                                       \
-        tensor_bf16_paired_project<K, false>(w, x, y, s, p, nullptr, g, local, width);                                  \
-    }                                                                                                                \
-    kernel void tensor_bf16_matmul_id_pair_fma64_k##K##_msl400_v1(                                              \
-        const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],        \
-        device atomic_uint* s [[buffer(3)]], constant TensorBf16ExpertParams& p [[buffer(4)]],                           \
-        const device uint* ids [[buffer(5)]], uint3 g [[threadgroup_position_in_grid]],                                 \
-        uint local [[thread_index_in_threadgroup]], uint width [[threads_per_simdgroup]]) {                           \
+#define TENSOR_BF16_PAIRED(K)                                                                                          \
+    kernel void tensor_bf16_matmul_pair_fma64_k##K##_msl400_v1(const device uchar* w [[buffer(0)]],                    \
+                                                               const device float* x [[buffer(1)]],                    \
+                                                               device float* y [[buffer(2)]],                          \
+                                                               device atomic_uint* s [[buffer(3)]],                    \
+                                                               constant TensorBf16ExpertParams& p [[buffer(4)]],       \
+                                                               uint3 g [[threadgroup_position_in_grid]],               \
+                                                               uint local [[thread_index_in_threadgroup]],             \
+                                                               uint width [[threads_per_simdgroup]]) {                 \
+        tensor_bf16_paired_project<K, false>(w, x, y, s, p, nullptr, g, local, width);                                 \
+    }                                                                                                                  \
+    kernel void tensor_bf16_matmul_id_pair_fma64_k##K##_msl400_v1(const device uchar* w [[buffer(0)]],                 \
+                                                                  const device float* x [[buffer(1)]],                 \
+                                                                  device float* y [[buffer(2)]],                       \
+                                                                  device atomic_uint* s [[buffer(3)]],                 \
+                                                                  constant TensorBf16ExpertParams& p [[buffer(4)]],    \
+                                                                  const device uint* ids [[buffer(5)]],                \
+                                                                  uint3 g [[threadgroup_position_in_grid]],            \
+                                                                  uint local [[thread_index_in_threadgroup]],          \
+                                                                  uint width [[threads_per_simdgroup]]) {              \
         tensor_bf16_paired_project<K, true>(w, x, y, s, p, ids, g, local, width);                                      \
     }
 TENSOR_BF16_PAIRED(512)
@@ -6198,23 +7047,24 @@ inline void tensor_rms_bf16_gain(const device float* input, const device uchar* 
     }
 }
 
-kernel void tensor_rms_bf16_gain_msl400_v1(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]], device float* output [[buffer(2)]],
-    constant uint4& p [[buffer(3)]], constant uint& rows [[buffer(4)]],
-    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_rms_bf16_gain_msl400_v1(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                               device float* output [[buffer(2)]], constant uint4& p [[buffer(3)]],
+                               constant uint& rows [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
     if (p.x == 2048 && p.w == 2u && !p.z && rows <= 16) {
         // Keep one short row in registers across the SIMD reduction. Each
         // lane visits the same 64 elements in the same order as the generic RMS.
         const ulong row = ulong(group.y) * rows + group.x;
         float x[64];
         float squares = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 64; ++i) {
             x[i] = input[row * p.y + lane + 32 * i];
             squares += x[i] * x[i];
         }
         const float scale = 1.f / sqrt(simd_sum(squares) / 2048.f + 1e-6f);
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 64; ++i) {
             const uint d = lane + 32 * i;
             output[row * 2048 + d] = float(bfloat((x[i] * scale) * tensor_graph_bf16(gain, d)));
@@ -6226,16 +7076,16 @@ kernel void tensor_rms_bf16_gain_msl400_v1(
 
 // One group per row. Preserve the short RMS lane order while the other
 // SIMD groups preload adjacent pairs for the register projection.
-kernel void tensor_rms_table16_2048(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    device float* output [[buffer(2)]], device bfloat* table [[buffer(3)]], device float* sums [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_rms_table16_2048(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                        device float* output [[buffer(2)]], device bfloat* table [[buffer(3)]],
+                        device float* sums [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint width = 2048;
     const device float* src = input + row * width;
     threadgroup float inverse;
     float2 x[4], weight[4];
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 4; ++i) {
         const uint d = (8 * i + sg) * 64 + 2 * lane;
         x[i] = float2(src[d], src[d + 1]);
@@ -6243,16 +7093,18 @@ kernel void tensor_rms_table16_2048(
     }
     if (sg == 0) {
         float squares = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < width / 32; ++i) {
             const float v = src[lane + 32 * i];
             squares += v * v;
         }
         const float scale = 1.f / sqrt(simd_sum(squares) / float(width) + 1e-6f);
-        if (lane == 0) inverse = scale;
+        if (lane == 0) {
+            inverse = scale;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < 4; ++i) {
         const uint span = 8 * i + sg;
         const uint d = row * width + span * 64 + 2 * lane;
@@ -6263,17 +7115,17 @@ kernel void tensor_rms_table16_2048(
     }
 }
 
-kernel void tensor_rms_bf16_gain_f32_bf16(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]], device float* output [[buffer(2)]],
-    device bfloat* packed [[buffer(3)]], constant uint4& p [[buffer(4)]], constant uint& rows [[buffer(5)]],
-    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_rms_bf16_gain_f32_bf16(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                              device float* output [[buffer(2)]], device bfloat* packed [[buffer(3)]],
+                              constant uint4& p [[buffer(4)]], constant uint& rows [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     tensor_rms_bf16_gain<true>(input, gain, output, packed, p, rows, group, lane);
 }
 
-kernel void
-tensor_swiglu_split_f32_msl400_v1(const device float* gate [[buffer(0)]], const device float* up [[buffer(1)]],
-                                         device float* output [[buffer(2)]], constant uint4& p [[buffer(3)]],
-                                         uint i [[thread_position_in_grid]]) {
+kernel void tensor_swiglu_split_f32_msl400_v1(const device float* gate [[buffer(0)]],
+                                              const device float* up [[buffer(1)]], device float* output [[buffer(2)]],
+                                              constant uint4& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.x * p.y) {
         return;
     }
@@ -6282,9 +7134,8 @@ tensor_swiglu_split_f32_msl400_v1(const device float* gate [[buffer(0)]], const 
     output[i] = p.w ? tensor_affine_bf16_swiglu(g, up[at]) : tensor_graph_swiglu_value(g, up[at]);
 }
 
-kernel void
-tensor_argmax_f32_msl400_v1(const device float* input [[buffer(0)]], device uint* output [[buffer(1)]],
-                                   constant uint& count [[buffer(2)]], uint lane [[thread_index_in_threadgroup]]) {
+kernel void tensor_argmax_f32_msl400_v1(const device float* input [[buffer(0)]], device uint* output [[buffer(1)]],
+                                        constant uint& count [[buffer(2)]], uint lane [[thread_index_in_threadgroup]]) {
     threadgroup float best_values[256];
     threadgroup uint best_ids[256];
     float best = -INFINITY;
@@ -6312,8 +7163,7 @@ tensor_argmax_f32_msl400_v1(const device float* input [[buffer(0)]], device uint
     }
 }
 
-inline uint2 tensor_argmax_row_reduce(float best, uint token, uint simd, uint lane,
-                                      threadgroup uint2* partials) {
+inline uint2 tensor_argmax_row_reduce(float best, uint token, uint simd, uint lane, threadgroup uint2* partials) {
     float maximum = simd_max(best);
     const uint index = simd_min(best == maximum ? token : UINT_MAX);
     if (lane == 0) {
@@ -6330,10 +7180,11 @@ inline uint2 tensor_argmax_row_reduce(float best, uint token, uint simd, uint la
     return {as_type<uint>(-INFINITY), UINT_MAX};
 }
 
-kernel void tensor_argmax_row_tiles(
-    const device float* logits [[buffer(0)]], device uint2* tiles [[buffer(1)]], constant uint2& shape [[buffer(2)]],
-    uint2 group [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_argmax_row_tiles(const device float* logits [[buffer(0)]], device uint2* tiles [[buffer(1)]],
+                        constant uint2& shape [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+                        uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint2 partials[4];
     const auto row = logits + ulong(group.y) * shape.x;
     const ulong begin = ulong(group.x) * 1024;
@@ -6353,11 +7204,11 @@ kernel void tensor_argmax_row_tiles(
     }
 }
 
-kernel void tensor_argmax_row_merge(
-    const device uint2* tiles [[buffer(0)]], device uint* selected [[buffer(1)]],
-    constant uint& count [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
-    uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_argmax_row_merge(const device uint2* tiles [[buffer(0)]], device uint* selected [[buffer(1)]],
+                        constant uint& count [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                        uint thread_id [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint2 partials[4];
     float best = -INFINITY;
     uint token = UINT_MAX;
@@ -6388,45 +7239,47 @@ inline float tensor_sigmoid_gate(const device float* x, const device float* gate
     return x[i] * tensor_graph_sigmoid(gate[j]);
 }
 
-kernel void tensor_sigmoid_gate_f32_msl400_v1(
-    const device float* x [[buffer(0)]], const device float* gate [[buffer(1)]],
-    device float* output [[buffer(2)]], constant uint4& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+kernel void
+tensor_sigmoid_gate_f32_msl400_v1(const device float* x [[buffer(0)]], const device float* gate [[buffer(1)]],
+                                  device float* output [[buffer(2)]], constant uint4& p [[buffer(3)]],
+                                  uint i [[thread_position_in_grid]]) {
     if (i < p.x) {
         output[i] = tensor_sigmoid_gate(x, gate, p, i);
     }
 }
 
-kernel void tensor_sigmoid_gate_bf16(
-    const device float* x [[buffer(0)]], const device float* gate [[buffer(1)]],
-    device bfloat* output [[buffer(2)]], constant uint4& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+kernel void tensor_sigmoid_gate_bf16(const device float* x [[buffer(0)]], const device float* gate [[buffer(1)]],
+                                     device bfloat* output [[buffer(2)]], constant uint4& p [[buffer(3)]],
+                                     uint i [[thread_position_in_grid]]) {
     if (i < p.x) {
         output[i] = bfloat(tensor_sigmoid_gate(x, gate, p, i));
     }
 }
 
 template <typename Output, bool Fp32 = false>
-kernel void tensor_sigmoid_gate_bf16_math(
-    const device float* x [[buffer(0)]], const device float* gate [[buffer(1)]],
-    device Output* output [[buffer(2)]], constant uint4& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+kernel void tensor_sigmoid_gate_bf16_math(const device float* x [[buffer(0)]], const device float* gate [[buffer(1)]],
+                                          device Output* output [[buffer(2)]], constant uint4& p [[buffer(3)]],
+                                          uint i [[thread_position_in_grid]]) {
     if (i < p.x) {
         const uint j = (i / p.y) * p.z + p.w + i % p.y;
-        output[i] = Output(Fp32 ? tensor_rounded_sigmoid_gate_fp32(x[i], gate[j]) : tensor_bf16_sigmoid_gate(x[i], gate[j]));
+        output[i] =
+            Output(Fp32 ? tensor_rounded_sigmoid_gate_fp32(x[i], gate[j]) : tensor_bf16_sigmoid_gate(x[i], gate[j]));
     }
 }
 
 template [[host_name("tensor_sigmoid_gate_f32_bf16_math")]]
-kernel void tensor_sigmoid_gate_bf16_math<float>(
-    const device float*, const device float*, device float*, constant uint4&, uint);
+kernel void
+tensor_sigmoid_gate_bf16_math<float>(const device float*, const device float*, device float*, constant uint4&, uint);
 template [[host_name("tensor_sigmoid_gate_bf16_bf16_math")]]
-kernel void tensor_sigmoid_gate_bf16_math<bfloat>(
-    const device float*, const device float*, device bfloat*, constant uint4&, uint);
+kernel void
+tensor_sigmoid_gate_bf16_math<bfloat>(const device float*, const device float*, device bfloat*, constant uint4&, uint);
 
 template [[host_name("tensor_sigmoid_gate_f32_fp32_math")]]
-kernel void tensor_sigmoid_gate_bf16_math<float, true>(
-    const device float*, const device float*, device float*, constant uint4&, uint);
+kernel void tensor_sigmoid_gate_bf16_math<float, true>(const device float*, const device float*, device float*,
+                                                       constant uint4&, uint);
 template [[host_name("tensor_sigmoid_gate_bf16_fp32_math")]]
-kernel void tensor_sigmoid_gate_bf16_math<bfloat, true>(
-    const device float*, const device float*, device bfloat*, constant uint4&, uint);
+kernel void tensor_sigmoid_gate_bf16_math<bfloat, true>(const device float*, const device float*, device bfloat*,
+                                                        constant uint4&, uint);
 
 inline float tensor_graph_rope_value(const device float* src, const device float2* phases, uint d, uint rotary) {
     const uint half_width = rotary / 2;
@@ -6439,8 +7292,8 @@ inline float tensor_graph_rope_value(const device float* src, const device float
 
 kernel void
 tensor_rope_split_f32_msl400_v1(const device float* x [[buffer(0)]], const device float2* phases [[buffer(1)]],
-                                       const device uint& pos [[buffer(2)]], device float* output [[buffer(3)]],
-                                       constant uint4& p [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
+                                const device uint& pos [[buffer(2)]], device float* output [[buffer(3)]],
+                                constant uint4& p [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
     const uint elements = p.x * p.y;
     if (i.x >= elements) {
         return;
@@ -6450,15 +7303,15 @@ tensor_rope_split_f32_msl400_v1(const device float* x [[buffer(0)]], const devic
         output[base + i.x] = NAN;
         return;
     }
-    output[base + i.x] = tensor_graph_rope_value(x + base + (i.x / p.x) * p.x,
-                                                phases + (pos + i.y) * (p.z / 2), i.x % p.x, p.z);
+    output[base + i.x] =
+        tensor_graph_rope_value(x + base + (i.x / p.x) * p.x, phases + (pos + i.y) * (p.z / 2), i.x % p.x, p.z);
 }
 
 template <typename Output>
-inline void tensor_rms_rope_bf16_256_impl(const device float* input, const device uchar* gain,
-                                    const device float2* row_phases, device Output* output, uint rotary,
-                                    uint tid, uint lane, uint simd, threadgroup float* partial,
-                                    threadgroup float* normalized) {
+inline void
+tensor_rms_rope_bf16_256_impl(const device float* input, const device uchar* gain, const device float2* row_phases,
+                              device Output* output, uint rotary, uint tid, uint lane, uint simd,
+                              threadgroup float* partial, threadgroup float* normalized) {
     constexpr uint width = 256;
     float values[4];
     float squares = 0.f;
@@ -6467,7 +7320,9 @@ inline void tensor_rms_rope_bf16_256_impl(const device float* input, const devic
         squares += values[i] * values[i];
     }
     const float sum = simd_sum(squares);
-    if (!lane) partial[simd] = sum;
+    if (!lane) {
+        partial[simd] = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inverse = precise::rsqrt((partial[0] + partial[1]) / float(width) + 1e-6f);
     for (uint i = 0; i < 4; ++i) {
@@ -6488,29 +7343,39 @@ inline void tensor_rms_rope_bf16_256_impl(const device float* input, const devic
     }
 }
 
-kernel void tensor_rms_rope_bf16_256(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    const device float2* phases [[buffer(2)]], const device uint& position [[buffer(3)]],
-    device float* output [[buffer(4)]], constant uint4& p [[buffer(5)]],
-    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_rms_rope_bf16_256(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                         const device float2* phases [[buffer(2)]], const device uint& position [[buffer(3)]],
+                         device float* output [[buffer(4)]], constant uint4& p [[buffer(5)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     constexpr uint width = 256;
     const ulong head = ulong(group.y) * p.x + group.x;
     if (position >= p.w || group.y >= p.w - position) {
-        for (uint d = tid; d < width; d += 64) output[head * width + d] = NAN;
+        for (uint d = tid; d < width; d += 64) {
+            output[head * width + d] = NAN;
+        }
         return;
     }
     threadgroup float partial[2], normalized[width];
-    tensor_rms_rope_bf16_256_impl(input + head * p.y, gain, phases + ulong(position + group.y) * (p.z / 2),
-                             output + head * width, p.z, tid, lane, simd, partial, normalized);
+    tensor_rms_rope_bf16_256_impl(input + head * p.y,
+                                  gain,
+                                  phases + ulong(position + group.y) * (p.z / 2),
+                                  output + head * width,
+                                  p.z,
+                                  tid,
+                                  lane,
+                                  simd,
+                                  partial,
+                                  normalized);
 }
 
-kernel void tensor_rms_rope_bf16_256_fp32(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    const device float2* phases [[buffer(2)]], const device uint& position [[buffer(3)]],
-    device float* output [[buffer(4)]], constant uint4& p [[buffer(5)]],
-    uint2 group [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_rms_rope_bf16_256_fp32(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                              const device float2* phases [[buffer(2)]], const device uint& position [[buffer(3)]],
+                              device float* output [[buffer(4)]], constant uint4& p [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint Width = 256;
     const ulong head = ulong(group.y) * p.x + group.x;
     if (position >= p.w || group.y >= p.w - position) {
@@ -6521,10 +7386,14 @@ kernel void tensor_rms_rope_bf16_256_fp32(
     threadgroup bfloat normalized[Width];
     const float x = float(bfloat(input[head * p.y + d]));
     const float sum = simd_sum(x * x);
-    if (lane == 0) partial[sg] = sum;
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total = 0.f;
-    for (uint i = 0; i < 8; ++i) total += partial[i];
+    for (uint i = 0; i < 8; ++i) {
+        total += partial[i];
+    }
     const float inverse = rsqrt(total / Width + 1e-6f);
     normalized[d] = bfloat(x * inverse * (1.f + tensor_graph_bf16(gain, d)));
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6539,26 +7408,24 @@ kernel void tensor_rms_rope_bf16_256_fp32(
 }
 
 kernel void tensor_qkv_rms_rope_bf16_four(
-    const device float* q0 [[buffer(0)]], const device float* q1 [[buffer(1)]],
-    const device float* q2 [[buffer(2)]], const device float* q3 [[buffer(3)]],
-    const device float* k0 [[buffer(4)]], const device float* k1 [[buffer(5)]],
-    const device float* k2 [[buffer(6)]], const device float* k3 [[buffer(7)]],
-    const device float* v0 [[buffer(8)]], const device float* v1 [[buffer(9)]],
-    const device float* v2 [[buffer(10)]], const device float* v3 [[buffer(11)]],
-    const device uint* p0 [[buffer(12)]], const device uint* p1 [[buffer(13)]],
-    const device uint* p2 [[buffer(14)]], const device uint* p3 [[buffer(15)]],
-    const device uchar* q_gain [[buffer(16)]], const device uchar* k_gain [[buffer(17)]],
-    const device float2* phases [[buffer(18)]],
-    device float* y0 [[buffer(19)]], device float* y1 [[buffer(20)]],
-    device float* y2 [[buffer(21)]], device float* y3 [[buffer(22)]],
-    device bfloat* keys [[buffer(23)]], device bfloat* values [[buffer(24)]],
+    const device float* q0 [[buffer(0)]], const device float* q1 [[buffer(1)]], const device float* q2 [[buffer(2)]],
+    const device float* q3 [[buffer(3)]], const device float* k0 [[buffer(4)]], const device float* k1 [[buffer(5)]],
+    const device float* k2 [[buffer(6)]], const device float* k3 [[buffer(7)]], const device float* v0 [[buffer(8)]],
+    const device float* v1 [[buffer(9)]], const device float* v2 [[buffer(10)]], const device float* v3 [[buffer(11)]],
+    const device uint* p0 [[buffer(12)]], const device uint* p1 [[buffer(13)]], const device uint* p2 [[buffer(14)]],
+    const device uint* p3 [[buffer(15)]], const device uchar* q_gain [[buffer(16)]],
+    const device uchar* k_gain [[buffer(17)]], const device float2* phases [[buffer(18)]],
+    device float* y0 [[buffer(19)]], device float* y1 [[buffer(20)]], device float* y2 [[buffer(21)]],
+    device float* y3 [[buffer(22)]], device bfloat* keys [[buffer(23)]], device bfloat* values [[buffer(24)]],
     device atomic_uint* status [[buffer(25)]], constant uint4& p [[buffer(26)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     constexpr uint width = 256;
     const uint position = *tensor_select_row(p0, p1, p2, p3, group.y);
     if (position >= p.w) {
-        if (!tid) tensor_graph_check(NAN, status);
+        if (!tid) {
+            tensor_graph_check(NAN, status);
+        }
         return;
     }
     const auto phase = phases + ulong(position) * (p.z / 2);
@@ -6582,10 +7449,10 @@ kernel void tensor_qkv_rms_rope_bf16_four(
     }
 }
 
-kernel void
-tensor_topk_softmax_f32_msl400_v1(const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
-                                         device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
-                                         uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+kernel void tensor_topk_softmax_f32_msl400_v1(const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
+                                              device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
+                                              uint token [[threadgroup_position_in_grid]],
+                                              uint lane [[thread_index_in_threadgroup]]) {
     logits += ulong(token) * p.x;
     ids += ulong(token) * p.y;
     weights += ulong(token) * p.y;
@@ -6624,8 +7491,8 @@ tensor_topk_softmax_f32_msl400_v1(const device float* logits [[buffer(0)]], devi
 }
 
 template <typename Ids>
-inline void tensor_topk_softmax_simd8_f32(const device float* logits, Ids ids, device float* weights,
-                                         uint2 p, uint token, uint lane) {
+inline void tensor_topk_softmax_simd8_f32(const device float* logits, Ids ids, device float* weights, uint2 p,
+                                          uint token, uint lane) {
     logits += ulong(token) * p.x;
     ids += ulong(token) * p.y;
     weights += ulong(token) * p.y;
@@ -6678,14 +7545,15 @@ inline void tensor_topk_softmax_simd8_f32(const device float* logits, Ids ids, d
 
 kernel void
 tensor_topk_softmax_simd8_f32_msl400_v1(const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
-                                               device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
-                                               uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                                        device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
+                                        uint token [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
     tensor_topk_softmax_simd8_f32(logits, ids, weights, p, token, lane);
 }
 
 template <bool Ordered, bool AscendingSum = false, typename Ids>
-inline void tensor_topk_softmax_bf16_impl(const device float* logits, Ids ids, device float* weights,
-                                     uint2 p, uint token, uint lane) {
+inline void tensor_topk_softmax_bf16_impl(const device float* logits, Ids ids, device float* weights, uint2 p,
+                                          uint token, uint lane) {
     logits += ulong(token) * p.x;
     ids += ulong(token) * p.y;
     weights += ulong(token) * p.y;
@@ -6767,43 +7635,51 @@ inline void tensor_topk_softmax_bf16_impl(const device float* logits, Ids ids, d
     }
 }
 
-kernel void tensor_topk_softmax_bf16(
-    const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
-    device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
-    uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_topk_softmax_bf16(const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
+                         device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
+                         uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     tensor_topk_softmax_bf16_impl<false>(logits, ids, weights, p, token, lane);
 }
 
-kernel void tensor_topk_softmax_bf16_ordered(
-    const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
-    device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
-    uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_topk_softmax_bf16_ordered(const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
+                                 device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
+                                 uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     // Select the cutoff in descending order and expose the ascending slots used by the expert fold.
     tensor_topk_softmax_bf16_impl<true>(logits, ids, weights, p, token, lane);
 }
 
-kernel void tensor_topk_softmax_bf16_ascending_sum(
-    const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]], device float* weights [[buffer(2)]],
-    constant uint2& p [[buffer(3)]], uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_topk_softmax_bf16_ascending_sum(const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
+                                       device float* weights [[buffer(2)]], constant uint2& p [[buffer(3)]],
+                                       uint token [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
     tensor_topk_softmax_bf16_impl<true, true>(logits, ids, weights, p, token, lane);
 }
 
 // Use the same SIMD reduction and tie rules for separately allocated rows.
-#define TENSOR_TOPK_ROWS(Suffix, ...)                                                                               \
-kernel void tensor_topk_softmax_rows_##Suffix(                                                               \
-    const device float* x0 [[buffer(0)]], const device float* x1 [[buffer(1)]],                                       \
-    const device float* x2 [[buffer(2)]], const device float* x3 [[buffer(3)]],                                       \
-    device uint* i0 [[buffer(4)]], device uint* i1 [[buffer(5)]],                                                    \
-    device uint* i2 [[buffer(6)]], device uint* i3 [[buffer(7)]],                                                    \
-    device float* w0 [[buffer(8)]], device float* w1 [[buffer(9)]],                                                  \
-    device float* w2 [[buffer(10)]], device float* w3 [[buffer(11)]],                                                \
-    constant uint2& p [[buffer(12)]], uint row [[threadgroup_position_in_grid]],                                    \
-    uint lane [[thread_index_in_simdgroup]]) {                                                                     \
-    const device float* logits[]{x0, x1, x2, x3};                                                                    \
-    device uint* ids[]{i0, i1, i2, i3};                                                                             \
-    device float* weights[]{w0, w1, w2, w3};                                                                        \
-    __VA_ARGS__(logits[row], ids[row], weights[row], p, 0, lane);                                                     \
-}
+#define TENSOR_TOPK_ROWS(Suffix, ...)                                                                                  \
+    kernel void tensor_topk_softmax_rows_##Suffix(const device float* x0 [[buffer(0)]],                                \
+                                                  const device float* x1 [[buffer(1)]],                                \
+                                                  const device float* x2 [[buffer(2)]],                                \
+                                                  const device float* x3 [[buffer(3)]],                                \
+                                                  device uint* i0 [[buffer(4)]],                                       \
+                                                  device uint* i1 [[buffer(5)]],                                       \
+                                                  device uint* i2 [[buffer(6)]],                                       \
+                                                  device uint* i3 [[buffer(7)]],                                       \
+                                                  device float* w0 [[buffer(8)]],                                      \
+                                                  device float* w1 [[buffer(9)]],                                      \
+                                                  device float* w2 [[buffer(10)]],                                     \
+                                                  device float* w3 [[buffer(11)]],                                     \
+                                                  constant uint2& p [[buffer(12)]],                                    \
+                                                  uint row [[threadgroup_position_in_grid]],                           \
+                                                  uint lane [[thread_index_in_simdgroup]]) {                           \
+        const device float* logits[]{x0, x1, x2, x3};                                                                  \
+        device uint* ids[]{i0, i1, i2, i3};                                                                            \
+        device float* weights[]{w0, w1, w2, w3};                                                                       \
+        __VA_ARGS__(logits[row], ids[row], weights[row], p, 0, lane);                                                  \
+    }
 TENSOR_TOPK_ROWS(f32, tensor_topk_softmax_simd8_f32)
 TENSOR_TOPK_ROWS(bf16, tensor_topk_softmax_bf16_impl<false>)
 TENSOR_TOPK_ROWS(bf16_ordered, tensor_topk_softmax_bf16_impl<true>)
@@ -6812,26 +7688,32 @@ TENSOR_TOPK_ROWS(bf16_ascending_sum, tensor_topk_softmax_bf16_impl<true, true>)
 
 // One SIMD group selects each row. The first group then visits the 32 original
 // route slots in row-major order, with the same two-route tiles as the split path.
-#define TENSOR_TOPK_GROUP_WINDOW(Suffix, ...)                                                                         \
-kernel void tensor_topk_group_window_##Suffix(                                                                 \
-    const device float* x0 [[buffer(0)]], const device float* x1 [[buffer(1)]],                                        \
-    const device float* x2 [[buffer(2)]], const device float* x3 [[buffer(3)]],                                        \
-    device float* w0 [[buffer(4)]], device float* w1 [[buffer(5)]],                                                    \
-    device float* w2 [[buffer(6)]], device float* w3 [[buffer(7)]],                                                    \
-    device uint* indices [[buffer(8)]], device uint4* tiles [[buffer(9)]],                                             \
-    device atomic_uint* status [[buffer(10)]], constant uint2& p [[buffer(11)]],                                      \
-    uint row [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                           \
-    threadgroup uint ids[32];                                                                                       \
-    const device float* logits[]{x0, x1, x2, x3};                                                                    \
-    device float* weights[]{w0, w1, w2, w3};                                                                          \
-    __VA_ARGS__(logits[row], ids + row * p.y, weights[row], p, 0, lane);                                               \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                                                                  \
-    if (row == 0) {                                                                                                 \
-        const uint routes = p.y * 4;                                                                                 \
-        tensor_group_small_expert_routes_impl<2>(lane < routes ? ids[lane] : UINT_MAX, indices, tiles,                     \
-                                            status, uint2(routes, p.x), lane);                                      \
-    }                                                                                                               \
-}
+#define TENSOR_TOPK_GROUP_WINDOW(Suffix, ...)                                                                          \
+    kernel void tensor_topk_group_window_##Suffix(const device float* x0 [[buffer(0)]],                                \
+                                                  const device float* x1 [[buffer(1)]],                                \
+                                                  const device float* x2 [[buffer(2)]],                                \
+                                                  const device float* x3 [[buffer(3)]],                                \
+                                                  device float* w0 [[buffer(4)]],                                      \
+                                                  device float* w1 [[buffer(5)]],                                      \
+                                                  device float* w2 [[buffer(6)]],                                      \
+                                                  device float* w3 [[buffer(7)]],                                      \
+                                                  device uint* indices [[buffer(8)]],                                  \
+                                                  device uint4* tiles [[buffer(9)]],                                   \
+                                                  device atomic_uint* status [[buffer(10)]],                           \
+                                                  constant uint2& p [[buffer(11)]],                                    \
+                                                  uint row [[simdgroup_index_in_threadgroup]],                         \
+                                                  uint lane [[thread_index_in_simdgroup]]) {                           \
+        threadgroup uint ids[32];                                                                                      \
+        const device float* logits[]{x0, x1, x2, x3};                                                                  \
+        device float* weights[]{w0, w1, w2, w3};                                                                       \
+        __VA_ARGS__(logits[row], ids + row * p.y, weights[row], p, 0, lane);                                           \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                               \
+        if (row == 0) {                                                                                                \
+            const uint routes = p.y * 4;                                                                               \
+            tensor_group_small_expert_routes_impl<2>(                                                                  \
+                lane < routes ? ids[lane] : UINT_MAX, indices, tiles, status, uint2(routes, p.x), lane);               \
+        }                                                                                                              \
+    }
 TENSOR_TOPK_GROUP_WINDOW(f32, tensor_topk_softmax_simd8_f32)
 TENSOR_TOPK_GROUP_WINDOW(bf16, tensor_topk_softmax_bf16_impl<false>)
 TENSOR_TOPK_GROUP_WINDOW(bf16_ordered, tensor_topk_softmax_bf16_impl<true>)
@@ -6839,8 +7721,8 @@ TENSOR_TOPK_GROUP_WINDOW(bf16_ascending_sum, tensor_topk_softmax_bf16_impl<true,
 #undef TENSOR_TOPK_GROUP_WINDOW
 
 template <typename T>
-inline void tensor_rms_bf16_gain_sigmoid(const device float* input, const device uchar* gain,
-                                         const device float* gate, device T* output, uint4 p, uint row, uint lane) {
+inline void tensor_rms_bf16_gain_sigmoid(const device float* input, const device uchar* gain, const device float* gate,
+                                         device T* output, uint4 p, uint row, uint lane) {
     const device float* src = input + row * p.y;
     const float scale = tensor_graph_rms_scale(src, p.x, lane);
     for (uint d = lane; d < p.x; d += 32) {
@@ -6851,17 +7733,19 @@ inline void tensor_rms_bf16_gain_sigmoid(const device float* input, const device
     }
 }
 
-kernel void tensor_rms_bf16_gain_sigmoid_msl400_v1(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    const device float* gate [[buffer(2)]], device float* output [[buffer(3)]], constant uint4& p [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_rms_bf16_gain_sigmoid_msl400_v1(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                                       const device float* gate [[buffer(2)]], device float* output [[buffer(3)]],
+                                       constant uint4& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
     tensor_rms_bf16_gain_sigmoid(input, gain, gate, output, p, row, lane);
 }
 
-kernel void tensor_rms_bf16_gain_sigmoid_bf16(
-    const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    const device float* gate [[buffer(2)]], device bfloat* output [[buffer(3)]], constant uint4& p [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_rms_bf16_gain_sigmoid_bf16(const device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                                  const device float* gate [[buffer(2)]], device bfloat* output [[buffer(3)]],
+                                  constant uint4& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
     tensor_rms_bf16_gain_sigmoid(input, gain, gate, output, p, row, lane);
 }
 
@@ -6874,12 +7758,13 @@ inline float tensor_graph_expert_value(const device float* experts, const device
     return sum + tensor_graph_sigmoid(gate) * shared[i];
 }
 
-kernel void tensor_bf16_matvec_swiglu2048_msl400_v1(
-    const device uchar* gate [[buffer(0)]], const device uchar* up [[buffer(1)]],
-    const device float* input [[buffer(2)]], device float* output [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]], constant uint& rows [[buffer(5)]],
-    uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_bf16_matvec_swiglu2048_msl400_v1(const device uchar* gate [[buffer(0)]], const device uchar* up [[buffer(1)]],
+                                        const device float* input [[buffer(2)]], device float* output [[buffer(3)]],
+                                        device atomic_uint* status [[buffer(4)]], constant uint& rows [[buffer(5)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        uint simd [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
     const uint row = group * 4 + simd;
     if (row >= rows) {
         return;
@@ -6893,10 +7778,9 @@ kernel void tensor_bf16_matvec_swiglu2048_msl400_v1(
     }
 }
 
-kernel void
-tensor_indexed_gqa_qk_msl400_v1(const device float* q [[buffer(0)]], const device half* keys [[buffer(1)]],
-                                       const device uint* tokens [[buffer(2)]], device float* scores [[buffer(3)]],
-                                       constant uint4& p [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
+kernel void tensor_indexed_gqa_qk_msl400_v1(const device float* q [[buffer(0)]], const device half* keys [[buffer(1)]],
+                                            const device uint* tokens [[buffer(2)]], device float* scores [[buffer(3)]],
+                                            constant uint4& p [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
     if (i.x >= min(tokens[0], p.x)) {
         return;
     }
@@ -6915,9 +7799,8 @@ tensor_indexed_gqa_qk_msl400_v1(const device float* q [[buffer(0)]], const devic
 
 kernel void
 tensor_indexed_gqa_softmax_msl400_v1(device float* scores [[buffer(0)]], const device uint* tokens [[buffer(1)]],
-                                            constant uint& capacity [[buffer(2)]],
-                                            uint head [[threadgroup_position_in_grid]],
-                                            uint lane [[thread_index_in_simdgroup]]) {
+                                     constant uint& capacity [[buffer(2)]], uint head [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
     device float* row = scores + head * capacity;
     const uint count = min(tokens[0], capacity);
     float best = -INFINITY, sum = 0.f;
@@ -6937,10 +7820,9 @@ tensor_indexed_gqa_softmax_msl400_v1(device float* scores [[buffer(0)]], const d
 }
 
 kernel void
-tensor_indexed_gqa_pv_msl400_v1(const device float* scores [[buffer(0)]],
-                                       const device half* values [[buffer(1)]], const device uint* tokens [[buffer(2)]],
-                                       device float* output [[buffer(3)]], constant uint4& p [[buffer(4)]],
-                                       uint i [[thread_position_in_grid]]) {
+tensor_indexed_gqa_pv_msl400_v1(const device float* scores [[buffer(0)]], const device half* values [[buffer(1)]],
+                                const device uint* tokens [[buffer(2)]], device float* output [[buffer(3)]],
+                                constant uint4& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.z * p.w) {
         return;
     }
@@ -6955,11 +7837,12 @@ tensor_indexed_gqa_pv_msl400_v1(const device float* scores [[buffer(0)]],
 
 // Each group reduces a disjoint range of positions. FP32 partials stay private
 // to that range until the merge, so the value pass needs no atomics.
-kernel void tensor_indexed_gqa_pv_partials(
-    const device float* scores [[buffer(0)]], const device half4* values [[buffer(1)]],
-    const device uint* tokens [[buffer(2)]], device float4* partial [[buffer(3)]],
-    constant uint4& p [[buffer(4)]], constant uint2& split [[buffer(5)]],
-    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_indexed_gqa_pv_partials(const device float* scores [[buffer(0)]], const device half4* values [[buffer(1)]],
+                               const device uint* tokens [[buffer(2)]], device float4* partial [[buffer(3)]],
+                               constant uint4& p [[buffer(4)]], constant uint2& split [[buffer(5)]],
+                               uint3 group [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_threadgroup]]) {
     const uint count = tokens[0], begin = group.z * split.x;
     const uint channel = group.x * 64 + lane, vectors = p.y / 4, head = group.y;
     if (count > p.x || begin >= count || channel >= vectors) {
@@ -6976,10 +7859,10 @@ kernel void tensor_indexed_gqa_pv_partials(
     partial[(ulong(head) * split.y + group.z) * vectors + channel] = sum;
 }
 
-kernel void tensor_indexed_gqa_pv_merge(
-    const device float4* partial [[buffer(0)]], const device uint* tokens [[buffer(1)]],
-    device float4* output [[buffer(2)]], constant uint4& p [[buffer(3)]],
-    constant uint2& split [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+kernel void
+tensor_indexed_gqa_pv_merge(const device float4* partial [[buffer(0)]], const device uint* tokens [[buffer(1)]],
+                            device float4* output [[buffer(2)]], constant uint4& p [[buffer(3)]],
+                            constant uint2& split [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.z * p.w / 4) {
         return;
     }
@@ -6997,10 +7880,11 @@ kernel void tensor_indexed_gqa_pv_merge(
     output[i] = sum;
 }
 
-kernel void tensor_append_bf16_kv(
-    const device float* input_keys [[buffer(0)]], const device float* input_values [[buffer(1)]],
-    const device uint& first [[buffer(2)]], device bfloat* keys [[buffer(3)]], device bfloat* values [[buffer(4)]],
-    device atomic_uint* status [[buffer(5)]], constant uint2& p [[buffer(6)]], uint2 i [[thread_position_in_grid]]) {
+kernel void
+tensor_append_bf16_kv(const device float* input_keys [[buffer(0)]], const device float* input_values [[buffer(1)]],
+                      const device uint& first [[buffer(2)]], device bfloat* keys [[buffer(3)]],
+                      device bfloat* values [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                      constant uint2& p [[buffer(6)]], uint2 i [[thread_position_in_grid]]) {
     if (first >= p.y || i.y >= p.y - first) {
         if (i.x == 0) {
             tensor_graph_check(NAN, status);
@@ -7018,14 +7902,16 @@ kernel void tensor_append_bf16_kv(
     }
 }
 
-kernel void tensor_commit_bf16_kv(
-    const device bfloat* tail_keys [[buffer(0)]], const device bfloat* tail_values [[buffer(1)]],
-    const device uint& first [[buffer(2)]], const device uint& committed [[buffer(3)]],
-    device bfloat* keys [[buffer(4)]], device bfloat* values [[buffer(5)]],
-    device atomic_uint* status [[buffer(6)]], const device uint* path [[buffer(7)]], constant uint4& p [[buffer(8)]],
-    uint2 i [[thread_position_in_grid]]) {
+kernel void
+tensor_commit_bf16_kv(const device bfloat* tail_keys [[buffer(0)]], const device bfloat* tail_values [[buffer(1)]],
+                      const device uint& first [[buffer(2)]], const device uint& committed [[buffer(3)]],
+                      device bfloat* keys [[buffer(4)]], device bfloat* values [[buffer(5)]],
+                      device atomic_uint* status [[buffer(6)]], const device uint* path [[buffer(7)]],
+                      constant uint4& p [[buffer(8)]], uint2 i [[thread_position_in_grid]]) {
     if (first >= p.y || committed > min(p.z, p.y - first)) {
-        if (all(i == 0)) tensor_graph_check(NAN, status);
+        if (all(i == 0)) {
+            tensor_graph_check(NAN, status);
+        }
         return;
     }
     if (i.x < p.x && i.y < committed) {
@@ -7041,18 +7927,24 @@ inline char tensor_int8_kv_code(float value, float maximum) {
 
 // Quantize a contiguous BF16 tail. A selected path addresses rows in the
 // tentative buffer, while the output always advances in accepted order.
-kernel void tensor_commit_int8_kv_bf16(
-    const device bfloat* input_keys [[buffer(0)]], const device bfloat* input_values [[buffer(1)]],
-    const device uint& first [[buffer(2)]], device char* keys [[buffer(3)]], device char* values [[buffer(4)]],
-    device float* key_scales [[buffer(5)]], device float* value_scales [[buffer(6)]],
-    device atomic_uint* status [[buffer(7)]], const device uint& committed [[buffer(8)]],
-    const device uint* path [[buffer(9)]], constant uint4& shape [[buffer(10)]], constant uint& mode [[buffer(11)]],
-    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_commit_int8_kv_bf16(const device bfloat* input_keys [[buffer(0)]],
+                           const device bfloat* input_values [[buffer(1)]], const device uint& first [[buffer(2)]],
+                           device char* keys [[buffer(3)]], device char* values [[buffer(4)]],
+                           device float* key_scales [[buffer(5)]], device float* value_scales [[buffer(6)]],
+                           device atomic_uint* status [[buffer(7)]], const device uint& committed [[buffer(8)]],
+                           const device uint* path [[buffer(9)]], constant uint4& shape [[buffer(10)]],
+                           constant uint& mode [[buffer(11)]], uint2 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
     const uint width = shape.x, heads = shape.y, capacity = shape.z, rows = shape.w;
-    if ((mode & 1u) && group.y >= committed) return;
+    if ((mode & 1u) && group.y >= committed) {
+        return;
+    }
     const uint row = mode & 2u ? path[group.y] : group.y;
     if (first >= capacity || group.y >= capacity - first || row >= rows) {
-        if (lane == 0) tensor_graph_check(NAN, status);
+        if (lane == 0) {
+            tensor_graph_check(NAN, status);
+        }
         return;
     }
     const ulong source = (ulong(row) * heads + group.x) * width;
@@ -7081,12 +7973,13 @@ kernel void tensor_commit_int8_kv_bf16(
     }
 }
 
-kernel void tensor_append_int8_kv(
-    const device float* input_keys [[buffer(0)]], const device float* input_values [[buffer(1)]],
-    const device uint& first [[buffer(2)]], device char* keys [[buffer(3)]], device char* values [[buffer(4)]],
-    device float* key_scales [[buffer(5)]], device float* value_scales [[buffer(6)]],
-    device atomic_uint* status [[buffer(7)]], constant uint4& p [[buffer(8)]],
-    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_append_int8_kv(const device float* input_keys [[buffer(0)]], const device float* input_values [[buffer(1)]],
+                      const device uint& first [[buffer(2)]], device char* keys [[buffer(3)]],
+                      device char* values [[buffer(4)]], device float* key_scales [[buffer(5)]],
+                      device float* value_scales [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
+                      constant uint4& p [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     if (first >= p.z || group.y >= p.z - first) {
         if (lane == 0) {
             tensor_graph_check(NAN, status);
@@ -7120,11 +8013,12 @@ kernel void tensor_append_int8_kv(
     }
 }
 
-kernel void tensor_unpack_int8_kv(
-    const device char4* keys [[buffer(0)]], const device char4* values [[buffer(1)]],
-    const device float* key_scales [[buffer(2)]], const device float* value_scales [[buffer(3)]],
-    const device uint& first [[buffer(4)]], device half4* out_keys [[buffer(5)]], device half4* out_values [[buffer(6)]],
-    constant uint4& p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_unpack_int8_kv(const device char4* keys [[buffer(0)]], const device char4* values [[buffer(1)]],
+                      const device float* key_scales [[buffer(2)]], const device float* value_scales [[buffer(3)]],
+                      const device uint& first [[buffer(4)]], device half4* out_keys [[buffer(5)]],
+                      device half4* out_values [[buffer(6)]], constant uint4& p [[buffer(7)]],
+                      uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (first >= p.z || p.w > p.z - first || group.y >= first + p.w) {
         return;
     }
@@ -7144,12 +8038,11 @@ inline uint tensor_vector_gqa_count(const device uint* history, uint capacity, b
 // A SIMD group owns one query head and one key range. It keeps the online
 // softmax statistics and the value numerator in registers.
 template <uint Width, bool Int8, typename CacheVector>
-inline void tensor_vector_gqa_range(
-    const device float4* query, const device CacheVector* keys, const device CacheVector* values,
-    const device uint* history, device float4* output, device float2* statistics,
-    uint4 p, uint4 split, uint row, uint head, uint part, uint lane,
-    const device float* key_scales, const device float* value_scales,
-    const device uint* pages, uint page_layout) {
+inline void
+tensor_vector_gqa_range(const device float4* query, const device CacheVector* keys, const device CacheVector* values,
+                        const device uint* history, device float4* output, device float2* statistics, uint4 p,
+                        uint4 split, uint row, uint head, uint part, uint lane, const device float* key_scales,
+                        const device float* value_scales, const device uint* pages, uint page_layout) {
     constexpr uint vectors = Width / 4, vectors_per_lane = vectors / 32;
     const bool indexed = split.w & 1u;
     const bool explicit_indices = indexed && !(history[0] & 0x80000000u);
@@ -7163,7 +8056,7 @@ inline void tensor_vector_gqa_range(
     const auto k = keys + kv_head * vectors + lane;
     const auto v = values + kv_head * vectors + lane;
     float4 q[vectors_per_lane], acc[vectors_per_lane] = {};
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < vectors_per_lane; ++i) {
         q[i] = query[head * vectors + lane + i * 32];
     }
@@ -7190,7 +8083,7 @@ inline void tensor_vector_gqa_range(
         }
         const ulong offset = ulong(key) * cache_stride;
         float score = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < vectors_per_lane; ++i) {
             score += dot(q[i], float4(k[offset + i * 32]));
         }
@@ -7213,7 +8106,7 @@ inline void tensor_vector_gqa_range(
         if constexpr (Int8) {
             value_weight *= value_scales[scale_index];
         }
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < vectors_per_lane; ++i) {
             acc[i] = fma(float4(v[offset + i * 32]), value_weight, acc[i] * old);
         }
@@ -7222,7 +8115,7 @@ inline void tensor_vector_gqa_range(
     if (lane == 0) {
         statistics[slot] = float2(maximum, sum);
     }
-    #pragma unroll
+#pragma unroll
     for (uint i = 0; i < vectors_per_lane; ++i) {
         output[slot * vectors + lane + i * 32] = acc[i];
     }
@@ -7230,21 +8123,25 @@ inline void tensor_vector_gqa_range(
 
 // One SIMD group resolves a page of logits before narrowing its probabilities for PV.
 template <uint Width, bool Tail = false>
-inline void tensor_paged_gqa_range(
-    const device float4* query, const device bfloat4* keys, const device bfloat4* values,
-    const device uint* history, device float4* output, device float2* statistics,
-    uint4 p, uint4 split, uint row, uint head, uint part, uint lane,
-    const device uint* pages, uint page_layout, const device bfloat4* tail_keys = nullptr,
-    const device bfloat4* tail_values = nullptr, uint first = 0, uint tail_rows = 0) {
+inline void
+tensor_paged_gqa_range(const device float4* query, const device bfloat4* keys, const device bfloat4* values,
+                       const device uint* history, device float4* output, device float2* statistics, uint4 p,
+                       uint4 split, uint row, uint head, uint part, uint lane, const device uint* pages,
+                       uint page_layout, const device bfloat4* tail_keys = nullptr,
+                       const device bfloat4* tail_values = nullptr, uint first = 0, uint tail_rows = 0) {
     constexpr uint vectors = Width / 4, vectors_per_lane = vectors / 32;
     const bool indexed = split.w & 1u, explicit_indices = indexed && !(history[0] & 0x80000000u);
     const uint count = tensor_vector_gqa_count(history, p.x, indexed);
     const uint start = part * split.x;
-    if (count > p.x || start >= count) return;
+    if (count > p.x || start >= count) {
+        return;
+    }
     const uint end = min(start + split.x, count);
     const uint stride = p.z / 4, kv_head = head / p.w;
     float4 q[vectors_per_lane];
-    for (uint i = 0; i < vectors_per_lane; ++i) q[i] = query[head * vectors + lane + i * 32];
+    for (uint i = 0; i < vectors_per_lane; ++i) {
+        q[i] = query[head * vectors + lane + i * 32];
+    }
     float maximum = -INFINITY, sum = 0.f;
     float4 acc[vectors_per_lane] = {};
     for (uint page = start; page < end; page += 32) {
@@ -7266,131 +8163,232 @@ inline void tensor_paged_gqa_range(
                 physical = 0;
             }
             offsets[i] = tentative ? ((physical - first) | 0x80000000u) : physical;
-            const auto key = (tentative ? tail_keys + ulong(physical - first) * stride
-                                        : keys + ulong(physical) * stride) + kv_head * vectors + lane;
+            const auto key =
+                (tentative ? tail_keys + ulong(physical - first) * stride : keys + ulong(physical) * stride) +
+                kv_head * vectors + lane;
             float dot_product = 0.f;
-            for (uint d = 0; d < vectors_per_lane; ++d) dot_product += dot(q[d], float4(key[d * 32]));
+            for (uint d = 0; d < vectors_per_lane; ++d) {
+                dot_product += dot(q[d], float4(key[d * 32]));
+            }
             const float scaled = simd_sum(dot_product) * rsqrt(float(Width));
-            if (lane == i) score = scaled;
+            if (lane == i) {
+                score = scaled;
+            }
         }
         const float next = max(maximum, simd_max(score));
         const float keep = maximum == next ? 1.f : fast::exp(maximum - next);
         const float probability = lane < live ? fast::exp(score - next) : 0.f;
         // An eight-token span contributes its ordered FP32 sum to the page mass.
         float mass = 0.f;
-        for (uint i = 0; i < 8; ++i) mass += simd_shuffle(probability, (lane % 4) * 8 + i);
+        for (uint i = 0; i < 8; ++i) {
+            mass += simd_shuffle(probability, (lane % 4) * 8 + i);
+        }
         mass += simd_shuffle_xor(mass, 1);
         mass += simd_shuffle_xor(mass, 2);
         sum = sum * keep + mass;
         maximum = next;
-        for (uint d = 0; d < vectors_per_lane; ++d) acc[d] *= keep;
+        for (uint d = 0; d < vectors_per_lane; ++d) {
+            acc[d] *= keep;
+        }
         for (uint i = 0; i < live; ++i) {
             const float weight = float(bfloat(simd_shuffle(probability, i)));
             const uint offset = offsets[i];
             const auto value = (Tail && (offset & 0x80000000u) ? tail_values + ulong(offset & 0x7fffffffu) * stride
-                                                               : values + ulong(offset) * stride) + kv_head * vectors + lane;
-            for (uint d = 0; d < vectors_per_lane; ++d) acc[d] = fma(float4(value[d * 32]), weight, acc[d]);
+                                                               : values + ulong(offset) * stride) +
+                               kv_head * vectors + lane;
+            for (uint d = 0; d < vectors_per_lane; ++d) {
+                acc[d] = fma(float4(value[d * 32]), weight, acc[d]);
+            }
         }
     }
     const ulong slot = (ulong(row) * split.z + head) * split.y + part;
-    if (lane == 0) statistics[slot] = float2(maximum, sum);
-    for (uint i = 0; i < vectors_per_lane; ++i) output[slot * vectors + lane + i * 32] = acc[i];
+    if (lane == 0) {
+        statistics[slot] = float2(maximum, sum);
+    }
+    for (uint i = 0; i < vectors_per_lane; ++i) {
+        output[slot * vectors + lane + i * 32] = acc[i];
+    }
 }
 
 template <bool Int8, typename CacheVector>
-inline void tensor_vector_gqa_partial_impl(
-    const device float4* q, const device CacheVector* keys, const device CacheVector* values,
-    const device uint* history, device float4* partial, device float2* statistics,
-    uint4 p, uint4 split, uint3 grid, uint simd, uint lane,
-    const device float* key_scales, const device float* value_scales,
-    const device uint* pages, uint page_layout) {
+inline void
+tensor_vector_gqa_partial_impl(const device float4* q, const device CacheVector* keys, const device CacheVector* values,
+                               const device uint* history, device float4* partial, device float2* statistics, uint4 p,
+                               uint4 split, uint3 grid, uint simd, uint lane, const device float* key_scales,
+                               const device float* value_scales, const device uint* pages, uint page_layout) {
     const uint part = grid.y * 4 + simd;
     if (part >= split.y) {
         return;
     }
     if constexpr (is_same<CacheVector, bfloat4>::value) {
         if (split.w & 16u) {
-            tensor_paged_gqa_range<256>(q, keys, values, history, partial, statistics, p, split, grid.z, grid.x,
-                                        part, lane, pages, page_layout);
+            tensor_paged_gqa_range<256>(q,
+                                        keys,
+                                        values,
+                                        history,
+                                        partial,
+                                        statistics,
+                                        p,
+                                        split,
+                                        grid.z,
+                                        grid.x,
+                                        part,
+                                        lane,
+                                        pages,
+                                        page_layout);
             return;
         }
     }
     if (p.y == 256) {
-        tensor_vector_gqa_range<256, Int8>(q, keys, values, history, partial, statistics, p, split, grid.z, grid.x,
-                                           part, lane, key_scales, value_scales, pages, page_layout);
+        tensor_vector_gqa_range<256, Int8>(q,
+                                           keys,
+                                           values,
+                                           history,
+                                           partial,
+                                           statistics,
+                                           p,
+                                           split,
+                                           grid.z,
+                                           grid.x,
+                                           part,
+                                           lane,
+                                           key_scales,
+                                           value_scales,
+                                           pages,
+                                           page_layout);
     } else {
-        tensor_vector_gqa_range<128, Int8>(q, keys, values, history, partial, statistics, p, split, grid.z, grid.x,
-                                           part, lane, key_scales, value_scales, pages, page_layout);
+        tensor_vector_gqa_range<128, Int8>(q,
+                                           keys,
+                                           values,
+                                           history,
+                                           partial,
+                                           statistics,
+                                           p,
+                                           split,
+                                           grid.z,
+                                           grid.x,
+                                           part,
+                                           lane,
+                                           key_scales,
+                                           value_scales,
+                                           pages,
+                                           page_layout);
     }
 }
 
-#define TENSOR_VECTOR_GQA_16(Name, CacheVector)                                                                       \
-kernel void Name(                                                                                                    \
-    const device float4* q0 [[buffer(0)]], const device float4* q1 [[buffer(1)]], const device float4* q2 [[buffer(2)]], \
-    const device float4* q3 [[buffer(3)]],                                                                            \
-    const device CacheVector* keys [[buffer(4)]], const device CacheVector* values [[buffer(5)]],                       \
-    const device uint* h0 [[buffer(6)]], const device uint* h1 [[buffer(7)]], const device uint* h2 [[buffer(8)]],       \
-    const device uint* h3 [[buffer(9)]],                                                                               \
-    device float4* partial [[buffer(10)]], device float2* statistics [[buffer(11)]],                                    \
-    const device uint* pages [[buffer(12)]], constant uint4& p [[buffer(13)]],                                         \
-    constant uint4& split [[buffer(14)]], constant uint& page_layout [[buffer(15)]],                                    \
-    uint3 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],                         \
-    uint lane [[thread_index_in_simdgroup]]) {                                                                        \
-    tensor_vector_gqa_partial_impl<false>(tensor_select_row(q0, q1, q2, q3, grid.z), keys, values,                              \
-        tensor_select_row(h0, h1, h2, h3, grid.z), partial, statistics, p, split, grid, simd, lane, nullptr, nullptr,       \
-        pages, page_layout);                                                                                          \
-}
+#define TENSOR_VECTOR_GQA_16(Name, CacheVector)                                                                        \
+    kernel void Name(const device float4* q0 [[buffer(0)]],                                                            \
+                     const device float4* q1 [[buffer(1)]],                                                            \
+                     const device float4* q2 [[buffer(2)]],                                                            \
+                     const device float4* q3 [[buffer(3)]],                                                            \
+                     const device CacheVector* keys [[buffer(4)]],                                                     \
+                     const device CacheVector* values [[buffer(5)]],                                                   \
+                     const device uint* h0 [[buffer(6)]],                                                              \
+                     const device uint* h1 [[buffer(7)]],                                                              \
+                     const device uint* h2 [[buffer(8)]],                                                              \
+                     const device uint* h3 [[buffer(9)]],                                                              \
+                     device float4* partial [[buffer(10)]],                                                            \
+                     device float2* statistics [[buffer(11)]],                                                         \
+                     const device uint* pages [[buffer(12)]],                                                          \
+                     constant uint4& p [[buffer(13)]],                                                                 \
+                     constant uint4& split [[buffer(14)]],                                                             \
+                     constant uint& page_layout [[buffer(15)]],                                                        \
+                     uint3 grid [[threadgroup_position_in_grid]],                                                      \
+                     uint simd [[simdgroup_index_in_threadgroup]],                                                     \
+                     uint lane [[thread_index_in_simdgroup]]) {                                                        \
+        tensor_vector_gqa_partial_impl<false>(tensor_select_row(q0, q1, q2, q3, grid.z),                               \
+                                              keys,                                                                    \
+                                              values,                                                                  \
+                                              tensor_select_row(h0, h1, h2, h3, grid.z),                               \
+                                              partial,                                                                 \
+                                              statistics,                                                              \
+                                              p,                                                                       \
+                                              split,                                                                   \
+                                              grid,                                                                    \
+                                              simd,                                                                    \
+                                              lane,                                                                    \
+                                              nullptr,                                                                 \
+                                              nullptr,                                                                 \
+                                              pages,                                                                   \
+                                              page_layout);                                                            \
+    }
 TENSOR_VECTOR_GQA_16(tensor_vector_gqa_partial, half4)
 TENSOR_VECTOR_GQA_16(tensor_vector_gqa_partial_bf16, bfloat4)
 #undef TENSOR_VECTOR_GQA_16
 
 kernel void tensor_vector_gqa_partial_bf16_tail(
-    const device float4* q0 [[buffer(0)]], const device float4* q1 [[buffer(1)]],
-    const device float4* q2 [[buffer(2)]], const device float4* q3 [[buffer(3)]],
-    const device bfloat4* keys [[buffer(4)]], const device bfloat4* values [[buffer(5)]],
-    const device uint* h0 [[buffer(6)]], const device uint* h1 [[buffer(7)]],
-    const device uint* h2 [[buffer(8)]], const device uint* h3 [[buffer(9)]],
+    const device float4* q0 [[buffer(0)]], const device float4* q1 [[buffer(1)]], const device float4* q2 [[buffer(2)]],
+    const device float4* q3 [[buffer(3)]], const device bfloat4* keys [[buffer(4)]],
+    const device bfloat4* values [[buffer(5)]], const device uint* h0 [[buffer(6)]],
+    const device uint* h1 [[buffer(7)]], const device uint* h2 [[buffer(8)]], const device uint* h3 [[buffer(9)]],
     device float4* partial [[buffer(10)]], device float2* statistics [[buffer(11)]],
     const device uint* pages [[buffer(12)]], const device bfloat4* tail_keys [[buffer(13)]],
     const device bfloat4* tail_values [[buffer(14)]], const device uint& first [[buffer(15)]],
-    constant uint4& p [[buffer(16)]], constant uint4& split [[buffer(17)]],
-    constant uint2& tail [[buffer(18)]], uint3 grid [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constant uint4& p [[buffer(16)]], constant uint4& split [[buffer(17)]], constant uint2& tail [[buffer(18)]],
+    uint3 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     const uint part = grid.y * 4 + simd;
     if (part < split.y) {
-        tensor_paged_gqa_range<256, true>(tensor_select_row(q0, q1, q2, q3, grid.z), keys, values,
-            tensor_select_row(h0, h1, h2, h3, grid.z), partial, statistics, p, split, grid.z, grid.x, part,
-            lane, pages, tail.x, tail_keys, tail_values, first, tail.y);
+        tensor_paged_gqa_range<256, true>(tensor_select_row(q0, q1, q2, q3, grid.z),
+                                          keys,
+                                          values,
+                                          tensor_select_row(h0, h1, h2, h3, grid.z),
+                                          partial,
+                                          statistics,
+                                          p,
+                                          split,
+                                          grid.z,
+                                          grid.x,
+                                          part,
+                                          lane,
+                                          pages,
+                                          tail.x,
+                                          tail_keys,
+                                          tail_values,
+                                          first,
+                                          tail.y);
     }
 }
 
-kernel void tensor_vector_gqa_partial_int8(
-    const device float4* q0 [[buffer(0)]], const device float4* q1 [[buffer(1)]], const device float4* q2 [[buffer(2)]],
-    const device float4* q3 [[buffer(3)]],
-    const device char4* keys [[buffer(4)]], const device char4* values [[buffer(5)]],
-    const device uint* h0 [[buffer(6)]], const device uint* h1 [[buffer(7)]], const device uint* h2 [[buffer(8)]],
-    const device uint* h3 [[buffer(9)]],
-    device float4* partial [[buffer(10)]], device float2* statistics [[buffer(11)]],
-    const device float* key_scales [[buffer(12)]], const device float* value_scales [[buffer(13)]],
-    const device uint* pages [[buffer(14)]], constant uint4& p [[buffer(15)]],
-    constant uint4& split [[buffer(16)]], constant uint& page_layout [[buffer(17)]],
-    uint3 grid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    tensor_vector_gqa_partial_impl<true>(tensor_select_row(q0, q1, q2, q3, grid.z), keys, values,
-        tensor_select_row(h0, h1, h2, h3, grid.z), partial, statistics, p, split, grid, simd, lane,
-        key_scales, value_scales, pages, page_layout);
+kernel void
+tensor_vector_gqa_partial_int8(const device float4* q0 [[buffer(0)]], const device float4* q1 [[buffer(1)]],
+                               const device float4* q2 [[buffer(2)]], const device float4* q3 [[buffer(3)]],
+                               const device char4* keys [[buffer(4)]], const device char4* values [[buffer(5)]],
+                               const device uint* h0 [[buffer(6)]], const device uint* h1 [[buffer(7)]],
+                               const device uint* h2 [[buffer(8)]], const device uint* h3 [[buffer(9)]],
+                               device float4* partial [[buffer(10)]], device float2* statistics [[buffer(11)]],
+                               const device float* key_scales [[buffer(12)]],
+                               const device float* value_scales [[buffer(13)]], const device uint* pages [[buffer(14)]],
+                               constant uint4& p [[buffer(15)]], constant uint4& split [[buffer(16)]],
+                               constant uint& page_layout [[buffer(17)]], uint3 grid [[threadgroup_position_in_grid]],
+                               uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    tensor_vector_gqa_partial_impl<true>(tensor_select_row(q0, q1, q2, q3, grid.z),
+                                         keys,
+                                         values,
+                                         tensor_select_row(h0, h1, h2, h3, grid.z),
+                                         partial,
+                                         statistics,
+                                         p,
+                                         split,
+                                         grid,
+                                         simd,
+                                         lane,
+                                         key_scales,
+                                         value_scales,
+                                         pages,
+                                         page_layout);
 }
 
-kernel void tensor_vector_gqa_merge(
-    const device float4* partial [[buffer(0)]], const device float2* statistics [[buffer(1)]],
-    const device uint* h0 [[buffer(2)]], const device uint* h1 [[buffer(3)]], const device uint* h2 [[buffer(4)]],
-    const device uint* h3 [[buffer(5)]],
-    device float4* y0 [[buffer(6)]], device float4* y1 [[buffer(7)]], device float4* y2 [[buffer(8)]],
-    device float4* y3 [[buffer(9)]],
-    const device float4* g0 [[buffer(10)]], const device float4* g1 [[buffer(11)]], const device float4* g2 [[buffer(12)]],
-    const device float4* g3 [[buffer(13)]],
-    constant uint4& p [[buffer(14)]], constant uint4& split [[buffer(15)]],
-    uint2 grid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_vector_gqa_merge(const device float4* partial [[buffer(0)]], const device float2* statistics [[buffer(1)]],
+                        const device uint* h0 [[buffer(2)]], const device uint* h1 [[buffer(3)]],
+                        const device uint* h2 [[buffer(4)]], const device uint* h3 [[buffer(5)]],
+                        device float4* y0 [[buffer(6)]], device float4* y1 [[buffer(7)]],
+                        device float4* y2 [[buffer(8)]], device float4* y3 [[buffer(9)]],
+                        const device float4* g0 [[buffer(10)]], const device float4* g1 [[buffer(11)]],
+                        const device float4* g2 [[buffer(12)]], const device float4* g3 [[buffer(13)]],
+                        constant uint4& p [[buffer(14)]], constant uint4& split [[buffer(15)]],
+                        uint2 grid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const bool indexed = split.w & 1u, gated = split.w & 2u;
     const uint count = tensor_vector_gqa_count(tensor_select_row(h0, h1, h2, h3, grid.y), p.x, indexed);
     const uint vectors = p.y / 4;
@@ -7419,13 +8417,17 @@ kernel void tensor_vector_gqa_merge(
             sum += factor * stat.y;
         }
         sum = simd_sum(sum);
-        if (tid == 0 && !ordered) denominator = sum;
+        if (tid == 0 && !ordered) {
+            denominator = sum;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ordered) {
         if (tid == 0) {
             float sum = 0.f;
-            for (uint i = 0; i < active; ++i) sum += weights[i] * statistics[start + i].y;
+            for (uint i = 0; i < active; ++i) {
+                sum += weights[i] * statistics[start + i].y;
+            }
             denominator = sum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7439,15 +8441,23 @@ kernel void tensor_vector_gqa_merge(
         if (gated) {
             const auto x = tensor_select_row(g0, g1, g2, g3, grid.y)[(2 * grid.x + 1) * vectors + tid];
             if (split.w & 8u) {
-                if (split.w & 16u) result = float4(bfloat4(result));
-                result = float4(tensor_rounded_sigmoid_gate_fp32(result.x, x.x), tensor_rounded_sigmoid_gate_fp32(result.y, x.y),
-                                tensor_rounded_sigmoid_gate_fp32(result.z, x.z), tensor_rounded_sigmoid_gate_fp32(result.w, x.w));
+                if (split.w & 16u) {
+                    result = float4(bfloat4(result));
+                }
+                result = float4(tensor_rounded_sigmoid_gate_fp32(result.x, x.x),
+                                tensor_rounded_sigmoid_gate_fp32(result.y, x.y),
+                                tensor_rounded_sigmoid_gate_fp32(result.z, x.z),
+                                tensor_rounded_sigmoid_gate_fp32(result.w, x.w));
             } else if (split.w & 4u) {
-                result = float4(tensor_bf16_sigmoid_gate(result.x, x.x), tensor_bf16_sigmoid_gate(result.y, x.y),
-                                tensor_bf16_sigmoid_gate(result.z, x.z), tensor_bf16_sigmoid_gate(result.w, x.w));
+                result = float4(tensor_bf16_sigmoid_gate(result.x, x.x),
+                                tensor_bf16_sigmoid_gate(result.y, x.y),
+                                tensor_bf16_sigmoid_gate(result.z, x.z),
+                                tensor_bf16_sigmoid_gate(result.w, x.w));
             } else {
-                result *= float4(tensor_graph_sigmoid(x.x), tensor_graph_sigmoid(x.y),
-                                 tensor_graph_sigmoid(x.z), tensor_graph_sigmoid(x.w));
+                result *= float4(tensor_graph_sigmoid(x.x),
+                                 tensor_graph_sigmoid(x.y),
+                                 tensor_graph_sigmoid(x.z),
+                                 tensor_graph_sigmoid(x.w));
             }
         }
         output[tid] = result;
@@ -7460,32 +8470,39 @@ kernel void tensor_add_short_affine_experts_fp32(
     const device float* weights [[buffer(2)]], const device float* shared_gate [[buffer(3)]],
     device float* residual [[buffer(4)]], const device float* injection [[buffer(5)]],
     device atomic_uint* status [[buffer(6)]], constant uint4& p [[buffer(7)]], uint2 i [[thread_position_in_grid]]) {
-    if (i.x >= p.x) return;
+    if (i.x >= p.x) {
+        return;
+    }
     const uint row = i.y * (p.y + 1);
     float value = 0.f;
     for (uint slot = 0; slot < p.y; ++slot) {
         const uint j = inverse[row + slot];
-        if (j == UINT_MAX) continue;
+        if (j == UINT_MAX) {
+            continue;
+        }
         const float weight = weights[i.y * p.y + slot], x = float(output[ulong(j) * p.x + i.x]);
         value = fma(weight, x, value);
     }
     const float shared = 1.f / (1.f + fast::exp2(-1.44269504089f * shared_gate[i.y]));
     const float x = float(output[ulong(inverse[row + p.y]) * p.x + i.x]);
     value = fma(shared, x, value);
-    if (p.z) reinterpret_cast<device bfloat*>(residual)[ulong(i.y) * p.x + i.x] = bfloat(value);
-    else tensor_add_stream_residual_fp32_impl(residual, float(bfloat(value)), injection, status, 4, p.x, i);
+    if (p.z) {
+        reinterpret_cast<device bfloat*>(residual)[ulong(i.y) * p.x + i.x] = bfloat(value);
+    } else {
+        tensor_add_stream_residual_fp32_impl(residual, float(bfloat(value)), injection, status, 4, p.x, i);
+    }
 }
 
 // Packed verification rows dispatch one group per stream. Other layouts
 // keep four streams in one group. Both fold the same eight SIMD sums per stream.
 template <bool AddBranch, bool PackedOnly, class Branch>
-inline void tensor_short_stream_injection(
-    device float* residual, const device uchar* gain, const device float* injection,
-    device float* output, device bfloat* packed, device float* dots, device atomic_uint* status,
-    const device Branch* branch, const device float* factors, uint mode, uint token, uint tid,
-    uint sg, uint lane, threadgroup float4* scratch, uint stream_id = 0,
-    device coherent(device) float* parts = nullptr, device atomic_uint* counters = nullptr,
-    threadgroup uint* arrival = nullptr) {
+inline void
+tensor_short_stream_injection(device float* residual, const device uchar* gain, const device float* injection,
+                              device float* output, device bfloat* packed, device float* dots,
+                              device atomic_uint* status, const device Branch* branch, const device float* factors,
+                              uint mode, uint token, uint tid, uint sg, uint lane, threadgroup float4* scratch,
+                              uint stream_id = 0, device coherent(device) float* parts = nullptr,
+                              device atomic_uint* counters = nullptr, threadgroup uint* arrival = nullptr) {
 #pragma clang fp reassociate(off) contract(off)
     constexpr uint width = 2048, streams = 4, stride = 256, row = streams * width;
     const uint stream = PackedOnly ? stream_id : tid / stride, column = tid % stride, base = token * row;
@@ -7508,31 +8525,45 @@ inline void tensor_short_stream_injection(
         squares += x * x;
     }
     const float sum = simd_sum(squares);
-    if (!lane) scratch[sg].x = sum;
+    if (!lane) {
+        scratch[sg].x = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total = 0.f;
-    for (uint i = 0; i < 8; ++i) total += scratch[(PackedOnly ? 0 : stream * 8) + i].x;
+    for (uint i = 0; i < 8; ++i) {
+        total += scratch[(PackedOnly ? 0 : stream * 8) + i].x;
+    }
     const float scale = rsqrt(total / float(width) + 1e-6f);
     float4 accum = 0.f;
     for (uint i = 0; i < width / stride; ++i) {
         const uint c = stream * width + column + i * stride;
         const float x = (values[i] * scale) * (1.f + tensor_graph_bf16(gain, c));
         packed[base + c] = bfloat(x);
-        if constexpr (!PackedOnly) output[base + c] = x;
-        for (uint j = 0; j < streams; ++j) accum[j] += injection[j * row + c] * x;
+        if constexpr (!PackedOnly) {
+            output[base + c] = x;
+        }
+        for (uint j = 0; j < streams; ++j) {
+            accum[j] += injection[j * row + c] * x;
+        }
     }
     const float4 sums = simd_sum(accum);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!lane) scratch[sg] = sums;
+    if (!lane) {
+        scratch[sg] = sums;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (PackedOnly) {
         parts += token * streams * streams;
         float own = 0.f;
         if (tid < streams) {
-            for (uint i = 0; i < 8; ++i) own += scratch[i][tid];
+            for (uint i = 0; i < 8; ++i) {
+                own += scratch[i][tid];
+            }
             parts[stream * streams + tid] = own;
         }
-        if (!split_arrive_last(counters + token, streams, tid, arrival)) return;
+        if (!split_arrive_last(counters + token, streams, tid, arrival)) {
+            return;
+        }
         if (tid < streams) {
             const float dot = split_sum(own, stream, streams, [&](uint s) { return parts[s * streams + tid]; });
             tensor_graph_check(dot, status);
@@ -7545,7 +8576,9 @@ inline void tensor_short_stream_injection(
         float dot = 0.f;
         for (uint s = 0; s < streams; ++s) {
             float part = 0.f;
-            for (uint i = 0; i < 8; ++i) part += scratch[s * 8 + i][tid];
+            for (uint i = 0; i < 8; ++i) {
+                part += scratch[s * 8 + i][tid];
+            }
             dot += part;
         }
         tensor_graph_check(dot, status);
@@ -7555,29 +8588,47 @@ inline void tensor_short_stream_injection(
 
 kernel void tensor_stream_residual_bf16_rms_inject_packed(
     device float* residual [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    const device float* injection [[buffer(2)]], device bfloat* packed [[buffer(3)]],
-    device float* dots [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    const device bfloat* branch [[buffer(6)]], const device float* factors [[buffer(7)]],
-    constant uint& mode [[buffer(10)]], device coherent(device) float* parts [[buffer(8)]],
-    device atomic_uint* counters [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    const device float* injection [[buffer(2)]], device bfloat* packed [[buffer(3)]], device float* dots [[buffer(4)]],
+    device atomic_uint* status [[buffer(5)]], const device bfloat* branch [[buffer(6)]],
+    const device float* factors [[buffer(7)]], constant uint& mode [[buffer(10)]],
+    device coherent(device) float* parts [[buffer(8)]], device atomic_uint* counters [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float4 scratch[8];
     threadgroup uint arrival;
-    tensor_short_stream_injection<true, true>(residual, gain, injection, nullptr, packed, dots, status,
-                                              branch, factors, mode, group.y, tid, sg, lane, scratch,
-                                              group.x, parts, counters, &arrival);
+    tensor_short_stream_injection<true, true>(residual,
+                                              gain,
+                                              injection,
+                                              nullptr,
+                                              packed,
+                                              dots,
+                                              status,
+                                              branch,
+                                              factors,
+                                              mode,
+                                              group.y,
+                                              tid,
+                                              sg,
+                                              lane,
+                                              scratch,
+                                              group.x,
+                                              parts,
+                                              counters,
+                                              &arrival);
 }
 
 template <bool AddBranch, class Branch>
-kernel void tensor_stream_rms_bf16_affine_injection(
-    device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
-    const device float* injection [[buffer(2)]], device float* output [[buffer(3)]],
-    device bfloat* packed [[buffer(4)]], device float* dots [[buffer(5)]],
-    device atomic_uint* status [[buffer(6)]], const device Branch* branch [[buffer(7)]], const device float* factors [[buffer(8)]],
-    constant uint2& config [[buffer(9)]],
-    uint token [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_stream_rms_bf16_affine_injection(device float* input [[buffer(0)]], const device uchar* gain [[buffer(1)]],
+                                        const device float* injection [[buffer(2)]], device float* output [[buffer(3)]],
+                                        device bfloat* packed [[buffer(4)]], device float* dots [[buffer(5)]],
+                                        device atomic_uint* status [[buffer(6)]],
+                                        const device Branch* branch [[buffer(7)]],
+                                        const device float* factors [[buffer(8)]], constant uint2& config [[buffer(9)]],
+                                        uint token [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint streams = 4;
     const uint width = config.x;
     const bool coefficients = config.y & 1u;
@@ -7598,19 +8649,27 @@ kernel void tensor_stream_rms_bf16_affine_injection(
         for (uint i = 0; i < 8; ++i) {
             const uint d = tid + i * 256;
             float4 v;
-            for (uint q = 0; q < streams; ++q) v[q] = input[start + q * 2048 + d];
+            for (uint q = 0; q < streams; ++q) {
+                v[q] = input[start + q * 2048 + d];
+            }
             if constexpr (AddBranch) {
                 v += float(bfloat(branch[token * 2048 + d])) * scale;
-                for (uint q = 0; q < streams; ++q) input[start + q * 2048 + d] = v[q];
+                for (uint q = 0; q < streams; ++q) {
+                    input[start + q * 2048 + d] = v[q];
+                }
             }
             values[i] = v;
             rms += v * v;
         }
         const float4 squares = simd_sum(rms);
-        if (!lane) scratch[sg] = squares;
+        if (!lane) {
+            scratch[sg] = squares;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float4 total = 0.f;
-        for (uint i = 0; i < 8; ++i) total += scratch[i];
+        for (uint i = 0; i < 8; ++i) {
+            total += scratch[i];
+        }
         const float4 inverse = rsqrt(total / 2048.f + 1e-6f);
         float4 accum = 0.f;
         for (uint q = 0; q < streams; ++q) {
@@ -7619,16 +8678,22 @@ kernel void tensor_stream_rms_bf16_affine_injection(
                 const float v = (values[i][q] * inverse[q]) * (1.f + tensor_graph_bf16(gain, c));
                 packed[start + c] = bfloat(v);
                 output[start + c] = v;
-                for (uint j = 0; j < streams; ++j) accum[j] += injection[j * 8192 + c] * v;
+                for (uint j = 0; j < streams; ++j) {
+                    accum[j] += injection[j * 8192 + c] * v;
+                }
             }
         }
         const float4 sums = simd_sum(accum);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!lane) scratch[sg] = sums;
+        if (!lane) {
+            scratch[sg] = sums;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 4) {
             float dot = 0.f;
-            for (uint i = 0; i < 8; ++i) dot += scratch[i][tid];
+            for (uint i = 0; i < 8; ++i) {
+                dot += scratch[i][tid];
+            }
             tensor_graph_check(dot, status);
             dots[token * 4 + tid] = coefficients ? factor(dot) : dot;
         }
@@ -7636,8 +8701,21 @@ kernel void tensor_stream_rms_bf16_affine_injection(
     }
     if (width == 2048) {
         threadgroup float4 scratch[32];
-        tensor_short_stream_injection<AddBranch, false>(input, gain, injection, output, packed, dots, status,
-                                                        branch, factors, config.y, token, tid, sg, lane, scratch);
+        tensor_short_stream_injection<AddBranch, false>(input,
+                                                        gain,
+                                                        injection,
+                                                        output,
+                                                        packed,
+                                                        dots,
+                                                        status,
+                                                        branch,
+                                                        factors,
+                                                        config.y,
+                                                        token,
+                                                        tid,
+                                                        sg,
+                                                        lane,
+                                                        scratch);
         return;
     }
     // Keep the single-row reduction order. Each quarter uses one branch
@@ -7651,7 +8729,7 @@ kernel void tensor_stream_rms_bf16_affine_injection(
         branch_scale = precomputed ? w : factor(w);
     }
     float squares = 0.f;
-    #pragma unroll 8
+#pragma unroll 8
     for (uint d = column_lane; d < width; d += 256) {
         const ulong at = base + stream * width + d;
         float value = input[at];
@@ -7663,19 +8741,26 @@ kernel void tensor_stream_rms_bf16_affine_injection(
         squares += value * value;
     }
     const float sum = simd_sum(squares);
-    if (!lane) partial[sg] = sum;
-    if constexpr (AddBranch) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    else threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) {
+        partial[sg] = sum;
+    }
+    if constexpr (AddBranch) {
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (!column_lane) {
         float total = 0.f;
-        for (uint i = 0; i < 8; ++i) total += partial[stream * 8 + i];
+        for (uint i = 0; i < 8; ++i) {
+            total += partial[stream * 8 + i];
+        }
         inverse[stream] = rsqrt(total / float(width) + 1e-6f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float accum = 0.f;
     for (uint s = 0; s < streams; ++s) {
         const float scale = inverse[s];
-        #pragma unroll 8
+#pragma unroll 8
         for (uint d = column_lane; d < width; d += 256) {
             const uint column = s * width + d;
             const float normalized = (input[base + column] * scale) * (1.f + tensor_graph_bf16(gain, column));
@@ -7687,40 +8772,58 @@ kernel void tensor_stream_rms_bf16_affine_injection(
         }
     }
     const float dot_sum = simd_sum(accum);
-    if (!lane) partial[sg] = dot_sum;
+    if (!lane) {
+        partial[sg] = dot_sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < streams) {
         float dot = 0.f;
-        for (uint i = 0; i < 8; ++i) dot += partial[tid * 8 + i];
+        for (uint i = 0; i < 8; ++i) {
+            dot += partial[tid * 8 + i];
+        }
         tensor_graph_check(dot, status);
         dots[ulong(token) * streams + tid] = coefficients ? factor(dot) : dot;
     }
 }
 
 
-#define TENSOR_STREAM_INJECTION_SIGNATURE(Branch) \
-    (device float*, const device uchar*, const device float*, device float*, device bfloat*, device float*, \
-     device atomic_uint*, const device Branch*, const device float*, constant uint2&, uint, uint, uint, uint)
+#define TENSOR_STREAM_INJECTION_SIGNATURE(Branch)                                                                      \
+    (device float*,                                                                                                    \
+     const device uchar*,                                                                                              \
+     const device float*,                                                                                              \
+     device float*,                                                                                                    \
+     device bfloat*,                                                                                                   \
+     device float*,                                                                                                    \
+     device atomic_uint*,                                                                                              \
+     const device Branch*,                                                                                             \
+     const device float*,                                                                                              \
+     constant uint2&,                                                                                                  \
+     uint,                                                                                                             \
+     uint,                                                                                                             \
+     uint,                                                                                                             \
+     uint)
 template [[host_name("tensor_stream_rms_bf16_affine_injection")]]
 kernel void tensor_stream_rms_bf16_affine_injection<false, float> TENSOR_STREAM_INJECTION_SIGNATURE(float);
 template [[host_name("tensor_stream_residual_rms_bf16_affine_injection")]]
 kernel void tensor_stream_rms_bf16_affine_injection<true, float> TENSOR_STREAM_INJECTION_SIGNATURE(float);
 template [[host_name("tensor_stream_residual_bf16_rms_affine_injection")]]
-kernel void tensor_stream_rms_bf16_affine_injection<true, bfloat> TENSOR_STREAM_INJECTION_SIGNATURE(bfloat);
+kernel void tensor_stream_rms_bf16_affine_injection<true, bfloat>
+    TENSOR_STREAM_INJECTION_SIGNATURE(bfloat);
 #undef TENSOR_STREAM_INJECTION_SIGNATURE
 
 // Compact an accepted branch into causal row order. Padding is explicitly
 // initialized because downstream packed projections can read the full tile.
-kernel void tensor_select_accepted_rows(
-    const device uchar* input [[buffer(0)]], const device uint* path [[buffer(1)]],
-    const device uint& count [[buffer(2)]], device uchar* output [[buffer(3)]],
-    constant uint& row_bytes [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
+kernel void tensor_select_accepted_rows(const device uchar* input [[buffer(0)]], const device uint* path [[buffer(1)]],
+                                        const device uint& count [[buffer(2)]], device uchar* output [[buffer(3)]],
+                                        constant uint& row_bytes [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
     const uint col = i.x * 16;
-    if (col >= row_bytes) return;
+    if (col >= row_bytes) {
+        return;
+    }
     const uint row = i.y < count ? path[i.y] : 0;
     if (row_bytes % 16 == 0) {
-        reinterpret_cast<device uint4*>(output)[ulong(i.y) * row_bytes / 16 + i.x] = i.y < count
-            ? reinterpret_cast<const device uint4*>(input)[ulong(row) * row_bytes / 16 + i.x] : uint4(0);
+        reinterpret_cast<device uint4*>(output)[ulong(i.y) * row_bytes / 16 + i.x] =
+            i.y < count ? reinterpret_cast<const device uint4*>(input)[ulong(row) * row_bytes / 16 + i.x] : uint4(0);
     } else {
         for (uint j = col; j < min(col + 16, row_bytes); ++j) {
             output[ulong(i.y) * row_bytes + j] = i.y < count ? input[ulong(row) * row_bytes + j] : 0;

@@ -1,9 +1,10 @@
 // BF16 operands, F32 accumulators and BF16 outputs for packet-driven tensor graphs.
 // Included by tensor_bf16_batch.metal with the row packet helpers in scope.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-#include "tensor_simd_mma.metal"
-#include "tensor_expert_grouping.metal"
 #include <metal_tensor>
+#include "tensor_simd_mma.metal"
+
+#include "tensor_expert_grouping.metal"
 
 
 struct __attribute__((packed)) BfNativeWeightScalar {

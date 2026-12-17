@@ -18,9 +18,9 @@ enum class PointwiseWriteback : uint {
 
 /** @brief 共用 F32 计算，按编译期选择输出舍入，分别保留算术和舍入错误。 */
 template <PointwiseWriteback Writeback, bool Native = false>
-inline void tensor_pointwise_store(
-    const device uint* left, const device uint* right, device uint* output, device atomic_uint* status,
-    constant PointwiseParams& p, ulong index, device atomic_uint* rounding = nullptr) {
+inline void tensor_pointwise_store(const device uint* left, const device uint* right, device uint* output,
+                                   device atomic_uint* status, constant PointwiseParams& p, ulong index,
+                                   device atomic_uint* rounding = nullptr) {
     bool valid = p.operation <= 2;
     const uint a = left[index], b = p.operation == 2 ? p.scalar : right[index];
     uint value;
@@ -71,9 +71,9 @@ static_assert(sizeof(HeadSplitParams) == 32, "Head split parameter ABI");
  * @param second [heads,width]第二半。 @param status 非有限标记。
  * @param p 布局参数。 @param i 输出索引。 */
 template <typename Format>
-inline void tensor_split_halves_body(
-    const device typename Format::Word* input, device typename Format::Word* first,
-    device typename Format::Word* second, device atomic_uint* status, constant HeadSplitParams& p, uint i) {
+inline void tensor_split_halves_body(const device typename Format::Word* input, device typename Format::Word* first,
+                                     device typename Format::Word* second, device atomic_uint* status,
+                                     constant HeadSplitParams& p, uint i) {
     if (i >= p.count) {
         return;
     }
@@ -88,24 +88,25 @@ inline void tensor_split_halves_body(
     second[i] = b;
 }
 
-kernel void engine_split_interleaved_heads_msl400_v1(
-    const device uint* input [[buffer(0)]], device uint* first [[buffer(1)]], device uint* second [[buffer(2)]],
-    device atomic_uint* status [[buffer(3)]], constant HeadSplitParams& p [[buffer(4)]],
-    uint i [[thread_position_in_grid]]) {
+kernel void
+engine_split_interleaved_heads_msl400_v1(const device uint* input [[buffer(0)]], device uint* first [[buffer(1)]],
+                                         device uint* second [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                         constant HeadSplitParams& p [[buffer(4)]],
+                                         uint i [[thread_position_in_grid]]) {
     tensor_split_halves_body<TensorF32>(input, first, second, status, p, i);
 }
 
-kernel void tensor_split_halves_f16_msl400_v1(
-    const device ushort* input [[buffer(0)]], device ushort* first [[buffer(1)]], device ushort* second [[buffer(2)]],
-    device atomic_uint* status [[buffer(3)]], constant HeadSplitParams& p [[buffer(4)]],
-    uint i [[thread_position_in_grid]]) {
+kernel void
+tensor_split_halves_f16_msl400_v1(const device ushort* input [[buffer(0)]], device ushort* first [[buffer(1)]],
+                                  device ushort* second [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                  constant HeadSplitParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     tensor_split_halves_body<TensorF16>(input, first, second, status, p, i);
 }
 
-kernel void tensor_split_halves_bf16_msl400_v1(
-    const device ushort* input [[buffer(0)]], device ushort* first [[buffer(1)]], device ushort* second [[buffer(2)]],
-    device atomic_uint* status [[buffer(3)]], constant HeadSplitParams& p [[buffer(4)]],
-    uint i [[thread_position_in_grid]]) {
+kernel void
+tensor_split_halves_bf16_msl400_v1(const device ushort* input [[buffer(0)]], device ushort* first [[buffer(1)]],
+                                   device ushort* second [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                   constant HeadSplitParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     tensor_split_halves_body<TensorBF16>(input, first, second, status, p, i);
 }
 
@@ -127,10 +128,9 @@ inline uint tensor_scale_row_value(uint input, uint scale, thread bool& valid) {
 
 /** @brief 每行选取一个 F32 尺度，保持乘法边界及路由权重检查。 */
 template <bool RoutingProbability>
-kernel void tensor_scale_rows(
-    const device uint* input [[buffer(0)]], const device uint* scales [[buffer(1)]],
-    device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant TensorRowScaleParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+kernel void tensor_scale_rows(const device uint* input [[buffer(0)]], const device uint* scales [[buffer(1)]],
+                              device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                              constant TensorRowScaleParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.count) {
         return;
     }
@@ -142,8 +142,8 @@ kernel void tensor_scale_rows(
 }
 
 template [[host_name("tensor_scale_rows_f32_msl400_v1")]]
-kernel void tensor_scale_rows<false>(
-    const device uint*, const device uint*, device uint*, device atomic_uint*, constant TensorRowScaleParams&, uint);
+kernel void tensor_scale_rows<false>(const device uint*, const device uint*, device uint*, device atomic_uint*,
+                                     constant TensorRowScaleParams&, uint);
 template [[host_name("tensor_scale_routed_rows_f32_msl400_v1")]]
-kernel void tensor_scale_rows<true>(
-    const device uint*, const device uint*, device uint*, device atomic_uint*, constant TensorRowScaleParams&, uint);
+kernel void tensor_scale_rows<true>(const device uint*, const device uint*, device uint*, device atomic_uint*,
+                                    constant TensorRowScaleParams&, uint);

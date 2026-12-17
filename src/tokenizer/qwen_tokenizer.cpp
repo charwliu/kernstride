@@ -155,10 +155,10 @@ struct QwenTokenizer::Impl {
         std::map<uint8_t, size_t> next; ///< 按原始字节索引的后继。
         std::optional<uint32_t> id;     ///< 完整特殊标记的词元ID。
     };
-    std::array<uint32_t, 256> byte_ids{};       ///< 全字节字母表。
-    std::vector<std::string> byte_pieces;       ///< 保持原始字节词表的存储地址。
+    std::array<uint32_t, 256> byte_ids{};                 ///< 全字节字母表。
+    std::vector<std::string> byte_pieces;                 ///< 保持原始字节词表的存储地址。
     std::unordered_map<std::string_view, uint32_t> ranks; ///< Qwen4 字节片段的词表秩。
-    std::vector<Trie> trie{1};                  ///< 显式启用时匹配控制标记。
+    std::vector<Trie> trie{1};                            ///< 显式启用时匹配控制标记。
     /** @brief 对一个普通片段合并。 @param word 原始字节。 @param out 输出追加位置。 */
     void bpe(std::string_view word, std::vector<uint32_t>& out) const {
         require(word.size() <= 1024 * 1024, ErrorCode::resource_limit, "Qwen BPE piece exceeds1MiB");
@@ -246,7 +246,8 @@ Result<QwenTokenizer> QwenTokenizer::load_qwen3_vl(const std::filesystem::path& 
         for (auto& [token, value] : vocab.object()) {
             auto id = value.u64();
             require(id < impl->byte_pieces.size() && impl->byte_pieces[id].empty() && !token.empty(),
-                    ErrorCode::invalid_format, "Invalid Qwen3-VL vocabulary");
+                    ErrorCode::invalid_format,
+                    "Invalid Qwen3-VL vocabulary");
             auto& piece = impl->byte_pieces[id];
             piece = take(decode_bytelevel_piece(token));
             require(impl->ranks.emplace(piece, id).second, ErrorCode::invalid_format, "Duplicate BPE piece");
@@ -398,9 +399,7 @@ Result<std::vector<std::string>> QwenTokenizer::pretokenize(std::string_view tex
 Result<std::string> QwenTokenizer::user_prompt(std::string_view content) const {
     return attempt([&] {
         require(bool(impl_), ErrorCode::invalid_argument, "Moved Qwen tokenizer");
-        require(json::valid_utf8(content),
-                ErrorCode::invalid_argument,
-                "Invalid Qwen4 user text");
+        require(json::valid_utf8(content), ErrorCode::invalid_argument, "Invalid Qwen4 user text");
         require(content.size() <= text_budget - user_prefix.size() - qwen4_suffix.size(),
                 ErrorCode::resource_limit,
                 "Qwen rendered prompt exceeds16MiB");
@@ -411,7 +410,8 @@ Result<std::vector<uint32_t>> QwenTokenizer::encode_user_prompt(std::string_view
     return attempt([&] {
         require(bool(impl_), ErrorCode::invalid_argument, "Moved Qwen tokenizer");
         require(content.size() <= text_budget - user_prefix.size() - qwen4_suffix.size(),
-                ErrorCode::resource_limit, "Qwen rendered prompt exceeds16MiB");
+                ErrorCode::resource_limit,
+                "Qwen rendered prompt exceeds16MiB");
         auto ids = take(encode(user_prefix, true));
         const auto body = take(encode(content));
         const auto end = take(encode(qwen4_suffix, true));

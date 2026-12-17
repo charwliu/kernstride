@@ -30,20 +30,23 @@ using namespace metal;
 // run(integral_constant<ushort, R>{}) for R = moe_matmul_rows(rows, Max).
 template <ushort Max, typename Run>
 inline void moe_live_rows(uint rows, Run run) {
-  const uint matmul = moe_matmul_rows(rows, Max);
-  if constexpr (8 < Max) {
-    if (matmul == 8)
-      return run(integral_constant<ushort, 8>{});
-  }
-  if constexpr (16 < Max) {
-    if (matmul == 16)
-      return run(integral_constant<ushort, 16>{});
-  }
-  if constexpr (32 < Max) {
-    if (matmul == 32)
-      return run(integral_constant<ushort, 32>{});
-  }
-  run(integral_constant<ushort, Max>{});
+    const uint matmul = moe_matmul_rows(rows, Max);
+    if constexpr (8 < Max) {
+        if (matmul == 8) {
+            return run(integral_constant<ushort, 8>{});
+        }
+    }
+    if constexpr (16 < Max) {
+        if (matmul == 16) {
+            return run(integral_constant<ushort, 16>{});
+        }
+    }
+    if constexpr (32 < Max) {
+        if (matmul == 32) {
+            return run(integral_constant<ushort, 32>{});
+        }
+    }
+    run(integral_constant<ushort, Max>{});
 }
 
 // The shared slice that `id` names when the shared expert's slices take the
@@ -51,7 +54,9 @@ inline void moe_live_rows(uint rows, Run run) {
 // slices follow (first = top_k), or an expert, the slices following the
 // routed experts (first = experts). An id below `first` names a routed one
 // and wraps past every slice.
-inline uint moe_shared_slice(uint id, uint first) { return id - first; }
+inline uint moe_shared_slice(uint id, uint first) {
+    return id - first;
+}
 
 // A GGUF expert pass's weights for one tile (ops/MoE.cpp, metal/abi/MoE.h):
 // routed expert e's planes start at row local * output_size of projection
@@ -63,25 +68,30 @@ inline uint moe_shared_slice(uint id, uint first) { return id - first; }
 // never read the slot table. w1 is the meta plane for formats without a
 // second plane, as the host binds and addresses it.
 struct MoeGgufSegment {
-  device uchar *w0;
-  device uchar *w1;
-  device uchar *meta;
-  uint format;
+    device uchar* w0;
+    device uchar* w1;
+    device uchar* meta;
+    uint format;
 };
 
 // The planes of a segment in format f (id `format`) from row `row` on, of
 // `groups` groups of 32 inputs a row.
-inline MoeGgufSegment moe_gguf_planes(constant QuantFormat &f, uint format, device uchar *w0, device uchar *w1,
-                                      device uchar *meta, ulong row, ulong groups) {
-  return {w0 + row * groups * f.plane0_bytes, w1 + row * groups * f.plane1_bytes,
-          meta + row * (groups / f.meta_groups) * f.meta_bytes, format};
+inline MoeGgufSegment moe_gguf_planes(constant QuantFormat& f, uint format, device uchar* w0, device uchar* w1,
+                                      device uchar* meta, ulong row, ulong groups) {
+    return {w0 + row * groups * f.plane0_bytes,
+            w1 + row * groups * f.plane1_bytes,
+            meta + row * (groups / f.meta_groups) * f.meta_bytes,
+            format};
 }
 // Physical slots skip the shared expert sentinel in the tile descriptor.
-inline MoeGgufSegment affine_expert_segment(uint expert, uint experts, uint input_size, uint output_size,
-                                            device uchar* rw, device uchar* rm, device uchar* sw, device uchar* sm,
-                                            uint routed_format, uint shared_format) {
-  const uint format = expert == experts ? shared_format : routed_format;
-  constant QuantFormat& f = kQuantFormats[format];
-  if (expert == experts) return moe_gguf_planes(f, format, sw, sm, sm, 0, input_size / 32);
-  return moe_gguf_planes(f, format, rw, rm, rm, ulong(expert - uint(expert > experts)) * output_size, input_size / 32);
+inline MoeGgufSegment
+affine_expert_segment(uint expert, uint experts, uint input_size, uint output_size, device uchar* rw, device uchar* rm,
+                      device uchar* sw, device uchar* sm, uint routed_format, uint shared_format) {
+    const uint format = expert == experts ? shared_format : routed_format;
+    constant QuantFormat& f = kQuantFormats[format];
+    if (expert == experts) {
+        return moe_gguf_planes(f, format, sw, sm, sm, 0, input_size / 32);
+    }
+    return moe_gguf_planes(
+        f, format, rw, rm, rm, ulong(expert - uint(expert > experts)) * output_size, input_size / 32);
 }

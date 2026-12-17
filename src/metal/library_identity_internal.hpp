@@ -3,10 +3,10 @@
  */
 #pragma once
 #include <CommonCrypto/CommonDigest.h>
-#include <mach-o/getsect.h>
-#include <dlfcn.h>
 #include <algorithm>
 #include <array>
+#include <dlfcn.h>
+#include <mach-o/getsect.h>
 #include "kernstride/mapped_file.hpp"
 
 namespace engine::gpu::detail {
@@ -18,8 +18,10 @@ inline std::span<const std::byte> embedded_metal_library() {
     unsigned long size = 0;
     Dl_info info{};
     require(dladdr(reinterpret_cast<const void*>(&embedded_metal_library), &info) && info.dli_fbase,
-            ErrorCode::unsupported, "Cannot resolve Metal library owner");
-    const auto* bytes = getsectiondata(static_cast<const mach_header_64*>(info.dli_fbase), "__TEXT", "__muser_metal", &size);
+            ErrorCode::unsupported,
+            "Cannot resolve Metal library owner");
+    const auto* bytes =
+        getsectiondata(static_cast<const mach_header_64*>(info.dli_fbase), "__TEXT", "__muser_metal", &size);
     require(bytes && size, ErrorCode::unsupported, "This executable does not contain an embedded Metal library");
     return {reinterpret_cast<const std::byte*>(bytes), size};
 }

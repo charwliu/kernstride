@@ -37,19 +37,19 @@ inline bfloat bf_mlx_softplus(bfloat x) {
     const float value = float(x);
     const float exponential = float(bfloat(metal::exp(-abs(value))));
     const float denominator = 1.0f + exponential;
-    const float log1p = denominator == 1.0f ? exponential
-                                          : exponential * (metal::log(denominator) / (denominator - 1.0f));
+    const float log1p =
+        denominator == 1.0f ? exponential : exponential * (metal::log(denominator) / (denominator - 1.0f));
     return bfloat(max(value, 0.0f) + float(bfloat(log1p)));
 }
 
 inline uint bf_gdn_log_scale(const device uchar* weights, uint head) {
-    return uint(weights[4 * head]) | uint(weights[4 * head + 1]) << 8 |
-           uint(weights[4 * head + 2]) << 16 | uint(weights[4 * head + 3]) << 24;
+    return uint(weights[4 * head]) | uint(weights[4 * head + 1]) << 8 | uint(weights[4 * head + 2]) << 16 |
+           uint(weights[4 * head + 3]) << 24;
 }
 
-inline void bf_mlx_gdn_gate_values(bfloat alpha, bfloat beta, const device uchar* bias,
-                                   const device uchar* log_scales, uint head, device uint& decay_out,
-                                   device bfloat& beta_out, device atomic_uint* status) {
+inline void
+bf_mlx_gdn_gate_values(bfloat alpha, bfloat beta, const device uchar* bias, const device uchar* log_scales, uint head,
+                       device uint& decay_out, device bfloat& beta_out, device atomic_uint* status) {
     const bfloat a = bfloat(float(alpha) + bf_weight(bias, head));
     const float log_scale = as_type<float>(bf_gdn_log_scale(log_scales, head));
     const float power = -metal::precise::exp(log_scale) * float(bf_mlx_softplus(a));
@@ -61,11 +61,10 @@ inline void bf_mlx_gdn_gate_values(bfloat alpha, bfloat beta, const device uchar
 }
 
 template <uint Tokens, uint Rows, typename T, typename Beta>
-inline void bf_gdn_gate_projection(const device uchar* wa, const device uchar* wb, const device T* x,
-                                    const device uchar* bias, const device uchar* a_log,
-                                    device uint* decay, device Beta* beta, const device uint* packet,
-                                    device atomic_uint* status, uint4 p, uint2 g, uint local,
-                                    threadgroup float2* projected) {
+inline void
+bf_gdn_gate_projection(const device uchar* wa, const device uchar* wb, const device T* x, const device uchar* bias,
+                       const device uchar* a_log, device uint* decay, device Beta* beta, const device uint* packet,
+                       device atomic_uint* status, uint4 p, uint2 g, uint local, threadgroup float2* projected) {
     constexpr uint K = 2048, N = 32;
     const uint count = bf_count(packet, p.x), start = g.y * Tokens;
     if (start >= count) {
@@ -110,31 +109,39 @@ inline void bf_gdn_gate_projection(const device uchar* wa, const device uchar* w
             return;
         }
         const uint offset = token * N + head;
-        bf_mlx_gdn_gate_values(bfloat(value.x), bfloat(value.y), bias, a_log, head, decay[offset], beta[offset],
-                               status);
+        bf_mlx_gdn_gate_values(
+            bfloat(value.x), bfloat(value.y), bias, a_log, head, decay[offset], beta[offset], status);
     }
 }
 // The four-token grid has sufficient groups to process one token per group on short batches.
-#define BF_GDN_GATE(Name, Tokens, Rows, T, Beta) \
-kernel void Name(const device uchar* wa [[buffer(0)]], const device uchar* wb [[buffer(1)]], \
-                 const device T* x [[buffer(2)]], const device uchar* bias [[buffer(3)]], \
-                 const device uchar* a_log [[buffer(4)]], device uint* decay [[buffer(5)]], \
-                 device Beta* beta [[buffer(6)]], BF_PACKET, uint2 g [[threadgroup_position_in_grid]], \
-                 uint local [[thread_index_in_threadgroup]]) { \
-    threadgroup float2 projected[Tokens * Rows]; \
-    if constexpr (Tokens == 4) { \
-        if (bf_count(packet, p.x) <= (p.x + 3) / 4) { \
-            bf_gdn_gate_projection<1, Rows>(wa, wb, x, bias, a_log, decay, beta, packet, status, p, g, local, projected); \
-            return; \
-        } \
-    } \
-    bf_gdn_gate_projection<Tokens, Rows>(wa, wb, x, bias, a_log, decay, beta, packet, status, p, g, local, projected); \
-}
+#define BF_GDN_GATE(Name, Tokens, Rows, T, Beta)                                                                       \
+    kernel void Name(const device uchar* wa [[buffer(0)]],                                                             \
+                     const device uchar* wb [[buffer(1)]],                                                             \
+                     const device T* x [[buffer(2)]],                                                                  \
+                     const device uchar* bias [[buffer(3)]],                                                           \
+                     const device uchar* a_log [[buffer(4)]],                                                          \
+                     device uint* decay [[buffer(5)]],                                                                 \
+                     device Beta* beta [[buffer(6)]],                                                                  \
+                     BF_PACKET,                                                                                        \
+                     uint2 g [[threadgroup_position_in_grid]],                                                         \
+                     uint local [[thread_index_in_threadgroup]]) {                                                     \
+        threadgroup float2 projected[Tokens * Rows];                                                                   \
+        if constexpr (Tokens == 4) {                                                                                   \
+            if (bf_count(packet, p.x) <= (p.x + 3) / 4) {                                                              \
+                bf_gdn_gate_projection<1, Rows>(                                                                       \
+                    wa, wb, x, bias, a_log, decay, beta, packet, status, p, g, local, projected);                      \
+                return;                                                                                                \
+            }                                                                                                          \
+        }                                                                                                              \
+        bf_gdn_gate_projection<Tokens, Rows>(                                                                          \
+            wa, wb, x, bias, a_log, decay, beta, packet, status, p, g, local, projected);                              \
+    }
 BF_GDN_GATE(bf_mlx_gdn_gate_scalar, 1, 2, bfloat, bfloat)
 BF_GDN_GATE(bf_mlx_gdn_gate_batch, 4, 4, bfloat, bfloat)
 #undef BF_GDN_GATE
 
 #include "tensor_bf16_batch_mma.metal"
+
 #include "tensor_bf16_batch_activation.metal"
 
 #undef BF_PACKET
@@ -158,10 +165,9 @@ kernel void bf_collect_status(const device atomic_uint* flags [[buffer(0)]], dev
     }
 }
 
-kernel void bf_validate_weights(const device uchar* bytes [[buffer(0)]],
-                                device atomic_uint* range [[buffer(1)]],
-                                constant ulong* params [[buffer(2)]],
-                                uint tid [[thread_position_in_grid]], uint stride [[threads_per_grid]]) {
+kernel void bf_validate_weights(const device uchar* bytes [[buffer(0)]], device atomic_uint* range [[buffer(1)]],
+                                constant ulong* params [[buffer(2)]], uint tid [[thread_position_in_grid]],
+                                uint stride [[threads_per_grid]]) {
     const ulong width = params[1], count = params[2];
     const device uchar* hi = bytes + params[0] + width - 2;
     bool invalid = false;

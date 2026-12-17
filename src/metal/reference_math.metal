@@ -412,8 +412,7 @@ uint reference_log(uint x, constant ulong* table = reference_scalar_log_table) {
     ulong m = (ulong(x) | 0x1ff800000ul) << 29;
     ulong z = reference_fma64(m, table[index * 2], 0xbff0000000000000ul);
     int exponent = int(x - 0x3f3f8000u) >> 23;
-    ulong base = reference_fma64(
-        reference_int64(exponent), reference_scalar_log_coeffs[3], table[index * 2 + 1]);
+    ulong base = reference_fma64(reference_int64(exponent), reference_scalar_log_coeffs[3], table[index * 2 + 1]);
     ulong polynomial = reference_fma64(z, reference_scalar_log_coeffs[0], reference_scalar_log_coeffs[1]);
     base = reference_fma64(z, reference_scalar_log_coeffs[2], base);
     return reference_to32(reference_fma64(reference_mul64(z, z), polynomial, base));
@@ -517,10 +516,10 @@ kernel void engine_reference_activation_table_f64_msl400_v1(const device uint* i
  * @param alpha 原分数。 @param logits 更新率分数。 @param bias 偏置。 @param a 已变换负A。
  * @param log_decay 输出对数门控。 @param beta 输出更新率。 @param decay 输出衰减。
  * @param status 非有限/域标记。 @param p 固定门控参数。 @param index 元素号。 */
-inline void reference_gdn_gates(const device uint* alpha, const device uint* logits, const device uint* bias,
-                                const device uint* a, device uint* log_decay, device uint* beta, device uint* decay,
-                                device atomic_uint* status, constant GdnGateParams& p, uint index,
-                                constant ulong* exp_table, constant ulong* log_table) {
+inline void
+reference_gdn_gates(const device uint* alpha, const device uint* logits, const device uint* bias, const device uint* a,
+                    device uint* log_decay, device uint* beta, device uint* decay, device atomic_uint* status,
+                    constant GdnGateParams& p, uint index, constant ulong* exp_table, constant ulong* log_table) {
     if (index >= p.tokens * p.heads) {
         return;
     }
@@ -554,8 +553,18 @@ kernel void engine_gdn_gates_arm_table_f64_msl400_v1(
     const device uint* bias [[buffer(2)]], const device uint* a [[buffer(3)]], device uint* log_decay [[buffer(4)]],
     device uint* beta [[buffer(5)]], device uint* decay [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
     constant GdnGateParams& p [[buffer(8)]], uint index [[thread_position_in_grid]]) {
-    reference_gdn_gates(alpha, logits, bias, a, log_decay, beta, decay, status, p, index,
-                        reference_scalar_exp_table, reference_scalar_log_table);
+    reference_gdn_gates(alpha,
+                        logits,
+                        bias,
+                        a,
+                        log_decay,
+                        beta,
+                        decay,
+                        status,
+                        p,
+                        index,
+                        reference_scalar_exp_table,
+                        reference_scalar_log_table);
 }
 
 struct TensorReferenceGateTables {
@@ -570,6 +579,6 @@ kernel void tensor_gdn_gates_arm_table_f64_msl400_v1(
     device uint* beta [[buffer(5)]], device uint* decay [[buffer(6)]], device atomic_uint* status [[buffer(7)]],
     constant GdnGateParams& p [[buffer(8)]], constant TensorReferenceGateTables& tables [[buffer(9)]],
     uint index [[thread_position_in_grid]]) {
-    reference_gdn_gates(alpha, logits, bias, a, log_decay, beta, decay, status, p, index,
-                        tables.exp_table, tables.log_table);
+    reference_gdn_gates(
+        alpha, logits, bias, a, log_decay, beta, decay, status, p, index, tables.exp_table, tables.log_table);
 }

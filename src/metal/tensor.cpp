@@ -104,12 +104,10 @@ namespace {
             const auto order = op.projection.order;
             const bool arm16 =
                 order == tensor::ProjectionOrder::backend_default || order == tensor::ProjectionOrder::arm_fma16;
-            constexpr std::array plain16{"tensor_dense_f32_msl400_v1",
-                                         "tensor_dense_bf16_msl400_v1",
-                                         "tensor_dense_f16_msl400_v1"};
-            constexpr std::array plain64{"tensor_dense64_f32_msl400_v1",
-                                         "tensor_dense64_bf16_msl400_v1",
-                                         "tensor_dense64_f16_msl400_v1"};
+            constexpr std::array plain16{
+                "tensor_dense_f32_msl400_v1", "tensor_dense_bf16_msl400_v1", "tensor_dense_f16_msl400_v1"};
+            constexpr std::array plain64{
+                "tensor_dense64_f32_msl400_v1", "tensor_dense64_bf16_msl400_v1", "tensor_dense64_f16_msl400_v1"};
             constexpr std::array indexed16{"tensor_dense16_id_f32_msl400_v1",
                                            "tensor_dense16_id_bf16_msl400_v1",
                                            "tensor_dense16_id_f16_msl400_v1"};
@@ -131,15 +129,21 @@ namespace {
                 slots = kernel_dimension(ids->layout.axes()[1].extent);
                 words.experts = experts;
             }
-            const detail::Bf16ProjectionShape tile_shape{rows, columns, tokens, slots, words.experts,
-                                                        x.layout.axes().size() == 3};
+            const detail::Bf16ProjectionShape tile_shape{
+                rows, columns, tokens, slots, words.experts, x.layout.axes().size() == 3};
             const bool aligned_input = resources.aligned(x, 8);
             if (dtype == DType::bf16 &&
                 (ids ? detail::supports_bf16_matmul_id(tile_shape, order)
                      : aligned_input && detail::supports_bf16_paired_matmul(tile_shape, order))) {
-                auto kernel = detail::bf16_matmul_kernel(
-                    tile_shape, order, bind(0, w), bind(1, x), bind(2, y, graph::Access::write), status_binding,
-                    ids ? std::optional{bind(5, *ids)} : std::nullopt, resources.aligned(w, 2), aligned_input);
+                auto kernel = detail::bf16_matmul_kernel(tile_shape,
+                                                         order,
+                                                         bind(0, w),
+                                                         bind(1, x),
+                                                         bind(2, y, graph::Access::write),
+                                                         status_binding,
+                                                         ids ? std::optional{bind(5, *ids)} : std::nullopt,
+                                                         resources.aligned(w, 2),
+                                                         aligned_input);
                 description.nodes.push_back({label, std::move(kernel), {}});
                 return;
             }
@@ -227,10 +231,8 @@ namespace {
                                              experts,
                                              activation_slots};
         const auto params = std::as_bytes(std::span(words));
-        constexpr std::array plain{"tensor_q8_f32_msl400_v1",
-                                   "tensor_q4_f32_msl400_v1",
-                                   "tensor_q5_f32_msl400_v1",
-                                   "tensor_q6_f32_msl400_v1"};
+        constexpr std::array plain{
+            "tensor_q8_f32_msl400_v1", "tensor_q4_f32_msl400_v1", "tensor_q5_f32_msl400_v1", "tensor_q6_f32_msl400_v1"};
         constexpr std::array indexed{"tensor_q8_id_f32_msl400_v1",
                                      "tensor_q4_id_f32_msl400_v1",
                                      "tensor_q5_id_f32_msl400_v1",
@@ -489,8 +491,8 @@ namespace {
                     "Metal Qwen RMS width or alignment");
             dispatch = {{width, rows, 0, std::bit_cast<uint32_t>(op.options.epsilon), 0, 0, 0, 0}, rows, width / 4};
             if (math == qwen_compensated) {
-                function = width == 256 ? "tensor_rms_qwen_compensated256_msl400_v1"
-                                        : "tensor_rms_qwen_compensated_msl400_v1";
+                function =
+                    width == 256 ? "tensor_rms_qwen_compensated256_msl400_v1" : "tensor_rms_qwen_compensated_msl400_v1";
             } else {
                 function = op.gain ? "tensor_rms_weighted_f32_msl400_v1" : "tensor_rms_f32_msl400_v1";
             }
@@ -656,8 +658,7 @@ namespace {
                 const auto table = std::as_bytes(std::span(frequencies));
                 params.insert(params.end(), table.begin(), table.end());
             }
-            const char* function =
-                eager ? "tensor_bf16_rope_eager_msl400_v1" : "tensor_bf16_rope_native_msl400_v1";
+            const char* function = eager ? "tensor_bf16_rope_eager_msl400_v1" : "tensor_bf16_rope_native_msl400_v1";
             graph::Kernel kernel{function,
                                  {bind(0, x),
                                   bind(1, positions),
@@ -909,16 +910,25 @@ namespace {
             require(resources.aligned(query, 16) && resources.aligned(keys, 8) && resources.aligned(values, 8) &&
                         resources.aligned(take(tensors.value(op.cache.pending_keys)).get(), 8) &&
                         resources.aligned(take(tensors.value(op.cache.pending_values)).get(), 8),
-                    ErrorCode::unsupported, "Metal tiled SDPA vector alignment");
+                    ErrorCode::unsupported,
+                    "Metal tiled SDPA vector alignment");
             const auto q = query.layout.axes(), k = keys.layout.axes();
-            const detail::CausalSdpaShape shape{kernel_dimension(q[0].extent), kernel_dimension(q[1].extent),
-                                               kernel_dimension(k[1].extent), kernel_dimension(q[2].extent),
-                                               kernel_dimension(k[0].extent), op.scale};
+            const detail::CausalSdpaShape shape{kernel_dimension(q[0].extent),
+                                                kernel_dimension(q[1].extent),
+                                                kernel_dimension(k[1].extent),
+                                                kernel_dimension(q[2].extent),
+                                                kernel_dimension(k[0].extent),
+                                                op.scale};
             const graph::Binding flag{5, status, 0, sizeof(uint32_t), graph::Access::read_write};
-            auto kernel = detail::causal_sdpa_f16_kernel(
-                shape, {bind(op.query), bind(op.cache.keys), bind(op.cache.values), bind(op.cache.positions),
-                        bind(op.output, graph::Access::write), flag},
-                std::array{bind(op.cache.pending_keys), bind(op.cache.pending_values)});
+            auto kernel =
+                detail::causal_sdpa_f16_kernel(shape,
+                                               {bind(op.query),
+                                                bind(op.cache.keys),
+                                                bind(op.cache.values),
+                                                bind(op.cache.positions),
+                                                bind(op.output, graph::Access::write),
+                                                flag},
+                                               std::array{bind(op.cache.pending_keys), bind(op.cache.pending_values)});
             description.nodes.push_back({"Tiled SDPA status", graph::Fill{status, 0, sizeof(uint32_t), 0}, {}});
             description.nodes.push_back({"Tiled causal SDPA", std::move(kernel), {}});
             description.statuses.push_back({status, 0, "Metal tiled SDPA position or value is invalid"});
@@ -986,7 +996,7 @@ namespace {
         const bool sdk128 = op.math == tensor::AttentionMath::sdk_f32_128;
         const auto max_rows =
             sdk128 ? capacity
-                 : (op.cache.window ? op.cache.window : kernel_dimension(static_cast<uint64_t>(capacity) + tokens));
+                   : (op.cache.window ? op.cache.window : kernel_dimension(static_cast<uint64_t>(capacity) + tokens));
         const auto score_width = kernel_dimension(static_cast<uint64_t>(heads) * max_rows);
         const auto output_width = kernel_dimension(static_cast<uint64_t>(heads) * 128);
         const auto bytes = checked_mul(static_cast<uint64_t>(tokens) * score_width, sizeof(uint32_t));
@@ -1018,9 +1028,9 @@ namespace {
         description.nodes.push_back({label + ".clear", graph::Fill{status, 0, 4, 0}, {}});
         emit(".qk",
              sdk128 ? "tensor_attention_qk_sdk128_f32_msl400_v1"
-                  : std::format("tensor_attention_qk_{}_{}_msl400_v1",
-                                storage_name(query.layout.dtype()),
-                                storage_name(keys.layout.dtype())),
+                    : std::format("tensor_attention_qk_{}_{}_msl400_v1",
+                                  storage_name(query.layout.dtype()),
+                                  storage_name(keys.layout.dtype())),
              score_width,
              6,
              {binding(0, op.query),
@@ -1284,8 +1294,7 @@ namespace {
         const auto threads = profile == tensor::RoutingProfile::qwen_reference    ? 32u
                              : profile == tensor::RoutingProfile::qwen_arm_vector ? 128u
                                                                                   : 1u;
-        const char* function = profile == tensor::RoutingProfile::qwen_reference
-                                   ? "tensor_qwen_routing_f32_msl400_v1"
+        const char* function = profile == tensor::RoutingProfile::qwen_reference ? "tensor_qwen_routing_f32_msl400_v1"
                                : profile == tensor::RoutingProfile::qwen_arm_vector
                                    ? "engine_qwen_routing_parallel128_arm_llvm23_msl400_v1"
                                    : "engine_routing_f32_msl400_v1";
@@ -1510,12 +1519,12 @@ Result<MetalTensorPlan> MetalTensorDevice::compile(const tensor::Graph& tensors,
         }
         // Independent BF16 projections only OR failures into the same status word.
         // A single clear lets the direct encoder keep all selected expert dispatches together.
-        const bool grouped = tensors.operations().size() > 1 &&
-                             std::ranges::all_of(tensors.operations(), [&](const auto& op) {
-                                 const auto* mm = std::get_if<tensor::Matmul>(&op);
-                                 return mm && values[mm->input.index()].kind == tensor::Storage::input &&
-                                        values[mm->weight.index()].layout.dtype() == DType::bf16;
-                             });
+        const bool grouped =
+            tensors.operations().size() > 1 && std::ranges::all_of(tensors.operations(), [&](const auto& op) {
+                const auto* mm = std::get_if<tensor::Matmul>(&op);
+                return mm && values[mm->input.index()].kind == tensor::Storage::input &&
+                       values[mm->weight.index()].layout.dtype() == DType::bf16;
+            });
         const auto first_status = static_cast<graph::ResourceId>(description.resources.size());
         for (const auto& operation : tensors.operations()) {
             const auto status = grouped ? first_status : static_cast<graph::ResourceId>(description.resources.size());

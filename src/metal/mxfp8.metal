@@ -52,8 +52,8 @@ uint mxfp8_add(uint a, uint b, thread bool& valid) {
     }
     return rms_add(a, b, valid);
 }
-inline uint embedding_mxfp8_bits(const device uchar* weights, const device uchar* scales, ulong offset,
-                                thread bool& valid) {
+inline uint
+embedding_mxfp8_bits(const device uchar* weights, const device uchar* scales, ulong offset, thread bool& valid) {
     const uint scale = scales[offset / 32];
     valid = scale != 255;
     const uint factor = scale ? scale << 23 : 0x00400000u;

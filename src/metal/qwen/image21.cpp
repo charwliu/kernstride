@@ -14,10 +14,10 @@
 #include <zlib.h>
 #include "../../model/image21_layout.hpp"
 #include "../tensor_vit.hpp"
-#include "kernstride/generation_metrics.hpp"
-#include "image_runtime.hpp"
 #include "image21_vae_audit.hpp"
+#include "image_runtime.hpp"
 #include "kernstride/comparison_fixture.hpp"
+#include "kernstride/generation_metrics.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
 
 namespace engine {
@@ -250,7 +250,6 @@ namespace {
                     }
                 }
             }
-
         }
     };
     vector<float> schedule(const ImageGenerationRequest& q) {
@@ -311,15 +310,13 @@ namespace {
                   field);
             return uint64_t(n);
         };
-        check(extent(kCGImagePropertyPixelWidth) * extent(kCGImagePropertyPixelHeight) <= 64000000,
-              field);
+        check(extent(kCGImagePropertyPixelWidth) * extent(kCGImagePropertyPixelHeight) <= 64000000, field);
         auto img = decoded(CGImageSourceCreateImageAtIndex(src.get(), 0, nullptr));
         double w = CGImageGetWidth(img.get()), h = CGImageGetHeight(img.get());
         check(w * h <= 64000000 && w * h > 0, field);
         double ratio = sqrt(w / h);
         Media m{U(nearbyint(resolution * ratio / 32)) * 32, U(nearbyint(resolution / ratio / 32)) * 32, {}};
-        check(m.w && m.h && m.w <= 4096 && m.h <= 4096 && m.slots() >= 64 && m.slots() <= 1800,
-              field);
+        check(m.w && m.h && m.w <= 4096 && m.h <= 4096 && m.slots() >= 64 && m.slots() <= 1800, field);
         m.pixels.resize(m.w * m.h * 4);
         auto space = owned(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
         auto ctx = owned(CGBitmapContextCreate(m.pixels.data(),
@@ -406,25 +403,50 @@ namespace {
         // Fixed DiT axes (16, 56, 56). Generate with the ARM vector power:
         // 1 / torch.pow(10000, torch.arange(n, dtype=torch.float32) / n).
         // Scalar powf differs by one ULP for a spatial frequency.
-        static constexpr float temporal[8] = {
-            1.f, 0.316227764f, 0.100000001f, 0.0316227786f,
-            0.00999999978f, 0.00316227786f, 0.00100000005f, 0.000316227786f};
-        static constexpr float spatial[28] = {
-            1.f, 0.719685674f, 0.517947435f, 0.372759372f,
-            0.268269569f, 0.193069771f, 0.138949543f, 0.100000001f,
-            0.0719685555f, 0.0517947488f, 0.0372759365f, 0.026826961f,
-            0.0193069763f, 0.0138949566f, 0.00999999978f, 0.00719685806f,
-            0.0051794732f, 0.00372759346f, 0.0026826961f, 0.00193069829f,
-            0.00138949521f, 0.00100000005f, 0.000719685806f, 0.000517947308f,
-            0.000372759328f, 0.000268269592f, 0.000193069805f, 0.00013894953f};
+        static constexpr float temporal[8] = {1.f,
+                                              0.316227764f,
+                                              0.100000001f,
+                                              0.0316227786f,
+                                              0.00999999978f,
+                                              0.00316227786f,
+                                              0.00100000005f,
+                                              0.000316227786f};
+        static constexpr float spatial[28] = {1.f,
+                                              0.719685674f,
+                                              0.517947435f,
+                                              0.372759372f,
+                                              0.268269569f,
+                                              0.193069771f,
+                                              0.138949543f,
+                                              0.100000001f,
+                                              0.0719685555f,
+                                              0.0517947488f,
+                                              0.0372759365f,
+                                              0.026826961f,
+                                              0.0193069763f,
+                                              0.0138949566f,
+                                              0.00999999978f,
+                                              0.00719685806f,
+                                              0.0051794732f,
+                                              0.00372759346f,
+                                              0.0026826961f,
+                                              0.00193069829f,
+                                              0.00138949521f,
+                                              0.00100000005f,
+                                              0.000719685806f,
+                                              0.000517947308f,
+                                              0.000372759328f,
+                                              0.000268269592f,
+                                              0.000193069805f,
+                                              0.00013894953f};
         void row(int t, int y, int x, bool vl, U end) {
             ends.push_back(end);
             for (U j = 0; j < 64; j++) {
                 U axis = vl ? (j < 60 ? j % 3 : 0) : j < 8 ? 0 : j < 36 ? 1 : 2;
                 U pair = vl ? j : j - (axis == 0 ? 0 : axis == 1 ? 8 : 36), dim = vl ? 64 : axis ? 28 : 8;
                 // Qwen3-VL takes the reciprocal after the FP32 power.
-                const float frequency = vl ? 1.f / pow(5000000.f, float(pair) / dim)
-                                           : ordered_phase ? (axis ? spatial[pair] : temporal[pair])
+                const float frequency = vl              ? 1.f / pow(5000000.f, float(pair) / dim)
+                                        : ordered_phase ? (axis ? spatial[pair] : temporal[pair])
                                                         : pow(10000.f, -float(pair) / dim);
                 float angle = (axis == 0 ? t : axis == 1 ? y : x) * frequency;
                 angles.push_back(ordered_phase ? float(cos(double(angle))) : cos(angle));
@@ -614,7 +636,9 @@ namespace {
             }
             const gpu::ViTConfig<3> config{model.mlx ? "vision_tower." : "model.visual.",
                                            {gpu::PatchOrder::CTHW, gpu::PatchOrder::CTHW},
-                                           4096, {8, 16, 24}, model.mlx};
+                                           4096,
+                                           {8, 16, 24},
+                                           model.mlx};
             const gpu::PatchGrid grid{upload(patch), w, h, gpu::PatchOrder::CTHW};
             return gpu::encode_vit(*this, *this, config, std::span(&grid, 1));
         }
@@ -629,7 +653,8 @@ namespace {
             const bool bf16_exp = n <= 64 && (mode ? string_view(mode) == "1" : (default_ordered || calibrated_q4()));
             const auto order = std::getenv("KS_IMAGE_DOT32");
             const string_view dot32 = order && n <= 64 ? order : "";
-            const bool all = (n <= 64 && (default_ordered || calibrated_q4())) || dot32 == "all" || dot32 == "dit" || dot32 == "dit_input" || dot32 == "dit_proj" || dot32 == "dit_mlp" || dot32 == "dit_reduce";
+            const bool all = (n <= 64 && (default_ordered || calibrated_q4())) || dot32 == "all" || dot32 == "dit" ||
+                             dot32 == "dit_input" || dot32 == "dit_proj" || dot32 == "dit_mlp" || dot32 == "dit_reduce";
             const bool ordered_mlp = all || dot32 == "mlp";
             const U attention_layers = all || (model.mlx && !reference.empty()) ? 36 : 16;
             auto text_norm = [&](View input, const string& name) {
@@ -666,7 +691,7 @@ namespace {
                 for (U i = 0; i < features.size(); i++) {
                     copy(features[i][0], x, images[i].slots() * 4096, 0, p.offsets[i] * 4096);
                 }
-                tap("embedding",x);
+                tap("embedding", x);
                 for (U i = 0; i < 36; i++) {
                     cancel(request);
                     auto b = base + "layers." + to_string(i) + ".", a = b + "self_attn.";
@@ -675,37 +700,45 @@ namespace {
                     const bool inspect = !reference.empty();
                     const bool inspect_mlp = inspect && (i == 0 || i == 16 || i == 34 || ordered_mlp || model.mlx);
                     auto trace = [&](string_view op, const View& value) {
-                        if (inspect && (i == 0 || (i < attention_layers && (op == "input_norm" || op == "q_proj" || op == "k_proj" ||
-                                                             op == "q_norm" || op == "k_norm")) ||
-                                        (inspect_mlp && (op == "gate" || op == "up" || op == "down")) ||
-                                        op == "q_rope" || op == "k_rope" || op == "v_proj" ||
-                                        op == "attention" || op == "alternative" || op == "attention_residual" || op == "post_norm" ||
-                                        op == "swiglu")) {
+                        if (inspect &&
+                            (i == 0 ||
+                             (i < attention_layers && (op == "input_norm" || op == "q_proj" || op == "k_proj" ||
+                                                       op == "q_norm" || op == "k_norm")) ||
+                             (inspect_mlp && (op == "gate" || op == "up" || op == "down")) || op == "q_rope" ||
+                             op == "k_rope" || op == "v_proj" || op == "attention" || op == "alternative" ||
+                             op == "attention_residual" || op == "post_norm" || op == "swiglu")) {
                             tap("layer." + to_string(i) + "." + string(op), value);
                         }
                     };
                     if (inspect && i < attention_layers && !model.mlx) {
                         for (auto name : {"q", "k", "v", "o"}) {
-                            const auto& w = tensor(a + name + "_proj.weight", {name[0] == 'q' || name[0] == 'o' ? 4096u : 1024u, 4096});
+                            const auto& w = tensor(a + name + "_proj.weight",
+                                                   {name[0] == 'q' || name[0] == 'o' ? 4096u : 1024u, 4096});
                             auto hash = take(validation::content_sha256(w.data()));
                             dump("layer." + to_string(i) + "." + name + "_weight_sha256", hash.data(), hash.size());
                         }
                     }
                     trace("input_norm", z);
                     const bool ordered_down = ordered_mlp || (i == 0 && dot32 == "down0");
-                    const bool ordered_output = i < attention_layers && (dot32 == "qkvo" || dot32 == "mlp0" || dot32 == "down0" || ordered_mlp);
+                    const bool ordered_output =
+                        i < attention_layers && (dot32 == "qkvo" || dot32 == "mlp0" || dot32 == "down0" || ordered_mlp);
                     const bool qkv = ordered_output || (i < attention_layers && dot32 == "qkv");
                     auto proj = [&](string key, U heads) {
                         auto name = a + key + "_proj";
-                        const bool ordered = qkv || (i < attention_layers && (key == "k" ? dot32 == "k" || dot32 == "kq"
-                                                                          : key == "q" && dot32 == "kq"));
-                        if (ordered) observe(name, z, n, 4096);
+                        const bool ordered =
+                            qkv || (i < attention_layers &&
+                                    (key == "k" ? dot32 == "k" || dot32 == "kq" : key == "q" && dot32 == "kq"));
+                        if (ordered) {
+                            observe(name, z, n, 4096);
+                        }
                         auto y = ordered ? project_dot32(z, projection(name, 4096, heads * 128), n, 4096, heads * 128)
                                          : fc(name, z, n, 4096, heads * 128);
                         if (inspect) {
                             trace(key + "_proj", y);
                         }
-                        if (key == "v") return y;
+                        if (key == "v") {
+                            return y;
+                        }
                         auto gain = get(a + key + "_norm.weight", {128});
                         y = qkv ? rms_ordered(y, gain, n * heads, 128) : norm(y, gain, n * heads, 128);
                         if (inspect) {
@@ -727,10 +760,14 @@ namespace {
                     if (ordered_output) {
                         observe(output_name, attended, n, 4096);
                         auto w = projection(output_name, 4096, 4096);
-                        if (inspect) tap("layer." + to_string(i) + ".o_proj", project_dot32(attended, w, n, 4096, 4096));
+                        if (inspect) {
+                            tap("layer." + to_string(i) + ".o_proj", project_dot32(attended, w, n, 4096, 4096));
+                        }
                         x = project_dot32(attended, w, n, 4096, 4096, x);
                     } else {
-                        if (inspect && i < attention_layers) tap("layer." + to_string(i) + ".o_proj", fc(output_name, attended, n, 4096, 4096));
+                        if (inspect && i < attention_layers) {
+                            tap("layer." + to_string(i) + ".o_proj", fc(output_name, attended, n, 4096, 4096));
+                        }
                         x = fc(output_name, std::move(attended), n, 4096, 4096, 0, false, x);
                     }
                     trace("attention_residual", x);
@@ -738,7 +775,9 @@ namespace {
                     trace("post_norm", z);
                     auto mlp_input = [&](const string& part) {
                         auto name = b + "mlp." + part + "_proj";
-                        if (!ordered_down && (i != 0 || dot32 != "mlp0")) return fc(name, z, n, 4096, 12288);
+                        if (!ordered_down && (i != 0 || dot32 != "mlp0")) {
+                            return fc(name, z, n, 4096, 12288);
+                        }
                         observe(name, z, n, 4096);
                         return project_dot32(z, projection(name, 4096, 12288), n, 4096, 12288);
                     };
@@ -762,10 +801,14 @@ namespace {
                     if (ordered_down) {
                         observe(down_name, gate, n, 12288);
                         auto w = projection(down_name, 12288, 4096);
-                        if (inspect_mlp) trace("down", project_dot32(gate, w, n, 12288, 4096));
+                        if (inspect_mlp) {
+                            trace("down", project_dot32(gate, w, n, 12288, 4096));
+                        }
                         x = project_dot32(gate, w, n, 12288, 4096, x);
                     } else {
-                        if (inspect_mlp) trace("down", fc(down_name, gate, n, 12288, 4096));
+                        if (inspect_mlp) {
+                            trace("down", fc(down_name, gate, n, 12288, 4096));
+                        }
                         x = fc(down_name, gate, n, 12288, 4096, 0, false, x);
                     }
                     if (i < 3) {
@@ -773,12 +816,13 @@ namespace {
                             add(x, features[j][i + 1], p.offsets[j] * 4096);
                         }
                     }
-                    tap("layer."+to_string(i),x);
+                    tap("layer." + to_string(i), x);
                 }
                 // Pre-final-norm hidden states, excluding only the system message.
                 copy(x, out, p.rows() * 4096, p.drop * 4096);
             });
-            flush_taps("text.");digest("text.condition",out);
+            flush_taps("text.");
+            digest("text.condition", out);
             return out;
         }
         struct Condition {
@@ -810,27 +854,45 @@ namespace {
         uint64_t allocation_limit = 0;
         double vae_prepare_seconds = 0;
         ~Pipeline() {
-            if (decoder_residency) decoder_residency->endResidency();
+            if (decoder_residency) {
+                decoder_residency->endResidency();
+            }
         }
         void prepare_decoder() {
             // Only use spare headroom in the existing plan. Never stage upload copies.
-            if (!device->hasUnifiedMemory() || std::getenv("KS_IMAGE_COPY_WEIGHTS")) return;
-            if (auto mode = std::getenv("KS_IMAGE_VAE_PREFETCH"); mode && string_view(mode) == "0") return;
-            if (auto audit = std::getenv("KS_IMAGE_VAE_AUDIT"); audit && string_view(audit) == "ordered") return;
+            if (!device->hasUnifiedMemory() || std::getenv("KS_IMAGE_COPY_WEIGHTS")) {
+                return;
+            }
+            if (auto mode = std::getenv("KS_IMAGE_VAE_PREFETCH"); mode && string_view(mode) == "0") {
+                return;
+            }
+            if (auto audit = std::getenv("KS_IMAGE_VAE_AUDIT"); audit && string_view(audit) == "ordered") {
+                return;
+            }
             auto start = Clock::now();
             auto desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
             NS::Error* error = nullptr;
             auto set = NS::TransferPtr(device->newResidencySet(desc.get(), &error));
-            if (!set || error) return;
+            if (!set || error) {
+                return;
+            }
             for (const auto& [name, t] : model.vae.tensors) {
-                if (!name.starts_with("decoder.") || t.bytes < (1u << 20)) continue;
-                if (device->currentAllocatedSize() + t.bytes + 2 * getpagesize() > allocation_limit) break;
+                if (!name.starts_with("decoder.") || t.bytes < (1u << 20)) {
+                    continue;
+                }
+                if (device->currentAllocatedSize() + t.bytes + 2 * getpagesize() > allocation_limit) {
+                    break;
+                }
                 auto w = try_map_weight(t);
-                if (!w.mapped) continue;
+                if (!w.mapped) {
+                    continue;
+                }
                 set->addAllocation(w.view.storage->get());
                 decoder_weights.emplace(name, std::move(w));
             }
-            if (decoder_weights.empty()) return;
+            if (decoder_weights.empty()) {
+                return;
+            }
             set->commit();
             set->requestResidency();
             decoder_residency = std::move(set);
@@ -840,12 +902,15 @@ namespace {
         double mma_prepare_seconds = 0;
         void prepare_mma() {
             auto start = Clock::now();
-            batch([&] {
-                image21::for_mma([&](const string& key, U n, U k) {
-                    cancel(request);
-                    mma_weights.emplace(key, pack_dot32_matrix(projection(key, k, n), k, n));
-                });
-            }, nullptr, [&] { prepare_decoder(); });
+            batch(
+                [&] {
+                    image21::for_mma([&](const string& key, U n, U k) {
+                        cancel(request);
+                        mma_weights.emplace(key, pack_dot32_matrix(projection(key, k, n), k, n));
+                    });
+                },
+                nullptr,
+                [&] { prepare_decoder(); });
             mma_prepare_seconds = elapsed(start);
         }
         void include_target_weights() {
@@ -855,11 +920,13 @@ namespace {
             auto desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
             NS::Error* error = nullptr;
             auto set = NS::TransferPtr(device->newResidencySet(desc.get(), &error));
-            if (!set || error) return;
+            if (!set || error) {
+                return;
+            }
             for (const auto& [key, w] : mma_weights) {
-                if (key.starts_with("transformer_blocks.31.") &&
-                    !key.ends_with(".to_k") && !key.ends_with(".to_v"))
+                if (key.starts_with("transformer_blocks.31.") && !key.ends_with(".to_k") && !key.ends_with(".to_v")) {
                     set->addAllocation(w.packed.storage->get());
+                }
             }
             set->commit();
             commands->useResidencySet(set.get());
@@ -878,20 +945,29 @@ namespace {
             Dot32MmaRows mma;
         };
         View prefix_fc(const string& key, View x, U rows, U k, U n, bool ordered, ProjectionRows* reuse = nullptr) {
-            if (!ordered) return fc(key, x, rows, k, n);
+            if (!ordered) {
+                return fc(key, x, rows, k, n);
+            }
             observe(key, x, rows, k);
             if (model.direct_mma || use_mma) {
-                if (auto it = mma_weights.find(key); it != mma_weights.end())
+                if (auto it = mma_weights.find(key); it != mma_weights.end()) {
                     return project_dot32_mma(x, it->second, rows, reuse ? &reuse->mma : nullptr);
+                }
             }
-            return project_dot32(x, projection(key, k, n), rows, k, n, {}, reuse ? &reuse->dot : nullptr,
-                                 short_q4_target && rows <= 64);
+            return project_dot32(
+                x, projection(key, k, n), rows, k, n, {}, reuse ? &reuse->dot : nullptr, short_q4_target && rows <= 64);
         }
         string_view prefix_order(U rows) const {
             const auto mode = std::getenv("KS_IMAGE_DOT32");
-            if (default_ordered) return "dit_reduce";
-            if (model.panels || !mode) return "";
-            if (rows <= 64 || (rows <= 4096 && string_view(mode) == "dit_reduce")) return mode;
+            if (default_ordered) {
+                return "dit_reduce";
+            }
+            if (model.panels || !mode) {
+                return "";
+            }
+            if (rows <= 64 || (rows <= 4096 && string_view(mode) == "dit_reduce")) {
+                return mode;
+            }
             return "";
         }
         string_view condition_order(U rows) const {
@@ -901,7 +977,9 @@ namespace {
             update_time(sigma);
             string p = model.mlx ? "time_text_embed." : "time_text_embed.timestep_embedder.";
             auto trace = [&](const string& name, View v) {
-                if (prefix && !reference.empty()) tap(name, v);
+                if (prefix && !reference.empty()) {
+                    tap(name, v);
+                }
             };
             trace("time", time_input);
             auto x = prefix_fc(p + "linear_1", time_input, 1, 256, 4096, ordered);
@@ -915,12 +993,15 @@ namespace {
             return {prefix_fc(model.mlx ? "modulation.0" : "modulation.1", x, 1, 4096, 16384, ordered),
                     prefix ? View{} : prefix_fc("norm_out.linear", x, 1, 4096, 4096, ordered)};
         }
-        View transform(View x, const Geometry& g, Condition& cache, const Modulation& scales, bool ordered_target = false) {
+        View transform(View x, const Geometry& g, Condition& cache, const Modulation& scales,
+                       bool ordered_target = false) {
             U n = g.rows;
             const auto& [mod, final_scale] = scales;
             const bool prefix = !final_scale;
-            const auto mode = prefix ? condition_order(n) : short_q4_target ? string_view("dit_reduce") :
-                              ordered_target ? prefix_order(n) : string_view{};
+            const auto mode = prefix            ? condition_order(n)
+                              : short_q4_target ? string_view("dit_reduce")
+                              : ordered_target  ? prefix_order(n)
+                                                : string_view{};
             const bool calibrated = !prefix && calibrated_q4();
             const bool dot = mode == "dit_proj" || mode == "dit_mlp" || mode == "dit_reduce";
             const bool reduce = mode == "dit_reduce";
@@ -933,28 +1014,40 @@ namespace {
                     tap("modulation", mod);
                 }
                 auto z = (reduce || calibrated) ? layer_mod_ordered(x, mod, n) : norm(x, mod, n, 4096, true);
-                if (inspect) tap("modulated", z);
+                if (inspect) {
+                    tap("modulated", z);
+                }
                 ProjectionRows qkv_rows;
                 auto proj = [&](string key, View input) {
                     // Q is the last reader of the normalized rows. Release
                     // their arena lease before allocating the rotary output.
                     auto y = prefix_fc(a + "to_" + key, std::move(input), n, 4096, 4096, dot, &qkv_rows);
-                    if (key == "q") qkv_rows = {};
-                    if (inspect) tap(key + "_proj", y);
+                    if (key == "q") {
+                        qkv_rows = {};
+                    }
+                    if (inspect) {
+                        tap(key + "_proj", y);
+                    }
                     auto gain = get(a + "norm_" + key + ".weight", {128});
                     View rotated;
                     if (reduce || calibrated) {
                         rotated = rms_ordered(y, gain, n * 32, 128);
-                        if (inspect) tap(key + "_norm", rotated);
+                        if (inspect) {
+                            tap(key + "_norm", rotated);
+                        }
                         rotate_complex_ordered(rotated, g.phase, n, 32);
                     } else {
                         rotated = rms_rope128(y, gain, g.phase, n, 32);
                     }
-                    if (inspect) tap(key + "_rope", rotated);
+                    if (inspect) {
+                        tap(key + "_rope", rotated);
+                    }
                     return rotated;
                 };
                 KV kv{proj("k", z), prefix_fc(a + "to_v", z, n, 4096, 4096, dot, &qkv_rows)};
-                if (inspect) tap("v_proj", kv.v);
+                if (inspect) {
+                    tap("v_proj", kv.v);
+                }
                 if (prefix) {
                     cache.layers[i] = kv;
                     // Only subsequent blocks consume the updated prefix hidden states.
@@ -963,20 +1056,36 @@ namespace {
                     }
                 }
                 const bool short_sdpa = calibrated && n <= 64 && cache.count <= 64;
-                auto att = attention(proj("q", std::move(z)), kv, g.ends, n, 32, 32,
-                                     cache.layers[i], prefix ? 0 : cache.count, !prefix,
-                                     ordered || short_sdpa, ordered || short_sdpa, reduce || short_sdpa);
-                if (inspect) tap("sdpa", att);
+                auto att = attention(proj("q", std::move(z)),
+                                     kv,
+                                     g.ends,
+                                     n,
+                                     32,
+                                     32,
+                                     cache.layers[i],
+                                     prefix ? 0 : cache.count,
+                                     !prefix,
+                                     ordered || short_sdpa,
+                                     ordered || short_sdpa,
+                                     reduce || short_sdpa);
+                if (inspect) {
+                    tap("sdpa", att);
+                }
                 if (ordered) {
                     auto projected = prefix_fc(a + "to_out.0", att, n, 4096, 4096, dot);
-                    if (inspect) tap("out_proj", projected);
+                    if (inspect) {
+                        tap("out_proj", projected);
+                    }
                     gated_add(x, projected, mod, 4096, 4096, true);
                 } else {
-                    if (inspect) tap("out_proj", fc(a + "to_out.0", att, n, 4096, 4096));
+                    if (inspect) {
+                        tap("out_proj", fc(a + "to_out.0", att, n, 4096, 4096));
+                    }
                     observe(a + "to_out.0", att, n, 4096);
                     project_gated_add(x, att, projection(a + "to_out.0", 4096, 4096), mod, 4096, n, 4096);
                 }
-                z = (reduce || calibrated) ? layer_mod_ordered(x, mod, n, 8192) : norm(x, mod, n, 4096, true, false, 8192);
+                z = (reduce || calibrated) ? layer_mod_ordered(x, mod, n, 8192)
+                                           : norm(x, mod, n, 4096, true, false, 8192);
                 // Five passes keep 4096-row traces under 513 MiB including the prediction.
                 const bool trace = prefix || shard < 0 || int(i % 5) == shard;
                 if (trace) {
@@ -1016,10 +1125,12 @@ namespace {
                     ProjectionRows mlp_rows;
                     auto gate = prefix_fc(b + "img_mlp.gate_layer", z, n, 4096, 12288, ordered_mlp, &mlp_rows);
                     if (!prefix && n == 1024 && !calibrate && mlp_rows.mma.packed) {
-                        auto down = dot32_mma_swiglu_down(mlp_rows.mma, gate, mma_weights.at(b + "img_mlp.proj"),
-                                                          mma_weights.at(b + "img_mlp.out"));
+                        auto down = dot32_mma_swiglu_down(
+                            mlp_rows.mma, gate, mma_weights.at(b + "img_mlp.proj"), mma_weights.at(b + "img_mlp.out"));
                         gated_add(x, down, mod, 4096, 12288, true);
-                        if (trace) tap(b + "mlp", x);
+                        if (trace) {
+                            tap(b + "mlp", x);
+                        }
                         continue;
                     }
                     auto up = prefix_fc(b + "img_mlp.proj", z, n, 4096, 12288, ordered_mlp, &mlp_rows);
@@ -1037,7 +1148,9 @@ namespace {
                         tap(tag + "down", down);
                     }
                     gated_add(x, down, mod, 4096, 12288, true);
-                    if (trace) tap(b + "mlp", x);
+                    if (trace) {
+                        tap(b + "mlp", x);
+                    }
                     continue;
                 }
                 if (inspect5) {
@@ -1057,8 +1170,12 @@ namespace {
                 }
                 observe(b + "img_mlp.out", gate, n, 12288);
                 if (ordered) {
-                    gated_add(x, project_weight(gate, projection(b + "img_mlp.out", 12288, 4096), n, 12288, 4096),
-                              mod, 4096, 12288, true);
+                    gated_add(x,
+                              project_weight(gate, projection(b + "img_mlp.out", 12288, 4096), n, 12288, 4096),
+                              mod,
+                              4096,
+                              12288,
+                              true);
                 } else {
                     project_gated_add(x, gate, projection(b + "img_mlp.out", 12288, 4096), mod, 12288, n, 12288);
                 }
@@ -1066,7 +1183,9 @@ namespace {
                     tap(b + "mlp", x);
                 }
             }
-            if (reduce || calibrated) return prefix_fc("proj_out", layer_mod_ordered(x, final_scale, n), n, 4096, 64, true);
+            if (reduce || calibrated) {
+                return prefix_fc("proj_out", layer_mod_ordered(x, final_scale, n), n, 4096, 64, true);
+            }
             return fc("proj_out", norm(x, final_scale, n, 4096, true), n, 4096, 64);
         }
         Condition prepare(const Prompt& p, View hidden, const vector<View>& latents) {
@@ -1076,64 +1195,85 @@ namespace {
             for (auto& m : images) {
                 cache.count += 3 * m.slots();
             }
-            batch([&] {
-                if (model.direct_mma) include_target_weights();
-                auto txt = norm(hidden, get("txt_in.text_norm.weight", {4096}), n, 4096, false, true);
-                const auto mode = condition_order(cache.count);
-                const bool dot = mode == "dit_proj" || mode == "dit_mlp" || mode == "dit_reduce";
-                const bool ordered = dot || mode == "dit_input";
-                if (!reference.empty()) tap("text_norm", txt);
-                if (ordered) {
-                    observe("txt_in.in_layer", txt, n, 4096);
-                    txt = project_dot32(txt, projection("txt_in.in_layer", 4096, 4096), n, 4096, 4096);
-                    if (!reference.empty()) tap("in_proj", txt);
-                    gelu_tanh_ordered(txt);
-                    if (!reference.empty()) tap("gelu", txt);
-                    observe("txt_in.out_layer", txt, n, 4096);
-                    txt = project_dot32(txt, projection("txt_in.out_layer", 4096, 4096), n, 4096, 4096);
-                } else {
-                    if (!reference.empty()) tap("in_proj", fc("txt_in.in_layer", txt, n, 4096, 4096));
-                    txt = fc("txt_in.in_layer", txt, n, 4096, 4096, 1);
-                    if (!reference.empty()) tap("gelu", txt);
-                    txt = fc("txt_in.out_layer", txt, n, 4096, 4096);
-                }
-                auto seq = temp(cache.count * 8192);
-                Positions pos;
-                pos.ordered_phase = mode == "dit_reduce";
-                U at = 0;
-                auto append = [&](U end) {
-                    if (end > at) {
-                        copy(txt, seq, (end - at) * 4096, at * 4096, pos.ends.size() * 4096);
+            batch(
+                [&] {
+                    if (model.direct_mma) {
+                        include_target_weights();
                     }
-                    pos.text(end - at, false);
-                    at = end;
-                };
-                for (U i = 0; i < images.size(); i++) {
-                    auto& m = images[i];
-                    append(p.offsets[i] - p.drop);
-                    auto y = fc("img_in", latents[i], m.slots() * 4, 64, 4096);
-                    copy(y, seq, m.slots() * 4 * 4096, 0, pos.ends.size() * 4096);
-                    pos.image(m.w / 16, m.h / 16, false);
-                    at += m.slots();
-                }
-                append(n);
-                ensure(pos.ends.size() == cache.count, "Invalid condition layout");
-                dump("prefix_ends", pos.ends.data(), pos.ends.size() * sizeof(U));
-                if (mode == "dit_reduce") dump("prefix.phase", pos.angles.data(), pos.angles.size() * sizeof(float));
-                transform(seq, geometry(pos), cache, modulate(0, true, dot));
-                Positions target;
-                target.ordered_phase = pos.ordered_phase || calibrated_q4();
-                target.cursor = pos.cursor;
-                target.image(request.width / 16, request.height / 16, false);
-                dump("target_ends", target.ends.data(), target.ends.size() * sizeof(U));
-                cache.target = geometry(target);
-            }, nullptr, [&] { if (model.direct_mma) prepare_decoder(); });
+                    auto txt = norm(hidden, get("txt_in.text_norm.weight", {4096}), n, 4096, false, true);
+                    const auto mode = condition_order(cache.count);
+                    const bool dot = mode == "dit_proj" || mode == "dit_mlp" || mode == "dit_reduce";
+                    const bool ordered = dot || mode == "dit_input";
+                    if (!reference.empty()) {
+                        tap("text_norm", txt);
+                    }
+                    if (ordered) {
+                        observe("txt_in.in_layer", txt, n, 4096);
+                        txt = project_dot32(txt, projection("txt_in.in_layer", 4096, 4096), n, 4096, 4096);
+                        if (!reference.empty()) {
+                            tap("in_proj", txt);
+                        }
+                        gelu_tanh_ordered(txt);
+                        if (!reference.empty()) {
+                            tap("gelu", txt);
+                        }
+                        observe("txt_in.out_layer", txt, n, 4096);
+                        txt = project_dot32(txt, projection("txt_in.out_layer", 4096, 4096), n, 4096, 4096);
+                    } else {
+                        if (!reference.empty()) {
+                            tap("in_proj", fc("txt_in.in_layer", txt, n, 4096, 4096));
+                        }
+                        txt = fc("txt_in.in_layer", txt, n, 4096, 4096, 1);
+                        if (!reference.empty()) {
+                            tap("gelu", txt);
+                        }
+                        txt = fc("txt_in.out_layer", txt, n, 4096, 4096);
+                    }
+                    auto seq = temp(cache.count * 8192);
+                    Positions pos;
+                    pos.ordered_phase = mode == "dit_reduce";
+                    U at = 0;
+                    auto append = [&](U end) {
+                        if (end > at) {
+                            copy(txt, seq, (end - at) * 4096, at * 4096, pos.ends.size() * 4096);
+                        }
+                        pos.text(end - at, false);
+                        at = end;
+                    };
+                    for (U i = 0; i < images.size(); i++) {
+                        auto& m = images[i];
+                        append(p.offsets[i] - p.drop);
+                        auto y = fc("img_in", latents[i], m.slots() * 4, 64, 4096);
+                        copy(y, seq, m.slots() * 4 * 4096, 0, pos.ends.size() * 4096);
+                        pos.image(m.w / 16, m.h / 16, false);
+                        at += m.slots();
+                    }
+                    append(n);
+                    ensure(pos.ends.size() == cache.count, "Invalid condition layout");
+                    dump("prefix_ends", pos.ends.data(), pos.ends.size() * sizeof(U));
+                    if (mode == "dit_reduce") {
+                        dump("prefix.phase", pos.angles.data(), pos.angles.size() * sizeof(float));
+                    }
+                    transform(seq, geometry(pos), cache, modulate(0, true, dot));
+                    Positions target;
+                    target.ordered_phase = pos.ordered_phase || calibrated_q4();
+                    target.cursor = pos.cursor;
+                    target.image(request.width / 16, request.height / 16, false);
+                    dump("target_ends", target.ends.data(), target.ends.size() * sizeof(U));
+                    cache.target = geometry(target);
+                },
+                nullptr,
+                [&] {
+                    if (model.direct_mma) {
+                        prepare_decoder();
+                    }
+                });
             flush_taps("prefix.");
             return cache;
         }
         View denoise(View noise, vector<Condition>& branches, const vector<float>& steps) {
-            const bool reduce = branches.size() == 1 &&
-                prefix_order(max(branches[0].count, branches[0].target.rows)) == "dit_reduce";
+            const bool reduce =
+                branches.size() == 1 && prefix_order(max(branches[0].count, branches[0].target.rows)) == "dit_reduce";
             // Short targets use the vectorized ordered projection. Keep the
             // original MPP path available for throughput comparisons.
             const auto mpp = std::getenv("KS_IMAGE_FAST_MPP");
@@ -1143,7 +1283,9 @@ namespace {
                               });
             ordered_target_used = reduce || short_q4_target;
             use_mma = use_mma && ordered_target_used;
-            if (use_mma && !model.direct_mma) prepare_mma();
+            if (use_mma && !model.direct_mma) {
+                prepare_mma();
+            }
             const bool ordered_edges = reduce || calibrated_q4();
             const bool planned = !calibrate && !std::getenv("KS_IMAGE_DIRECT");
             gpu::detail::TensorDispatchPlan::Invocation invocation(model.dit_plan, device.get());
@@ -1153,7 +1295,8 @@ namespace {
                 auto start = Clock::now();
                 batch([&] {
                     bool cfg = branches.size() > 1;
-                    array<U, 4> args{bit_cast<U>(steps[i] - steps[i - 1]), bit_cast<U>(request.guidance), cfg, ordered_edges};
+                    array<U, 4> args{
+                        bit_cast<U>(steps[i] - steps[i - 1]), bit_cast<U>(request.guidance), cfg, ordered_edges};
                     if (planned && i > 1) {
                         update_time(steps[i - 1]);
                         invocation.encode(commands, args);
@@ -1166,7 +1309,11 @@ namespace {
                     // CFG branches share the timestep, but mutate independent hidden states.
                     const auto scales = modulate(steps[i - 1], false, ordered_edges);
                     auto predict = [&](Condition& c) {
-                        return transform(prefix_fc("img_in", noise, c.target.rows, 64, 4096, ordered_edges), c.target, c, scales, reduce);
+                        return transform(prefix_fc("img_in", noise, c.target.rows, 64, 4096, ordered_edges),
+                                         c.target,
+                                         c,
+                                         scales,
+                                         reduce);
                     };
                     auto pos = predict(branches.front());
                     tap("positive", pos);
@@ -1278,10 +1425,10 @@ namespace {
             }
             if (i < 4) {
                 a = convolution<Decode>(p + (up ? "upsampler" : "downsampler") + ".resample.1",
-                                a,
-                                n,
-                                3,
-                                up ? Sampling::up : Sampling::down);
+                                        a,
+                                        n,
+                                        3,
+                                        up ? Sampling::up : Sampling::down);
             }
             // First-frame temporal upsampling keeps the last temporal plane.
             if (!up || i < 4) {
@@ -1322,16 +1469,20 @@ namespace {
             image21_audit::Decoder decoder{data, trace};
             image21_audit::Plane x(8, 64);
             const auto* input = static_cast<const uint16_t*>(latents->contents());
-            for (int i = 0; i < 64; ++i)
+            for (int i = 0; i < 64; ++i) {
                 for (int j = 0; j < 64; ++j) {
                     float z = bit_cast<float>(unsigned(input[j * 64 + i]) << 16);
                     x.data[i * 64 + j] = z * model.stats[i + 64] + model.stats[i];
                 }
+            }
             trace("input", x);
             auto y = decoder.decode(std::move(x));
             vector<float> pixels(y.data.size());
-            for (int i = 0; i < y.area(); ++i)
-                for (int j = 0; j < 4; ++j) pixels[4*i+j] = y.data[j*y.area()+i];
+            for (int i = 0; i < y.area(); ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    pixels[4 * i + j] = y.data[j * y.area() + i];
+                }
+            }
             return {upload(pixels), 128, 128, 4};
         }
         unsigned vae_tiles = 0;
@@ -1341,8 +1492,8 @@ namespace {
             // output head need seven pixels. Backwards: 7 -> 10 -> 12.
             // Round up to keep tile origins aligned for the MMA kernels.
             constexpr U scale = 4, core = 128, halo = 16;
-            Raster pixels{temp(size_t(request.width) * request.height * 4 * sizeof(float)),
-                          request.width, request.height, 4};
+            Raster pixels{
+                temp(size_t(request.width) * request.height * 4 * sizeof(float)), request.width, request.height, 4};
             for (U y = 0; y < source.h; y += core) {
                 for (U x = 0; x < source.w; x += core) {
                     cancel(request);
@@ -1378,28 +1529,34 @@ namespace {
             }
             auto* ahead = pipeline ? &*pipeline : nullptr;
             Raster a{temp(latents->length() * 2), request.width / 16, request.height / 16, 64};
-            batch([&] {
-                run("tensor_unscale_ordered_f32", {latents, stats, a.x}, {64}, a.rows() * 64);
-                vae_trace("input", a);
-                a = convolution<true>("post_quant_conv", a, 64, 1);
-                a = convolution<true>("decoder.conv_in", a, 1152);
-                a = middle<true>("decoder.", a);
-            }, ahead);
+            batch(
+                [&] {
+                    run("tensor_unscale_ordered_f32", {latents, stats, a.x}, {64}, a.rows() * 64);
+                    vae_trace("input", a);
+                    a = convolution<true>("post_quant_conv", a, 64, 1);
+                    a = convolution<true>("decoder.conv_in", a, 1152);
+                    a = middle<true>("decoder.", a);
+                },
+                ahead);
             for (U i = 0; i < 5; i++) {
                 if (i == 2 && tiled) {
                     return decode_tiles(a);
                 }
                 cancel(request);
                 arena->clear();
-                batch([&] {
-                    a = block<true>(a, "decoder.up_blocks.", i, decoder_dims[i]);
-                    vae_trace("decoder.up_blocks." + to_string(i), a);
-                }, ahead);
+                batch(
+                    [&] {
+                        a = block<true>(a, "decoder.up_blocks.", i, decoder_dims[i]);
+                        vae_trace("decoder.up_blocks." + to_string(i), a);
+                    },
+                    ahead);
             }
-            batch([&] {
-                a = vae_norm<true>("decoder.norm_out", a);
-                a = convolution<true>("decoder.conv_out", a, 4);
-            }, ahead);
+            batch(
+                [&] {
+                    a = vae_norm<true>("decoder.norm_out", a);
+                    a = convolution<true>("decoder.conv_out", a, 4);
+                },
+                ahead);
             if (pipeline) {
                 pipeline->drain();
                 pipeline.reset();
@@ -1569,8 +1726,8 @@ namespace {
         const auto mode = std::getenv("KS_IMAGE_LAYER_AUDIT");
         const bool audit = mode != nullptr;
         const bool reference = audit && string_view(mode) == "reference";
-        check(!reference || (!model.panels && !editing && q.guidance == 1 && q.width == 128 &&
-                             q.height == 128 && steps.size() == 3),
+        check(!reference || (!model.panels && !editing && q.guidance == 1 && q.width == 128 && q.height == 128 &&
+                             steps.size() == 3),
               "Reference audit requires unpacked layout, 128x128, two steps and no guidance or editing");
         int shard = -1;
         if (audit && string_view(mode).starts_with("shard")) {
@@ -1587,9 +1744,10 @@ namespace {
         const auto dot = std::getenv("KS_IMAGE_DOT32");
         const bool native_ordered = !model.mlx && dot && string_view(dot) == "dit_reduce" && prompts.size() == 1;
         const bool short_q4 = model.mlx && !dot && !std::getenv("KS_IMAGE_FAST_MPP");
-        const bool medium = !model.mlx && q.width == 256 && q.height == 256 && prompts.size() == 1 &&
-                            prompts.front().ids.size() <= 64 && (native_ordered ||
-                            (!dot && !std::getenv("KS_IMAGE_FAST_MPP") && !std::getenv("KS_IMAGE_BF16_EXP")));
+        const bool medium =
+            !model.mlx && q.width == 256 && q.height == 256 && prompts.size() == 1 &&
+            prompts.front().ids.size() <= 64 &&
+            (native_ordered || (!dot && !std::getenv("KS_IMAGE_FAST_MPP") && !std::getenv("KS_IMAGE_BF16_EXP")));
         bool mma = !model.panels && !editing && (medium || ((native_ordered || short_q4) && pixels == 64 * 256)) &&
                    (mma_mode ? string_view(mma_mode) == "1" : steps.size() > (short_q4 ? 10u : 2u)) &&
                    all_of(prompts.begin(), prompts.end(), [](const Prompt& p) { return p.rows() <= 64; });
@@ -1604,7 +1762,9 @@ namespace {
             auto device = NS::TransferPtr(MTL::CreateSystemDefaultDevice());
             mma = device && device->supportsFamily(MTL::GPUFamilyApple9) &&
                   budget + expanded <= device->recommendedMaxWorkingSetSize() / 2;
-            if (mma) budget += expanded;
+            if (mma) {
+                budget += expanded;
+            }
         }
         require(budget < uint64_t(sysconf(_SC_PHYS_PAGES)) * sysconf(_SC_PAGESIZE),
                 ErrorCode::resource_limit,
@@ -1677,7 +1837,9 @@ namespace {
                 }
             }
             engine.select(model.dit);
-            if (model.direct_mma) engine.map_mma();
+            if (model.direct_mma) {
+                engine.map_mma();
+            }
             for (U i = 0; i < prompts.size(); i++) {
                 cancel(q);
                 engine.arena->clear();
@@ -1701,8 +1863,8 @@ namespace {
         const bool metal_audit = reference && vae_mode && string_view(vae_mode) == "metal";
         engine.audit_metal_vae = metal_audit;
         if (ordered_vae || metal_audit) {
-            check((!model.mlx || metal_audit) && engine.prefix_order(64) == "dit_reduce" && q.width == 128 && q.height == 128 &&
-                      q.steps == 2 && images.empty() && q.guidance == 1,
+            check((!model.mlx || metal_audit) && engine.prefix_order(64) == "dit_reduce" && q.width == 128 &&
+                      q.height == 128 && q.steps == 2 && images.empty() && q.guidance == 1,
                   "Ordered VAE audit requires the 128x128 two-step text fixture and BF16 weights for CPU decoding");
         }
         const auto previous_peak = exchange(engine.metal_sampled_peak_bytes, 0);
@@ -1763,17 +1925,15 @@ namespace {
             f << (i ? "," : "") << "[" << images[i].w << "," << images[i].h << "]";
         }
         const auto memory = generation_process_memory();
-        f << R"(],"dit_ordered":)" << (engine.ordered_target_used ? "true" : "false")
-          << R"(,"dit_short_q4":)" << (engine.short_q4_target ? "true" : "false")
-          << R"(,"dit_ordered_mma":)" << (engine.use_mma ? "true" : "false")
-          << R"(,"mma_prepare_seconds":)" << engine.mma_prepare_seconds
-          << R"(,"vae_prefetched_weights":)" << engine.decoder_weights.size()
-          << R"(,"vae_prepare_seconds":)" << engine.vae_prepare_seconds
-          << R"(,"dit_plan_hit":)" << (engine.plan_hit ? "true" : "false") << R"(,"dit_replays":)"
-          << engine.replay_steps << R"(,"estimated_peak_bytes":)" << budget << R"(,"metal_sampled_peak_bytes":)"
-          << engine.metal_sampled_peak_bytes << R"(,"denoise_metal_sampled_peak_bytes":)" << denoise_peak
-          << R"(,"vae_tiles":)" << engine.vae_tiles << R"(,"vae_metal_sampled_peak_bytes":)" << vae_peak
-          << R"(,"process_footprint_peak_bytes":)"
+        f << R"(],"dit_ordered":)" << (engine.ordered_target_used ? "true" : "false") << R"(,"dit_short_q4":)"
+          << (engine.short_q4_target ? "true" : "false") << R"(,"dit_ordered_mma":)"
+          << (engine.use_mma ? "true" : "false") << R"(,"mma_prepare_seconds":)" << engine.mma_prepare_seconds
+          << R"(,"vae_prefetched_weights":)" << engine.decoder_weights.size() << R"(,"vae_prepare_seconds":)"
+          << engine.vae_prepare_seconds << R"(,"dit_plan_hit":)" << (engine.plan_hit ? "true" : "false")
+          << R"(,"dit_replays":)" << engine.replay_steps << R"(,"estimated_peak_bytes":)" << budget
+          << R"(,"metal_sampled_peak_bytes":)" << engine.metal_sampled_peak_bytes
+          << R"(,"denoise_metal_sampled_peak_bytes":)" << denoise_peak << R"(,"vae_tiles":)" << engine.vae_tiles
+          << R"(,"vae_metal_sampled_peak_bytes":)" << vae_peak << R"(,"process_footprint_peak_bytes":)"
           << (memory.footprint_peak_bytes ? to_string(*memory.footprint_peak_bytes) : "null")
           << R"(,"process_resident_peak_bytes":)"
           << (memory.resident_peak_bytes ? to_string(*memory.resident_peak_bytes) : "null") << R"(,"seconds":{"load":)"

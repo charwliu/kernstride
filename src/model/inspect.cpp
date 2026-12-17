@@ -66,9 +66,7 @@ Result<Model> inspect_model(const std::filesystem::path& input) {
             const auto& directory_path = source;
             out.sidecar = unwrap(read_json_file(directory_path / "config.json"));
             const auto& type = out.sidecar.at("model_type").string();
-            require(type == "qwen4_moe",
-                    ErrorCode::unsupported,
-                    "Unsupported Safetensors model_type: " + type);
+            require(type == "qwen4_moe", ErrorCode::unsupported, "Unsupported Safetensors model_type: " + type);
             out.weights = unwrap(read_safetensors_index(directory_path));
             detail::bind_qwen4_safetensors(out);
         } else {

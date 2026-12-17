@@ -231,15 +231,16 @@ decode_mxfp8(std::span<const std::byte> packed, std::span<const std::byte> scale
 }
 Result<void> decode_affine_row(const Tensor& weight, uint64_t row, std::span<float> output) {
     const auto result = attempt([&] {
-        require(weight.affine && weight.dtype == DType::u32 && !output.empty(), ErrorCode::invalid_argument,
+        require(weight.affine && weight.dtype == DType::u32 && !output.empty(),
+                ErrorCode::invalid_argument,
                 "Invalid affine weight row");
         const auto& affine = *weight.affine;
         const auto bits = affine.bits, group = affine.group_size;
         const auto columns = output.size();
-        require((bits == 4 || bits == 5 || bits == 6 || bits == 8) &&
-                    (group == 32 || group == 64 || group == 128) && columns % group == 0 &&
-                    weight.shape.size() >= 2 && weight.shape[0] == columns,
-                ErrorCode::invalid_argument, "Invalid affine weight layout");
+        require((bits == 4 || bits == 5 || bits == 6 || bits == 8) && (group == 32 || group == 64 || group == 128) &&
+                    columns % group == 0 && weight.shape.size() >= 2 && weight.shape[0] == columns,
+                ErrorCode::invalid_argument,
+                "Invalid affine weight layout");
         const auto stride = checked_mul(columns, bits) / 8;
         require(row < weight.bytes / stride, ErrorCode::bounds, "Affine weight row index");
         const auto codes = weight.owner->slice(checked_add(weight.offset, checked_mul(row, stride)), stride);

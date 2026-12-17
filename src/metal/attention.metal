@@ -29,8 +29,8 @@ uint attention_fma(uint a, uint b, uint c, thread bool& valid) {
     return attention_checked(fused_f32_bits(a, b, c), valid);
 }
 template <typename Query, typename Key>
-inline uint attention_qk_ordered(const device typename Query::Word* q, const device typename Key::Word* k,
-                                uint count, uint row, thread bool& valid) {
+inline uint attention_qk_ordered(const device typename Query::Word* q, const device typename Key::Word* k, uint count,
+                                 uint row, thread bool& valid) {
     uint lanes[64] = {};
     uint sum = 0;
     if (count < 4) {
@@ -127,8 +127,8 @@ uint attention_exp(uint bits) {
     return exponent < -126 ? uint(activation_round_shift(significand, uint(-126 - exponent)))
                            : activation_pack(0, significand, exponent);
 }
-inline void attention_softmax_ordered(const device uint* scores, device uint* probabilities,
-                                      uint base, uint count, thread bool& valid) {
+inline void attention_softmax_ordered(const device uint* scores, device uint* probabilities, uint base, uint count,
+                                      thread bool& valid) {
     uint maximum = attention_checked(scores[base], valid);
     for (uint t = 1; t < count; ++t) {
         const uint next = attention_checked(scores[base + t], valid);
@@ -183,18 +183,17 @@ struct AttentionSingleValue {
 };
 
 template <typename ValueReader>
-inline uint attention_pv_ordered(const device uint* probabilities, uint count, ValueReader load, uint d,
-                                 thread bool& valid) {
+inline uint
+attention_pv_ordered(const device uint* probabilities, uint count, ValueReader load, uint d, thread bool& valid) {
     uint lanes[4] = {};
     for (uint t = 0; t < count; ++t) {
         const uint v = load(t, d);
         const uint lane = count < 32 ? 0 : t % 4;
         lanes[lane] = attention_fma(probabilities[t], v, lanes[lane], valid);
     }
-    return
-        count < 32
-            ? lanes[0]
-            : attention_add(attention_add(lanes[0], lanes[2], valid), attention_add(lanes[1], lanes[3], valid), valid);
+    return count < 32 ? lanes[0]
+                      : attention_add(
+                            attention_add(lanes[0], lanes[2], valid), attention_add(lanes[1], lanes[3], valid), valid);
 }
 
 /** @brief 单线程计算一个PV输出维度，完整历史与当前V均保持设备只读。
@@ -212,8 +211,11 @@ engine_attention_pv128_msl400_v1(const device uint* probabilities [[buffer(0)]],
     const uint count = p.position + 1, head = index / 128, d = index % 128;
     const uint kv = head / (p.query_heads / p.kv_heads);
     bool valid = true;
-    output[index] = attention_pv_ordered(probabilities + head * count, count,
-                                         AttentionSingleValue{values, current, p.position, p.kv_heads, kv}, d, valid);
+    output[index] = attention_pv_ordered(probabilities + head * count,
+                                         count,
+                                         AttentionSingleValue{values, current, p.position, p.kv_heads, kv},
+                                         d,
+                                         valid);
     if (!valid) {
         atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
     }

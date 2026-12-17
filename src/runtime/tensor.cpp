@@ -604,8 +604,9 @@ Result<CausalConvOutput> Graph::causal_conv1d(TensorId input, TensorId weight, T
         const auto& x = at(input).layout;
         const auto& w = at(weight).layout;
         const auto& h = at(history).layout;
-        require(x.dtype() == DType::f32 && (w.dtype() == DType::f32 ||
-                    (math == CausalConvMath::separate_f32 && w.dtype() == DType::bf16)) && h.dtype() == DType::f32,
+        require(x.dtype() == DType::f32 &&
+                    (w.dtype() == DType::f32 || (math == CausalConvMath::separate_f32 && w.dtype() == DType::bf16)) &&
+                    h.dtype() == DType::f32,
                 ErrorCode::unsupported,
                 "Causal convolution storage types");
         const auto a = x.axes(), b = w.axes(), state = h.axes();

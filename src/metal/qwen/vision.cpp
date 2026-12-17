@@ -93,7 +93,9 @@ struct VisionEncoder::Impl : ImageTensor {
         std::set<std::string> files;
         for (const auto& [name, file] : names) {
             ensure(!name.starts_with(other), "Mixed vision weight namespaces");
-            if (name.starts_with(config.prefix)) files.emplace(file.string());
+            if (name.starts_with(config.prefix)) {
+                files.emplace(file.string());
+            }
         }
         for (const auto& file : files) {
             ensure(std::filesystem::path(file).filename() == file, "Invalid shard name");
@@ -103,7 +105,9 @@ struct VisionEncoder::Impl : ImageTensor {
             ensure(len <= data->size() - 8, "Invalid tensor header");
             const auto shard = header(data->slice(8, len));
             for (const auto& [name, item] : shard.object()) {
-                if (!name.starts_with(config.prefix)) continue;
+                if (!name.starts_with(config.prefix)) {
+                    continue;
+                }
                 ensure(names.at(name).string() == file, "Invalid vision index");
                 const auto& offsets = item.at("data_offsets").array();
                 ensure(item.at("dtype").string() == "BF16" && offsets.size() == 2, "Expected BF16 vision tensor");

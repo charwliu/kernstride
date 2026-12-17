@@ -55,8 +55,7 @@ Result<std::string> decode_bytelevel_piece(std::string_view encoded) {
 Result<QwenPieceDecoder> QwenPieceDecoder::from_metadata(const json::Value& metadata) {
     return attempt([&] {
         const auto& pre = metadata.at("tokenizer.ggml.pre").string();
-        require(metadata.at("tokenizer.ggml.model").string() == "gpt2" &&
-                    pre == "qwen4",
+        require(metadata.at("tokenizer.ggml.model").string() == "gpt2" && pre == "qwen4",
                 ErrorCode::unsupported,
                 "Unsupported Qwen decoder profile");
         const auto& tokens = metadata.at("tokenizer.ggml.tokens").array();
@@ -78,9 +77,7 @@ Result<QwenPieceDecoder> QwenPieceDecoder::from_metadata(const json::Value& meta
             require(!text.empty() && json::valid_utf8(text) && unique.insert(text).second,
                     ErrorCode::invalid_format,
                     "Invalid or duplicate vocabulary text");
-            require(type == 1 || type == 3 || type == 5,
-                    ErrorCode::unsupported,
-                    "Unsupported Qwen token type");
+            require(type == 1 || type == 3 || type == 5, ErrorCode::unsupported, "Unsupported Qwen token type");
             ++counts[type];
             result.pieces_.push_back({type == 1   ? take(decode_bytelevel_piece(text))
                                       : type == 5 ? std::string{}
@@ -94,9 +91,8 @@ Result<QwenPieceDecoder> QwenPieceDecoder::from_metadata(const json::Value& meta
             constexpr std::array<std::string_view, 5> labels{
                 "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"};
             const auto& token = result.pieces_[control_ids[i]];
-            require(token.type == 3u && token.bytes == labels[i],
-                    ErrorCode::unsupported,
-                    "Qwen4 control token mismatch");
+            require(
+                token.type == 3u && token.bytes == labels[i], ErrorCode::unsupported, "Qwen4 control token mismatch");
         }
         return result;
     });

@@ -33,7 +33,9 @@ class GraphResidency final {
     bool held_ = false;
     std::jthread heartbeat_;
 
-    static uint64_t now() noexcept { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+    static uint64_t now() noexcept {
+        return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
     void use_locked() {
         last_use_ = now();
         if (!held_) {
@@ -44,7 +46,9 @@ class GraphResidency final {
     }
     void remove_locked(const MTL::Buffer* buffer) noexcept {
         const auto it = references_.find(buffer);
-        if (it == references_.end()) return;
+        if (it == references_.end()) {
+            return;
+        }
         if (--it->second == 0) {
             set_->removeAllocation(buffer);
             references_.erase(it);
@@ -54,9 +58,13 @@ class GraphResidency final {
     // control queue releases idle memory without touching model state.
     void apply_end_locked() noexcept {
         const auto command = NS::RetainPtr(kick_queue_->commandBuffer());
-        if (!command || !command->retainedReferences()) return;
+        if (!command || !command->retainedReferences()) {
+            return;
+        }
         auto* blit = command->blitCommandEncoder();
-        if (!blit) return;
+        if (!blit) {
+            return;
+        }
         blit->fillBuffer(kick_target_.get(), NS::Range::Make(0, 4), 0);
         blit->endEncoding();
         command->commit();
@@ -65,7 +73,9 @@ class GraphResidency final {
         std::unique_lock lock(mutex_);
         while (!stop.stop_requested()) {
             wake_.wait(lock, stop, [&] { return held_; });
-            if (stop.stop_requested()) break;
+            if (stop.stop_requested()) {
+                break;
+            }
             const auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
             if (now() - last_use_ >= keep_alive_) {
                 held_ = false;
@@ -79,8 +89,7 @@ class GraphResidency final {
     }
 
 public:
-    explicit GraphResidency(MTL::Device* device,
-                            std::chrono::nanoseconds keep_alive = std::chrono::seconds(600)) :
+    explicit GraphResidency(MTL::Device* device, std::chrono::nanoseconds keep_alive = std::chrono::seconds(600)) :
         keep_alive_(static_cast<uint64_t>(keep_alive.count())) {
         require(device && keep_alive.count() > 0, ErrorCode::invalid_argument, "Graph residency lifetime");
         const auto descriptor = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
@@ -90,11 +99,13 @@ public:
         kick_queue_ = NS::TransferPtr(device->newCommandQueue());
         kick_target_ = NS::TransferPtr(
             budgeted_buffer(device, 4, [&] { return device->newBuffer(4, MTL::ResourceStorageModePrivate); }));
-        require(set_ && !error && kick_queue_ && kick_target_, ErrorCode::resource_limit,
+        require(set_ && !error && kick_queue_ && kick_target_,
+                ErrorCode::resource_limit,
                 "Metal graph residency allocation");
         try {
             heartbeat_ = std::jthread([this](std::stop_token stop) { beat(stop); });
-        } catch (const std::system_error&) {
+        }
+        catch (const std::system_error&) {
             fail(ErrorCode::resource_limit, "Metal graph residency heartbeat thread");
         }
     }
@@ -103,8 +114,12 @@ public:
     ~GraphResidency() {
         heartbeat_.request_stop();
         wake_.notify_all();
-        if (heartbeat_.joinable()) heartbeat_.join();
-        if (held_) set_->endResidency(); // Destruction must not start GPU work.
+        if (heartbeat_.joinable()) {
+            heartbeat_.join();
+        }
+        if (held_) {
+            set_->endResidency(); // Destruction must not start GPU work.
+        }
     }
     /** @brief Register unique graph buffers, reference-counted across plans. */
     void retain(std::span<const MTL::Buffer* const> buffers) {
@@ -115,10 +130,15 @@ public:
                 auto [it, first] = references_.try_emplace(buffer, 0);
                 ++it->second;
                 ++retained;
-                if (first) set_->addAllocation(buffer);
+                if (first) {
+                    set_->addAllocation(buffer);
+                }
             }
-        } catch (...) {
-            for (size_t i = 0; i < retained; ++i) remove_locked(buffers[i]);
+        }
+        catch (...) {
+            for (size_t i = 0; i < retained; ++i) {
+                remove_locked(buffers[i]);
+            }
             set_->commit();
             throw;
         }
@@ -128,7 +148,9 @@ public:
     /** @brief Remove before graph buffers or their NoCopy mappings are freed. */
     void release(std::span<const MTL::Buffer* const> buffers) noexcept {
         std::lock_guard lock(mutex_);
-        for (const auto* buffer : buffers) remove_locked(buffer);
+        for (const auto* buffer : buffers) {
+            remove_locked(buffer);
+        }
         set_->commit();
     }
     void use() {
@@ -144,7 +166,9 @@ public:
         return held_;
     }
     static std::shared_ptr<GraphResidency> create(MTL::Device* device) {
-        if (__builtin_available(macOS 15.0, *)) return std::make_shared<GraphResidency>(device);
+        if (__builtin_available(macOS 15.0, *)) {
+            return std::make_shared<GraphResidency>(device);
+        }
         return {};
     }
 };

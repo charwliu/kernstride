@@ -41,7 +41,8 @@ namespace {
                 weights_.push_front({tensor, std::move(matrix)});
                 try {
                     names_.emplace(tensor.name, weights_.begin());
-                } catch (...) {
+                }
+                catch (...) {
                     weights_.pop_front();
                     throw;
                 }
@@ -67,7 +68,8 @@ namespace {
             return attempt([&] {
                 require(supports(reduction), ErrorCode::unsupported, "Qwen4 Metal projection math");
                 require(tensor.shape.size() == 2 && tensor.shape[1] == input.size(),
-                        ErrorCode::invalid_argument, "Qwen4 Metal input dimensions");
+                        ErrorCode::invalid_argument,
+                        "Qwen4 Metal input dimensions");
                 const auto& matrix = cached(tensor);
                 if (tensor.dtype == DType::bf16 && tensor.shape[1] == 2048 && tensor.shape[0] % 4 == 0) {
                     return take(executor_.evaluate_bf16_tile(matrix, input));

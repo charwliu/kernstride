@@ -465,11 +465,15 @@ kernel void engine_quantized_expert_wave_ieee_msl400_v1(
 /** @brief 按原始位读取F32/BF16权重，不通过GPU浮点算术转换非正规数。
  * @param weights 权重存储。 @param index 元素号。 @param storage 零F32，一BF16。 @return F32原始位。 */
 uint matvec16_weight(const device uchar* weights, ulong index, uint storage) {
-    return storage == 0 ? tensor_float_load<TensorF32>(weights, index)
-                        : tensor_float_load<TensorBF16>(weights, index);
+    return storage == 0 ? tensor_float_load<TensorF32>(weights, index) : tensor_float_load<TensorBF16>(weights, index);
 }
 
-enum class DenseWeightStorage : uint { f32, bf16, f16, parameter };
+enum class DenseWeightStorage : uint {
+    f32,
+    bf16,
+    f16,
+    parameter
+};
 
 template <DenseWeightStorage Storage>
 inline uint dense_weight_bits(const device uchar* weights, ulong index, uint storage) {
@@ -541,21 +545,30 @@ void matvec64_row(const device uchar* weights, const device float* input, device
 }
 // Four tokens share each BF16 weight. A SIMD group owns one output row and
 // carries both halves of the scalar kernel's 64 independent K accumulators.
-kernel void tensor_bf16_qkv_tile4_msl400_v1(
-    const device uchar* weights [[buffer(0)]], const device float* input [[buffer(1)]],
-    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant MatvecParams& p [[buffer(4)]], constant uint& tokens [[buffer(5)]],
-    uint3 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]],
-    uint local [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_bf16_qkv_tile4_msl400_v1(const device uchar* weights [[buffer(0)]], const device float* input [[buffer(1)]],
+                                device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                constant MatvecParams& p [[buffer(4)]], constant uint& tokens [[buffer(5)]],
+                                uint3 group [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                uint width [[threads_per_simdgroup]], uint local [[thread_index_in_threadgroup]]) {
     threadgroup float partials[128];
-    if (group.y * 4 >= tokens) return;
+    if (group.y * 4 >= tokens) {
+        return;
+    }
     if (width != 32) {
         // Two independent 64-lane reductions in each 128-thread group.
         for (uint t = group.y * 4; t < min(tokens, group.y * 4 + 4); ++t) {
             for (uint pair = 0; pair < 4; pair += 2) {
-                matvec64_row<DenseWeightStorage::bf16>(weights, input + t * 2048, output + t * p.rows,
-                    status, p, group.x * 4 + pair + local / 64, local % 64, partials + (local / 64) * 64, 0);
+                matvec64_row<DenseWeightStorage::bf16>(weights,
+                                                       input + t * 2048,
+                                                       output + t * p.rows,
+                                                       status,
+                                                       p,
+                                                       group.x * 4 + pair + local / 64,
+                                                       local % 64,
+                                                       partials + (local / 64) * 64,
+                                                       0);
             }
         }
         return;
@@ -582,28 +595,38 @@ kernel void tensor_bf16_qkv_tile4_msl400_v1(
     if (lane == 0) {
         for (uint t = 0; t < active; ++t) {
             float y = 0.f + result[t];
-            output[(token+t)*p.rows + row] = y;
-            if (!isfinite(y)) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+            output[(token + t) * p.rows + row] = y;
+            if (!isfinite(y)) {
+                atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+            }
         }
     }
 }
 
 // A wider token tile shares the weight read across a packed prefill batch.
-kernel void tensor_bf16_k2048_tile16_msl400_v1(
-    const device uchar* weights [[buffer(0)]], const device float* input [[buffer(1)]],
-    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant MatvecParams& p [[buffer(4)]], constant uint& tokens [[buffer(5)]],
-    uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]],
-    uint local [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_bf16_k2048_tile16_msl400_v1(const device uchar* weights [[buffer(0)]], const device float* input [[buffer(1)]],
+                                   device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                   constant MatvecParams& p [[buffer(4)]], constant uint& tokens [[buffer(5)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint simd [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]],
+                                   uint local [[thread_index_in_threadgroup]]) {
     constexpr uint tile = 16, quartets = tile / 4;
     threadgroup float partials[128];
     const uint first = group.y * tile;
     if (width != 32) {
         for (uint t = first; t < min(tokens, first + tile); ++t) {
             for (uint pair = 0; pair < 4; pair += 2) {
-                matvec64_row<DenseWeightStorage::bf16>(weights, input + t * 2048, output + t * p.rows,
-                    status, p, group.x * 4 + pair + local / 64, local % 64, partials + (local / 64) * 64, 0);
+                matvec64_row<DenseWeightStorage::bf16>(weights,
+                                                       input + t * 2048,
+                                                       output + t * p.rows,
+                                                       status,
+                                                       p,
+                                                       group.x * 4 + pair + local / 64,
+                                                       local % 64,
+                                                       partials + (local / 64) * 64,
+                                                       0);
             }
         }
         return;
@@ -611,7 +634,7 @@ kernel void tensor_bf16_k2048_tile16_msl400_v1(
     const uint row = group.x * 4 + simd;
     uint4 offsets[quartets];
     float4 lo[quartets], hi[quartets];
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (uint q = 0; q < quartets; ++q) {
         offsets[q] = min(first + q * 4 + uint4(0, 1, 2, 3), tokens - 1) * 2048;
         lo[q] = hi[q] = 0.f;
@@ -620,14 +643,14 @@ kernel void tensor_bf16_k2048_tile16_msl400_v1(
         const uint index = row * 2048 + k;
         const float a = dense_weight_value<DenseWeightStorage::bf16>(weights, index, 1);
         const float b = dense_weight_value<DenseWeightStorage::bf16>(weights, index + 32, 1);
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (uint q = 0; q < quartets; ++q) {
             const uint4 x = offsets[q] + k;
             lo[q] = fma(float4(a), float4(input[x.x], input[x.y], input[x.z], input[x.w]), lo[q]);
             hi[q] = fma(float4(b), float4(input[x.x + 32], input[x.y + 32], input[x.z + 32], input[x.w + 32]), hi[q]);
         }
     }
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (uint q = 0; q < quartets; ++q) {
         float4 sum = lo[q] + hi[q];
         for (uint stride = 16; stride >= 4; stride /= 2) {
@@ -638,7 +661,9 @@ kernel void tensor_bf16_k2048_tile16_msl400_v1(
             for (uint t = 0; t < 4 && first + q * 4 + t < tokens; ++t) {
                 const float y = 0.f + result[t];
                 output[(first + q * 4 + t) * p.rows + row] = y;
-                if (!isfinite(y)) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+                if (!isfinite(y)) {
+                    atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+                }
             }
         }
     }
@@ -657,22 +682,22 @@ engine_matvec64_msl400_v1(const device uchar* weights [[buffer(0)]], const devic
 
 template <DenseWeightStorage Storage>
 kernel void tensor_dense64(const device uchar* weights [[buffer(0)]], const device float* input [[buffer(1)]],
-                                  device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-                                  constant MatvecParams& p [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
-                                  uint lane [[thread_index_in_threadgroup]]) {
+                           device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                           constant MatvecParams& p [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
     threadgroup float partials[64];
     matvec64_row<Storage>(weights, input, output, status, p, group.x, lane, partials, p.first_row);
 }
 
 template [[host_name("tensor_dense64_f32_msl400_v1")]]
 kernel void tensor_dense64<DenseWeightStorage::f32>(const device uchar*, const device float*, device float*,
-                                                         device atomic_uint*, constant MatvecParams&, uint3, uint);
+                                                    device atomic_uint*, constant MatvecParams&, uint3, uint);
 template [[host_name("tensor_dense64_bf16_msl400_v1")]]
 kernel void tensor_dense64<DenseWeightStorage::bf16>(const device uchar*, const device float*, device float*,
-                                                          device atomic_uint*, constant MatvecParams&, uint3, uint);
+                                                     device atomic_uint*, constant MatvecParams&, uint3, uint);
 template [[host_name("tensor_dense64_f16_msl400_v1")]]
 kernel void tensor_dense64<DenseWeightStorage::f16>(const device uchar*, const device float*, device float*,
-                                                         device atomic_uint*, constant MatvecParams&, uint3, uint);
+                                                    device atomic_uint*, constant MatvecParams&, uint3, uint);
 /** @brief 每线程计算一行，重现冻结CPU ARM16路FMA树和尾部运算。
  * @param weights 行主序F32/BF16原始权重。 @param input F32输入位。 @param output F32结果位。
  * @param status 任一输入或中间结果非有限时置位。 @param p 行范围和存储配置；不使用面板字段。
@@ -725,25 +750,25 @@ engine_matvec16_ieee_msl400_v1(const device uchar* weights [[buffer(0)]], const 
 
 template <DenseWeightStorage Storage>
 kernel void tensor_dense_ieee(const device uchar* weights [[buffer(0)]], const device uint* input [[buffer(1)]],
-                                     device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-                                     constant MatvecParams& p [[buffer(4)]], uint row [[thread_position_in_grid]]) {
+                              device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                              constant MatvecParams& p [[buffer(4)]], uint row [[thread_position_in_grid]]) {
     matvec16_row<Storage>(weights, input, output, status, p, row, p.first_row);
 }
 
 template [[host_name("tensor_dense_f32_msl400_v1")]]
-kernel void tensor_dense_ieee<DenseWeightStorage::f32>(
-    const device uchar*, const device uint*, device uint*, device atomic_uint*, constant MatvecParams&, uint);
+kernel void tensor_dense_ieee<DenseWeightStorage::f32>(const device uchar*, const device uint*, device uint*,
+                                                       device atomic_uint*, constant MatvecParams&, uint);
 template [[host_name("tensor_dense_bf16_msl400_v1")]]
-kernel void tensor_dense_ieee<DenseWeightStorage::bf16>(
-    const device uchar*, const device uint*, device uint*, device atomic_uint*, constant MatvecParams&, uint);
+kernel void tensor_dense_ieee<DenseWeightStorage::bf16>(const device uchar*, const device uint*, device uint*,
+                                                        device atomic_uint*, constant MatvecParams&, uint);
 template [[host_name("tensor_dense_f16_msl400_v1")]]
-kernel void tensor_dense_ieee<DenseWeightStorage::f16>(
-    const device uchar*, const device uint*, device uint*, device atomic_uint*, constant MatvecParams&, uint);
+kernel void tensor_dense_ieee<DenseWeightStorage::f16>(const device uchar*, const device uint*, device uint*,
+                                                       device atomic_uint*, constant MatvecParams&, uint);
 
-#include "tensor_embedding.metal"
-#include "tensor_rotary.metal"
 #include "arm16_native.metal"
 #include "floating_expert.metal"
+#include "tensor_embedding.metal"
+#include "tensor_rotary.metal"
 
 #include "tensor_fused_graph.metal"
 
@@ -755,6 +780,8 @@ kernel void tensor_dense_ieee<DenseWeightStorage::f16>(
 
 #include "tensor_graph_ops.metal"
 #include "tensor_sequence.metal"
+
 #include "tensor_bf16_batch.metal"
 #include "tensor_bf16_index.metal"
+
 #include "qwen/qwen4_graph.metal"

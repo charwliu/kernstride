@@ -129,10 +129,9 @@ void bf16_norm_group4(const device uint* input, const device uint* weight, devic
  */
 kernel void
 tensor_rms_group4_bf16_msl400_v1(const device uint* input [[buffer(0)]], const device uint* weight [[buffer(1)]],
-                                      device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-                                      constant Bf16NormParams& p [[buffer(4)]],
-                                      uint row [[threadgroup_position_in_grid]],
-                                      uint lane [[thread_index_in_threadgroup]]) {
+                                 device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                 constant Bf16NormParams& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
     threadgroup uint partial[1024], group_sums[32], control[2];
     bf16_norm_group4(input, weight, output, status, p, row, lane, partial, group_sums, control);
 }

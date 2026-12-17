@@ -37,9 +37,9 @@ kernel void engine_qwen_moe_zero_msl400_v1(device uint* output [[buffer(0)]], co
 }
 
 /** @brief 原前序优先，再按逻辑投影顺序读取完整错误字。 */
-inline uint qwen_projection_group_failure(
-    const device uint* previous, const device atomic_uint* s0, const device atomic_uint* s1,
-    const device atomic_uint* s2, const device atomic_uint* s3, constant uint* p) {
+inline uint
+qwen_projection_group_failure(const device uint* previous, const device atomic_uint* s0, const device atomic_uint* s1,
+                              const device atomic_uint* s2, const device atomic_uint* s3, constant uint* p) {
     if (p[2] && *previous) {
         return p[2];
     }

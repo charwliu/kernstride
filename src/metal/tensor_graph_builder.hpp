@@ -668,21 +668,30 @@ public:
         require(rows && width && streams && streams <= UINT32_MAX / width &&
                     size(input) == checked_mul(uint64_t{rows} * width, sizeof(float)) &&
                     size(residual) == checked_mul(size(input), streams),
-                ErrorCode::invalid_argument, "Metal row broadcast shape");
+                ErrorCode::invalid_argument,
+                "Metal row broadcast shape");
         const auto columns = width * streams;
         const auto output = floats(uint64_t{rows} * columns);
-        kernel("tensor_broadcast_add_f32", {(columns - 1) / 128 + 1, rows, 1}, 128,
-               {read(input), read(residual), write(output)}, {arg(3, std::array{width, columns})});
+        kernel("tensor_broadcast_add_f32",
+               {(columns - 1) / 128 + 1, rows, 1},
+               128,
+               {read(input), read(residual), write(output)},
+               {arg(3, std::array{width, columns})});
         return output;
     }
 
     Id prefix_fill_bf16_rounded_f32(Id first, Id fill, uint32_t rows, uint32_t width) {
         const bool fp32 = size(fill) == size(first);
-        require(rows && width && size(first) == width * sizeof(float) && (fp32 || size(fill) == width * sizeof(uint16_t)),
-                ErrorCode::invalid_argument, "Metal prefix fill shape");
+        require(rows && width && size(first) == width * sizeof(float) &&
+                    (fp32 || size(fill) == width * sizeof(uint16_t)),
+                ErrorCode::invalid_argument,
+                "Metal prefix fill shape");
         const auto output = floats(uint64_t{rows} * width);
-        kernel("tensor_prefix_fill_bf16_rounded_f32", {(width - 1) / 128 + 1, rows, 1}, 128,
-               {read(first), read(fill), write(output)}, {arg(3, std::array{width, uint32_t(fp32)})});
+        kernel("tensor_prefix_fill_bf16_rounded_f32",
+               {(width - 1) / 128 + 1, rows, 1},
+               128,
+               {read(first), read(fill), write(output)},
+               {arg(3, std::array{width, uint32_t(fp32)})});
         return output;
     }
 
@@ -692,11 +701,19 @@ public:
         require(rows && width && capacity && input != history && size(position) == sizeof(uint32_t) &&
                     size(input) == checked_mul(uint64_t{rows} * width, sizeof(uint32_t)) &&
                     size(history) == checked_mul(uint64_t{capacity} * width, sizeof(uint32_t)) &&
-                    (!count || size(*count) == sizeof(uint32_t)) && (!path || (count && size(*path) == rows * sizeof(uint32_t))),
-                ErrorCode::invalid_argument, "Metal ring buffer shape");
+                    (!count || size(*count) == sizeof(uint32_t)) &&
+                    (!path || (count && size(*path) == rows * sizeof(uint32_t))),
+                ErrorCode::invalid_argument,
+                "Metal ring buffer shape");
         const uint32_t mode = path ? 2 : count ? 1 : 0;
-        kernel("tensor_ring_write_rows", {(width - 1) / 128 + 1, std::min(rows, capacity), 1}, 128,
-               {read(input), update(history), read(position), read(count.value_or(position)), read(path.value_or(position))},
+        kernel("tensor_ring_write_rows",
+               {(width - 1) / 128 + 1, std::min(rows, capacity), 1},
+               128,
+               {read(input),
+                update(history),
+                read(position),
+                read(count.value_or(position)),
+                read(path.value_or(position))},
                {arg(5, std::array{width, capacity, rows, mode})});
     }
 
@@ -705,23 +722,30 @@ public:
         require(rows && size(output) && size(output) % 4 == 0 && size(output) / 4 <= UINT32_MAX &&
                     size(input) == checked_mul(size(output), rows) && size(choice) == 4 &&
                     (!second || (rows == 1 && size(*second) == size(output))),
-                ErrorCode::invalid_argument, "Metal state selection shape");
+                ErrorCode::invalid_argument,
+                "Metal state selection shape");
         const auto words = static_cast<uint32_t>(size(output) / 4);
-        kernel("tensor_select_state", {(words - 1) / 128 + 1, 1, 1}, 128,
+        kernel("tensor_select_state",
+               {(words - 1) / 128 + 1, 1, 1},
+               128,
                {read(input), read(second.value_or(input)), read(choice), write(output)},
                {arg(4, std::array{words, second ? 0u : rows})});
     }
 
     /** Top 16 (FP32 score, U32 index) pairs per 2048 columns, allowing a gap between vocabulary bands. */
-    std::pair<Id, uint32_t> top16_shards(Id logits, Id tail, uint32_t rows, uint32_t leading, uint32_t trailing,
-                                        uint32_t vocabulary) {
+    std::pair<Id, uint32_t>
+    top16_shards(Id logits, Id tail, uint32_t rows, uint32_t leading, uint32_t trailing, uint32_t vocabulary) {
         require(rows && leading && leading <= vocabulary && trailing <= vocabulary - leading &&
                     size(logits) >= checked_mul(uint64_t{rows} * leading, sizeof(float)) &&
                     size(tail) >= checked_mul(uint64_t{rows} * trailing, sizeof(float)),
-                ErrorCode::invalid_argument, "Metal Top-16 score bands");
+                ErrorCode::invalid_argument,
+                "Metal Top-16 score bands");
         const uint32_t shards = (leading + trailing - 1) / 2048 + 1;
         const auto output = resource("Top-16 shard candidates", checked_mul(uint64_t{rows} * shards, 16 * 8));
-        kernel("tensor_top16_shard", {shards, rows, 1}, 128, {read(logits), read(tail), write(output)},
+        kernel("tensor_top16_shard",
+               {shards, rows, 1},
+               128,
+               {read(logits), read(tail), write(output)},
                {arg(3, std::array{leading, trailing, shards, vocabulary - trailing})});
         return {output, shards};
     }
@@ -731,10 +755,14 @@ public:
         const uint32_t first = rows == 1 ? 0 : 1;
         require(rows && size(state) && size(state) % 4 == 0 && size(state) / 4 <= UINT32_MAX &&
                     size(saved) == checked_mul(rows - first, size(state)) && size(count) == 4 && state != saved,
-                ErrorCode::invalid_argument, "Metal prefix checkpoint shape");
+                ErrorCode::invalid_argument,
+                "Metal prefix checkpoint shape");
         const auto words = static_cast<uint32_t>(size(state) / 4);
         const auto groups = std::min(128u, (words - 1) / 128 + 1);
-        kernel("tensor_restore_prefix", {groups, 1, 1}, 128, {update(state), read(saved), read(count)},
+        kernel("tensor_restore_prefix",
+               {groups, 1, 1},
+               128,
+               {update(state), read(saved), read(count)},
                {arg(3, std::array{words, groups * 128, rows, first})});
     }
 
@@ -746,14 +774,17 @@ public:
                     (packed || size(dynamic) == elements / 4 * sizeof(float)) &&
                     size(input) == checked_mul(elements, finish && packed ? sizeof(uint16_t) : sizeof(float)) &&
                     size(residual) == checked_mul(elements, sizeof(float)),
-                ErrorCode::invalid_argument, "Metal dynamic convolution shape");
+                ErrorCode::invalid_argument,
+                "Metal dynamic convolution shape");
         const auto output = floats(elements);
         const bool vectorized = width >= 512 && aligned(read(base), 8) &&
                                 aligned(read(input), finish && packed ? 8 : 16) && aligned(read(residual), 16);
-        const auto name = !packed ? (vectorized ? "tensor_dynamic_conv2_f32x4" : "tensor_dynamic_conv2_f32")
+        const auto name = !packed  ? (vectorized ? "tensor_dynamic_conv2_f32x4" : "tensor_dynamic_conv2_f32")
                           : finish ? (vectorized ? "tensor_dynamic_conv2_bf16x4" : "tensor_dynamic_conv2_bf16")
                                    : (vectorized ? "tensor_dynamic_conv2_f32x4_bf16" : "tensor_dynamic_conv2_f32_bf16");
-        kernel(name, {(width - 1) / (vectorized ? 512 : 128) + 1, rows, 1}, 128,
+        kernel(name,
+               {(width - 1) / (vectorized ? 512 : 128) + 1, rows, 1},
+               128,
                {read(input), read(dynamic), read(base), read(residual), write(output)},
                {arg(5, std::array{width, uint32_t(finish)})});
         return output;
@@ -763,10 +794,12 @@ public:
         require(rows && width && size(input) == checked_mul(uint64_t{rows} * width, sizeof(float)) &&
                     size(weights) == width * 4ull * sizeof(uint16_t) && size(history) == width * 3ull * sizeof(float) &&
                     (!saved || (*saved != history && size(*saved) == size(history))),
-                ErrorCode::invalid_argument, "Metal four-tap convolution shape");
+                ErrorCode::invalid_argument,
+                "Metal four-tap convolution shape");
         const auto output = floats(uint64_t{rows} * width);
         kernel(saved ? "tensor_conv4_silu_checkpoint_f32" : "tensor_conv4_silu_f32",
-               {(width - 1) / 128 + 1, 1, 1}, 128,
+               {(width - 1) / 128 + 1, 1, 1},
+               128,
                {read(input), read(weights), update(history), write(output), saved ? write(*saved) : read(input)},
                {arg(5, std::array{width, rows})});
         return output;
@@ -774,54 +807,73 @@ public:
 
     void conv4_restore_prefix(Id input, Id prior, Id history, Id count, uint32_t rows, uint32_t width) {
         require(rows && width && size(input) == checked_mul(uint64_t{rows} * width, sizeof(float)) &&
-                    size(history) == width * 3ull * sizeof(float) && size(prior) == size(history) &&
-                    prior != history && size(count) == sizeof(uint32_t),
-                ErrorCode::invalid_argument, "Metal four-tap convolution checkpoint shape");
-        kernel("tensor_conv4_restore_prefix", {(width - 1) / 128 + 1, 1, 1}, 128,
-               {read(input), read(prior), update(history), read(count)}, {arg(4, std::array{width, rows})});
+                    size(history) == width * 3ull * sizeof(float) && size(prior) == size(history) && prior != history &&
+                    size(count) == sizeof(uint32_t),
+                ErrorCode::invalid_argument,
+                "Metal four-tap convolution checkpoint shape");
+        kernel("tensor_conv4_restore_prefix",
+               {(width - 1) / 128 + 1, 1, 1},
+               128,
+               {read(input), read(prior), update(history), read(count)},
+               {arg(4, std::array{width, rows})});
     }
 
     Id l2_heads_f32(Id input, uint32_t rows, uint32_t stride, uint32_t heads, uint32_t width) {
         require(rows && heads && width && heads <= stride / width &&
                     size(input) == checked_mul(uint64_t{rows} * stride, sizeof(float)),
-                ErrorCode::invalid_argument, "Metal L2 head shape");
+                ErrorCode::invalid_argument,
+                "Metal L2 head shape");
         const auto output = floats(uint64_t{rows} * heads * width);
-        kernel("tensor_l2_heads_f32", {heads, rows, 1}, 32, {read(input), write(output)},
+        kernel("tensor_l2_heads_f32",
+               {heads, rows, 1},
+               32,
+               {read(input), write(output)},
                {arg(2, std::array{stride, heads * width, width, 0u})});
         return output;
     }
 
     /** Consume FP32 projections, or fuse both BF16 matrix projections when input is supplied. */
-    void gdn_gates_f32(Id alpha, Id beta, Id bias, Id decay, Id gates, graph::Binding status,
-                       uint32_t rows, uint32_t heads, std::optional<Id> input = {}) {
+    void gdn_gates_f32(Id alpha, Id beta, Id bias, Id decay, Id gates, graph::Binding status, uint32_t rows,
+                       uint32_t heads, std::optional<Id> input = {}) {
         require(rows && heads && size(bias) == heads * sizeof(uint16_t) && size(decay) == size(bias) &&
                     size(gates) == checked_mul(uint64_t{rows} * heads, 2 * sizeof(float)) &&
                     size(alpha) == size(beta) && status.bytes == 4,
-                ErrorCode::invalid_argument, "Metal FP32 GDN gates shape");
+                ErrorCode::invalid_argument,
+                "Metal FP32 GDN gates shape");
         if (input) {
             const auto width = size(*input) / rows / sizeof(float);
             require(width && width <= UINT32_MAX && width % 64 == 0 && size(*input) == width * rows * sizeof(float) &&
                         size(alpha) == checked_mul(width * heads, sizeof(uint16_t)),
-                    ErrorCode::invalid_argument, "Metal GDN gate matrix shape");
-            kernel("tensor_gdn_project_gates_f32", {(heads - 1) / 4 + 1, rows, 1}, 128,
+                    ErrorCode::invalid_argument,
+                    "Metal GDN gate matrix shape");
+            kernel("tensor_gdn_project_gates_f32",
+                   {(heads - 1) / 4 + 1, rows, 1},
+                   128,
                    {read(alpha), read(beta), read(*input), read(bias), read(decay), write(gates), status},
                    {arg(7, std::array{uint32_t(width), heads})});
         } else {
             require(size(alpha) == size(gates) / 2, ErrorCode::invalid_argument, "Metal projected GDN gate shape");
-            kernel("tensor_gdn_finish_gates_f32", {(heads - 1) / 32 + 1, rows, 1}, 32,
-                   {read(alpha), read(beta), read(bias), read(decay), write(gates), status}, {arg(6, heads)});
+            kernel("tensor_gdn_finish_gates_f32",
+                   {(heads - 1) / 32 + 1, rows, 1},
+                   32,
+                   {read(alpha), read(beta), read(bias), read(decay), write(gates), status},
+                   {arg(6, heads)});
         }
     }
 
-    Id stream_inject_norm_f32(Id residual, Id branch, Id gate, Id gain, graph::Binding status,
-                              uint32_t rows, uint32_t streams, uint32_t width) {
+    Id stream_inject_norm_f32(Id residual, Id branch, Id gate, Id gain, graph::Binding status, uint32_t rows,
+                              uint32_t streams, uint32_t width) {
         require(rows && streams && width && streams <= UINT32_MAX / width &&
                     size(branch) == checked_mul(uint64_t{rows} * width, sizeof(float)) &&
-                    size(residual) == checked_mul(size(branch), streams) && size(gate) == uint64_t{rows} * streams * 4 &&
-                    size(gain) == uint64_t{streams} * width * 2 && status.bytes == 4,
-                ErrorCode::invalid_argument, "Metal stream injection shape");
+                    size(residual) == checked_mul(size(branch), streams) &&
+                    size(gate) == uint64_t{rows} * streams * 4 && size(gain) == uint64_t{streams} * width * 2 &&
+                    status.bytes == 4,
+                ErrorCode::invalid_argument,
+                "Metal stream injection shape");
         const auto output = floats(size(residual) / sizeof(float));
-        kernel("tensor_stream_inject_norm_f32", {streams, rows, 1}, 32,
+        kernel("tensor_stream_inject_norm_f32",
+               {streams, rows, 1},
+               32,
                {update(residual), read(branch), read(gate), read(gain), write(output), status},
                {arg(6, std::array{streams, width})});
         return output;
@@ -833,8 +885,11 @@ public:
                     size(experts) == size(shared) * slots && size(weights) == slots * sizeof(float) &&
                     size(gate) == sizeof(float) && size(injection) == streams * sizeof(float) &&
                     size(residual) == checked_mul(size(shared), streams) && status.bytes == 4,
-                ErrorCode::invalid_argument, "Metal expert stream residual shape");
-        kernel("tensor_moe_stream_residual_f32", {(width - 1) / 128 + 1, 1, 1}, 128,
+                ErrorCode::invalid_argument,
+                "Metal expert stream residual shape");
+        kernel("tensor_moe_stream_residual_f32",
+               {(width - 1) / 128 + 1, 1, 1},
+               128,
                {read(experts), read(weights), read(shared), read(gate), read(injection), update(residual), status},
                {arg(7, std::array{width, slots, streams, 0u})});
     }
@@ -1065,8 +1120,7 @@ public:
                    {read(partial), write(output), status},
                    {arg(3, std::array{static_cast<uint32_t>(elements), partitions, activation})});
         } else {
-            kernel(compact ? "tensor_affine_matmul_mma_bf16_q8_compact"
-                           : "tensor_affine_matmul_mma_bf16_q8_m64",
+            kernel(compact ? "tensor_affine_matmul_mma_bf16_q8_compact" : "tensor_affine_matmul_mma_bf16_q8_m64",
                    groups,
                    128,
                    {read(weights), read(affine.scale), read(affine.bias), read(packed), write(output), status},
@@ -1215,8 +1269,7 @@ public:
                     ErrorCode::invalid_argument,
                     "Metal packed Q6 G64 register projection");
             if (q4_register_panel) {
-                kernel(local_split ? "tensor_affine_register_q4_g64_local"
-                                   : "tensor_affine_register_q4_g64_packed",
+                kernel(local_split ? "tensor_affine_register_q4_g64_local" : "tensor_affine_register_q4_g64_packed",
                        {(rows - 1) / (16 * output_tiles) + 1, m, local_split ? 1u : parts},
                        row_tiles * 32,
                        {read(*q4_register_panel), input, partial, status},
@@ -1236,8 +1289,7 @@ public:
                                {*q6_register_panel, packed, partial, status},
                                {arg(4, params), arg(5, config)});
                     } else {
-                        kernel(packed_bf16 ? "tensor_affine_register_q6_wide_bf16"
-                                           : "tensor_affine_register_q6_wide",
+                        kernel(packed_bf16 ? "tensor_affine_register_q6_wide_bf16" : "tensor_affine_register_q6_wide",
                                grid,
                                row_tiles * 32,
                                {read(weights), read(affine.scale), read(affine.bias), packed, partial, status},
@@ -1332,8 +1384,7 @@ public:
             const std::array p{rows, columns, affine.group_size, tokens, 1u, 1u, 0u, affine.format, 0u, 0u};
             const bool aligned_four = tokens == 4 && aligned(read(weights), 2) && aligned(read(affine.scale), 2) &&
                                       aligned(read(affine.bias), 2);
-            kernel(aligned_four ? "tensor_affine_q6_ordered_four_aligned"
-                                : "tensor_affine_short_q6_ordered",
+            kernel(aligned_four ? "tensor_affine_q6_ordered_four_aligned" : "tensor_affine_short_q6_ordered",
                    {(rows - 1) / tile_rows + 1, 1, 1},
                    128,
                    {read(weights), read(affine.scale), read(affine.bias), read(input), write(output), status},
@@ -1460,8 +1511,7 @@ public:
                                        1u,
                                        0u};
         const bool mma = groups.math == AffineMath::bf16_simd_mma;
-        kernel((mma ? "tensor_affine_grouped_mma_q" : "tensor_affine_grouped_q") +
-                   std::to_string(affine.bits),
+        kernel((mma ? "tensor_affine_grouped_mma_q" : "tensor_affine_grouped_q") + std::to_string(affine.bits),
                {(rows - 1) / (mma ? 32u : 16u) + 1, groups.tile_limit, 1},
                mma ? 64 : 128,
                {read(weights),
@@ -1938,8 +1988,7 @@ public:
                 ErrorCode::invalid_argument,
                 "Metal BF16 FP32 partitioned projection shape");
         const auto out = floats(uint64_t{rows} * tokens);
-        kernel(tokens == 8 ? "tensor_bf16_project_f32_eight_parts_short"
-                           : "tensor_bf16_project_f32_eight_parts",
+        kernel(tokens == 8 ? "tensor_bf16_project_f32_eight_parts_short" : "tensor_bf16_project_f32_eight_parts",
                {rows / 8, (tokens - 1) / 32 + 1, 1},
                256,
                {read(input), read(tokens == 8 ? weights : align_weight(weights, 16)), write(out), status},
@@ -2116,7 +2165,8 @@ public:
         const bool column = verify8 || (serial_math && tokens == 3);
         const bool column_q4 = column && bits(0) == 4 && bits(1) == 4 && bits(2) == 4;
         const bool column_q8 = column && bits(0) == 8 && bits(1) == 8 && bits(2) == 8;
-        const bool chained = (column_q4 || (column_q8 && tokens == 3)) && device.apple_gpu_family() == 9 && hidden / 64 <= 64;
+        const bool chained =
+            (column_q4 || (column_q8 && tokens == 3)) && device.apple_gpu_family() == 9 && hidden / 64 <= 64;
         const bool mpp_q8 = verify8 && column_q8 && device.apple_gpu_family() == 9;
         // Bound both indirect grids even when every route is distinct.
         const uint32_t tile_rows =
@@ -2127,13 +2177,13 @@ public:
         const auto count = resource("Short affine expert dispatch arguments", sizeof(MoeTileCount) + state_bytes);
         const auto grouped = resource("Short affine expert grouped routes", uint64_t{total_routes} * 4);
         const auto inverse = resource("Short affine expert inverse routes", uint64_t{total_routes} * 4);
-        kernel(
-            "tensor_group_short_affine_experts",
-            {1, 1, 1},
-            32,
-            {read(ids), write(tiles), write(count), write(grouped), write(inverse), status},
-            {arg(6, std::array{tokens, slots, experts, (intermediate / 32 << 16) | (hidden / 64)}), arg(7, tile_rows),
-             arg(8, uint32_t(chained))});
+        kernel("tensor_group_short_affine_experts",
+               {1, 1, 1},
+               32,
+               {read(ids), write(tiles), write(count), write(grouped), write(inverse), status},
+               {arg(6, std::array{tokens, slots, experts, (intermediate / 32 << 16) | (hidden / 64)}),
+                arg(7, tile_rows),
+                arg(8, uint32_t(chained))});
         const auto g = pack_short_expert_planes(device, routed[0], intermediate, hidden, experts, bits(0), 64);
         const auto u = pack_short_expert_planes(device, routed[1], intermediate, hidden, experts, bits(1), 64);
         const auto d = pack_short_expert_planes(device, routed[2], hidden, intermediate, experts, bits(2), 64);
@@ -2156,8 +2206,18 @@ public:
                    {arg(2, std::array{hidden, tokens})});
             input = padded;
         }
-        const MoeGgufGateUpParams gate_params{hidden, intermediate, experts, formats[0], tiled_shared_expert_format,
-                                              formats[1], tiled_shared_expert_format, 0, 0, MOE_TILES_ALL, tokens, slots + 1};
+        const MoeGgufGateUpParams gate_params{hidden,
+                                              intermediate,
+                                              experts,
+                                              formats[0],
+                                              tiled_shared_expert_format,
+                                              formats[1],
+                                              tiled_shared_expert_format,
+                                              0,
+                                              0,
+                                              MOE_TILES_ALL,
+                                              tokens,
+                                              slots + 1};
         const MoeAffineDownParams down_params{hidden, intermediate, experts, formats[2], tiled_shared_expert_format};
         const auto grids = expert_grids(routed[0], tiles, count, chained);
         for (auto [tile_list, grid, second] : grids) {
@@ -2408,7 +2468,8 @@ public:
                     std::array{rows,
                                columns,
                                groups.tokens,
-                               static_cast<uint32_t>(aligned_weights) | (static_cast<uint32_t>(all_batch_widths && groups.tokens <= 4) << 1)})});
+                               static_cast<uint32_t>(aligned_weights) |
+                                   (static_cast<uint32_t>(all_batch_widths && groups.tokens <= 4) << 1)})});
         return std::array{routed, shared};
     }
 
@@ -2428,25 +2489,27 @@ public:
         const auto out = resource("Routed BF16 down output", elements * groups.slots * 2);
         const auto dense = resource("Shared BF16 down output", elements * 2);
         const bool aligned_weights = aligned(read(routed), 4) && aligned(read(r.scale), 2) && aligned(read(r.bias), 2);
-        kernel(
-            "tensor_affine_expert_down_q4_q8_fp16",
-            {rows / 64, groups.tile_limit + (groups.tokens - 1) / 32 + 1, 1},
-            64,
-            {read(routed),
-             read(r.scale),
-             read(r.bias),
-             read(align_weight(shared, 4)),
-             read(s.scale),
-             read(s.bias),
-             read(active[0]),
-             read(packed),
-             read(groups.tiles),
-             write(out),
-             write(dense),
-             status},
-            {arg(12,
-                 std::array{
-                     rows, columns, groups.tokens, static_cast<uint32_t>(aligned_weights) | (static_cast<uint32_t>(groups.tokens <= 4) << 1)})});
+        kernel("tensor_affine_expert_down_q4_q8_fp16",
+               {rows / 64, groups.tile_limit + (groups.tokens - 1) / 32 + 1, 1},
+               64,
+               {read(routed),
+                read(r.scale),
+                read(r.bias),
+                read(align_weight(shared, 4)),
+                read(s.scale),
+                read(s.bias),
+                read(active[0]),
+                read(packed),
+                read(groups.tiles),
+                write(out),
+                write(dense),
+                status},
+               {arg(12,
+                    std::array{rows,
+                               columns,
+                               groups.tokens,
+                               static_cast<uint32_t>(aligned_weights) |
+                                   (static_cast<uint32_t>(groups.tokens <= 4) << 1)})});
         return {out, dense};
     }
 
@@ -2567,8 +2630,7 @@ public:
                    {arg(7, params)});
             return output;
         }
-        const auto name =
-            "tensor_affine_sorted_bf16_q" + std::to_string(affine.bits) + (aligned_q4 ? "_aligned" : "");
+        const auto name = "tensor_affine_sorted_bf16_q" + std::to_string(affine.bits) + (aligned_q4 ? "_aligned" : "");
         if (gather) {
             kernel(name + "_gather",
                    {(rows - 1) / 64 + 1, groups.tile_limit, 1},
@@ -2671,11 +2733,7 @@ public:
     void tiled_hc_low_plain(Id low, uint32_t elements) {
         require(
             elements && size(low) >= uint64_t{elements} * 2, ErrorCode::invalid_argument, "Metal BF16 HC low shape");
-        kernel("tensor_tiled_hc_low_plain",
-               {(elements - 1) / 256 + 1, 1, 1},
-               256,
-               {update(low)},
-               {arg(1, elements)});
+        kernel("tensor_tiled_hc_low_plain", {(elements - 1) / 256 + 1, 1, 1}, 256, {update(low)}, {arg(1, elements)});
     }
 
     struct AffineProjectionSegment {
@@ -2827,8 +2885,7 @@ public:
         }
         const std::array grid{cols / GGUF_TILE_COLUMNS, splits, 1u};
         if (segments.size() == 1) {
-            kernel(lanes == 1 ? "tensor_tiled_q8_register"
-                              : "tensor_tiled_q8_register_l" + std::to_string(lanes),
+            kernel(lanes == 1 ? "tensor_tiled_q8_register" : "tensor_tiled_q8_register_l" + std::to_string(lanes),
                    grid,
                    GGUF_REGISTER_THREADS,
                    bindings,
@@ -2947,7 +3004,8 @@ public:
         const uint32_t tiles = rows / GGUF_COLUMN_COLUMNS;
         const bool wide = tokens >= 8 && rows >= 8192;
         const bool full = tokens == 8 && rows >= 2048;
-        const uint32_t panels = (full || tokens == 3) ? 1 : (tokens - 1) / (wide ? GGUF_WIDE_COLUMN_ROWS : GGUF_COLUMN_ROWS) + 1;
+        const uint32_t panels =
+            (full || tokens == 3) ? 1 : (tokens - 1) / (wide ? GGUF_WIDE_COLUMN_ROWS : GGUF_COLUMN_ROWS) + 1;
         const uint32_t splits =
             DispatchPolicy{device.device_name(), device.gpu_core_count()}.tiled_column_splits(rows, columns, bits16);
         const uint64_t elements = uint64_t{tokens} * rows;
@@ -2959,9 +3017,9 @@ public:
             counters = update(id);
         }
         kernel(std::string(kernel_name) + (tokens == 3 ? "_r3"
-                                           : full ? "_r8"
-                                           : wide ? "_wide"
-                                                  : ""),
+                                           : full      ? "_r8"
+                                           : wide      ? "_wide"
+                                                       : ""),
                {tiles, splits, panels},
                GGUF_COLUMN_THREADS,
                {read(input), codes, high, metadata, output, partials, counters},
@@ -3079,13 +3137,12 @@ public:
         const bool three_rows = tokens == 3 && rank == 32 * GGUF_COLUMN_SPLITS && hidden == 2048;
         const auto panel = three_rows ? 3u : four_rows ? 4u : GGUF_COLUMN_ROWS;
         const auto name =
-            three_rows ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r3_w2048"
-                                      : "tensor_tiled_hc_column_mix_r3_w2048")
-            : four_rows && hidden == 2048 ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r8_w2048"
-                                                       : "tensor_tiled_hc_column_mix_r8_w2048")
-            : four_rows
-                ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r8" : "tensor_tiled_hc_column_mix_r8")
-                : (bf16_output ? "tensor_tiled_hc_column_mix_bf16" : "tensor_tiled_hc_column_mix");
+            three_rows
+                ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r3_w2048" : "tensor_tiled_hc_column_mix_r3_w2048")
+            : four_rows && hidden == 2048
+                ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r8_w2048" : "tensor_tiled_hc_column_mix_r8_w2048")
+            : four_rows ? (bf16_output ? "tensor_tiled_hc_column_mix_bf16_r8" : "tensor_tiled_hc_column_mix_r8")
+                        : (bf16_output ? "tensor_tiled_hc_column_mix_bf16" : "tensor_tiled_hc_column_mix");
         kernel(name,
                {hidden / GGUF_COLUMN_COLUMNS, (tokens + panel - 1) / panel, 1},
                GGUF_COLUMN_THREADS,
@@ -3235,10 +3292,10 @@ public:
         }
         const auto output =
             resource("prefill Q8 projection", uint64_t{rows} * params.out_stride * (low || bf16 ? 2 : 4));
-        const char* kernel_name =
-            low    ? (narrow ? "tensor_tiled_prefill_q8_low_n32" : "tensor_tiled_prefill_q8_low")
-            : bf16 ? (narrow ? "tensor_tiled_prefill_q8_bf16_n32" : "tensor_tiled_prefill_q8_bf16")
-                   : (narrow ? "tensor_tiled_prefill_q8_n32" : "tensor_tiled_prefill_q8");
+        const char* kernel_name = low ? (narrow ? "tensor_tiled_prefill_q8_low_n32" : "tensor_tiled_prefill_q8_low")
+                                  : bf16
+                                      ? (narrow ? "tensor_tiled_prefill_q8_bf16_n32" : "tensor_tiled_prefill_q8_bf16")
+                                      : (narrow ? "tensor_tiled_prefill_q8_n32" : "tensor_tiled_prefill_q8");
         kernel(kernel_name,
                {row_tiles, projected / tile, 1},
                GGUF_PREFILL_THREADS,
@@ -3310,8 +3367,9 @@ public:
                     q.biases.bytes == q.scales.bytes && q.scales.dtype == q.biases.dtype &&
                     input.bytes == uint64_t{inputs} * shape.columns * 4 * (shape.per_slot_input ? slots : 1) &&
                     output.bytes == uint64_t{inputs} * slots * shape.rows * 4 &&
-                    (!second || (shape.tokens == 2 && static_cast<bool>(second_ids) == static_cast<bool>(ids) && aligned((*second)[0], 16) &&
-                                 (*second)[0].bytes == input.bytes && (*second)[1].bytes == output.bytes)) &&
+                    (!second || (shape.tokens == 2 && static_cast<bool>(second_ids) == static_cast<bool>(ids) &&
+                                 aligned((*second)[0], 16) && (*second)[0].bytes == input.bytes &&
+                                 (*second)[1].bytes == output.bytes)) &&
                     (!ids || size(*ids) == uint64_t{inputs} * slots * 4) &&
                     (!second_ids || (second && size(*second_ids) == uint64_t{slots} * 4)) &&
                     (ids || (slots == 1 && shape.experts == 1)),
@@ -3654,32 +3712,53 @@ public:
         }
     };
 
-    Id gdn_tree_tape(GdnProjectedRow input, GdnState state, GdnWeights weights, uint32_t tokens,
-                     uint32_t q, uint32_t v, graph::Binding status, GdnTreeTape tape, Id tree) {
+    Id gdn_tree_tape(GdnProjectedRow input, GdnState state, GdnWeights weights, uint32_t tokens, uint32_t q, uint32_t v,
+                     graph::Binding status, GdnTreeTape tape, Id tree) {
         validate_gdn_state(state, weights, q, v, status, true, true);
         const auto stride = ((uint64_t{q} + v) * 256 + 2 * v + 255) & ~uint64_t{255};
         require(tokens && tokens <= GdnTreeTape::rows && size(tree) == tokens * 16 &&
                     size(input.qkv) == std::max(tokens, GGUF_TABLE16_ROWS) * stride * sizeof(uint16_t) &&
                     size(tape.storage) == GdnTreeTape::bytes(q, v) && size(tape.decision) == 4,
-                ErrorCode::invalid_argument, "Metal GDN tree tape shape");
+                ErrorCode::invalid_argument,
+                "Metal GDN tree tape shape");
         const auto output = resource("GDN tree BF16 output", uint64_t{tokens} * v * 128 * sizeof(uint16_t));
-        kernel(tokens <= 8 ? "tensor_gdn_tree_tape_8" : "tensor_gdn_tree_tape_16", {v, 1, 1}, 512,
-               {read(input.qkv), read(weights.convolution), read(state.convolution), read(weights.dt_bias),
-                read(tiled_gdn_decay(weights.log_decay, v)), read(weights.norm), update(state.recurrent),
-                read(state.active_bank), status, write(output), update(tape.storage), read(tape.decision), read(tree)},
+        kernel(tokens <= 8 ? "tensor_gdn_tree_tape_8" : "tensor_gdn_tree_tape_16",
+               {v, 1, 1},
+               512,
+               {read(input.qkv),
+                read(weights.convolution),
+                read(state.convolution),
+                read(weights.dt_bias),
+                read(tiled_gdn_decay(weights.log_decay, v)),
+                read(weights.norm),
+                update(state.recurrent),
+                read(state.active_bank),
+                status,
+                write(output),
+                update(tape.storage),
+                read(tape.decision),
+                read(tree)},
                {arg(13, std::array{q, v / q, v, tokens})});
         return output;
     }
 
     // The caller clears the shared decision once all layers have consumed it.
     void materialize_gdn_tree(GdnState state, GdnTreeTape tape, uint32_t q, uint32_t v, graph::Binding status) {
-        require(q && v && v % q == 0 && size(tape.storage) == GdnTreeTape::bytes(q, v) &&
-                    size(tape.decision) == 4 && size(state.convolution) == (2ull * q + v) * 128 * 12 &&
+        require(q && v && v % q == 0 && size(tape.storage) == GdnTreeTape::bytes(q, v) && size(tape.decision) == 4 &&
+                    size(state.convolution) == (2ull * q + v) * 128 * 12 &&
                     size(state.recurrent) == 2ull * v * 128 * 128 * 4 && size(state.active_bank) == v * 4,
-                ErrorCode::invalid_argument, "Metal GDN tree state shape");
-        kernel("tensor_gdn_materialize_tree", {v, 1, 1}, 512,
-               {read(tape.storage), read(tape.decision), update(state.convolution), update(state.recurrent),
-                read(state.active_bank), status}, {arg(6, std::array{q, v / q, v})});
+                ErrorCode::invalid_argument,
+                "Metal GDN tree state shape");
+        kernel("tensor_gdn_materialize_tree",
+               {v, 1, 1},
+               512,
+               {read(tape.storage),
+                read(tape.decision),
+                update(state.convolution),
+                update(state.recurrent),
+                read(state.active_bank),
+                status},
+               {arg(6, std::array{q, v / q, v})});
     }
 
     struct GdnRetained {
@@ -3947,8 +4026,7 @@ public:
                 write(output)},
                {arg(13, params)});
         const auto channels = (2 * query_heads + value_heads) * 128;
-        const auto commit =
-            bf16_math ? "tensor_gdn_commit_history_bf16" : "tensor_gdn_commit_history_f32";
+        const auto commit = bf16_math ? "tensor_gdn_commit_history_bf16" : "tensor_gdn_commit_history_f32";
         kernel(commit,
                {(channels + 127) / 128, 1, 1},
                128,
@@ -4205,8 +4283,7 @@ public:
             const auto& retained = *pending.retained;
             const auto values = pending.value_heads * 128;
             const auto channels = (2 * pending.query_heads + pending.value_heads) * 128;
-            kernel(pending.fused_bf16 ? "tensor_gdn_publish_retained_bf16"
-                                      : "tensor_gdn_publish_retained",
+            kernel(pending.fused_bf16 ? "tensor_gdn_publish_retained_bf16" : "tensor_gdn_publish_retained",
                    {(channels + 127) / 128, pending.width, 1},
                    128,
                    {read(*pending.packed_qkv),
@@ -4267,8 +4344,16 @@ public:
                               graph::Binding status, uint32_t rows, uint32_t columns, bool scaled_silu = false) {
         static_assert(Tokens == 3 || Tokens == 8);
         const auto affine = affine_matrix(weights, rows, columns, 1);
-        const auto params = std::array{
-            rows, columns, affine.group_size, static_cast<uint32_t>(Tokens), 1u, 1u, 0u, affine.format, 0u, static_cast<uint32_t>(scaled_silu)};
+        const auto params = std::array{rows,
+                                       columns,
+                                       affine.group_size,
+                                       static_cast<uint32_t>(Tokens),
+                                       1u,
+                                       1u,
+                                       0u,
+                                       affine.format,
+                                       0u,
+                                       static_cast<uint32_t>(scaled_silu)};
         std::array<graph::Binding, 4 + 2 * Tokens> resources{
             read(weights), read(affine.scale), read(affine.bias), status};
         for (size_t i = 0; i < inputs.size(); ++i) {
@@ -4350,16 +4435,22 @@ public:
         require(rows && width && width <= stride && offset <= stride - width && input != output &&
                     size(input) == checked_mul(uint64_t{rows} * width, sizeof(float)) &&
                     size(output) == checked_mul(uint64_t{rows} * stride, sizeof(float)),
-                ErrorCode::invalid_argument, "Metal BF16 rounding shape");
-        const auto dst = stride == width ? write(output) : view(output, graph::Access::read_write, offset * sizeof(float));
-        kernel("tensor_round_bf16_f32", {(width - 1) / 128 + 1, rows, 1}, 128,
-               {read(input), dst}, {arg(2, std::array{width, stride})});
+                ErrorCode::invalid_argument,
+                "Metal BF16 rounding shape");
+        const auto dst =
+            stride == width ? write(output) : view(output, graph::Access::read_write, offset * sizeof(float));
+        kernel("tensor_round_bf16_f32",
+               {(width - 1) / 128 + 1, rows, 1},
+               128,
+               {read(input), dst},
+               {arg(2, std::array{width, stride})});
     }
 
     Id round_bf16(Id input) {
         const auto bytes = size(input);
         require(bytes && bytes % sizeof(float) == 0 && bytes / sizeof(float) <= UINT32_MAX,
-                ErrorCode::invalid_argument, "Metal BF16 rounding shape");
+                ErrorCode::invalid_argument,
+                "Metal BF16 rounding shape");
         const auto count = static_cast<uint32_t>(bytes / sizeof(float));
         const auto output = floats(count);
         round_bf16_rows(input, output, 1, count, count, 0);
@@ -4408,27 +4499,24 @@ public:
         } else {
             require(batches == 1, ErrorCode::unsupported, "Metal Tensor BF16 projection batch");
             const auto p = dense_projection_parameters(DType::bf16, {0, rows, columns}, order);
-            kernel("tensor_dense64_bf16_msl400_v1",
-                   {rows, 1, 1},
-                   64,
-                   {read(weights), input, output, status},
-                   {arg(4, p)});
+            kernel(
+                "tensor_dense64_bf16_msl400_v1", {rows, 1, 1}, 64, {read(weights), input, output, status}, {arg(4, p)});
         }
     }
 
     void bf16_matmul_id(Id weights, Id input, Id output, Id ids, graph::Binding status, Bf16ProjectionShape shape) {
         const auto op = semantics_->project_experts(weights,
-                                                   input,
-                                                   ids,
-                                                   DType::bf16,
-                                                   shape.tokens,
-                                                   shape.rows,
-                                                   shape.columns,
-                                                   shape.experts,
-                                                   shape.slots,
-                                                   shape.per_slot_input,
-                                                   DType::f32,
-                                                   {.order = tensor::ProjectionOrder::arm_matrix_fma64});
+                                                    input,
+                                                    ids,
+                                                    DType::bf16,
+                                                    shape.tokens,
+                                                    shape.rows,
+                                                    shape.columns,
+                                                    shape.experts,
+                                                    shape.slots,
+                                                    shape.per_slot_input,
+                                                    DType::f32,
+                                                    {.order = tensor::ProjectionOrder::arm_matrix_fma64});
         semantics_->assign(op.output, output);
         bf16_tile(
             shape, op.arithmetic.order, read(op.weights), read(op.activation), write(output), status, read(op.indices));
@@ -4445,8 +4533,7 @@ public:
                 ErrorCode::invalid_argument,
                 "Metal Tensor BF16 two-position projection shape");
         constexpr auto order = tensor::ProjectionOrder::arm_matrix_fma64;
-        kernel(columns == 2048 ? "tensor_bf16_project_two_k2048_msl400_v1"
-                               : "tensor_bf16_project_two_k4096_msl400_v1",
+        kernel(columns == 2048 ? "tensor_bf16_project_two_k2048_msl400_v1" : "tensor_bf16_project_two_k4096_msl400_v1",
                {(rows - 1) / 8 + 1, 1, 1},
                128,
                {read(weights), first, second, write(outputs[0]), write(outputs[1]), status},
@@ -4575,11 +4662,8 @@ public:
                    {read(gates), read(values), write(output), write(*packed)},
                    {arg(4, width)});
         } else {
-            kernel("tensor_sigmoid_mean4_f32",
-                   groups,
-                   128,
-                   {read(gates), read(values), write(output)},
-                   {arg(3, width)});
+            kernel(
+                "tensor_sigmoid_mean4_f32", groups, 128, {read(gates), read(values), write(output)}, {arg(3, width)});
         }
     }
 
@@ -4889,7 +4973,10 @@ public:
                     (!round_f32_to_bf16 || !sigmoid_gate),
                 ErrorCode::invalid_argument,
                 "Metal Tensor BF16 RMS shape");
-        const std::array p{width, input_stride, gain_stride, static_cast<uint32_t>(centered) | (static_cast<uint32_t>(round_f32_to_bf16) << 1)};
+        const std::array p{width,
+                           input_stride,
+                           gain_stride,
+                           static_cast<uint32_t>(centered) | (static_cast<uint32_t>(round_f32_to_bf16) << 1)};
         if (sigmoid_gate) {
             require(batches == 1 && size(*sigmoid_gate) == elements * sizeof(float),
                     ErrorCode::invalid_argument,
@@ -5116,11 +5203,9 @@ public:
                 "Metal Tensor sigmoid gate shape");
         const auto elements = static_cast<uint32_t>(count);
         const auto operation =
-            fp32_gate
-                ? (bf16 ? "tensor_sigmoid_gate_bf16_fp32_math" : "tensor_sigmoid_gate_f32_fp32_math")
-            : bf16_math
-                ? (bf16 ? "tensor_sigmoid_gate_bf16_bf16_math" : "tensor_sigmoid_gate_f32_bf16_math")
-                : (bf16 ? "tensor_sigmoid_gate_bf16" : "tensor_sigmoid_gate_f32_msl400_v1");
+            fp32_gate   ? (bf16 ? "tensor_sigmoid_gate_bf16_fp32_math" : "tensor_sigmoid_gate_f32_fp32_math")
+            : bf16_math ? (bf16 ? "tensor_sigmoid_gate_bf16_bf16_math" : "tensor_sigmoid_gate_f32_bf16_math")
+                        : (bf16 ? "tensor_sigmoid_gate_bf16" : "tensor_sigmoid_gate_f32_msl400_v1");
         kernel(operation,
                {(elements - 1) / 128 + 1, 1, 1},
                128,
@@ -5248,21 +5333,22 @@ public:
                     (!path || (committed && size(*path) == tail.rows * sizeof(uint32_t))),
                 ErrorCode::invalid_argument,
                 "Metal Tensor INT8 KV commit shape");
-        kernel("tensor_commit_int8_kv_bf16",
-               {heads, tail.rows, 1},
-               32,
-               {read(tail.keys),
-                read(tail.values),
-                read(tail.first),
-                update(keys),
-                update(values),
-                update(scales.keys),
-                update(scales.values),
-                status,
-                read(committed.value_or(tail.first)),
-                read(path.value_or(tail.first))},
-               {arg(10, std::array{width, heads, capacity, tail.rows}),
-                arg(11, static_cast<uint32_t>(committed.has_value()) | (static_cast<uint32_t>(path.has_value()) << 1))});
+        kernel(
+            "tensor_commit_int8_kv_bf16",
+            {heads, tail.rows, 1},
+            32,
+            {read(tail.keys),
+             read(tail.values),
+             read(tail.first),
+             update(keys),
+             update(values),
+             update(scales.keys),
+             update(scales.values),
+             status,
+             read(committed.value_or(tail.first)),
+             read(path.value_or(tail.first))},
+            {arg(10, std::array{width, heads, capacity, tail.rows}),
+             arg(11, static_cast<uint32_t>(committed.has_value()) | (static_cast<uint32_t>(path.has_value()) << 1))});
     }
 
     /** @brief Publish the retained prefix of a tentative BF16 K/V tail to a contiguous cache. */
@@ -5308,12 +5394,20 @@ public:
                         size(index->pooled) == rows * dim * sizeof(uint16_t) &&
                         size(index->blocks) == blocks * dim * sizeof(uint16_t) &&
                         size(index->pending) == block * size(index->blocks),
-                    ErrorCode::invalid_argument, "Paged QSA pooled index layout");
+                    ErrorCode::invalid_argument,
+                    "Paged QSA pooled index layout");
             kernel("tensor_tiled_qsa_commit_indexed_slots",
                    {(width - 1) / 128 + 2, 1, 1},
                    128,
-                   {update(keys), update(values), read(first), read(committed), read(path),
-                    read(index->projected), read(index->pooled), update(index->pending), update(index->blocks)},
+                   {update(keys),
+                    update(values),
+                    read(first),
+                    read(committed),
+                    read(path),
+                    read(index->projected),
+                    read(index->pooled),
+                    update(index->pending),
+                    update(index->blocks)},
                    {arg(9, std::array{width, capacity, rows})});
             return;
         }
@@ -5447,8 +5541,7 @@ public:
                         read(scales->values)},
                        {arg(7, params)});
             } else {
-                kernel(cache_type == DType::bf16 ? "tensor_causal_sdpa_pack_bf16_kv"
-                                                 : "tensor_causal_sdpa_pack_kv",
+                kernel(cache_type == DType::bf16 ? "tensor_causal_sdpa_pack_bf16_kv" : "tensor_causal_sdpa_pack_kv",
                        grid,
                        128,
                        {read(keys), read(values), read(first), write(packed_keys), write(packed_values)},
@@ -5573,7 +5666,8 @@ public:
         const bool halves = tree && !masks && input.cache_slots && !scales && tail.rows == 8;
         const uint32_t partial_rows = single_path ? tile_rows / 8 : tile_rows;
         const auto partials = floats(partitions * splits * kv_heads * partial_rows * width, "Short QSA partials");
-        const auto statistics = floats(partitions * splits * kv_heads * partial_rows * 2, "Short QSA softmax statistics");
+        const auto statistics =
+            floats(partitions * splits * kv_heads * partial_rows * 2, "Short QSA softmax statistics");
         const auto table = tiled_q8_table(tail.rows, 16 * width);
         const auto bf16 = tree || tail.rows <= GGUF_COLUMN_ROWS
                               ? std::optional(resource("Short QSA BF16 output", tail.rows * 16 * width * 2))
@@ -5582,9 +5676,10 @@ public:
                                        capacity,
                                        masks ? blocks + 1 : 0u,
                                        static_cast<uint32_t>(tree.has_value()) | (input.cache_slots ? 2u : 0u)};
-        kernel(halves      ? "tensor_tiled_qsa_half_attention"
-                           : single_path ? "tensor_tiled_qsa_path_attention"
-                           : scales ? "tensor_tiled_qsa_attention_int8" : "tensor_tiled_qsa_attention",
+        kernel(halves        ? "tensor_tiled_qsa_half_attention"
+               : single_path ? "tensor_tiled_qsa_path_attention"
+               : scales      ? "tensor_tiled_qsa_attention_int8"
+                             : "tensor_tiled_qsa_attention",
                {splits * kv_heads * (halves ? 2u : 1u), partitions, 1},
                single_path ? 64u : 256u,
                {read(input.queries),
@@ -5607,7 +5702,8 @@ public:
         attention.bindings.back().index = 15;
         attention.indirect = graph::Indirect{input.dispatch_plan, halves ? 4u * sizeof(uint32_t) : 0u};
         kernel(single_path ? "tensor_tiled_qsa_path_reduce_bf16"
-                           : bf16 ? "tensor_tiled_qsa_reduce_bf16" : "tensor_tiled_qsa_reduce",
+               : bf16      ? "tensor_tiled_qsa_reduce_bf16"
+                           : "tensor_tiled_qsa_reduce",
                {kv_heads, tile_rows * (tail.rows > 8 ? 2u : 1u), 1},
                256,
                {read(partials),
@@ -5892,7 +5988,9 @@ public:
         // Aligned row ranges share the prepacked code and coefficient planes.
         if (count || first) {
             require(first <= rows && count && count <= rows - first && first % QUANT_TILE_ROWS == 0 &&
-                        count % GGUF_TILE_COLUMNS == 0, ErrorCode::invalid_argument, "Column head row range");
+                        count % GGUF_TILE_COLUMNS == 0,
+                    ErrorCode::invalid_argument,
+                    "Column head row range");
             for (auto& plane : planes) {
                 const auto stride = plane.bytes / rows;
                 plane.offset += stride * first;
@@ -6117,8 +6215,7 @@ public:
                     page_table},
                    {arg(15, p), arg(16, split), arg(17, pages ? page_shift + 1 : 0u)});
         } else {
-            kernel(cache_type == DType::bf16 ? "tensor_vector_gqa_partial_bf16"
-                                             : "tensor_vector_gqa_partial",
+            kernel(cache_type == DType::bf16 ? "tensor_vector_gqa_partial_bf16" : "tensor_vector_gqa_partial",
                    grid,
                    128,
                    {q[0],

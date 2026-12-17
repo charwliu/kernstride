@@ -24,82 +24,100 @@ using namespace metal;
 // Row r of the rows lies at row_at(r), each row's K inputs in order: a matrix's rows (column_dot), or rows a
 // table names (the MoE gate/up pass's rows read in place, kernels/shared/moe_gguf.metal).
 template <class F, ushort Rows, bool Direct = false, bool PairRows = false, class RowAt>
-inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
-                            device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
-                            thread float (&sums)[Rows]) {
-  const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
-  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
-  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
-  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+inline void
+column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar* w0, device uchar* w1, device uchar* meta,
+                uint column, uint g_begin, uint g_end, threadgroup half2* tl, thread float (&sums)[Rows]) {
+    const uint groups = input_size / 32, units = groups / F::MetaGroups;
+    const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+    device uchar* tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+    device uchar* tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
+    device uchar* tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
 #pragma unroll
-  for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
-  typename F::Payload w =
-      F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
-  typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
-  for (uint g = g_begin; g < g_end; ++g) {
-    half4 v[8];   // v[i]: elements 4i..4i+3 of the group
-    dequant32_chunks<F, Direct>(w, m, ushort(g % F::MetaGroups), tl,
-                        [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-                          v[c] = lo;
-                          v[4 + c] = hi;
-                        });
-    const auto advance = [&]() __attribute__((always_inline)) {
-      if (g + 1 < g_end) {
-        w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
-        if ((g + 1) / F::MetaGroups != g / F::MetaGroups)
-          m = F::loadMeta(tmeta + ulong((g + 1) / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
-      }
-    };
-    if constexpr (!PairRows) advance();
-    const auto accumulate = [&](ushort r) __attribute__((always_inline)) {
-      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
-      float sum = 0.0f;
-#pragma unroll
-      for (ushort i = 0; i < 8; ++i) {
-        const uint4 q = xr[i / 2];
-        const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), wv = float4(v[i]);
-        sum = sum + wv.x * xv.x;
-        sum = sum + wv.y * xv.y;
-        sum = sum + wv.z * xv.z;
-        sum = sum + wv.w * xv.w;
-      }
-      sums[r] += sum;
-    };
-    if constexpr (PairRows) {
-      // Limit live activation vectors and defer the next payload until the
-      // current 32-product chains finish. Each row keeps its original order.
-#pragma unroll(2)
-      for (ushort r = 0; r < Rows; ++r) accumulate(r);
-      advance();
-    } else {
-#pragma unroll
-      for (ushort r = 0; r < Rows; ++r) {
-        if (r >= rows) break;
-        accumulate(r);
-      }
+    for (ushort r = 0; r < Rows; ++r) {
+        sums[r] = 0.0f;
     }
-  }
+    typename F::Payload w =
+        F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
+    typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+    for (uint g = g_begin; g < g_end; ++g) {
+        half4 v[8]; // v[i]: elements 4i..4i+3 of the group
+        dequant32_chunks<F, Direct>(
+            w, m, ushort(g % F::MetaGroups), tl, [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                v[c] = lo;
+                v[4 + c] = hi;
+            });
+        const auto advance = [&]() __attribute__((always_inline)) {
+            if (g + 1 < g_end) {
+                w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
+                if ((g + 1) / F::MetaGroups != g / F::MetaGroups) {
+                    m = F::loadMeta(tmeta + ulong((g + 1) / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+                }
+            }
+        };
+        if constexpr (!PairRows) {
+            advance();
+        }
+        const auto accumulate = [&](ushort r) __attribute__((always_inline)) {
+            device const uint4* xr = reinterpret_cast<device const uint4*>(row_at(r) + g * 32);
+            float sum = 0.0f;
+#pragma unroll
+            for (ushort i = 0; i < 8; ++i) {
+                const uint4 q = xr[i / 2];
+                const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), wv = float4(v[i]);
+                sum = sum + wv.x * xv.x;
+                sum = sum + wv.y * xv.y;
+                sum = sum + wv.z * xv.z;
+                sum = sum + wv.w * xv.w;
+            }
+            sums[r] += sum;
+        };
+        if constexpr (PairRows) {
+            // Limit live activation vectors and defer the next payload until the
+            // current 32-product chains finish. Each row keeps its original order.
+#pragma unroll(2)
+            for (ushort r = 0; r < Rows; ++r) {
+                accumulate(r);
+            }
+            advance();
+        } else {
+#pragma unroll
+            for (ushort r = 0; r < Rows; ++r) {
+                if (r >= rows) {
+                    break;
+                }
+                accumulate(r);
+            }
+        }
+    }
 }
 // The rows of the matrix x of rows of K inputs.
 template <class F, ushort Rows>
-inline void column_dot(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
-                       device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
-                       thread float (&sums)[Rows]) {
-  column_dot_rows<F, Rows>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
-                           g_begin, g_end, tl, sums);
+inline void
+column_dot(device const bfloat* x, uint rows, uint input_size, device uchar* w0, device uchar* w1, device uchar* meta,
+           uint column, uint g_begin, uint g_end, threadgroup half2* tl, thread float (&sums)[Rows]) {
+    column_dot_rows<F, Rows>([&](uint r) { return x + ulong(r) * input_size; },
+                             rows,
+                             input_size,
+                             w0,
+                             w1,
+                             meta,
+                             column,
+                             g_begin,
+                             g_end,
+                             tl,
+                             sums);
 }
 
 // column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after
 // its pair table, which every thread of the threadgroup fills.
 template <ushort Rows, class Formats>
-inline void column_dot_any(uint format, device const bfloat *x, uint rows, uint input_size, device uchar *w0,
-                           device uchar *w1, device uchar *meta, uint column, uint g_begin, uint g_end,
-                           threadgroup half2 *tl, uint thread_index, uint threads, thread float (&sums)[Rows],
-                           Formats formats) {
-  formats(format, [&](auto f) {
-    typedef decltype(f) F;
-    quant_pair_table<F>(tl, thread_index, threads);
-    column_dot<F, Rows>(x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
-  });
+inline void
+column_dot_any(uint format, device const bfloat* x, uint rows, uint input_size, device uchar* w0, device uchar* w1,
+               device uchar* meta, uint column, uint g_begin, uint g_end, threadgroup half2* tl, uint thread_index,
+               uint threads, thread float (&sums)[Rows], Formats formats) {
+    formats(format, [&](auto f) {
+        typedef decltype(f) F;
+        quant_pair_table<F>(tl, thread_index, threads);
+        column_dot<F, Rows>(x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
+    });
 }

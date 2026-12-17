@@ -44,11 +44,9 @@ uint f16_attention_reduce(thread uint* lanes, thread bool& valid) {
  * @param query 当前F16查询。 @param keys 已提交F16键。 @param current 当前未提交键。
  * @param scores 紧凑F32分数。 @param status 错误位。 @param p 参数。 @param index 分数号。 */
 template <bool NativeFma = false>
-inline void attention_qk256_f16_body(
-    const device ushort* query, const device ushort* keys,
-    const device ushort* current, device uint* scores,
-    device atomic_uint* status, F16AttentionParams p,
-    uint index) {
+inline void
+attention_qk256_f16_body(const device ushort* query, const device ushort* keys, const device ushort* current,
+                         device uint* scores, device atomic_uint* status, F16AttentionParams p, uint index) {
     const uint count = p.position + 1;
     if (index >= p.query_heads * count) {
         return;
@@ -61,7 +59,8 @@ inline void attention_qk256_f16_body(
     for (uint i = 0; i < 256; i += 32) {
         for (uint j = 0; j < 32; ++j) {
             const uint q = query[head * 256 + i + j], key = k[i + j];
-            const uint updated = NativeFma ? half_fused_native_bits(q, key, lanes[j]) : half_fused_bits(q, key, lanes[j]);
+            const uint updated =
+                NativeFma ? half_fused_native_bits(q, key, lanes[j]) : half_fused_bits(q, key, lanes[j]);
             lanes[j] = half_dot_finite(updated, valid);
         }
     }
@@ -76,10 +75,9 @@ inline void attention_qk256_f16_body(
  * @param scores 紧凑F32分数。 @param probabilities 同布局F32概率，保留半精度转换前值。
  * @param rounded 查询头、填充历史的F16概率，屏蔽尾部精确零。 @param status 错误位。
  * @param p 参数。 @param head 查询头号。 */
-inline void attention_softmax_f16_arm_body(
-    const device uint* scores, device uint* probabilities,
-    device ushort* rounded, device atomic_uint* status,
-    F16AttentionParams p, uint head) {
+inline void
+attention_softmax_f16_arm_body(const device uint* scores, device uint* probabilities, device ushort* rounded,
+                               device atomic_uint* status, F16AttentionParams p, uint head) {
     if (head >= p.query_heads) {
         return;
     }
@@ -126,11 +124,9 @@ inline void attention_softmax_f16_arm_body(
  * @param probabilities 填充F16概率。 @param values 已提交F16值。 @param current 当前未提交值。
  * @param output F32结果。 @param status 错误位。 @param p 参数。 @param index 输出号。 */
 template <bool TrimPadding = false>
-inline void attention_pv256_f16_body(
-    const device ushort* probabilities, const device ushort* values,
-    const device ushort* current, device uint* output,
-    device atomic_uint* status, F16AttentionParams p,
-    uint index) {
+inline void
+attention_pv256_f16_body(const device ushort* probabilities, const device ushort* values, const device ushort* current,
+                         device uint* output, device atomic_uint* status, F16AttentionParams p, uint index) {
     if (index >= p.query_heads * 256) {
         return;
     }
@@ -150,8 +146,8 @@ inline void attention_pv256_f16_body(
     if constexpr (TrimPadding) {
         for (uint j = 0; j < count - full; ++j) {
             const uint t = full + j;
-            const uint v = t == p.position ? uint(current[kv * 256 + d])
-                                           : uint(values[(ulong(t) * p.kv_heads + kv) * 256 + d]);
+            const uint v =
+                t == p.position ? uint(current[kv * 256 + d]) : uint(values[(ulong(t) * p.kv_heads + kv) * 256 + d]);
             lanes[j] = half_dot_finite(half_fused_bits(probabilities[ulong(head) * p.padded + t], v, lanes[j]), valid);
         }
         // A skipped +0 * +0 may only change a negative-zero accumulator.
@@ -169,62 +165,73 @@ inline void attention_pv256_f16_body(
     }
 }
 
-kernel void engine_attention_qk256_f16_msl400_v1(
-    const device ushort* query [[buffer(0)]], const device ushort* keys [[buffer(1)]],
-    const device ushort* current [[buffer(2)]], device uint* scores [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]], constant F16AttentionParams& p [[buffer(5)]],
-    uint index [[thread_position_in_grid]]) {
+kernel void
+engine_attention_qk256_f16_msl400_v1(const device ushort* query [[buffer(0)]], const device ushort* keys [[buffer(1)]],
+                                     const device ushort* current [[buffer(2)]], device uint* scores [[buffer(3)]],
+                                     device atomic_uint* status [[buffer(4)]],
+                                     constant F16AttentionParams& p [[buffer(5)]],
+                                     uint index [[thread_position_in_grid]]) {
     attention_qk256_f16_body(query, keys, current, scores, status, p, index);
 }
 
-kernel void tensor_attention_qk256_f16_msl400_v1(
-    const device ushort* query [[buffer(0)]], const device ushort* keys [[buffer(1)]],
-    const device ushort* current [[buffer(2)]], device uint* scores [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]], constant F16AttentionParams& p [[buffer(5)]],
-    uint index [[thread_position_in_grid]]) {
+kernel void
+tensor_attention_qk256_f16_msl400_v1(const device ushort* query [[buffer(0)]], const device ushort* keys [[buffer(1)]],
+                                     const device ushort* current [[buffer(2)]], device uint* scores [[buffer(3)]],
+                                     device atomic_uint* status [[buffer(4)]],
+                                     constant F16AttentionParams& p [[buffer(5)]],
+                                     uint index [[thread_position_in_grid]]) {
     if (p.padded != 0) {
         attention_qk256_f16_body(query, keys, current, scores, status, p, index);
     }
 }
 
-kernel void engine_attention_softmax_f16_arm_msl400_v1(
-    const device uint* scores [[buffer(0)]], device uint* probabilities [[buffer(1)]],
-    device ushort* rounded [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant F16AttentionParams& p [[buffer(4)]], uint head [[thread_position_in_grid]]) {
+kernel void engine_attention_softmax_f16_arm_msl400_v1(const device uint* scores [[buffer(0)]],
+                                                       device uint* probabilities [[buffer(1)]],
+                                                       device ushort* rounded [[buffer(2)]],
+                                                       device atomic_uint* status [[buffer(3)]],
+                                                       constant F16AttentionParams& p [[buffer(4)]],
+                                                       uint head [[thread_position_in_grid]]) {
     attention_softmax_f16_arm_body(scores, probabilities, rounded, status, p, head);
 }
 
-kernel void tensor_attention_softmax_f16_arm_msl400_v1(
-    const device uint* scores [[buffer(0)]], device uint* probabilities [[buffer(1)]],
-    device ushort* rounded [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant F16AttentionParams& p [[buffer(4)]], uint head [[thread_position_in_grid]]) {
+kernel void tensor_attention_softmax_f16_arm_msl400_v1(const device uint* scores [[buffer(0)]],
+                                                       device uint* probabilities [[buffer(1)]],
+                                                       device ushort* rounded [[buffer(2)]],
+                                                       device atomic_uint* status [[buffer(3)]],
+                                                       constant F16AttentionParams& p [[buffer(4)]],
+                                                       uint head [[thread_position_in_grid]]) {
     if (p.padded != 0) {
         attention_softmax_f16_arm_body(scores, probabilities, rounded, status, p, head);
     }
 }
 
-kernel void engine_attention_pv256_f16_msl400_v1(
-    const device ushort* probabilities [[buffer(0)]], const device ushort* values [[buffer(1)]],
-    const device ushort* current [[buffer(2)]], device uint* output [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]], constant F16AttentionParams& p [[buffer(5)]],
-    uint index [[thread_position_in_grid]]) {
+kernel void
+engine_attention_pv256_f16_msl400_v1(const device ushort* probabilities [[buffer(0)]],
+                                     const device ushort* values [[buffer(1)]],
+                                     const device ushort* current [[buffer(2)]], device uint* output [[buffer(3)]],
+                                     device atomic_uint* status [[buffer(4)]],
+                                     constant F16AttentionParams& p [[buffer(5)]],
+                                     uint index [[thread_position_in_grid]]) {
     attention_pv256_f16_body(probabilities, values, current, output, status, p, index);
 }
 
-kernel void tensor_attention_pv256_f16_msl400_v1(
-    const device ushort* probabilities [[buffer(0)]], const device ushort* values [[buffer(1)]],
-    const device ushort* current [[buffer(2)]], device uint* output [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]], constant F16AttentionParams& p [[buffer(5)]],
-    uint index [[thread_position_in_grid]]) {
+kernel void
+tensor_attention_pv256_f16_msl400_v1(const device ushort* probabilities [[buffer(0)]],
+                                     const device ushort* values [[buffer(1)]],
+                                     const device ushort* current [[buffer(2)]], device uint* output [[buffer(3)]],
+                                     device atomic_uint* status [[buffer(4)]],
+                                     constant F16AttentionParams& p [[buffer(5)]],
+                                     uint index [[thread_position_in_grid]]) {
     if (p.padded != 0) {
         attention_pv256_f16_body(probabilities, values, current, output, status, p, index);
     }
 }
 
 /** @brief 将张量位置转换为原 ARM F16 ABI，越界时所有算术阶段跳过。 */
-kernel void tensor_attention_f16_parameters_msl400_v1(
-    const device uint* position [[buffer(0)]], device F16AttentionParams* output [[buffer(1)]],
-    device atomic_uint* status [[buffer(2)]], constant uint4& shape [[buffer(3)]]) {
+kernel void tensor_attention_f16_parameters_msl400_v1(const device uint* position [[buffer(0)]],
+                                                      device F16AttentionParams* output [[buffer(1)]],
+                                                      device atomic_uint* status [[buffer(2)]],
+                                                      constant uint4& shape [[buffer(3)]]) {
     const uint at = position[0];
     const bool valid = at < shape.z;
     const uint padded = valid ? (at + 256) / 256 * 256 : 0;

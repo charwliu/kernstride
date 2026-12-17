@@ -25,9 +25,9 @@ float tensor_reference_mean(const device float* x, uint width, uint tid, threadg
 
 template <bool Weighted>
 kernel void tensor_rms_f32(const device float* input [[buffer(0)]], const device float* gain [[buffer(1)]],
-                                  device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-                                  constant uint* p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
-                                  uint tid [[thread_index_in_threadgroup]]) {
+                           device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                           constant uint* p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shared[32];
     const uint width = p[0], base = row * width;
     const float scale = 1.f / sqrt(tensor_reference_mean(input + base, width, tid, shared) + as_type<float>(p[3]));
@@ -44,10 +44,12 @@ kernel void tensor_rms_f32(const device float* input [[buffer(0)]], const device
     }
 }
 
-template [[host_name("tensor_rms_weighted_f32_msl400_v1")]] kernel void tensor_rms_f32<true>(
-    const device float*, const device float*, device float*, device atomic_uint*, constant uint*, uint, uint);
-template [[host_name("tensor_rms_f32_msl400_v1")]] kernel void tensor_rms_f32<false>(
-    const device float*, const device float*, device float*, device atomic_uint*, constant uint*, uint, uint);
+template [[host_name("tensor_rms_weighted_f32_msl400_v1")]]
+kernel void tensor_rms_f32<true>(const device float*, const device float*, device float*, device atomic_uint*,
+                                 constant uint*, uint, uint);
+template [[host_name("tensor_rms_f32_msl400_v1")]]
+kernel void tensor_rms_f32<false>(const device float*, const device float*, device float*, device atomic_uint*,
+                                  constant uint*, uint, uint);
 uint rms_add(uint a, uint b, thread bool& valid);
 uint rms_add_native(uint a, uint b, thread bool& valid);
 
@@ -56,9 +58,9 @@ uint rms_add_native(uint a, uint b, thread bool& valid);
  * @param status 非有限标记。 @param p 原固定GDN参数。 @param row Q/K/V头。
  * @param tid 32路线程。 */
 template <bool CheckValue>
-inline void qwen_gdn_norm128(const device float* input, device float* query, device float* key, device float* value,
-                             device atomic_uint* status, constant GdnNormParams& p, uint row, uint tid,
-                             threadgroup float* shared) {
+inline void
+qwen_gdn_norm128(const device float* input, device float* query, device float* key, device float* value,
+                 device atomic_uint* status, constant GdnNormParams& p, uint row, uint tid, threadgroup float* shared) {
     const uint base = row * 128;
     if (row >= 2 * p.key_heads) {
         for (uint j = 0; j < 4; ++j) {
@@ -88,16 +90,22 @@ inline void qwen_gdn_norm128(const device float* input, device float* query, dev
     }
 }
 
-kernel void tensor_gdn_qkv_qwen_msl400_v1(
-    const device float* input [[buffer(0)]], device float* query [[buffer(1)]],
-    device float* key [[buffer(2)]], device float* value [[buffer(3)]],
-    device atomic_uint* status [[buffer(4)]], constant GdnNormParams& p [[buffer(5)]],
-    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_gdn_qkv_qwen_msl400_v1(const device float* input [[buffer(0)]], device float* query [[buffer(1)]],
+                              device float* key [[buffer(2)]], device float* value [[buffer(3)]],
+                              device atomic_uint* status [[buffer(4)]], constant GdnNormParams& p [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shared[32];
     const ulong token = group.y;
     qwen_gdn_norm128<true>(input + token * (2 * p.key_heads + p.value_heads) * 128,
-        query + token * p.key_heads * 128, key + token * p.key_heads * 128,
-        value + token * p.value_heads * 128, status, p, group.x, tid, shared);
+                           query + token * p.key_heads * 128,
+                           key + token * p.key_heads * 128,
+                           value + token * p.value_heads * 128,
+                           status,
+                           p,
+                           group.x,
+                           tid,
+                           shared);
 }
 
 
@@ -109,11 +117,10 @@ kernel void tensor_gdn_qkv_qwen_msl400_v1(
 uint rms_multiply_native(uint a, uint b, thread bool& valid);
 
 template <uint Width>
-kernel void tensor_rms_qwen_compensated(
-    const device float* input [[buffer(0)]], const device float* gain [[buffer(1)]],
-    device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint* p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void tensor_rms_qwen_compensated(const device float* input [[buffer(0)]], const device float* gain [[buffer(1)]],
+                                        device float* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                        constant uint* p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shared[Width == 2048 ? 34 : 4];
     const ulong start = ulong(row) * Width;
     tensor_compensated_compensated_rms<Width>(
@@ -121,8 +128,8 @@ kernel void tensor_rms_qwen_compensated(
 }
 
 template [[host_name("tensor_rms_qwen_compensated_msl400_v1")]]
-kernel void tensor_rms_qwen_compensated<2048>(
-    const device float*, const device float*, device float*, device atomic_uint*, constant uint*, uint, uint);
+kernel void tensor_rms_qwen_compensated<2048>(const device float*, const device float*, device float*,
+                                              device atomic_uint*, constant uint*, uint, uint);
 template [[host_name("tensor_rms_qwen_compensated256_msl400_v1")]]
-kernel void tensor_rms_qwen_compensated<256>(
-    const device float*, const device float*, device float*, device atomic_uint*, constant uint*, uint, uint);
+kernel void tensor_rms_qwen_compensated<256>(const device float*, const device float*, device float*,
+                                             device atomic_uint*, constant uint*, uint, uint);

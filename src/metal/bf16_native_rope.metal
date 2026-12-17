@@ -27,9 +27,8 @@ struct Bf16RoPEParams {
  * @param status 非有限输入、中间值或阶段溢出标记。 @param p 已验证参数。
  * @param index 半区坐标、头号。
  */
-void bf16_native_rope_body(const device uint* input, device uint* output,
-                                                   device atomic_uint* status, constant Bf16RoPEParams& p,
-                                                   uint2 index, uint position) {
+void bf16_native_rope_body(const device uint* input, device uint* output, device atomic_uint* status,
+                           constant Bf16RoPEParams& p, uint2 index, uint position) {
     if (index.x >= 64 || index.y >= p.heads) {
         return;
     }
@@ -51,10 +50,10 @@ void bf16_native_rope_body(const device uint* input, device uint* output,
     }
 }
 /** @brief 图输入直接提供逐行位置或连续序列的首位置。 */
-kernel void tensor_bf16_rope_native_msl400_v1(
-    const device uint* input [[buffer(0)]], const device uint* positions [[buffer(1)]],
-    device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant Bf16RoPEParams& p [[buffer(4)]], uint3 index [[thread_position_in_grid]]) {
+kernel void
+tensor_bf16_rope_native_msl400_v1(const device uint* input [[buffer(0)]], const device uint* positions [[buffer(1)]],
+                                  device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                  constant Bf16RoPEParams& p [[buffer(4)]], uint3 index [[thread_position_in_grid]]) {
     const ulong position = p.consecutive_positions ? ulong(positions[0]) + index.z : ulong(positions[index.z]);
     if (position >= 131072) {
         if (index.x == 0 && index.y == 0) {

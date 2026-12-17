@@ -21,12 +21,11 @@ inline uint conv4_dot(thread const uint* h, thread const uint* w, uint x, thread
  * @param initial [通道,3]只读旧历史。 @param raw 原始卷积输出。
  * @param history 独立最终历史。 @param status 非有限或溢出标志。
  * @param p 已验证形状。 @param channel 通道索引。 */
-template<bool Bf16>
-kernel void
-engine_conv4_separate(const device uint* input [[buffer(0)]], const device uchar* weights [[buffer(1)]],
-                                const device uint* initial [[buffer(2)]], device uint* raw [[buffer(3)]],
-                                device uint* history [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-                                constant ConvParams& p [[buffer(6)]], uint channel [[thread_position_in_grid]]) {
+template <bool Bf16>
+kernel void engine_conv4_separate(const device uint* input [[buffer(0)]], const device uchar* weights [[buffer(1)]],
+                                  const device uint* initial [[buffer(2)]], device uint* raw [[buffer(3)]],
+                                  device uint* history [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                                  constant ConvParams& p [[buffer(6)]], uint channel [[thread_position_in_grid]]) {
     if (channel >= p.channels) {
         return;
     }
@@ -37,7 +36,7 @@ engine_conv4_separate(const device uint* input [[buffer(0)]], const device uchar
     }
     for (uint i = 0; i < 4; ++i) {
         const uint idx = channel * 4 + i;
-        const uint bits = Bf16 ? ((uint(weights[2*idx]) << 16) | (uint(weights[2*idx+1]) << 24))
+        const uint bits = Bf16 ? ((uint(weights[2 * idx]) << 16) | (uint(weights[2 * idx + 1]) << 24))
                                : reinterpret_cast<const device uint*>(weights)[idx];
         w[i] = attention_checked(bits, valid);
     }
@@ -58,7 +57,9 @@ engine_conv4_separate(const device uint* input [[buffer(0)]], const device uchar
 }
 
 template [[host_name("engine_conv4_separate_msl400_v1")]]
-kernel void engine_conv4_separate<false>(const device uint*, const device uchar*, const device uint*, device uint*, device uint*, device atomic_uint*, constant ConvParams&, uint);
+kernel void engine_conv4_separate<false>(const device uint*, const device uchar*, const device uint*, device uint*,
+                                         device uint*, device atomic_uint*, constant ConvParams&, uint);
 
 template [[host_name("engine_conv4_bf16_separate_msl400_v1")]]
-kernel void engine_conv4_separate<true>(const device uint*, const device uchar*, const device uint*, device uint*, device uint*, device atomic_uint*, constant ConvParams&, uint);
+kernel void engine_conv4_separate<true>(const device uint*, const device uchar*, const device uint*, device uint*,
+                                        device uint*, device atomic_uint*, constant ConvParams&, uint);

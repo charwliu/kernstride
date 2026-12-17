@@ -2,22 +2,22 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <future>
-#include <chrono>
-#include "../runtime/worker_memory.hpp"
-#include <span>
-#include <vector>
 #include <fcntl.h>
-#include <sys/stat.h>
+#include <future>
 #include <libproc.h>
+#include <span>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include "kernstride/container.hpp"
-#include "kernels/QuantFormat.h"
+#include <vector>
+#include "../runtime/worker_memory.hpp"
 #include "expert_pack_cache.hpp"
+#include "kernels/QuantFormat.h"
+#include "kernstride/container.hpp"
 
 namespace engine::gpu::detail {
 // The device turn extends from routing through the last GPU consumer. Touch
@@ -295,59 +295,57 @@ struct ExpertBank {
             return {};
         }
         auto policy = std::getenv("KS_WORKER_OVERLAP") ? std::launch::async : std::launch::deferred;
-        return std::async(
-            policy, [&d, weights, planes, capacity = slots, misses = std::move(misses), layer] {
-                rusage_info_v4 before{}, after{};
-                const bool sampled =
-                    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&before)) == 0;
-                m.load_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                std::array<size_t, 3> packed{};
-                auto run = [&](unsigned i) { packed[i] = pack(weights[i], planes[i], misses, layer, i); };
-                auto gate = std::async(std::launch::async, run, 0);
-                auto up = std::async(std::launch::async, run, 1);
+        return std::async(policy, [&d, weights, planes, capacity = slots, misses = std::move(misses), layer] {
+            rusage_info_v4 before{}, after{};
+            const bool sampled =
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&before)) == 0;
+            m.load_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            std::array<size_t, 3> packed{};
+            auto run = [&](unsigned i) { packed[i] = pack(weights[i], planes[i], misses, layer, i); };
+            auto gate = std::async(std::launch::async, run, 0);
+            auto up = std::async(std::launch::async, run, 1);
 #ifdef KS_TEST_EXPERT_IO
-                // Only the dedicated fixture reads one byte at EOF, after both
-                // sibling planes have been replaced. Never modify the checkpoint.
-                const auto* trigger = std::getenv("KS_TEST_SHORT_EXPERT_READ");
-                if (layer == 20 && trigger && !access(trigger, F_OK)) {
-                    gate.get();
-                    up.get();
-                    const auto& owner = weights[2].tensor->owner;
-                    auto file = std::unique_ptr<FILE, decltype(&fclose)>(fopen(owner->path().c_str(), "rb"), fclose);
-                    require(bool(file), ErrorCode::io, "Expert fixture open");
-                    uint8_t out = 0;
-                    std::fprintf(stderr, "expert EOF fixture layer=20\n");
-                    read_exact(fileno(file.get()), &out, 1, owner->size());
-                    fail(ErrorCode::io, "Expected expert EOF");
-                }
-#endif
-                run(2);
+            // Only the dedicated fixture reads one byte at EOF, after both
+            // sibling planes have been replaced. Never modify the checkpoint.
+            const auto* trigger = std::getenv("KS_TEST_SHORT_EXPERT_READ");
+            if (layer == 20 && trigger && !access(trigger, F_OK)) {
                 gate.get();
                 up.get();
-                m.load_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                const bool measured =
-                    sampled &&
-                    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&after)) == 0 &&
-                    after.ri_diskio_bytesread >= before.ri_diskio_bytesread;
-                std::atomic_ref(d.valid).store(1);
-                runtime::WorkerMemory::Lease lock(m, 0);
-                auto& stats = m.data->experts[m.slot];
-                for (const auto& plane : planes) {
-                    stats.reads += misses.size() * (plane.size() / capacity);
-                }
-                stats.pack_hits += packed[0] + packed[1] + packed[2];
-                stats.load_ns += m.load_end - m.load_start;
-                if (measured)
-                    stats.disk_bytes += after.ri_diskio_bytesread - before.ri_diskio_bytesread;
-                else
-                    ++stats.disk_unavailable;
-                uint64_t scratch = 0;
-                for (const auto& plane : planes)
-                    scratch += plane.size() / capacity;
-                if (std::getenv("KS_WORKER_EXPERT_PIPELINE") && misses.size() > 4)
-                    scratch *= 8;
-                stats.peak_staging = std::max(stats.peak_staging, scratch);
-            });
+                const auto& owner = weights[2].tensor->owner;
+                auto file = std::unique_ptr<FILE, decltype(&fclose)>(fopen(owner->path().c_str(), "rb"), fclose);
+                require(bool(file), ErrorCode::io, "Expert fixture open");
+                uint8_t out = 0;
+                std::fprintf(stderr, "expert EOF fixture layer=20\n");
+                read_exact(fileno(file.get()), &out, 1, owner->size());
+                fail(ErrorCode::io, "Expected expert EOF");
+            }
+#endif
+            run(2);
+            gate.get();
+            up.get();
+            m.load_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const bool measured =
+                sampled && proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&after)) == 0 &&
+                after.ri_diskio_bytesread >= before.ri_diskio_bytesread;
+            std::atomic_ref(d.valid).store(1);
+            runtime::WorkerMemory::Lease lock(m, 0);
+            auto& stats = m.data->experts[m.slot];
+            for (const auto& plane : planes) {
+                stats.reads += misses.size() * (plane.size() / capacity);
+            }
+            stats.pack_hits += packed[0] + packed[1] + packed[2];
+            stats.load_ns += m.load_end - m.load_start;
+            if (measured)
+                stats.disk_bytes += after.ri_diskio_bytesread - before.ri_diskio_bytesread;
+            else
+                ++stats.disk_unavailable;
+            uint64_t scratch = 0;
+            for (const auto& plane : planes)
+                scratch += plane.size() / capacity;
+            if (std::getenv("KS_WORKER_EXPERT_PIPELINE") && misses.size() > 4)
+                scratch *= 8;
+            stats.peak_staging = std::max(stats.peak_staging, scratch);
+        });
     }
 };
 } // namespace engine::gpu::detail

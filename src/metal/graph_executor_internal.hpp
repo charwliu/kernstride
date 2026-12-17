@@ -4,11 +4,11 @@
  * @file
  * @brief 整图PSO／静态参数／arena预编译与单命令执行，由matvec.cpp末尾包含。
  */
-#include "tensor_dispatch_plan.hpp"
 #include <chrono>
 #include <map>
 #include <set>
 #include <unistd.h>
+#include "tensor_dispatch_plan.hpp"
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
 #include "../../tests/metal/graph_stage_observer.hpp"
 #endif
@@ -23,7 +23,7 @@ struct MetalGraphBuffer::Impl {
     uint64_t origin = 0;                           ///< 张量相对页对齐SDK缓冲的偏移。
     uint64_t logical_bytes = 0;                    ///< 对外暴露的张量区间，不含页填充。
     uint64_t shared_charge = 0;
-    uint64_t charge = 0;                           ///< 最后拥有者归还的费用。
+    uint64_t charge = 0;                                       ///< 最后拥有者归还的费用。
     graph::ResourceKind kind = graph::ResourceKind::temporary; ///< 原不可变资源标签。
     /** @brief 完成同步执行后释放持久资源，不归入逐算子空闲池。 */
     ~Impl() {
@@ -40,8 +40,8 @@ struct MetalGraphBuffer::Impl {
 /** @brief 已编译命令只含SDK引用和数值，不在运行时查名称或规划缓冲。 */
 struct MetalGraph::Impl {
     /** @brief 一个已验证的实际绑定。 */
-    using Binding=detail::Binding;
-    using DirectBindings=detail::DirectBindings;
+    using Binding = detail::Binding;
+    using DirectBindings = detail::DirectBindings;
     /** @brief 已编译kernel，不借用调用者数据。 */
     struct Kernel {
         MTL::ComputePipelineState* pipeline = nullptr; ///< 图内去重的PSO。
@@ -97,14 +97,17 @@ struct MetalGraph::Impl {
     Impl(std::shared_ptr<detail::MetalContext> state, graph::Plan description) :
         context(std::move(state)), plan(std::move(description)) {
     }
-    template<class Visit>
+    template <class Visit>
     void for_each_write(Visit visit) const {
         const auto mark = [&](graph::ResourceId id) { visit(binding(id, 0).buffer); };
         const auto& desc = plan.description();
         for (const auto& node : desc.nodes) {
             if (auto* op = std::get_if<graph::Kernel>(&node.operation)) {
-                for (const auto& b : op->bindings)
-                    if (b.access != graph::Access::read) mark(b.resource);
+                for (const auto& b : op->bindings) {
+                    if (b.access != graph::Access::read) {
+                        mark(b.resource);
+                    }
+                }
             } else if (auto* copy = std::get_if<graph::Copy>(&node.operation)) {
                 mark(copy->destination);
             } else {
@@ -114,12 +117,21 @@ struct MetalGraph::Impl {
     }
 
     void retain_residency() {
-        if (!context->graph_residency) return;
+        if (!context->graph_residency) {
+            return;
+        }
         std::set<const MTL::Buffer*> unique;
-        for (const auto& resource : resources)
-            if (resource.impl_) unique.insert(resource.impl_->buffer.get());
-        if (arena) unique.insert(arena.get());
-        if (parameters) unique.insert(parameters.get());
+        for (const auto& resource : resources) {
+            if (resource.impl_) {
+                unique.insert(resource.impl_->buffer.get());
+            }
+        }
+        if (arena) {
+            unique.insert(arena.get());
+        }
+        if (parameters) {
+            unique.insert(parameters.get());
+        }
         residency_allocations.assign(unique.begin(), unique.end());
         context->graph_residency->retain(residency_allocations);
         residency_registered = true;
@@ -159,7 +171,9 @@ struct MetalGraph::Impl {
     /** @brief 原命令均已同步终态，先释放资源再归还唯一费用。 */
     ~Impl() {
         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        if (residency_registered) context->graph_residency->release(residency_allocations);
+        if (residency_registered) {
+            context->graph_residency->release(residency_allocations);
+        }
         instructions.clear();
         pipelines.clear();
         arena.reset();
@@ -239,7 +253,11 @@ struct MetalGraphTicket::Impl {
     size_t committed = 0;
     bool continuation = false, has_successor = false;
     bool lease = false, finished = false, safe_input_rejection = false;
-    enum class Settlement : uint8_t { pending, cancelled, accepted };
+    enum class Settlement : uint8_t {
+        pending,
+        cancelled,
+        accepted
+    };
     std::atomic<Settlement> settlement{Settlement::pending};
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
     test::graph_stages::Observer* observer = nullptr;
@@ -247,12 +265,15 @@ struct MetalGraphTicket::Impl {
 
     void drain() noexcept {
         for (size_t i = 0; i < commands.size(); ++i) {
-            if (i < committed || commands[i]->status() >= MTL::CommandBufferStatusCommitted)
+            if (i < committed || commands[i]->status() >= MTL::CommandBufferStatusCommitted) {
                 commands[i]->waitUntilCompleted();
+            }
         }
     }
     ~Impl() {
-        if (!lease || finished) return;
+        if (!lease || finished) {
+            return;
+        }
         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         drain();
         // An abandoned submitted graph may already have changed GPU state.
@@ -267,10 +288,12 @@ struct MetalGraphTicket::Impl {
     }
 
     void finish() {
-        require(has_successor || graph->context->graph_in_flight == 1, ErrorCode::invalid_argument,
+        require(has_successor || graph->context->graph_in_flight == 1,
+                ErrorCode::invalid_argument,
                 "Wait for the predecessor before its continuation");
         require(lease && !finished && !commands.empty() && committed == commands.size(),
-                ErrorCode::invalid_argument, "Graph ticket terminal state");
+                ErrorCode::invalid_argument,
+                "Graph ticket terminal state");
         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         struct Terminal {
             Impl& owner;
@@ -286,17 +309,22 @@ struct MetalGraphTicket::Impl {
         } terminal{*this};
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
         // Attribute the tail to its consuming round without retaining an old observer.
-        if (continuation) observer = test::graph_stages::active;
+        if (continuation) {
+            observer = test::graph_stages::active;
+        }
 #endif
         drain();
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
         // Capture failed commands too, before validation can throw. Never dereference a stale observer.
         if (observer && test::graph_stages::active == observer) {
-            for (const auto& command : commands) observer->terminal(command.get());
+            for (const auto& command : commands) {
+                observer->terminal(command.get());
+            }
         }
 #endif
-        for (const auto& command : commands)
+        for (const auto& command : commands) {
             require_completed_command(command.get(), "Metal complete graph ticket");
+        }
         if (!windows.empty()) {
             uint64_t gpu = 0, overlap = 0, unavailable = 0;
             for (const auto& window : windows) {
@@ -320,23 +348,29 @@ struct MetalGraphTicket::Impl {
             stats.overlap_ns += overlap;
             stats.gpu_unavailable += unavailable;
         }
-        require(!graph->context->failed, ErrorCode::invalid_argument,
-                "Graph context invalidated before ticket completion");
-        require(settlement.load(std::memory_order_relaxed) != Settlement::cancelled, ErrorCode::invalid_argument,
+        require(
+            !graph->context->failed, ErrorCode::invalid_argument, "Graph context invalidated before ticket completion");
+        require(settlement.load(std::memory_order_relaxed) != Settlement::cancelled,
+                ErrorCode::invalid_argument,
                 "Graph ticket cancelled; recreate the context before reuse");
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-        require(!observer || test::graph_stages::active == observer, ErrorCode::invalid_argument,
+        require(!observer || test::graph_stages::active == observer,
+                ErrorCode::invalid_argument,
                 "Graph observer must outlive its ticket wait");
 #endif
         for (const auto& status : graph->plan.description().statuses) {
             uint32_t value = 0;
-            const auto* bytes = static_cast<const std::byte*>(graph->resources[status.resource].impl_->buffer->contents());
+            const auto* bytes =
+                static_cast<const std::byte*>(graph->resources[status.resource].impl_->buffer->contents());
             std::memcpy(&value, bytes + status.offset, sizeof(value));
-            if (!value) continue;
+            if (!value) {
+                continue;
+            }
             if (value <= status.indexed_failures.size()) {
                 const auto& failure = status.indexed_failures[value - 1];
                 uint32_t flags = 0;
-                const auto* original = static_cast<const std::byte*>(graph->resources[failure.resource].impl_->buffer->contents());
+                const auto* original =
+                    static_cast<const std::byte*>(graph->resources[failure.resource].impl_->buffer->contents());
                 std::memcpy(&flags, original + failure.offset, sizeof(flags));
                 if (failure.input_required && (flags & failure.input_required) == failure.input_required &&
                     !(flags & ~failure.input_allowed)) {
@@ -349,32 +383,35 @@ struct MetalGraphTicket::Impl {
         }
         auto pending = Settlement::pending;
         require(settlement.compare_exchange_strong(pending, Settlement::accepted, std::memory_order_relaxed),
-                ErrorCode::invalid_argument, "Graph ticket cancelled; recreate the context before reuse");
+                ErrorCode::invalid_argument,
+                "Graph ticket cancelled; recreate the context before reuse");
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-        if (observer && !continuation) observer->accepted();
+        if (observer && !continuation) {
+            observer->accepted();
+        }
 #endif
         for (size_t i = 0; i < outputs.size(); ++i) {
             const auto& output = outputs[i];
-            const auto* source = static_cast<const std::byte*>(graph->resources[output.resource].impl_->buffer->contents());
+            const auto* source =
+                static_cast<const std::byte*>(graph->resources[output.resource].impl_->buffer->contents());
             std::memcpy(result[i].data(), source + output.offset, output.bytes);
         }
         terminal.success = true;
     }
 };
 
-MetalGraphTicket::MetalGraphTicket(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+MetalGraphTicket::MetalGraphTicket(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {
+}
 MetalGraphTicket::MetalGraphTicket(MetalGraphTicket&&) noexcept = default;
 MetalGraphTicket& MetalGraphTicket::operator=(MetalGraphTicket&&) noexcept = default;
 MetalGraphTicket::~MetalGraphTicket() = default;
 bool MetalGraphTicket::ready() const noexcept {
-    return impl_ && !impl_->commands.empty() &&
-        impl_->commands.back()->status() >= MTL::CommandBufferStatusCompleted;
+    return impl_ && !impl_->commands.empty() && impl_->commands.back()->status() >= MTL::CommandBufferStatusCompleted;
 }
 void MetalGraphTicket::cancel() noexcept {
     if (impl_) {
         auto pending = Impl::Settlement::pending;
-        impl_->settlement.compare_exchange_strong(pending, Impl::Settlement::cancelled,
-                                                  std::memory_order_relaxed);
+        impl_->settlement.compare_exchange_strong(pending, Impl::Settlement::cancelled, std::memory_order_relaxed);
     }
 }
 Result<std::vector<std::vector<std::byte>>> MetalGraphTicket::wait() {
@@ -622,7 +659,8 @@ Result<MetalGraph> MetalMatvec::compile_graph(graph::Plan plan, std::span<const 
                                               : "Graph kernel entry missing " + name);
                             }
                             NS::Error* error = nullptr;
-                            auto value = NS::TransferPtr(impl_->device->newComputePipelineState(function.get(), &error));
+                            auto value =
+                                NS::TransferPtr(impl_->device->newComputePipelineState(function.get(), &error));
                             require_created_pipeline(value.get(), error, "Graph compute pipeline");
                             pipeline = value.get();
                             compiled->pipelines.push_back(std::move(value));
@@ -679,20 +717,20 @@ Result<MetalGraph> MetalMatvec::compile_graph(graph::Plan plan, std::span<const 
             compiled->instructions.push_back(std::move(instruction));
         }
         compiled->prepare_direct_bindings();
-        if (!impl_->graph_residency) impl_->graph_residency = detail::GraphResidency::create(impl_->device.get());
+        if (!impl_->graph_residency) {
+            impl_->graph_residency = detail::GraphResidency::create(impl_->device.get());
+        }
         compiled->retain_residency();
         return MetalGraph(std::move(compiled));
     });
 }
 
-Result<MetalGraphTicket>
-MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> inputs,
-                    std::span<const MetalGraphRead> outputs, std::optional<graph::NodeId> prefix_before,
-                    MetalGraphTicket* after) {
+Result<MetalGraphTicket> MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> inputs,
+                                            std::span<const MetalGraphRead> outputs,
+                                            std::optional<graph::NodeId> prefix_before, MetalGraphTicket* after) {
     return attempt([&] {
         require(impl_ && !impl_->context->failed && impl_->context->graph_in_flight == unsigned(after != nullptr) &&
-                    key == impl_->plan.key() &&
-                    key.device_generation == impl_->context->graph_device_generation,
+                    key == impl_->plan.key() && key.device_generation == impl_->context->graph_device_generation,
                 ErrorCode::invalid_argument,
                 "Graph execution identity/state");
         const auto& description = impl_->plan.description();
@@ -702,24 +740,29 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
             require(parent && parent->lease && !parent->finished && !parent->has_successor &&
                         parent->graph->context == impl_->context && !impl_->shared_workspace.bytes() &&
                         (!tail || (inputs.empty() && outputs.empty() && !prefix_before)),
-                    ErrorCode::invalid_argument, "Invalid graph continuation");
+                    ErrorCode::invalid_argument,
+                    "Invalid graph continuation");
             if (impl_->checked_parent.lock() != parent->graph) {
                 // All graph buffers use tracked hazards on one queue. Allow
                 // read -> write reuse, but never overwrite published storage.
                 std::set<const MTL::Buffer*> busy;
                 parent->graph->for_each_write([&](auto* buffer) { busy.insert(buffer); });
                 impl_->for_each_write([&](auto* buffer) {
-                    require(!busy.contains(buffer), ErrorCode::invalid_argument,
+                    require(!busy.contains(buffer),
+                            ErrorCode::invalid_argument,
                             "Continuation overwrites predecessor storage");
                 });
                 // CPU writes are outside Metal hazard tracking.
                 for (size_t i = 0; i < impl_->resources.size(); ++i) {
-                    if (description.resources[i].kind != graph::ResourceKind::input ||
-                        !impl_->resources[i].impl_) continue;
+                    if (description.resources[i].kind != graph::ResourceKind::input || !impl_->resources[i].impl_) {
+                        continue;
+                    }
                     const auto* input = impl_->resources[i].impl_->buffer.get();
-                    for (const auto& prior : parent->graph->resources)
-                        require(!prior.impl_ || prior.impl_->buffer.get() != input, ErrorCode::invalid_argument,
+                    for (const auto& prior : parent->graph->resources) {
+                        require(!prior.impl_ || prior.impl_->buffer.get() != input,
+                                ErrorCode::invalid_argument,
                                 "Continuation input overlaps an in-flight buffer");
+                    }
                 }
                 impl_->checked_parent = parent->graph;
             }
@@ -753,15 +796,20 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
         }
         std::optional<size_t> prefix_end;
         if (prefix_before) {
-            require(*prefix_before && *prefix_before < description.nodes.size(), ErrorCode::invalid_argument,
+            require(*prefix_before && *prefix_before < description.nodes.size(),
+                    ErrorCode::invalid_argument,
                     "Graph early submission boundary");
         }
         if (prefix_before) {
             if (!impl_->submission_prefix || impl_->submission_prefix->first != *prefix_before) {
                 const auto steps = impl_->plan.steps();
-                for (size_t i = 0; i < steps.size(); ++i)
-                    if (steps[i].node < *prefix_before) prefix_end = i;
-                require(prefix_end && *prefix_end + 1 < impl_->instructions.size(), ErrorCode::invalid_argument,
+                for (size_t i = 0; i < steps.size(); ++i) {
+                    if (steps[i].node < *prefix_before) {
+                        prefix_end = i;
+                    }
+                }
+                require(prefix_end && *prefix_end + 1 < impl_->instructions.size(),
+                        ErrorCode::invalid_argument,
                         "Graph submission prefix must leave a nonempty tail");
                 impl_->submission_prefix = std::pair{*prefix_before, *prefix_end};
             }
@@ -777,7 +825,9 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
         auto& completion = *ticket.impl_;
         completion.lease = true;
         ++impl_->context->graph_in_flight;
-        if (impl_->context->graph_residency) impl_->context->graph_residency->use();
+        if (impl_->context->graph_residency) {
+            impl_->context->graph_residency->use();
+        }
         const auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         require(static_cast<bool>(pool), ErrorCode::resource_limit, "Graph execution autorelease pool");
         /** @brief 未提交编码直接丢弃；提交后未知／错误终态隔离上下文。 */
@@ -918,7 +968,8 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                     using T = std::remove_cvref_t<decltype(operation)>;
                     if constexpr (std::same_as<T, Impl::Kernel>) {
                         const bool serial = serial_profile && !operation.concurrent;
-                        if (frame.compute && serial != encoder_serial) frame.close(true);
+                        if (frame.compute && serial != encoder_serial)
+                            frame.close(true);
                         encoder_serial = serial;
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
                         auto* stage_descriptor =
@@ -933,17 +984,15 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                         if (new_encoder) {
                             frame.close(true);
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
-                            frame.compute =
-                                stage_descriptor ? frame.command->computeCommandEncoder(stage_descriptor)
-                                : serial ? frame.command->computeCommandEncoder()
-                                         : frame.command->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+                            frame.compute = stage_descriptor ? frame.command->computeCommandEncoder(stage_descriptor)
+                                            : serial
+                                                ? frame.command->computeCommandEncoder()
+                                                : frame.command->computeCommandEncoder(MTL::DispatchTypeConcurrent);
 #else
-                        frame.compute = serial
-                                            ? frame.command->computeCommandEncoder()
-                                            : frame.command->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+                            frame.compute = serial ? frame.command->computeCommandEncoder()
+                                                   : frame.command->computeCommandEncoder(MTL::DispatchTypeConcurrent);
 #endif
-                            require(
-                                frame.compute, ErrorCode::resource_limit, "Graph compute encoder allocation");
+                            require(frame.compute, ErrorCode::resource_limit, "Graph compute encoder allocation");
                             if (frame.pending_fence) {
                                 frame.compute->waitForFence(frame.fence.get());
                                 frame.pending_fence = false;
@@ -988,9 +1037,8 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
                                                        operation.destination_offset,
                                                        operation.bytes);
                         } else {
-                            frame.blit->fillBuffer(operation.buffer,
-                                                   NS::Range::Make(operation.offset, operation.bytes),
-                                                   operation.value);
+                            frame.blit->fillBuffer(
+                                operation.buffer, NS::Range::Make(operation.offset, operation.bytes), operation.value);
                         }
                     }
                 },
@@ -1026,7 +1074,8 @@ MetalGraph::submit(const graph::Key& key, std::span<const MetalGraphInput> input
         }
         frame.close();
         commit();
-        if (after) after->impl_->has_successor = true;
+        if (after)
+            after->impl_->has_successor = true;
         return ticket;
     });
 }
@@ -1035,7 +1084,9 @@ Result<std::vector<std::vector<std::byte>>>
 MetalGraph::execute(const graph::Key& key, std::span<const MetalGraphInput> inputs,
                     std::span<const MetalGraphRead> outputs) {
     auto submitted = submit(key, inputs, outputs);
-    if (!submitted) return std::unexpected(std::move(submitted.error()));
+    if (!submitted) {
+        return std::unexpected(std::move(submitted.error()));
+    }
     return submitted->wait();
 }
 
@@ -1043,7 +1094,8 @@ Result<std::span<std::byte>> MetalMatvec::idle_graph_state(const MetalGraphBuffe
     return attempt([&] {
         require(impl_ && !impl_->failed && !impl_->graph_in_flight && resource.impl_ &&
                     resource.impl_->context == impl_ && resource.kind() == graph::ResourceKind::state,
-                ErrorCode::invalid_argument, "State requires an idle owning graph");
+                ErrorCode::invalid_argument,
+                "State requires an idle owning graph");
         return std::span(static_cast<std::byte*>(resource.impl_->buffer->contents()), resource.bytes());
     });
 }
@@ -1051,9 +1103,9 @@ Result<std::span<std::byte>> MetalMatvec::idle_graph_state(const MetalGraphBuffe
 Result<std::vector<std::byte>>
 MetalMatvec::snapshot_graph_state(const MetalGraphBuffer& resource, uint64_t offset, uint64_t bytes) const {
     return attempt([&] {
-        require(impl_ && !impl_->failed && !impl_->graph_in_flight && resource.impl_ && resource.impl_->context == impl_ &&
-                    resource.kind() == graph::ResourceKind::state && bytes && offset <= resource.bytes() &&
-                    bytes <= resource.bytes() - offset,
+        require(impl_ && !impl_->failed && !impl_->graph_in_flight && resource.impl_ &&
+                    resource.impl_->context == impl_ && resource.kind() == graph::ResourceKind::state && bytes &&
+                    offset <= resource.bytes() && bytes <= resource.bytes() - offset,
                 ErrorCode::invalid_argument,
                 "Graph explicit state snapshot range/ownership");
         std::vector<std::byte> result(bytes);

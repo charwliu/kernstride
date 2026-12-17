@@ -15,7 +15,7 @@ struct TensorGraphRegion {
 };
 /** @brief 经过编译调度验证的一段compute；初始control.clear blit单独保留，不计入compute时长。 */
 struct TensorStageRegion {
-    TensorGraphRegion logical;      ///< 原语义区域，节点编号保持。
+    TensorGraphRegion logical;    ///< 原语义区域，节点编号保持。
     size_t instruction_begin = 0; ///< 编译指令起点，可能含初始blit。
     size_t instruction_end = 0;   ///< 编译指令终点。
     size_t first_kernel = 0;      ///< 本区域首次compute的实际指令编号。
@@ -23,7 +23,7 @@ struct TensorStageRegion {
 };
 /** @brief 覆盖全部指令的stage计划，无权重数据、SDK对象或运行时回调。 */
 struct TensorStagePlan {
-    std::vector<TensorStageRegion> regions{};       ///< 每区域恰有一个compute pass。
+    std::vector<TensorStageRegion> regions{};     ///< 每区域恰有一个compute pass。
     std::vector<size_t> region_for_instruction{}; ///< 每条真实编译指令唯一归属。
     size_t kernels = 0;                           ///< 全部编码compute数。
     size_t blits = 0;                             ///< 当前只允许input区域的control.clear。
@@ -74,9 +74,9 @@ inline TensorStagePlan make_tensor_stage_plan(const graph::Plan& plan, std::span
                     "Tensor stage global identity");
         }
         TensorStageRegion compiled{.logical = region,
-                                 .instruction_begin = region.node_begin,
-                                 .instruction_end = region.node_end,
-                                 .first_kernel = region.node_end};
+                                   .instruction_begin = region.node_begin,
+                                   .instruction_end = region.node_end,
+                                   .first_kernel = region.node_end};
         for (size_t instruction = region.node_begin; instruction < region.node_end; ++instruction) {
             require(plan.steps()[instruction].node == instruction,
                     ErrorCode::unsupported,

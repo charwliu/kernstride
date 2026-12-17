@@ -185,10 +185,9 @@ inline void head_rms_gain(const device uint* input, const device uint* weight, d
 }
 
 template <uint Width>
-kernel void
-engine_head_rms_gain(const device uint* input [[buffer(0)]], const device uint* weight [[buffer(1)]],
-                     device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-                     constant HeadNormParams& p [[buffer(4)]], uint row [[thread_position_in_grid]]) {
+kernel void engine_head_rms_gain(const device uint* input [[buffer(0)]], const device uint* weight [[buffer(1)]],
+                                 device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                 constant HeadNormParams& p [[buffer(4)]], uint row [[thread_position_in_grid]]) {
     if (p.reduction == 1) {
         head_rms_gain<Width, true>(input, weight, output, status, p, row);
     } else {

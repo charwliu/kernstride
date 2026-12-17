@@ -23,8 +23,8 @@ static_assert(sizeof(QwenReferenceQ4Block) == 144);
  */
 template <uint FixedRows = 0, uint FixedBlocks = 0, bool VectorWeights = false>
 void tensor_reference_q4_rows(const device uchar* weights, const device float* input, device float* output,
-                            device atomic_uint* status, constant QuantizedParams& p, uint first, uint group, uint simd,
-                            uint lane) {
+                              device atomic_uint* status, constant QuantizedParams& p, uint first, uint group,
+                              uint simd, uint lane) {
     constexpr ushort kmask1 = 0x3f3f, kmask2 = 0x0f0f, kmask3 = 0xc0c0;
     const short ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
     const uint rows = FixedRows ? FixedRows : p.rows, blocks = FixedBlocks ? FixedBlocks : p.blocks;
@@ -193,8 +193,8 @@ static_assert(sizeof(QwenReferenceQ6Block) == 210);
  * @param status 本操作错误槽。 @param p 原投影ABI。 @param first 权重首行。
  * @param group 两SIMD行组。 @param simd 组内SIMD。 @param lane SIMD内线程。 */
 void tensor_reference_q6_rows(const device uchar* weights, const device float* input, device float* output,
-                            device atomic_uint* status, constant QuantizedParams& p, uint first, uint group, uint simd,
-                            uint lane) {
+                              device atomic_uint* status, constant QuantizedParams& p, uint first, uint group,
+                              uint simd, uint lane) {
     constexpr uchar kmask1 = 0x03, kmask2 = 0x0c, kmask3 = 0x30, kmask4 = 0xc0;
     const int nb = int(p.blocks), first_output = (int(group) * 2 + int(simd)) * 2;
     if (uint(first_output) >= p.rows) {
@@ -251,7 +251,7 @@ void tensor_reference_q6_rows(const device uchar* weights, const device float* i
  * @param weights 一个输出行。 @param input F32激活。 @param blocks 32项块数。
  * @param lane SIMD编号。 @param simd 四个SIMD分区之一。 @return 未归约累加值。 */
 float tensor_reference_q8_lane(const device uchar* weights, const device float* input, uint blocks, uint lane,
-                             uint simd) {
+                               uint simd) {
     float total = 0.f;
     for (uint block = simd * 8 + lane / 4; block < blocks; block += 32) {
         const device uchar* b = weights + ulong(block) * 34;
@@ -272,8 +272,8 @@ float tensor_reference_q8_lane(const device uchar* weights, const device float* 
  */
 template <uint Packing>
 void tensor_reference_packed_rows(const device uchar* weights, const device float* input, device float* output,
-                                device atomic_uint* status, constant QuantizedParams& p, uint first, uint group,
-                                uint tid, threadgroup float* shared) {
+                                  device atomic_uint* status, constant QuantizedParams& p, uint first, uint group,
+                                  uint tid, threadgroup float* shared) {
     static_assert(Packing < 4);
     const uint lane = tid % 32, simd = tid / 32;
     if constexpr (Packing == 1) {

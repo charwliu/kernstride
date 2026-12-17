@@ -194,10 +194,9 @@ inline bool qwen_route_top8_unique(const device uint* logits, device uint* proba
     bool valid = true;
     if (lane < 64) {
         const uint i = lane * 4;
-        scratch.sums[lane] = attention_add(
-            attention_add(scratch.values[i], scratch.values[i + 1], valid),
-            attention_add(scratch.values[i + 2], scratch.values[i + 3], valid),
-            valid);
+        scratch.sums[lane] = attention_add(attention_add(scratch.values[i], scratch.values[i + 1], valid),
+                                           attention_add(scratch.values[i + 2], scratch.values[i + 3], valid),
+                                           valid);
     }
     const bool bad_sum = simd_any(!valid);
     if (!local) {
@@ -276,7 +275,8 @@ inline bool qwen_route_top8_unique(const device uint* logits, device uint* proba
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane < 8) {
-        weights[lane] = attention_checked(activation_divide(scratch.values[scratch.chosen[lane]], scratch.shared[3]), valid);
+        weights[lane] =
+            attention_checked(activation_divide(scratch.values[scratch.chosen[lane]], scratch.shared[3]), valid);
     }
     const bool bad_weight = simd_any(!valid);
     if (!local) {

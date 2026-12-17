@@ -9,9 +9,15 @@ struct GdnGateParams {
 /** @brief 以固定的 1/(1,3,...,17) F32 系数执行剩余 Horner 步。 */
 template <uint K>
 inline uint gate_log_horner(uint z, uint p, thread bool& valid) {
-    constexpr uint coefficients[] = {0x3f800000u, 0x3eaaaaabu, 0x3e4ccccdu,
-                                     0x3e124925u, 0x3de38e39u, 0x3dba2e8cu,
-                                     0x3d9d89d9u, 0x3d888889u, 0x3d70f0f1u};
+    constexpr uint coefficients[] = {0x3f800000u,
+                                     0x3eaaaaabu,
+                                     0x3e4ccccdu,
+                                     0x3e124925u,
+                                     0x3de38e39u,
+                                     0x3dba2e8cu,
+                                     0x3d9d89d9u,
+                                     0x3d888889u,
+                                     0x3d70f0f1u};
     static_assert(K < sizeof(coefficients) / sizeof(coefficients[0]), "GDN log1p coefficient");
     p = attention_fma(z, p, coefficients[K], valid);
     if constexpr (K > 0) {

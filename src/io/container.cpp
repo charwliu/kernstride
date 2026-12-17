@@ -366,7 +366,8 @@ static Result<std::filesystem::path> resolve_directory(const std::filesystem::pa
                 hub = home / "hub";
             }
             directory = hub / ("models--" + input.parent_path().string() + "--" + input.filename().string());
-            require(fs::is_regular_file(directory / "refs/main"), ErrorCode::io,
+            require(fs::is_regular_file(directory / "refs/main"),
+                    ErrorCode::io,
                     "Local Hub model has no refs/main: " + directory.string());
         } else if (!fs::is_directory(directory) || !fs::exists(directory / "refs/main")) {
             return input;
@@ -390,14 +391,18 @@ Result<std::filesystem::path> resolve_model_directory(const std::filesystem::pat
 }
 
 Result<std::filesystem::path> resolve_cached_repository(const std::filesystem::path& id) {
-    if (!is_hub_model_id(id.native())) return unexpected_error(ErrorCode::invalid_argument, "Invalid Hub model ID");
+    if (!is_hub_model_id(id.native())) {
+        return unexpected_error(ErrorCode::invalid_argument, "Invalid Hub model ID");
+    }
     return resolve_directory(id, true);
 }
 
 Result<Container> read_safetensors_index(const std::filesystem::path& directory, std::string_view index_name) {
     return attempt([&] {
-        require(std::filesystem::path(index_name).filename() == index_name && index_name.ends_with(".safetensors.index.json"),
-                ErrorCode::invalid_argument, "Invalid shard index filename");
+        require(std::filesystem::path(index_name).filename() == index_name &&
+                    index_name.ends_with(".safetensors.index.json"),
+                ErrorCode::invalid_argument,
+                "Invalid shard index filename");
         auto index = unwrap(read_json_file(directory / index_name));
         const auto& map = index.at("weight_map").object();
         require(!map.empty() && map.size() <= 100'000, ErrorCode::resource_limit, "Shard index count limit");
@@ -440,7 +445,8 @@ Result<Container> read_safetensors_index(const std::filesystem::path& directory,
                 auto number = *total;
                 if (auto* literal = std::get_if<json::Number>(&number.data)) {
                     const auto dot = literal->text.find('.');
-                    if (dot != std::string::npos && literal->text.find_first_not_of('0', dot + 1) == std::string::npos) {
+                    if (dot != std::string::npos &&
+                        literal->text.find_first_not_of('0', dot + 1) == std::string::npos) {
                         literal->text.resize(dot);
                     }
                 }

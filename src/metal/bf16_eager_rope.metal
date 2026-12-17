@@ -63,10 +63,11 @@ struct TensorBf16EagerRoPEParams {
 static_assert(sizeof(TensorBf16EagerRoPEParams) == 288, "Tensor BF16 EagerRoPE parameters");
 
 /** @brief 图输入直接提供逐行位置或连续序列的首位置。 */
-kernel void tensor_bf16_rope_eager_msl400_v1(
-    const device uint* input [[buffer(0)]], const device uint* positions [[buffer(1)]],
-    device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant TensorBf16EagerRoPEParams& parameters [[buffer(4)]], uint3 index [[thread_position_in_grid]]) {
+kernel void
+tensor_bf16_rope_eager_msl400_v1(const device uint* input [[buffer(0)]], const device uint* positions [[buffer(1)]],
+                                 device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                                 constant TensorBf16EagerRoPEParams& parameters [[buffer(4)]],
+                                 uint3 index [[thread_position_in_grid]]) {
     constant auto& p = parameters.geometry;
     const ulong position = p.consecutive_positions ? ulong(positions[0]) + index.z : ulong(positions[index.z]);
     if (position >= 131072) {

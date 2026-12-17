@@ -10,9 +10,9 @@
 
 #include "../math/exp_internal.hpp"
 #include "attention_sdk128_internal.hpp"
+#include "f16_dot_internal.hpp"
 #include "kernstride/attention.hpp"
 #include "kernstride/quant.hpp"
-#include "f16_dot_internal.hpp"
 
 namespace engine::cpu {
 namespace {

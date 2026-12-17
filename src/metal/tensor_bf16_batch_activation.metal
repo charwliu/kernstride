@@ -13,9 +13,9 @@ kernel void bf_mlx_embedding(const device uchar* weight [[buffer(0)]], device bf
 
 // Two output rows per SIMD group. BF16 operands are widened only in registers.
 template <typename Out>
-inline void bf_mlx_matvec(const device uchar* weights, const device bfloat* input, const device uint* ids,
-                          device Out* output, const device uint* packet, device atomic_uint* status, uint4 p,
-                          uint3 group, uint local, bool head) {
+inline void
+bf_mlx_matvec(const device uchar* weights, const device bfloat* input, const device uint* ids, device Out* output,
+              const device uint* packet, device atomic_uint* status, uint4 p, uint3 group, uint local, bool head) {
     const uint row = group.x * 8 + local / 16;
     const uint count = bf_count(packet, p.x), columns = p.y, rows = p.z;
     if (row >= rows || group.y >= count) {
@@ -45,9 +45,10 @@ inline void bf_mlx_matvec(const device uchar* weights, const device bfloat* inpu
     }
 }
 
-kernel void bf_mlx_projection(const device uchar* weights [[buffer(0)]], const device bfloat* input [[buffer(1)]],
-                              const device uint* ids [[buffer(2)]], device bfloat* output [[buffer(3)]], BF_PACKET,
-                              uint3 group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]]) {
+kernel void
+bf_mlx_projection(const device uchar* weights [[buffer(0)]], const device bfloat* input [[buffer(1)]],
+                  const device uint* ids [[buffer(2)]], device bfloat* output [[buffer(3)]], BF_PACKET,
+                  uint3 group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]]) {
     bf_mlx_matvec(weights, input, ids, output, packet, status, p, group, local, false);
 }
 
@@ -57,22 +58,25 @@ kernel void bf_mlx_head(const device uchar* weights [[buffer(0)]], const device 
     bf_mlx_matvec(weights, input, ids, output, packet, status, p, group, local, true);
 }
 
-#define BF_MLX_GEMM(K)                                                                                                  \
-kernel void bf_mlx_gemm16_k##K(const device uchar* w [[buffer(0)]], const device bfloat* x [[buffer(1)]],                 \
-                               device bfloat* y [[buffer(2)]], BF_PACKET,                                              \
-                               uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {     \
-    bf_native_simd_dense<16, 32, K, 32, true>(w, x, y, packet, status, p, g, t, nullptr, nullptr);                        \
-}
+#define BF_MLX_GEMM(K)                                                                                                 \
+    kernel void bf_mlx_gemm16_k##K(const device uchar* w [[buffer(0)]],                                                \
+                                   const device bfloat* x [[buffer(1)]],                                               \
+                                   device bfloat* y [[buffer(2)]],                                                     \
+                                   BF_PACKET,                                                                          \
+                                   uint2 g [[threadgroup_position_in_grid]],                                           \
+                                   uint t [[thread_index_in_threadgroup]]) {                                           \
+        bf_native_simd_dense<16, 32, K, 32, true>(w, x, y, packet, status, p, g, t, nullptr, nullptr);                 \
+    }
 BF_MLX_GEMM(512)
 BF_MLX_GEMM(2048)
 BF_MLX_GEMM(4096)
 #undef BF_MLX_GEMM
 
 template <bool Residual>
-inline void bf_mlx_norm(const device bfloat* x, const device bfloat* branch, const device uchar* gain,
-                        device bfloat* residual, device bfloat* output, const device uint* packet,
-                        device atomic_uint* status, uint4 p, uint2 group, uint local, uint threads,
-                        threadgroup float* sums, threadgroup float& scale) {
+inline void
+bf_mlx_norm(const device bfloat* x, const device bfloat* branch, const device uchar* gain, device bfloat* residual,
+            device bfloat* output, const device uint* packet, device atomic_uint* status, uint4 p, uint2 group,
+            uint local, uint threads, threadgroup float* sums, threadgroup float& scale) {
     const uint n = p.y, count = bf_count(packet, p.x);
     const uint token = p.w ? count - 1 : group.y;
     const uint offset = (token * p.z + group.x) * n + local * 4;
@@ -123,11 +127,11 @@ kernel void bf_mlx_rms(const device bfloat* input [[buffer(0)]], const device uc
     bf_mlx_norm<false>(input, nullptr, gain, nullptr, output, packet, status, p, group, local, size.x, sums, scale);
 }
 
-kernel void bf_mlx_residual_rms(const device bfloat* input [[buffer(0)]], const device bfloat* branch [[buffer(1)]],
-                                const device uchar* gain [[buffer(2)]], device bfloat* residual [[buffer(3)]],
-                                device bfloat* output [[buffer(4)]], BF_PACKET,
-                                uint2 group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]],
-                                uint2 size [[threads_per_threadgroup]]) {
+kernel void
+bf_mlx_residual_rms(const device bfloat* input [[buffer(0)]], const device bfloat* branch [[buffer(1)]],
+                    const device uchar* gain [[buffer(2)]], device bfloat* residual [[buffer(3)]],
+                    device bfloat* output [[buffer(4)]], BF_PACKET, uint2 group [[threadgroup_position_in_grid]],
+                    uint local [[thread_index_in_threadgroup]], uint2 size [[threads_per_threadgroup]]) {
     threadgroup float sums[16], scale;
     bf_mlx_norm<true>(input, branch, gain, residual, output, packet, status, p, group, local, size.x, sums, scale);
 }
@@ -196,8 +200,8 @@ kernel void bf_mlx_rope(const device bfloat* x [[buffer(0)]], const device float
 kernel void
 bf_mlx_gdn_finalize_gate(const device bfloat* alpha [[buffer(0)]], const device bfloat* beta [[buffer(1)]],
                          const device uchar* bias [[buffer(2)]], const device uchar* log_scales [[buffer(3)]],
-                         device uint* decay_out [[buffer(4)]], device bfloat* beta_out [[buffer(5)]],
-                         BF_PACKET, uint i [[thread_position_in_grid]]) {
+                         device uint* decay_out [[buffer(4)]], device bfloat* beta_out [[buffer(5)]], BF_PACKET,
+                         uint i [[thread_position_in_grid]]) {
     constexpr uint heads = 32;
     if (i >= bf_count(packet, p.x) * heads) {
         return;
@@ -233,7 +237,7 @@ kernel void bf_mlx_gdn_conv(const device bfloat* input [[buffer(0)]], const devi
 }
 
 kernel void bf_mlx_expert_swiglu(const device bfloat* gate [[buffer(0)]], const device bfloat* up [[buffer(1)]],
-                             device bfloat* output [[buffer(2)]], BF_PACKET, uint i [[thread_position_in_grid]]) {
+                                 device bfloat* output [[buffer(2)]], BF_PACKET, uint i [[thread_position_in_grid]]) {
     const bfloat result = bf_native_swiglu(gate[i], up[i]);
     output[i] = result;
     bf_check(bf_mlx_finite(result), status);
@@ -296,10 +300,11 @@ kernel void bf_mlx_route(const device bfloat* logits [[buffer(0)]], device bfloa
     bf_check(valid, status);
 }
 
-kernel void bf_mlx_moe_residual(const device bfloat4* expert [[buffer(0)]], const device bfloat* weights [[buffer(1)]],
-                                const device bfloat4* shared [[buffer(2)]], const device bfloat* logit [[buffer(3)]],
-                                const device bfloat4* residual [[buffer(4)]], device bfloat4* output [[buffer(5)]],
-                                BF_PACKET, uint2 i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+kernel void
+bf_mlx_moe_residual(const device bfloat4* expert [[buffer(0)]], const device bfloat* weights [[buffer(1)]],
+                    const device bfloat4* shared [[buffer(2)]], const device bfloat* logit [[buffer(3)]],
+                    const device bfloat4* residual [[buffer(4)]], device bfloat4* output [[buffer(5)]], BF_PACKET,
+                    uint2 i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     const uint token = i.y;
     if (token >= bf_count(packet, p.x)) {
         return;
@@ -314,8 +319,8 @@ kernel void bf_mlx_moe_residual(const device bfloat4* expert [[buffer(0)]], cons
     // The eight-term column reduction rounds every sum to BF16.
     bfloat4 routed(bfloat(0));
     for (uint slot = 0; slot < 8; ++slot) {
-        const bfloat4 weighted = bfloat4(float(weights[token * 8 + slot]) *
-                                         float4(expert[(token * 8 + slot) * n + i.x]));
+        const bfloat4 weighted =
+            bfloat4(float(weights[token * 8 + slot]) * float4(expert[(token * 8 + slot) * n + i.x]));
         routed = bfloat4(float4(routed) + float4(weighted));
     }
     const auto shared_y = bfloat4(float(gate) * float4(shared[index]));

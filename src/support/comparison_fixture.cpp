@@ -247,9 +247,7 @@ namespace {
             require(point.layer.has_value(), ErrorCode::invalid_format, "State checkpoint requires a layer");
             const auto layer = *point.layer;
             if (!kv) {
-                require(layer % 4 != 3,
-                        ErrorCode::invalid_format,
-                        "Recursive checkpoint on non-GDN layer");
+                require(layer % 4 != 3, ErrorCode::invalid_format, "Recursive checkpoint on non-GDN layer");
                 if (point.kind == CheckKind::convolution) {
                     shape = {8192, 3};
                     axes = {"channel", "history"};
@@ -396,7 +394,9 @@ parse_fixture(const json::Value& document, const std::filesystem::path& fixture_
         (void)hex(revision.at("value"), revision_kind == "git" ? 40 : 64);
         (void)text(out.reference.at("numerics"), 4096);
         out.capacity = document.at("capacity").u64();
-        require(out.capacity > 0 && out.capacity <= 131072, ErrorCode::invalid_format, "Fixture capacity must be 1..131072");
+        require(out.capacity > 0 && out.capacity <= 131072,
+                ErrorCode::invalid_format,
+                "Fixture capacity must be 1..131072");
         const auto& inputs = document.at("input_ids").array();
         require(!inputs.empty() && inputs.size() <= out.capacity,
                 ErrorCode::invalid_format,

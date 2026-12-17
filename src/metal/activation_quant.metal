@@ -308,18 +308,15 @@ kernel void engine_activation_q8_simd32_ieee_msl400_v1(
 
 template <uint Format>
 kernel void tensor_quantize(const device uint* input [[buffer(0)]], device uchar* output [[buffer(1)]],
-                                    device atomic_uint* status [[buffer(2)]],
-                                    constant QuantizedParams& p [[buffer(3)]],
-                                    uint3 group [[threadgroup_position_in_grid]],
-                                    uint lane [[thread_index_in_simdgroup]],
-                                    uint simd [[simdgroup_index_in_threadgroup]],
-                                    uint3 size [[threads_per_threadgroup]]) {
+                            device atomic_uint* status [[buffer(2)]], constant QuantizedParams& p [[buffer(3)]],
+                            uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                            uint simd [[simdgroup_index_in_threadgroup]], uint3 size [[threads_per_threadgroup]]) {
     activation_q8_simd32<Format>(input, output, status, p, group, lane, simd, size);
 }
 
 template [[host_name("tensor_quantize_q8_0_msl400_v1")]]
-kernel void tensor_quantize<0>(const device uint*, device uchar*, device atomic_uint*,
-                                      constant QuantizedParams&, uint3, uint, uint, uint3);
+kernel void tensor_quantize<0>(const device uint*, device uchar*, device atomic_uint*, constant QuantizedParams&, uint3,
+                               uint, uint, uint3);
 template [[host_name("tensor_quantize_q8_k_msl400_v1")]]
-kernel void tensor_quantize<1>(const device uint*, device uchar*, device atomic_uint*,
-                                      constant QuantizedParams&, uint3, uint, uint, uint3);
+kernel void tensor_quantize<1>(const device uint*, device uchar*, device atomic_uint*, constant QuantizedParams&, uint3,
+                               uint, uint, uint3);

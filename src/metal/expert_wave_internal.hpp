@@ -84,7 +84,9 @@ MetalMatvec::project_expert_pairs_gpu(const MetalMatrix& gate, const MetalMatrix
             const auto& weight = *(i % 2 == 0 ? gate.impl_ : up.impl_);
             const detail::PackedExpertProjectionParameters params{
                 detail::packed_projection_parameters(weight.type, {0, rows, weight.columns}),
-                i / 2, indices.size(), indices.expert_count()};
+                i / 2,
+                indices.size(),
+                indices.expert_count()};
             auto* encoder = command->computeCommandEncoder();
             require(encoder, ErrorCode::resource_limit, "Expert wave projection encoder");
             encoder->setComputePipelineState(impl_->expert_wave_pipeline.get());

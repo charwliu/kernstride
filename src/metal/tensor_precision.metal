@@ -8,8 +8,8 @@ enum class TensorCast : uint {
 
 template <TensorCast Conversion, typename Output>
 kernel void tensor_float_cast(const device uint* input [[buffer(0)]], device Output* output [[buffer(1)]],
-                                     device atomic_uint* status [[buffer(2)]], constant Bf16Params& p [[buffer(3)]],
-                                     uint index [[thread_position_in_grid]]) {
+                              device atomic_uint* status [[buffer(2)]], constant Bf16Params& p [[buffer(3)]],
+                              uint index [[thread_position_in_grid]]) {
     if (index >= p.count) {
         return;
     }
@@ -34,10 +34,10 @@ kernel void tensor_float_cast(const device uint* input [[buffer(0)]], device Out
 
 template [[host_name("tensor_cast_f16_msl400_v1")]]
 kernel void tensor_float_cast<TensorCast::f16, ushort>(const device uint*, device ushort*, device atomic_uint*,
-                                                              constant Bf16Params&, uint);
+                                                       constant Bf16Params&, uint);
 template [[host_name("tensor_cast_bf16_msl400_v1")]]
 kernel void tensor_float_cast<TensorCast::bf16, ushort>(const device uint*, device ushort*, device atomic_uint*,
-                                                               constant Bf16Params&, uint);
+                                                        constant Bf16Params&, uint);
 template [[host_name("engine_bf16_round_rne_f32_msl400_v1")]]
-kernel void tensor_float_cast<TensorCast::bf16_in_f32, uint>(const device uint*, device uint*,
-                                                                    device atomic_uint*, constant Bf16Params&, uint);
+kernel void tensor_float_cast<TensorCast::bf16_in_f32, uint>(const device uint*, device uint*, device atomic_uint*,
+                                                             constant Bf16Params&, uint);

@@ -21,36 +21,35 @@ using namespace metal;
 // another split's partials were of an earlier dispatch's (32-core M5 Max,
 // tiles of 32 to 128 threads in 2 and 8 splits); with these, none, as with
 // thread zero's alone, which Metal does not promise the other threads.
-inline bool split_arrive_last(device atomic_uint *counter, uint splits,
-                              uint thread_index, threadgroup uint *arrival) {
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                      thread_scope_device);
-  threadgroup_barrier(mem_flags::mem_none);
-  if (thread_index == 0)
-    *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (*arrival != splits - 1)
-    return false;
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                      thread_scope_device);
-  return true;
+inline bool split_arrive_last(device atomic_uint* counter, uint splits, uint thread_index, threadgroup uint* arrival) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_none);
+    if (thread_index == 0) {
+        *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (*arrival != splits - 1) {
+        return false;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    return true;
 }
 
 // split_arrive_last for a threadgroup of which one simdgroup alone stores the partials and arrives, the others having
 // returned (the column tile, kernels/decode/linear_gguf_column.metal): the same fences around the arrival, the
 // simdgroup's barrier for the threadgroup's, and lane 0's arrival broadcast to the simdgroup.
-inline bool split_arrive_last_simdgroup(device atomic_uint *counter, uint splits, uint lane) {
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                      thread_scope_device);
-  simdgroup_barrier(mem_flags::mem_none);
-  uint arrival = 0;
-  if (lane == 0)
-    arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-  if (simd_broadcast(arrival, 0) != splits - 1)
-    return false;
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
-                      thread_scope_device);
-  return true;
+inline bool split_arrive_last_simdgroup(device atomic_uint* counter, uint splits, uint lane) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    simdgroup_barrier(mem_flags::mem_none);
+    uint arrival = 0;
+    if (lane == 0) {
+        arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    }
+    if (simd_broadcast(arrival, 0) != splits - 1) {
+        return false;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    return true;
 }
 
 // The splits' partials added in split order: `own` for split `self`,
@@ -58,14 +57,16 @@ inline bool split_arrive_last_simdgroup(device atomic_uint *counter, uint splits
 template <typename T, typename Partial>
 inline T split_sum(T own, uint self, uint splits, Partial partial) {
 #pragma clang fp reassociate(off)
-  T total = T(0);
-  for (uint s = 0; s < splits; ++s)
-    total += s == self ? own : partial(s);
-  return total;
+    T total = T(0);
+    for (uint s = 0; s < splits; ++s) {
+        total += s == self ? own : partial(s);
+    }
+    return total;
 }
 
 // Returns the tile's counter to zero; called by the reducing threadgroup.
-inline void split_release(device atomic_uint *counter, uint thread_index) {
-  if (thread_index == 0)
-    atomic_store_explicit(counter, 0u, memory_order_relaxed);
+inline void split_release(device atomic_uint* counter, uint thread_index) {
+    if (thread_index == 0) {
+        atomic_store_explicit(counter, 0u, memory_order_relaxed);
+    }
 }

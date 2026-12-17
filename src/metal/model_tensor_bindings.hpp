@@ -151,10 +151,9 @@ public:
         tensor::Projection arithmetic;
     };
 
-    ExpertProjection
-    project_experts(R weights, R activation, R indices, DType storage, uint32_t tokens, uint32_t rows, uint32_t columns,
-                    uint32_t experts, uint32_t slots, bool per_slot_input, DType activation_type = DType::f32,
-                    tensor::Projection arithmetic = {}) {
+    ExpertProjection project_experts(R weights, R activation, R indices, DType storage, uint32_t tokens, uint32_t rows,
+                                     uint32_t columns, uint32_t experts, uint32_t slots, bool per_slot_input,
+                                     DType activation_type = DType::f32, tensor::Projection arithmetic = {}) {
         const auto x = per_slot_input
                            ? bind(activation, activation_type, std::array<uint64_t, 3>{tokens, slots, columns})
                            : bind(activation, activation_type, std::array<uint64_t, 2>{tokens, columns});
@@ -452,10 +451,8 @@ public:
         const auto x = bind(logits, DType::f32, std::array<uint64_t, 2>{rows, experts});
         const auto output = take(tensors_.route(x, routing));
         const auto& op = std::get<tensor::Route>(tensors_.operations().back());
-        return {output,
-                resource(op.logits),
-                static_cast<uint32_t>(value(op.logits).layout.axes()[1].extent),
-                op.routing};
+        return {
+            output, resource(op.logits), static_cast<uint32_t>(value(op.logits).layout.axes()[1].extent), op.routing};
     }
 
     uint64_t bytes(tensor::TensorId id) const {

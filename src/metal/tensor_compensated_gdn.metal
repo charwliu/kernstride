@@ -41,18 +41,29 @@ inline float2 tensor_compensated_exp(float g) {
     }
     // The reduced argument is in [-log(2)/2, log(2)/2].
     const float scale = rint(g * 1.4426950408889634f);
-    const float2 a = tensor_compensated_pair_add(float2(g, 0.f), -tensor_compensated_pair_scale(float2(0x1.62e4300000000p-1f, -0x1.05c6100000000p-29f), scale));
+    const float2 a = tensor_compensated_pair_add(
+        float2(g, 0.f), -tensor_compensated_pair_scale(float2(0x1.62e4300000000p-1f, -0x1.05c6100000000p-29f), scale));
     float2 p = float2(0x1.6124620000000p-33f, -0x1.8af25e0000000p-58f);
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.1eed8e0000000p-29f, 0x1.ff1b140000000p-54f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.ae64560000000p-26f, 0x1.fd51380000000p-52f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.27e4fc0000000p-22f, -0x1.10ec140000000p-47f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.71de3a0000000p-19f, 0x1.55b1cc0000000p-45f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.a01a020000000p-16f, -0x1.7f97fa0000000p-42f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.a01a020000000p-13f, -0x1.7f97fa0000000p-39f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.6c16c20000000p-10f, -0x1.27d27e0000000p-35f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.1111120000000p-7f, -0x1.ddddde0000000p-32f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.5555560000000p-5f, -0x1.5555560000000p-30f));
-    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.5555560000000p-3f, -0x1.5555560000000p-28f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.1eed8e0000000p-29f, 0x1.ff1b140000000p-54f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.ae64560000000p-26f, 0x1.fd51380000000p-52f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.27e4fc0000000p-22f, -0x1.10ec140000000p-47f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.71de3a0000000p-19f, 0x1.55b1cc0000000p-45f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.a01a020000000p-16f, -0x1.7f97fa0000000p-42f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.a01a020000000p-13f, -0x1.7f97fa0000000p-39f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.6c16c20000000p-10f, -0x1.27d27e0000000p-35f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.1111120000000p-7f, -0x1.ddddde0000000p-32f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.5555560000000p-5f, -0x1.5555560000000p-30f));
+    p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a),
+                                    float2(0x1.5555560000000p-3f, -0x1.5555560000000p-28f));
     p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.0000000000000p-1f, 0x0.0p+0f));
     p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.0000000000000p+0f, 0x0.0p+0f));
     p = tensor_compensated_pair_add(tensor_compensated_pair_mul(p, a), float2(0x1.0000000000000p+0f, 0x0.0p+0f));
@@ -62,8 +73,7 @@ inline float2 tensor_compensated_exp(float g) {
 
 inline float2 tensor_compensated_pair_reduce(float2 x) {
     for (uint offset = 16; offset; offset /= 2) {
-        x = tensor_compensated_pair_add(x, float2(simd_shuffle_xor(x.x, offset),
-                                         simd_shuffle_xor(x.y, offset)));
+        x = tensor_compensated_pair_add(x, float2(simd_shuffle_xor(x.x, offset), simd_shuffle_xor(x.y, offset)));
     }
     return x;
 }

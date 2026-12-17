@@ -33,17 +33,17 @@ tensor_packed_projection(const device uchar* weights [[buffer(0)]], const device
     const ulong x = ulong(group.z) * p.activation_slots + (p.activation_slots == 1 ? 0 : group.y);
     const ulong y = ulong(group.z) * p.slots + group.y;
     tensor_reference_packed_rows<Packing>(weights,
-                                        input + x * columns,
-                                        output + y * p.projection.rows,
-                                        status,
-                                        p.projection,
-                                        first,
-                                        group.x,
-                                        tid,
-                                        shared);
+                                          input + x * columns,
+                                          output + y * p.projection.rows,
+                                          status,
+                                          p.projection,
+                                          first,
+                                          group.x,
+                                          tid,
+                                          shared);
 }
 
-#define KS_TENSOR_PACKED_ENTRY(Name, Packing, Routed)                                                               \
+#define KS_TENSOR_PACKED_ENTRY(Name, Packing, Routed)                                                                  \
     template [[host_name(Name)]]                                                                                       \
     kernel void tensor_packed_projection<Packing, Routed>(const device uchar*,                                         \
                                                           const device float*,                                         \

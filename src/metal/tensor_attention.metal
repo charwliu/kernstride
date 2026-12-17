@@ -50,11 +50,10 @@ struct TensorAttentionRows {
 template <typename Query, typename Key, bool Divide = false>
 kernel void
 tensor_attention_qk(const device typename Query::Word* query [[buffer(0)]],
-                           const device typename Key::Word* history [[buffer(1)]],
-                           const device typename Key::Word* pending [[buffer(2)]],
-                           const device uint* positions [[buffer(3)]], device uint* scores [[buffer(4)]],
-                           device atomic_uint* flags [[buffer(5)]], constant TensorAttentionParams& p [[buffer(6)]],
-                           uint2 index [[thread_position_in_grid]]) {
+                    const device typename Key::Word* history [[buffer(1)]],
+                    const device typename Key::Word* pending [[buffer(2)]], const device uint* positions [[buffer(3)]],
+                    device uint* scores [[buffer(4)]], device atomic_uint* flags [[buffer(5)]],
+                    constant TensorAttentionParams& p [[buffer(6)]], uint2 index [[thread_position_in_grid]]) {
     const auto range = tensor_attention_range(positions, index.y, p, flags);
     if (!range.count || index.x >= p.heads * range.count) {
         return;
@@ -79,9 +78,9 @@ tensor_attention_qk(const device typename Query::Word* query [[buffer(0)]],
 
 kernel void
 tensor_attention_softmax_msl400_v1(device uint* scores [[buffer(0)]], const device uint* positions [[buffer(1)]],
-                                          device atomic_uint* flags [[buffer(2)]],
-                                          constant TensorAttentionParams& p [[buffer(3)]],
-                                          uint2 index [[thread_position_in_grid]]) {
+                                   device atomic_uint* flags [[buffer(2)]],
+                                   constant TensorAttentionParams& p [[buffer(3)]],
+                                   uint2 index [[thread_position_in_grid]]) {
     if (index.x >= p.heads) {
         return;
     }
@@ -100,11 +99,11 @@ tensor_attention_softmax_msl400_v1(device uint* scores [[buffer(0)]], const devi
 template <typename Value>
 kernel void
 tensor_attention_pv(const device uint* probabilities [[buffer(0)]],
-                           const device typename Value::Word* history [[buffer(1)]],
-                           const device typename Value::Word* pending [[buffer(2)]],
-                           const device uint* positions [[buffer(3)]], device uint* output [[buffer(4)]],
-                           device atomic_uint* flags [[buffer(5)]], constant TensorAttentionParams& p [[buffer(6)]],
-                           uint2 index [[thread_position_in_grid]]) {
+                    const device typename Value::Word* history [[buffer(1)]],
+                    const device typename Value::Word* pending [[buffer(2)]],
+                    const device uint* positions [[buffer(3)]], device uint* output [[buffer(4)]],
+                    device atomic_uint* flags [[buffer(5)]], constant TensorAttentionParams& p [[buffer(6)]],
+                    uint2 index [[thread_position_in_grid]]) {
     if (index.x >= p.heads * 128) {
         return;
     }
@@ -124,15 +123,15 @@ tensor_attention_pv(const device uint* probabilities [[buffer(0)]],
 }
 
 #define ENGINE_ATTENTION_QK(Suffix, Query, Key)                                                                        \
-    template [[host_name("tensor_attention_qk_" #Suffix "_msl400_v1")]]                                         \
-    kernel void tensor_attention_qk<Query, Key>(const device Query::Word*,                                      \
-                                                       const device Key::Word*,                                        \
-                                                       const device Key::Word*,                                        \
-                                                       const device uint*,                                             \
-                                                       device uint*,                                                   \
-                                                       device atomic_uint*,                                            \
-                                                       constant TensorAttentionParams&,                                \
-                                                       uint2)
+    template [[host_name("tensor_attention_qk_" #Suffix "_msl400_v1")]]                                                \
+    kernel void tensor_attention_qk<Query, Key>(const device Query::Word*,                                             \
+                                                const device Key::Word*,                                               \
+                                                const device Key::Word*,                                               \
+                                                const device uint*,                                                    \
+                                                device uint*,                                                          \
+                                                device atomic_uint*,                                                   \
+                                                constant TensorAttentionParams&,                                       \
+                                                uint2)
 ENGINE_ATTENTION_QK(f32_f32, TensorF32, TensorF32);
 ENGINE_ATTENTION_QK(f32_f16, TensorF32, TensorF16);
 ENGINE_ATTENTION_QK(f32_bf16, TensorF32, TensorBF16);
@@ -145,20 +144,20 @@ ENGINE_ATTENTION_QK(bf16_bf16, TensorBF16, TensorBF16);
 #undef ENGINE_ATTENTION_QK
 
 template [[host_name("tensor_attention_qk_sdk128_f32_msl400_v1")]]
-kernel void tensor_attention_qk<TensorF32, TensorF32, true>(
-    const device uint*, const device uint*, const device uint*, const device uint*, device uint*, device atomic_uint*,
-    constant TensorAttentionParams&, uint2);
+kernel void tensor_attention_qk<TensorF32, TensorF32, true>(const device uint*, const device uint*, const device uint*,
+                                                            const device uint*, device uint*, device atomic_uint*,
+                                                            constant TensorAttentionParams&, uint2);
 
 #define ENGINE_ATTENTION_PV(Suffix, Value)                                                                             \
-    template [[host_name("tensor_attention_pv_" #Suffix "_msl400_v1")]]                                         \
-    kernel void tensor_attention_pv<Value>(const device uint*,                                                  \
-                                                  const device Value::Word*,                                           \
-                                                  const device Value::Word*,                                           \
-                                                  const device uint*,                                                  \
-                                                  device uint*,                                                        \
-                                                  device atomic_uint*,                                                 \
-                                                  constant TensorAttentionParams&,                                     \
-                                                  uint2)
+    template [[host_name("tensor_attention_pv_" #Suffix "_msl400_v1")]]                                                \
+    kernel void tensor_attention_pv<Value>(const device uint*,                                                         \
+                                           const device Value::Word*,                                                  \
+                                           const device Value::Word*,                                                  \
+                                           const device uint*,                                                         \
+                                           device uint*,                                                               \
+                                           device atomic_uint*,                                                        \
+                                           constant TensorAttentionParams&,                                            \
+                                           uint2)
 ENGINE_ATTENTION_PV(f32, TensorF32);
 ENGINE_ATTENTION_PV(f16, TensorF16);
 ENGINE_ATTENTION_PV(bf16, TensorBF16);

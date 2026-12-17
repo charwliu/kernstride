@@ -33,32 +33,63 @@ struct WorkerMemory {
     };
     // A single lock-free store keeps the last command and its width together
     // even if the resident process exits without sending a reply.
-    enum class Command : uint32_t { none, pin, resume, encode, prefix, save, select, decode, pair, adaptive };
+    enum class Command : uint32_t {
+        none,
+        pin,
+        resume,
+        encode,
+        prefix,
+        save,
+        select,
+        decode,
+        pair,
+        adaptive
+    };
     struct Progress {
         Command command;
         uint32_t width;
         const char* stage() const {
             switch (command) {
-            case Command::pin: return "pin";
-            case Command::resume: return "restore";
-            case Command::encode: return "vision";
-            case Command::prefix: case Command::save: case Command::select: return "prefill";
-            case Command::decode: return "decode";
-            case Command::pair: case Command::adaptive: return "verify";
-            default: return "";
+            case Command::pin:
+                return "pin";
+            case Command::resume:
+                return "restore";
+            case Command::encode:
+                return "vision";
+            case Command::prefix:
+            case Command::save:
+            case Command::select:
+                return "prefill";
+            case Command::decode:
+                return "decode";
+            case Command::pair:
+            case Command::adaptive:
+                return "verify";
+            default:
+                return "";
             }
         }
         const char* name() const {
             switch (command) {
-            case Command::pin: return "cache.pin";
-            case Command::resume: return "cache.resume";
-            case Command::encode: return "vision.encode";
-            case Command::prefix: return "consume_prefix";
-            case Command::save: return "cache.save";
-            case Command::select: case Command::decode: return "select";
-            case Command::pair: return "verify_next";
-            case Command::adaptive: return "verify_adaptive";
-            default: return "";
+            case Command::pin:
+                return "cache.pin";
+            case Command::resume:
+                return "cache.resume";
+            case Command::encode:
+                return "vision.encode";
+            case Command::prefix:
+                return "consume_prefix";
+            case Command::save:
+                return "cache.save";
+            case Command::select:
+            case Command::decode:
+                return "select";
+            case Command::pair:
+                return "verify_next";
+            case Command::adaptive:
+                return "verify_adaptive";
+            default:
+                return "";
             }
         }
     };
@@ -82,10 +113,16 @@ struct WorkerMemory {
             return workers[8].charge() + workers[9].charge() + preview_host + preview_device;
         }
         bool can_reserve(uint64_t extra, uint64_t device) const {
-            if (extra > budget || reserved() > budget - extra || device > device_limit) return false;
-            if (!device) return true;
+            if (extra > budget || reserved() > budget - extra || device > device_limit) {
+                return false;
+            }
+            if (!device) {
+                return true;
+            }
             uint64_t used = preview_device;
-            for (const auto& w : workers) used += std::max(w.current, w.planned);
+            for (const auto& w : workers) {
+                used += std::max(w.current, w.planned);
+            }
             return used <= device_limit - device;
         }
         uint64_t reserved() const {
@@ -111,15 +148,20 @@ struct WorkerMemory {
     }
     uint64_t (*measure)() = nullptr;
     void executing(Command command, uint32_t width = 0) noexcept {
-        if (data && slot < 8) data->progress[slot].store({command, width}, std::memory_order_relaxed);
+        if (data && slot < 8) {
+            data->progress[slot].store({command, width}, std::memory_order_relaxed);
+        }
     }
     // The graph may split a prefix or pad a verification window.
     void dispatched_width(uint32_t width) noexcept {
-        if (!data || slot >= 8) return;
+        if (!data || slot >= 8) {
+            return;
+        }
         auto& record = data->progress[slot];
         auto op = record.load(std::memory_order_relaxed);
-        if (op.width != width && (op.command == Command::prefix || op.command == Command::adaptive))
+        if (op.width != width && (op.command == Command::prefix || op.command == Command::adaptive)) {
             executing(op.command, width);
+        }
     }
     void sample() {
         if (!data || !measure) {

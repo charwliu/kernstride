@@ -40,7 +40,7 @@ tensor_integer_projection(const device uchar* weights [[buffer(0)]], const devic
                                     first);
 }
 
-#define KS_TENSOR_INTEGER_ENTRY(Name, Packing, Routed)                                                              \
+#define KS_TENSOR_INTEGER_ENTRY(Name, Packing, Routed)                                                                 \
     template [[host_name(Name)]]                                                                                       \
     kernel void tensor_integer_projection<Packing, Routed>(const device uchar*,                                        \
                                                            const device uchar*,                                        \

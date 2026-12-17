@@ -173,9 +173,7 @@ top_candidates(std::span<const float> logits, size_t count, bool allow_negative_
             indices.begin(),
             indices.begin() + static_cast<std::vector<size_t>::difference_type>(count),
             indices.end(),
-            [&](size_t a, size_t b) {
-                return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
-            });
+            [&](size_t a, size_t b) { return logits[a] > logits[b] || (logits[a] == logits[b] && a < b); });
         std::vector<Candidate> result;
         result.reserve(count);
         for (const auto index : std::span(indices).first(count)) {

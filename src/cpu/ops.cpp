@@ -128,7 +128,8 @@ Result<std::vector<float>> matvec(DType type, std::span<const std::byte> weights
                 ErrorCode::invalid_argument,
                 "Matvec shape/block mismatch");
         require(type != DType::u32 && type != DType::u8 && type != DType::i64,
-                ErrorCode::unsupported, "Integer storage requires a typed numerical view");
+                ErrorCode::unsupported,
+                "Integer storage requires a typed numerical view");
         const auto stride = checked_mul(columns / info.block_elements, info.block_bytes);
         require(checked_mul(rows, stride) == weights.size(), ErrorCode::bounds, "Matvec storage size mismatch");
         finite(x);

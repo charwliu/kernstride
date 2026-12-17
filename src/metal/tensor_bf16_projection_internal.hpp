@@ -23,10 +23,9 @@ inline bool supports_bf16_paired_matmul(Bf16ProjectionShape shape, tensor::Proje
            (shape.columns == 512 || shape.columns == 2048 || shape.columns == 4096);
 }
 
-inline graph::Kernel
-bf16_matmul_kernel(Bf16ProjectionShape shape, tensor::ProjectionOrder order, graph::Binding weight, graph::Binding input,
-                   graph::Binding output, graph::Binding status, std::optional<graph::Binding> ids, bool aligned_weight,
-                   bool aligned_input) {
+inline graph::Kernel bf16_matmul_kernel(Bf16ProjectionShape shape, tensor::ProjectionOrder order, graph::Binding weight,
+                                        graph::Binding input, graph::Binding output, graph::Binding status,
+                                        std::optional<graph::Binding> ids, bool aligned_weight, bool aligned_input) {
     auto single = shape;
     if (!ids) {
         single.tokens = 1;
@@ -34,7 +33,8 @@ bf16_matmul_kernel(Bf16ProjectionShape shape, tensor::ProjectionOrder order, gra
     const bool paired = aligned_input && supports_bf16_paired_matmul(single, order);
     require(supports_bf16_matmul_id(shape, order) && shape.experts &&
                 (ids || (paired && shape.experts == 1 && shape.slots == 1)),
-            ErrorCode::unsupported, "Metal tensor BF16 tiled projection shape or order");
+            ErrorCode::unsupported,
+            "Metal tensor BF16 tiled projection shape or order");
     const auto input_rows = uint64_t{shape.tokens} * (shape.per_slot_input ? shape.slots : 1);
     const auto output_rows = uint64_t{shape.tokens} * shape.slots;
     require(weight.bytes == checked_mul(uint64_t{shape.rows} * shape.columns, 2ull * shape.experts) &&
@@ -63,8 +63,7 @@ bf16_matmul_kernel(Bf16ProjectionShape shape, tensor::ProjectionOrder order, gra
     }
     std::string function;
     if (paired) {
-        function = std::format("tensor_bf16_{}_pair_fma64_k{}_msl400_v1",
-                               ids ? "matmul_id" : "matmul", shape.columns);
+        function = std::format("tensor_bf16_{}_pair_fma64_k{}_msl400_v1", ids ? "matmul_id" : "matmul", shape.columns);
     } else {
         function = shape.columns == 512    ? "tensor_bf16_matmul_id_fma64_k512_msl400_v1"
                    : shape.columns == 2048 ? "tensor_bf16_matmul_id_fma64_k2048_msl400_v1"

@@ -38,7 +38,8 @@ namespace {
                 }
             }
         }
-        require(!token.empty() && bits < 6 && !(buffer & ((1u << bits) - 1)), ErrorCode::invalid_format,
+        require(!token.empty() && bits < 6 && !(buffer & ((1u << bits) - 1)),
+                ErrorCode::invalid_format,
                 "Qwen4 base64 padding");
         return token;
     }
@@ -46,8 +47,7 @@ namespace {
     uint32_t token_id(std::string_view text) {
         uint32_t id;
         const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
-        require(error == std::errc{} && end == text.data() + text.size(), ErrorCode::invalid_format,
-                "Qwen4 token ID");
+        require(error == std::errc{} && end == text.data() + text.size(), ErrorCode::invalid_format, "Qwen4 token ID");
         return id;
     }
 
@@ -72,7 +72,8 @@ namespace {
             const std::string_view record(line);
             const auto id = token_id(record.substr(pos + 1));
             require(id < base_size && std::holds_alternative<std::nullptr_t>(tokens[id].data),
-                    ErrorCode::invalid_format, "Qwen4 vocabulary rank");
+                    ErrorCode::invalid_format,
+                    "Qwen4 vocabulary rank");
             tokens[id] = V(bytelevel_token(record.substr(0, pos)));
             types[id] = json::number(uint64_t{1});
         }
@@ -87,7 +88,8 @@ namespace {
             const auto id = token_id(rank);
             require(id >= base_size && id < base_size + special_count &&
                         std::holds_alternative<std::nullptr_t>(tokens[id].data),
-                    ErrorCode::invalid_format, "Qwen4 special token rank");
+                    ErrorCode::invalid_format,
+                    "Qwen4 special token rank");
             tokens[id] = V(token.at("content").string());
             types[id] = json::number(uint64_t{3});
         }
@@ -119,9 +121,9 @@ namespace {
             const bool valid_normalizer = std::holds_alternative<std::nullptr_t>(normalizer.data);
             require(
                 model.at("type").string() == "BPE" && !model.at("byte_fallback").boolean() &&
-                    model.at("ignore_merges").boolean() && valid_normalizer &&
-                    pre.at("type").string() == "Sequence" && steps.size() == 2 &&
-                    steps[0].at("type").string() == "Split" && steps[0].at("pattern").at("Regex").string() == pattern &&
+                    model.at("ignore_merges").boolean() && valid_normalizer && pre.at("type").string() == "Sequence" &&
+                    steps.size() == 2 && steps[0].at("type").string() == "Split" &&
+                    steps[0].at("pattern").at("Regex").string() == pattern &&
                     steps[0].at("behavior").string() == "Isolated" && !steps[0].at("invert").boolean() &&
                     steps[1].at("type").string() == "ByteLevel" && !steps[1].at("add_prefix_space").boolean() &&
                     !steps[1].at("use_regex").boolean() && tokenizer->at("decoder").at("type").string() == "ByteLevel",

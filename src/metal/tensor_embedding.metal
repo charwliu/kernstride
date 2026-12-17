@@ -10,9 +10,9 @@ enum class TensorEmbedding : uint {
 
 template <TensorEmbedding Format>
 kernel void tensor_embedding(const device uchar* weights [[buffer(0)]], const device uint* indices [[buffer(1)]],
-                                    const device uchar* scales [[buffer(2)]], device uint* output [[buffer(3)]],
-                                    device atomic_uint* status [[buffer(4)]], constant uint4& p [[buffer(5)]],
-                                    uint2 i [[thread_position_in_grid]]) {
+                             const device uchar* scales [[buffer(2)]], device uint* output [[buffer(3)]],
+                             device atomic_uint* status [[buffer(4)]], constant uint4& p [[buffer(5)]],
+                             uint2 i [[thread_position_in_grid]]) {
     if (i.x >= p.x || i.y >= p.z) {
         return;
     }
@@ -43,15 +43,15 @@ kernel void tensor_embedding(const device uchar* weights [[buffer(0)]], const de
     }
 }
 
-#define KS_TENSOR_EMBEDDING_ENTRY(Name, Format)                                                                     \
+#define KS_TENSOR_EMBEDDING_ENTRY(Name, Format)                                                                        \
     template [[host_name(Name)]]                                                                                       \
-    kernel void tensor_embedding<TensorEmbedding::Format>(const device uchar*,                                  \
-                                                                 const device uint*,                                   \
-                                                                 const device uchar*,                                  \
-                                                                 device uint*,                                         \
-                                                                 device atomic_uint*,                                  \
-                                                                 constant uint4&,                                      \
-                                                                 uint2)
+    kernel void tensor_embedding<TensorEmbedding::Format>(const device uchar*,                                         \
+                                                          const device uint*,                                          \
+                                                          const device uchar*,                                         \
+                                                          device uint*,                                                \
+                                                          device atomic_uint*,                                         \
+                                                          constant uint4&,                                             \
+                                                          uint2)
 
 KS_TENSOR_EMBEDDING_ENTRY("tensor_embed_f32_msl400_v1", f32);
 KS_TENSOR_EMBEDDING_ENTRY("tensor_embed_bf16_msl400_v1", bf16);

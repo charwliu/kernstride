@@ -35,12 +35,10 @@ float bf16_attention_round(float value) {
  * @param key 当前未提交键。 @param value 当前未提交值。 @param partial 分区累加输出。
  * @param maxima 分区最大值。 @param sums 分区指数和。 @param status 非有限状态。
  * @param p 当前形状。 @param group 查询头及分区。 @param lane SIMD32路号。 */
-void bf16_sdpa_partial_body(const device ushort* query, const device ushort* keys,
-                                                     const device ushort* values, const device ushort* key,
-                                                     const device ushort* value, device float* partial,
-                                                     device float* maxima, device float* sums,
-                                                     device atomic_uint* status, constant Bf16AttentionParams& p,
-                                                     uint3 group, uint lane) {
+void bf16_sdpa_partial_body(const device ushort* query, const device ushort* keys, const device ushort* values,
+                            const device ushort* key, const device ushort* value, device float* partial,
+                            device float* maxima, device float* sums, device atomic_uint* status,
+                            constant Bf16AttentionParams& p, uint3 group, uint lane) {
     uint head = group.x, block = group.y;
     float q[4], out[4] = {0};
     for (uint j = 0; j < 4; ++j) {
@@ -85,11 +83,9 @@ void bf16_sdpa_partial_body(const device ushort* query, const device ushort* key
  * @param partial 部分输出。 @param maxima 部分最大值。 @param sums 部分指数和。
  * @param output 最终BF16数值F32位。 @param pre_cast 阶段回写前F32诊断值。 @param status 数值状态。
  * @param p 当前形状。 @param group 查询头。 @param dimension_group 输出维度组。 @param lane SIMD路。 */
-void bf16_sdpa_merge_body(const device float* partial, const device float* maxima,
-                                                   const device float* sums, device uint* output,
-                                                   device float* pre_cast, device atomic_uint* status,
-                                                   constant Bf16AttentionParams& p, uint3 group, uint dimension_group,
-                                                   uint lane) {
+void bf16_sdpa_merge_body(const device float* partial, const device float* maxima, const device float* sums,
+                          device uint* output, device float* pre_cast, device atomic_uint* status,
+                          constant Bf16AttentionParams& p, uint3 group, uint dimension_group, uint lane) {
     uint head = group.x, first = head * p.blocks;
     float maximum = -FLT_MAX;
     for (uint b = lane; b < p.blocks; b += 32) {
@@ -122,10 +118,11 @@ void bf16_sdpa_merge_body(const device float* partial, const device float* maxim
     }
 }
 /** @brief 由设备位置生成单词元物理槽遍历参数，非法位置使后续两阶段跳过。 */
-kernel void tensor_bf16_sdpa_parameters_msl400_v1(
-    const device uint* position [[buffer(0)]], device Bf16AttentionParams* result [[buffer(1)]],
-    device atomic_uint* status [[buffer(2)]], constant uint4& shape [[buffer(3)]],
-    uint index [[thread_position_in_grid]]) {
+kernel void
+tensor_bf16_sdpa_parameters_msl400_v1(const device uint* position [[buffer(0)]],
+                                      device Bf16AttentionParams* result [[buffer(1)]],
+                                      device atomic_uint* status [[buffer(2)]], constant uint4& shape [[buffer(3)]],
+                                      uint index [[thread_position_in_grid]]) {
     if (index != 0) {
         return;
     }
@@ -142,10 +139,11 @@ kernel void tensor_bf16_sdpa_parameters_msl400_v1(
     }
 }
 
-kernel void tensor_bf16_snapshot_parameters_msl400_v1(
-    const device uint* count [[buffer(0)]], const device float* scale [[buffer(1)]],
-    device Bf16AttentionParams* result [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-    constant uint& capacity [[buffer(4)]]) {
+kernel void tensor_bf16_snapshot_parameters_msl400_v1(const device uint* count [[buffer(0)]],
+                                                      const device float* scale [[buffer(1)]],
+                                                      device Bf16AttentionParams* result [[buffer(2)]],
+                                                      device atomic_uint* status [[buffer(3)]],
+                                                      constant uint& capacity [[buffer(4)]]) {
     const uint tokens = count[0];
     const float factor = scale[0];
     const bool valid = tokens != 0 && tokens <= capacity && isfinite(factor) && factor > 0;
@@ -157,12 +155,13 @@ kernel void tensor_bf16_snapshot_parameters_msl400_v1(
 }
 
 /** @brief 只读取快照的有效前缀，不触及未绑定到本次注意力的尾行。 */
-kernel void tensor_bf16_snapshot_pack_msl400_v1(
-    const device uint* query [[buffer(0)]], const device uint* keys [[buffer(1)]],
-    const device uint* values [[buffer(2)]], device ushort* packed_q [[buffer(3)]],
-    device ushort* packed_k [[buffer(4)]], device ushort* packed_v [[buffer(5)]],
-    device atomic_uint* status [[buffer(6)]], constant Bf16AttentionParams& p [[buffer(7)]],
-    uint index [[thread_position_in_grid]]) {
+kernel void
+tensor_bf16_snapshot_pack_msl400_v1(const device uint* query [[buffer(0)]], const device uint* keys [[buffer(1)]],
+                                    const device uint* values [[buffer(2)]], device ushort* packed_q [[buffer(3)]],
+                                    device ushort* packed_k [[buffer(4)]], device ushort* packed_v [[buffer(5)]],
+                                    device atomic_uint* status [[buffer(6)]],
+                                    constant Bf16AttentionParams& p [[buffer(7)]],
+                                    uint index [[thread_position_in_grid]]) {
     if (p.tokens == 0) {
         return;
     }
@@ -177,27 +176,29 @@ kernel void tensor_bf16_snapshot_pack_msl400_v1(
     }
 }
 
-kernel void tensor_bf16_sdpa_partial_msl400_v1(
-    const device ushort* query [[buffer(0)]], const device ushort* keys [[buffer(1)]],
-    const device ushort* values [[buffer(2)]], const device ushort* key [[buffer(3)]],
-    const device ushort* value [[buffer(4)]], device float* partial [[buffer(5)]], device float* maxima [[buffer(6)]],
-    device float* sums [[buffer(7)]], device atomic_uint* status [[buffer(8)]],
-    constant Bf16AttentionParams& p [[buffer(9)]], uint3 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_bf16_sdpa_partial_msl400_v1(const device ushort* query [[buffer(0)]], const device ushort* keys [[buffer(1)]],
+                                   const device ushort* values [[buffer(2)]], const device ushort* key [[buffer(3)]],
+                                   const device ushort* value [[buffer(4)]], device float* partial [[buffer(5)]],
+                                   device float* maxima [[buffer(6)]], device float* sums [[buffer(7)]],
+                                   device atomic_uint* status [[buffer(8)]],
+                                   constant Bf16AttentionParams& p [[buffer(9)]],
+                                   uint3 group [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
     if (p.tokens != 0 && group.y < p.blocks) {
-        bf16_sdpa_partial_body(
-            query, keys, values, key, value, partial, maxima, sums, status, p, group, lane);
+        bf16_sdpa_partial_body(query, keys, values, key, value, partial, maxima, sums, status, p, group, lane);
     }
 }
 
-kernel void tensor_bf16_sdpa_merge_msl400_v1(
-    const device float* partial [[buffer(0)]], const device float* maxima [[buffer(1)]],
-    const device float* sums [[buffer(2)]], device uint* output [[buffer(3)]], device float* pre_cast [[buffer(4)]],
-    device atomic_uint* status [[buffer(5)]], constant Bf16AttentionParams& p [[buffer(6)]],
-    uint3 group [[threadgroup_position_in_grid]], uint dimension_group [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_bf16_sdpa_merge_msl400_v1(const device float* partial [[buffer(0)]], const device float* maxima [[buffer(1)]],
+                                 const device float* sums [[buffer(2)]], device uint* output [[buffer(3)]],
+                                 device float* pre_cast [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                                 constant Bf16AttentionParams& p [[buffer(6)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 uint dimension_group [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
     if (p.tokens != 0) {
-        bf16_sdpa_merge_body(
-            partial, maxima, sums, output, pre_cast, status, p, group, dimension_group, lane);
+        bf16_sdpa_merge_body(partial, maxima, sums, output, pre_cast, status, p, group, dimension_group, lane);
     }
 }

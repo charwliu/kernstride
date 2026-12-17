@@ -1,9 +1,9 @@
 /** @file
  * @brief Qwen4-35B-A3B 官方 Safetensors、GGUF 绑定与原生 CPU 文本前向。
  */
-#include "kernstride/qwen4_model.hpp"
 #include "kernstride/comparison_fixture.hpp"
 #include "kernstride/json.hpp"
+#include "kernstride/qwen4_model.hpp"
 #include "qwen4_lookup.hpp"
 
 #include <algorithm>
@@ -327,7 +327,8 @@ void detail::bind_qwen4_safetensors(Model& model) {
             std::ranges::reverse(tensor.shape);
             return tensor;
         }
-        require(quant && shape.size() >= 2 && name.ends_with(".weight"), ErrorCode::invalid_format,
+        require(quant && shape.size() >= 2 && name.ends_with(".weight"),
+                ErrorCode::invalid_format,
                 "Missing MLX affine descriptor: " + name);
         const auto prefix = name.substr(0, name.size() - 7);
         const auto* override = quant->find(prefix);
@@ -339,7 +340,8 @@ void detail::bind_qwen4_safetensors(Model& model) {
         const auto* mode = spec.find("mode");
         require((!mode || mode->string() == "affine") && (bits == 4 || bits == 5 || bits == 6 || bits == 8) &&
                     (group == 32 || group == 64 || group == 128),
-                ErrorCode::unsupported, "Unsupported MLX affine descriptor: " + name);
+                ErrorCode::unsupported,
+                "Unsupported MLX affine descriptor: " + name);
         std::vector<uint64_t> packed(shape);
         const auto columns = packed.back();
         require(columns % group == 0, ErrorCode::invalid_format, "MLX affine row width: " + name);
@@ -348,7 +350,8 @@ void detail::bind_qwen4_safetensors(Model& model) {
         packed.back() = columns / group;
         const auto scale_type = model.weights.tensors.find(prefix + ".scales");
         require(scale_type != model.weights.tensors.end() && floating(scale_type->second.dtype),
-                ErrorCode::invalid_format, "Missing MLX affine scales: " + name);
+                ErrorCode::invalid_format,
+                "Missing MLX affine scales: " + name);
         const auto& scales = physical(prefix + ".scales", packed, scale_type->second.dtype);
         const auto& biases = physical(prefix + ".biases", packed, scales.dtype);
         tensor.affine = std::make_shared<AffineWeight>(AffineWeight{uint32_t(bits), uint32_t(group), scales, biases});
@@ -445,10 +448,11 @@ void detail::bind_qwen4_safetensors(Model& model) {
             layer("attn_q_norm.weight", "self_attn.q_norm.weight", {head_dim});
             layer("attn_k_norm.weight", "self_attn.k_norm.weight", {head_dim});
             layer("attn_output.weight", "self_attn.o_proj.weight", {hidden, heads * head_dim});
-            const auto qk = tensor_view(native + "self_attn.indexer.index_qk_proj.weight",
-                                        {(index_heads + 1) * index_dim, hidden});
+            const auto qk =
+                tensor_view(native + "self_attn.indexer.index_qk_proj.weight", {(index_heads + 1) * index_dim, hidden});
             model.qwen_text_views.emplace(p + "indexer.q_proj.weight", slice_rows(qk, 0, index_heads * index_dim));
-            model.qwen_text_views.emplace(p + "indexer.k_proj.weight", slice_rows(qk, index_heads * index_dim, index_dim));
+            model.qwen_text_views.emplace(p + "indexer.k_proj.weight",
+                                          slice_rows(qk, index_heads * index_dim, index_dim));
             layer("indexer.k_norm.weight", "self_attn.indexer.k_layernorm.weight", {index_dim});
             layer("indexer.q_norm.weight", "self_attn.indexer.q_layernorm.weight", {index_dim});
         } else {
@@ -456,7 +460,8 @@ void detail::bind_qwen4_safetensors(Model& model) {
             layer("attn_gate.weight", "linear_attn.in_proj_z.weight", {gdn_v_width, hidden});
             layer("ssm_alpha.weight", "linear_attn.in_proj_a.weight", {gdn_v_heads, hidden});
             layer("ssm_beta.weight", "linear_attn.in_proj_b.weight", {gdn_v_heads, hidden});
-            layer("ssm_conv1d.weight", "linear_attn.conv1d.weight",
+            layer("ssm_conv1d.weight",
+                  "linear_attn.conv1d.weight",
                   {gdn_qkv, mlx ? conv_kernel : 1, mlx ? 1 : conv_kernel});
             layer("ssm_dt.bias", "linear_attn.dt_bias", {gdn_v_heads});
             layer("ssm_a", "linear_attn.A_log", {gdn_v_heads});
@@ -488,7 +493,8 @@ void detail::bind_qwen4_safetensors(Model& model) {
                 const auto& scale = physical(emb + "ngram_embedding.weight_scale", std::array<uint64_t, 1>{1});
                 take(cpu::decode(scale.dtype, scale.data(), std::span(&config.ngram_scale, 1)));
                 require(std::isfinite(config.ngram_scale) && config.ngram_scale > 0,
-                        ErrorCode::invalid_format, "Invalid Qwen4 N-gram scale");
+                        ErrorCode::invalid_format,
+                        "Invalid Qwen4 N-gram scale");
             }
             for (uint64_t shard = 0; shard < shards; ++shard) {
                 const auto id = std::to_string(shard);
@@ -569,11 +575,11 @@ struct Qwen4Session::Impl {
     uint64_t capacity, position = 0;
     bool failed = false;
 
-    explicit Impl(Model&& weights, uint64_t limit, std::unique_ptr<Qwen4ProjectionBackend> projections,
-                  bool enable_mtp, std::unique_ptr<Qwen4GraphBackend> device_graph) :
-        model(std::move(weights)), config(model.config),
-        safetensors(model.weights.format == "sharded-safetensors"), backend(std::move(projections)),
-        graph(std::move(device_graph)), mtp(enable_mtp), previous_hidden(mtp && !graph ? wide : 0), capacity(limit) {
+    explicit Impl(Model&& weights, uint64_t limit, std::unique_ptr<Qwen4ProjectionBackend> projections, bool enable_mtp,
+                  std::unique_ptr<Qwen4GraphBackend> device_graph) :
+        model(std::move(weights)), config(model.config), safetensors(model.weights.format == "sharded-safetensors"),
+        backend(std::move(projections)), graph(std::move(device_graph)), mtp(enable_mtp),
+        previous_hidden(mtp && !graph ? wide : 0), capacity(limit) {
         if (graph) {
             take(graph->bind(model, capacity, mtp));
         } else {
@@ -721,8 +727,8 @@ struct Qwen4Session::Impl {
                 "Qwen4 residual overflow");
     }
 
-    std::array<uint64_t, ple_heads> ngram_indices(uint32_t token,
-                                                std::array<uint32_t, ple_dilation - 1> history) const {
+    std::array<uint64_t, ple_heads>
+    ngram_indices(uint32_t token, std::array<uint32_t, ple_dilation - 1> history) const {
         const auto& multipliers = config.ngram_multipliers;
         const uint64_t prev = history[0];
         const uint64_t older = prev == ple_eos ? ple_eos : history[1];
@@ -1003,10 +1009,13 @@ struct Qwen4Session::Impl {
     }
 
     void mark_draft_history(std::span<const uint32_t> tokens) {
-        if (!graph->parallel_draft() && !mtp) return;
+        if (!graph->parallel_draft() && !mtp) {
+            return;
+        }
         // The current anchor was indexed before constructing the verification tree.
-        if (graph->parallel_draft() || graph->supports_device_draft_window())
+        if (graph->parallel_draft() || graph->supports_device_draft_window()) {
             lookup.append(tokens.subspan(lookup.tokens().size() > position ? 1 : 0));
+        }
         using Bands = Qwen4DraftVocabularyBands;
         // Like Splash, consider the pending anchor and the preceding 63 committed tokens.
         for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1014,7 +1023,9 @@ struct Qwen4Session::Impl {
             if (token >= Bands::narrow && token < Bands::trailing) {
                 const auto until = position + i + 64;
                 narrow_draft_after = until;
-                if (token >= Bands::multilingual) multilingual_draft_after = until;
+                if (token >= Bands::multilingual) {
+                    multilingual_draft_after = until;
+                }
             }
         }
     }
@@ -1136,21 +1147,20 @@ Result<Qwen4Session> Qwen4Session::create(const std::filesystem::path& path, uin
         auto model = take(inspect_model(path));
         const auto descriptor = describe_model(model);
         require(descriptor.architecture == "qwen4exp", ErrorCode::unsupported, "Expected Qwen4-35B-A3B");
-        require(capacity > 0 && capacity <= descriptor.context,
-                ErrorCode::invalid_argument,
-                "Qwen4 context capacity");
+        require(capacity > 0 && capacity <= descriptor.context, ErrorCode::invalid_argument, "Qwen4 context capacity");
         require(!mtp || descriptor.mtp,
                 ErrorCode::unsupported,
                 "Qwen4 MTP requires a Safetensors checkpoint with MTP weights");
         require(!backend || (!backend->failed() && backend->supports(cpu::DotReduction::arm_matrix_fma64)),
                 ErrorCode::invalid_argument,
                 "Qwen4 projection backend cannot execute the required arithmetic");
-        require(!backend || !std::ranges::any_of(model.qwen_text_views, [](const auto& item) {
-                    return bool(item.second.affine);
-                }),
-                ErrorCode::unsupported, "Qwen4 affine weights require the Metal Tensor graph for GPU execution");
+        require(!backend || !std::ranges::any_of(model.qwen_text_views,
+                                                 [](const auto& item) { return bool(item.second.affine); }),
+                ErrorCode::unsupported,
+                "Qwen4 affine weights require the Metal Tensor graph for GPU execution");
         require(!backend || !graph, ErrorCode::invalid_argument, "Choose one Qwen4 device backend");
-        return Qwen4Session(std::make_unique<Impl>(std::move(model), capacity, std::move(backend), mtp, std::move(graph)));
+        return Qwen4Session(
+            std::make_unique<Impl>(std::move(model), capacity, std::move(backend), mtp, std::move(graph)));
     });
 }
 
@@ -1185,7 +1195,9 @@ uint32_t Qwen4Session::prefix_span_limit() const noexcept {
     return impl_ && impl_->graph ? impl_->graph->prefix_width() : 0;
 }
 
-uint64_t Qwen4Session::prefill_position() const noexcept { return impl_ ? impl_->position : 0; }
+uint64_t Qwen4Session::prefill_position() const noexcept {
+    return impl_ ? impl_->position : 0;
+}
 
 bool Qwen4Session::supports_prefill_tail(size_t rows) const {
     return impl_ && impl_->graph && rows <= impl_->capacity - impl_->position &&
@@ -1198,7 +1210,9 @@ Result<Qwen4GraphStep> Qwen4Session::consume_prefill_tail(std::span<const uint32
     }
     Qwen4GraphStep last;
     auto result = consume_prompt_rows(tokens, &last, capture);
-    if (!result) return std::unexpected(result.error());
+    if (!result) {
+        return std::unexpected(result.error());
+    }
     return last;
 }
 
@@ -1206,7 +1220,8 @@ Result<uint64_t> Qwen4Session::consume_prefix(std::span<const uint32_t> tokens) 
     return consume_prompt_rows(tokens, nullptr, false);
 }
 
-Result<uint64_t> Qwen4Session::consume_prompt_rows(std::span<const uint32_t> tokens, Qwen4GraphStep* last, bool capture) {
+Result<uint64_t>
+Qwen4Session::consume_prompt_rows(std::span<const uint32_t> tokens, Qwen4GraphStep* last, bool capture) {
     if (!prefix_span_limit()) {
         return unexpected_error(ErrorCode::unsupported, "Qwen4 batched prefill is unavailable");
     }
@@ -1254,8 +1269,9 @@ Result<uint64_t> Qwen4Session::consume_prompt_rows(std::span<const uint32_t> tok
                 if (raw) {
                     for (const auto row : impl_->ngram_indices(token, history)) {
                         const auto [it, inserted] = staged.try_emplace(row, static_cast<uint32_t>(staged.size()));
-                        if (inserted)
+                        if (inserted) {
                             impl_->stage_ngram_row(row, packed);
+                        }
                         lookup.push_back(it->second);
                     }
                     inputs[i] = {embeddings[i], {}};
@@ -1301,8 +1317,8 @@ Result<uint64_t> Qwen4Session::consume_prompt_rows(std::span<const uint32_t> tok
             }
             const auto position = static_cast<uint32_t>(impl_->position);
             if (select) {
-                *last = take(impl_->graph->prefill_tail(position, inputs,
-                    {packed, lookup, impl_->config.ngram_scale, bits}, capture));
+                *last = take(impl_->graph->prefill_tail(
+                    position, inputs, {packed, lookup, impl_->config.ngram_scale, bits}, capture));
             } else {
                 take(impl_->graph->prefix_wide(position, inputs, {packed, lookup, impl_->config.ngram_scale, bits}));
             }
@@ -1344,9 +1360,10 @@ Result<Qwen4Verification> Qwen4Session::verify_next(uint32_t token, std::span<co
         const bool allow_bonus = std::ranges::find(eog, candidate) == eog.end();
         auto verified = take(impl_->graph->verify(position, inputs, candidate, allow_bonus, capture));
         require(verified.first.selected < vocab &&
-                    (!verified.second || (allow_bonus && verified.first.selected == candidate &&
-                                          verified.second->selected < vocab)),
-                ErrorCode::numerical, "Qwen4 invalid verification result");
+                    (!verified.second ||
+                     (allow_bonus && verified.first.selected == candidate && verified.second->selected < vocab)),
+                ErrorCode::numerical,
+                "Qwen4 invalid verification result");
         ++impl_->draft_stats.proposed;
         impl_->draft_stats.accepted += verified.first.selected == candidate;
         impl_->draft_stats.max_draft_depth = std::max(1u, impl_->draft_stats.max_draft_depth);
@@ -1355,17 +1372,17 @@ Result<Qwen4Verification> Qwen4Session::verify_next(uint32_t token, std::span<co
         impl_->draft_stats.verified_tokens += committed;
         const std::array consumed{token, candidate};
         impl_->mark_draft_history(std::span(consumed).first(committed));
-        impl_->predecessors = verified.second ? std::array{candidate, token}
-                                             : std::array{token, impl_->predecessors[0]};
+        impl_->predecessors =
+            verified.second ? std::array{candidate, token} : std::array{token, impl_->predecessors[0]};
         impl_->position += committed;
         verified.next_position = impl_->position;
         return verified;
     });
 }
 
-Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std::span<const uint32_t> eog,
-                                                           uint64_t max_steps, bool capture, uint32_t tree_rows,
-                                                           bool learn_lookup) {
+Result<Qwen4VerificationBatch>
+Qwen4Session::verify_adaptive(uint32_t token, std::span<const uint32_t> eog, uint64_t max_steps, bool capture,
+                              uint32_t tree_rows, bool learn_lookup) {
     if (!supports_verification() || max_steps < 2 || impl_->capacity - impl_->position < 2) {
         return unexpected_error(ErrorCode::invalid_argument, "Qwen4 verification window has no draft position");
     }
@@ -1377,14 +1394,19 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
     const bool adaptive = impl_->visuals.empty() && !capture && impl_->graph->supports_adaptive_verification();
     const bool tree = (parallel || adaptive) && impl_->graph->supports_device_draft_window();
     const bool mtp_tree = tree && !parallel;
-    if (tree && (tree_rows < 2 || tree_rows > Qwen4GraphBackend::max_tree_rows))
+    if (tree && (tree_rows < 2 || tree_rows > Qwen4GraphBackend::max_tree_rows)) {
         return unexpected_error(ErrorCode::invalid_argument, "Qwen4 verification tree width");
+    }
     // One MTP projection supplies two siblings, or a child and its lookup continuation.
-    if (mtp_tree) tree_rows = std::min(tree_rows, 3u);
+    if (mtp_tree) {
+        tree_rows = std::min(tree_rows, 3u);
+    }
     const auto min_depth = parallel ? 3u : 1u;
     const auto max_depth = parallel ? impl_->graph->parallel_draft_depth_limit() : Qwen4GraphBackend::max_draft_depth;
-    const auto depth = std::min({uint64_t{tree ? std::min(max_depth, tree_rows - 1) : std::min(impl_->draft_depth, max_depth)}, max_steps - 1,
-                                 impl_->capacity - impl_->position - 1});
+    const auto depth =
+        std::min({uint64_t{tree ? std::min(max_depth, tree_rows - 1) : std::min(impl_->draft_depth, max_depth)},
+                  max_steps - 1,
+                  impl_->capacity - impl_->position - 1});
     const bool tune_depth = adaptive && !tree;
     using Clock = std::chrono::steady_clock;
     const auto started = tune_depth ? Clock::now() : Clock::time_point{};
@@ -1394,11 +1416,11 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
         }
         ++impl_->draft_rounds;
         auto& sample = impl_->draft_samples[used];
-        const double per_token =
-            std::chrono::duration<double>(Clock::now() - started).count() / (accepted + 1);
+        const double per_token = std::chrono::duration<double>(Clock::now() - started).count() / (accepted + 1);
         // The first use can include graph construction. Estimate the marginal rate from warm rounds.
         if (++sample.observations > 1) {
-            sample.time_per_token = sample.observations == 2 ? per_token : 0.75 * sample.time_per_token + 0.25 * per_token;
+            sample.time_per_token =
+                sample.observations == 2 ? per_token : 0.75 * sample.time_per_token + 0.25 * per_token;
         }
         const auto pays = [&](uint32_t alternative, uint32_t reference) {
             const auto& a = impl_->draft_samples[alternative];
@@ -1440,11 +1462,13 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
         const auto finish = [&](Qwen4VerificationBatch verified, std::span<const uint32_t> ids, uint32_t used) {
             const auto committed = static_cast<uint32_t>(verified.steps.size());
             require(committed && committed <= used + 1 && ids.size() >= committed,
-                    ErrorCode::numerical, "Qwen4 invalid window commit count");
+                    ErrorCode::numerical,
+                    "Qwen4 invalid window commit count");
             for (uint32_t i = 0; i < committed; ++i) {
                 const auto selected = verified.steps[i].selected;
                 require(selected < vocab && (i + 1 == committed || selected == ids[i + 1]),
-                        ErrorCode::numerical, "Qwen4 invalid speculative window result");
+                        ErrorCode::numerical,
+                        "Qwen4 invalid speculative window result");
             }
             if (!tree) {
                 verified.physical_rows = verified.valid_rows = used + 1;
@@ -1469,7 +1493,9 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
         ids[0] = token;
         if (tree) {
             auto& lookup = impl_->lookup;
-            if (lookup.tokens().size() == start) lookup.append(std::span(&token, 1));
+            if (lookup.tokens().size() == start) {
+                lookup.append(std::span(&token, 1));
+            }
             Qwen4LookupChain chain;
             const auto proposals = lookup.proposals(std::min<size_t>(depth, chain.tokens.size()));
             chain.count = static_cast<uint32_t>(proposals.size());
@@ -1477,15 +1503,25 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             using Prior = qwen4_lookup::LookupAcceptance;
             for (uint32_t i = 0; i < chain.count; ++i) {
                 const auto& rates = Prior::kPrior[Prior::lengthBucket(lookup.match().length)][Prior::depthBucket(i)];
-                for (uint32_t a = 0; a < Prior::kAgreements; ++a)
-                    chain.rates[Prior::kAgreements * i + a] = learn_lookup
-                        ? impl_->lookup_acceptance.rate(lookup.match().length, i, static_cast<qwen4_lookup::LookupAgreement>(a))
-                        : rates[a];
+                for (uint32_t a = 0; a < Prior::kAgreements; ++a) {
+                    chain.rates[Prior::kAgreements * i + a] =
+                        learn_lookup ? impl_->lookup_acceptance.rate(
+                                           lookup.match().length, i, static_cast<qwen4_lookup::LookupAgreement>(a))
+                                     : rates[a];
+                }
             }
-            auto round = take(impl_->graph->verify_device_draft_window(start, token, static_cast<uint32_t>(depth + 1),
-                              impl_->predecessors, eog, impl_->draft_vocabulary(token), chain, tree_rows));
+            auto round = take(impl_->graph->verify_device_draft_window(start,
+                                                                       token,
+                                                                       static_cast<uint32_t>(depth + 1),
+                                                                       impl_->predecessors,
+                                                                       eog,
+                                                                       impl_->draft_vocabulary(token),
+                                                                       chain,
+                                                                       tree_rows));
             require(round.verification.steps.size() <= depth + 1 && round.proposed < width &&
-                        (!mtp_tree || round.proposed <= depth), ErrorCode::numerical, "Qwen4 device draft window width");
+                        (!mtp_tree || round.proposed <= depth),
+                    ErrorCode::numerical,
+                    "Qwen4 device draft window width");
             // Each accepted proposal equals the previous row's selected ID.
             for (size_t i = 1; i < round.verification.steps.size(); ++i) {
                 ids[i] = round.verification.steps[i - 1].selected;
@@ -1498,13 +1534,16 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             uint32_t accepted = 0, count = 0;
             for (uint32_t i = 0; i < verified; ++i) {
                 labels[count++] = static_cast<qwen4_lookup::LookupAgreement>((round.lookup_agreements >> (2 * i)) & 3u);
-                if (round.verification.steps[i].selected != chain.tokens[i]) break;
+                if (round.verification.steps[i].selected != chain.tokens[i]) {
+                    break;
+                }
                 ++accepted;
             }
             const auto length = lookup.match().length;
             auto result = finish(std::move(round.verification), ids, round.proposed);
-            if (learn_lookup && count)
+            if (learn_lookup && count) {
                 impl_->lookup_acceptance.observe(length, std::span(labels).first(count), accepted);
+            }
             impl_->draft_stats.lookup_verified += count;
             impl_->draft_stats.lookup_accepted += accepted;
             return result;
@@ -1518,8 +1557,8 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             std::array<float, hidden> mask;
             impl_->read_row(table, token, embeddings[0]);
             impl_->read_row(table, Qwen4GraphBackend::dflash2_mask_token, mask);
-            block = take(impl_->graph->propose_block(start, token, embeddings[0], mask,
-                                                    impl_->draft_vocabulary(token)));
+            block =
+                take(impl_->graph->propose_block(start, token, embeddings[0], mask, impl_->draft_vocabulary(token)));
         }
         uint32_t used = 0;
         for (uint32_t i = 0; i <= depth; ++i) {
@@ -1531,8 +1570,8 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
                 break;
             }
             const auto proposal = parallel ? block[i]
-                : i == 0 ? take(impl_->graph->propose(start, embeddings[i]))
-                         : take(impl_->graph->propose_continuation(start + i, embeddings[i]));
+                                  : i == 0 ? take(impl_->graph->propose(start, embeddings[i]))
+                                           : take(impl_->graph->propose_continuation(start + i, embeddings[i]));
             require(proposal < vocab, ErrorCode::numerical, "Qwen4 draft ID outside vocabulary");
             if (std::ranges::find(eog, proposal) != eog.end()) {
                 break;
@@ -1544,8 +1583,8 @@ Result<Qwen4VerificationBatch> Qwen4Session::verify_adaptive(uint32_t token, std
             return Qwen4VerificationBatch{{std::move(step)}, impl_->position, 1, 1, 0};
         }
         const auto proposals = std::span(ids).subspan(1, used);
-        return finish(take(impl_->graph->verify_window(start, std::span(inputs).first(used + 1), proposals)),
-                      ids, used);
+        return finish(
+            take(impl_->graph->verify_window(start, std::span(inputs).first(used + 1), proposals)), ids, used);
     });
 }
 
@@ -1559,7 +1598,9 @@ bool Qwen4Session::uses_affine_weights() const noexcept {
 }
 
 Result<void> Qwen4Session::set_visual_inputs(std::vector<Qwen4VisualSpan> spans) {
-    if (impl_ && !impl_->failed && spans.empty() && impl_->visuals.empty()) return {};
+    if (impl_ && !impl_->failed && spans.empty() && impl_->visuals.empty()) {
+        return {};
+    }
     if (!impl_ || !impl_->graph || impl_->failed) {
         return unexpected_error(ErrorCode::unsupported, "Vision requires the Metal graph");
     }
@@ -1574,21 +1615,28 @@ Result<void> Qwen4Session::set_visual_inputs(std::vector<Qwen4VisualSpan> spans)
         }
         if (!v.features.empty()) {
             auto hash = validation::content_sha256(std::as_bytes(std::span(v.features)));
-            if (!hash) return std::unexpected(hash.error());
+            if (!hash) {
+                return std::unexpected(hash.error());
+            }
             v.digest = std::move(*hash);
         }
         if (v.start < impl_->position) {
-            if (consumed >= impl_->visuals.size())
+            if (consumed >= impl_->visuals.size()) {
                 return unexpected_error(ErrorCode::invalid_argument, "New visual span in committed prefix");
+            }
             const auto& old = impl_->visuals[consumed++];
-            if (v.features.empty()) v.digest = old.digest;
-            if (v.start != old.start || v.h != old.h || v.w != old.w || v.digest != old.digest)
+            if (v.features.empty()) {
+                v.digest = old.digest;
+            }
+            if (v.start != old.start || v.h != old.h || v.w != old.w || v.digest != old.digest) {
                 return unexpected_error(ErrorCode::invalid_argument, "Committed visual span changed");
+            }
         }
         end = v.start + rows;
     }
-    if (consumed < impl_->visuals.size() && impl_->visuals[consumed].start < impl_->position)
+    if (consumed < impl_->visuals.size() && impl_->visuals[consumed].start < impl_->position) {
         return unexpected_error(ErrorCode::invalid_argument, "Committed visual span omitted");
+    }
     if (impl_->visuals.empty() && spans.empty()) {
         return {};
     }
@@ -1600,97 +1648,128 @@ Result<void> Qwen4Session::set_visual_inputs(std::vector<Qwen4VisualSpan> spans)
 }
 
 Result<void> Qwen4Session::trace_state(uint64_t cursor, const Qwen4TraceSink& sink) {
-    if (!impl_ || impl_->failed || !sink || !cursor || cursor > impl_->position || impl_->position - cursor > 1)
+    if (!impl_ || impl_->failed || !sink || !cursor || cursor > impl_->position || impl_->position - cursor > 1) {
         return unexpected_error(ErrorCode::invalid_argument, "Qwen4 trace cursor");
-    if (impl_->graph) return impl_->graph->trace_state(uint32_t(cursor), cursor != impl_->position, sink);
-    if (cursor != impl_->position) return unexpected_error(ErrorCode::invalid_argument, "Qwen4 CPU trace cursor");
+    }
+    if (impl_->graph) {
+        return impl_->graph->trace_state(uint32_t(cursor), cursor != impl_->position, sink);
+    }
+    if (cursor != impl_->position) {
+        return unexpected_error(ErrorCode::invalid_argument, "Qwen4 CPU trace cursor");
+    }
     return attempt([&] {
-        auto emit = [&](const std::string& name, const auto& data) {
-            if (!data.empty()) sink(name, std::as_bytes(std::span(data)));
-        };
-        auto layer = [&](const std::string& prefix, const Impl::LayerState& state) {
-            emit(prefix + "GDN convolution history", state.conv);
-            emit(prefix + "GDN recurrent state", state.recurrent);
-            emit(prefix + "QSA key cache", state.keys);
-            emit(prefix + "QSA value cache", state.values);
-            if (!state.keys.empty()) emit(prefix + "QSA index sum", state.index_sum);
-            emit(prefix + "QSA index cache", state.index_blocks);
-        };
-        emit("blk.1.PLE ring", impl_->ple_conv);
-        for (size_t i = 0; i < impl_->state.size(); ++i)
-            layer("blk." + std::to_string(i) + ".", impl_->state[i]);
-        if (impl_->mtp) {
-            layer("mtp.", impl_->draft_state);
-            emit("MTP previous residual", impl_->previous_hidden);
-        }
-        return true;
-    }).transform([](bool) {});
+               auto emit = [&](const std::string& name, const auto& data) {
+                   if (!data.empty()) {
+                       sink(name, std::as_bytes(std::span(data)));
+                   }
+               };
+               auto layer = [&](const std::string& prefix, const Impl::LayerState& state) {
+                   emit(prefix + "GDN convolution history", state.conv);
+                   emit(prefix + "GDN recurrent state", state.recurrent);
+                   emit(prefix + "QSA key cache", state.keys);
+                   emit(prefix + "QSA value cache", state.values);
+                   if (!state.keys.empty()) {
+                       emit(prefix + "QSA index sum", state.index_sum);
+                   }
+                   emit(prefix + "QSA index cache", state.index_blocks);
+               };
+               emit("blk.1.PLE ring", impl_->ple_conv);
+               for (size_t i = 0; i < impl_->state.size(); ++i) {
+                   layer("blk." + std::to_string(i) + ".", impl_->state[i]);
+               }
+               if (impl_->mtp) {
+                   layer("mtp.", impl_->draft_state);
+                   emit("MTP previous residual", impl_->previous_hidden);
+               }
+               return true;
+           })
+        .transform([](bool) {});
 }
 
 Result<Qwen4State> Qwen4Session::checkpoint(uint64_t byte_limit) {
-    if (!impl_ || !impl_->graph || impl_->failed || !impl_->position)
+    if (!impl_ || !impl_->graph || impl_->failed || !impl_->position) {
         return unexpected_error(ErrorCode::invalid_argument, "No committed Qwen4 graph state");
+    }
     return attempt([&] {
         json::Value::Array plan;
         int64_t delta = 0;
         for (const auto& v : impl_->visuals) {
-            if (v.start >= impl_->position) break;
-            require(v.start + uint64_t(v.h)*v.w <= impl_->position, ErrorCode::invalid_argument,
+            if (v.start >= impl_->position) {
+                break;
+            }
+            require(v.start + uint64_t(v.h) * v.w <= impl_->position,
+                    ErrorCode::invalid_argument,
                     "Cannot checkpoint inside a visual span");
-            delta += int64_t(std::max(v.h,v.w)) - int64_t(v.h)*v.w;
-            plan.emplace_back(json::Value::Array{json::number(uint64_t(v.start)), json::number(uint64_t(v.h)),
-                json::number(uint64_t(v.w)), json::Value(v.digest)});
+            delta += int64_t(std::max(v.h, v.w)) - int64_t(v.h) * v.w;
+            plan.emplace_back(json::Value::Array{json::number(uint64_t(v.start)),
+                                                 json::number(uint64_t(v.h)),
+                                                 json::number(uint64_t(v.w)),
+                                                 json::Value(v.digest)});
         }
-        const auto manifest = json::dump(json::Value(json::Value::Array{json::number(uint64_t(impl_->position)),
-            json::number(delta), json::Value(std::move(plan))}));
-        require(byte_limit >= manifest.size(), ErrorCode::resource_limit,"Snapshot plan exceeds budget");
-        auto blocks = take(impl_->graph->checkpoint(static_cast<uint32_t>(impl_->position),byte_limit-manifest.size()));
+        const auto manifest = json::dump(json::Value(json::Value::Array{
+            json::number(uint64_t(impl_->position)), json::number(delta), json::Value(std::move(plan))}));
+        require(byte_limit >= manifest.size(), ErrorCode::resource_limit, "Snapshot plan exceeds budget");
+        auto blocks =
+            take(impl_->graph->checkpoint(static_cast<uint32_t>(impl_->position), byte_limit - manifest.size()));
         auto bytes = std::as_bytes(std::span(manifest));
-        blocks.push_back({"qwen4.position.v1",{bytes.begin(),bytes.end()}});
+        blocks.push_back({"qwen4.position.v1", {bytes.begin(), bytes.end()}});
         return blocks;
     });
 }
 
 Result<void> Qwen4Session::restore(std::span<const uint32_t> history, const Qwen4State& blocks) {
     if (!impl_ || !impl_->graph || impl_->failed || history.empty() || history.size() > impl_->capacity ||
-        std::ranges::any_of(history, [](uint32_t id) { return id >= vocab; }))
+        std::ranges::any_of(history, [](uint32_t id) { return id >= vocab; })) {
         return unexpected_error(ErrorCode::invalid_argument, "Invalid Qwen4 restore position");
-    auto result = attempt([&] {
-        require(!blocks.empty() && blocks.back().name=="qwen4.position.v1",ErrorCode::invalid_format,"Missing position plan");
-        const auto& data=blocks.back().data;
-        const auto plan=take(json::parse({reinterpret_cast<const char*>(data.data()),data.size()}));
-        const auto& a=plan.array();
-        require(a.size()==3 && a[0].u64()==history.size(),ErrorCode::invalid_format,"Invalid position cursor");
-        std::vector<Qwen4VisualSpan> spans;
-        uint64_t end=0;
-        int64_t delta=0;
-        for(const auto& value:a[2].array()){
-            const auto& entry=value.array();
-            require(entry.size()==4,ErrorCode::invalid_format,"Visual plan fields");
-            auto start=entry[0].u64(),h=entry[1].u64(),w=entry[2].u64();
-            require(start>=end && start<history.size() && h && w && h<=history.size() && w<=history.size() &&
-                    h*w<=history.size()-start && entry[3].string().size()==64,ErrorCode::invalid_format,"Invalid visual plan");
-            spans.push_back({uint32_t(start),uint32_t(h),uint32_t(w),{},entry[3].string()});
-            end=start+h*w;
-            delta+=int64_t(std::max(h,w))-int64_t(h*w);
-        }
-        require(a[1].real()==delta,ErrorCode::invalid_format,"Invalid RoPE delta");
-        take(impl_->graph->restore(static_cast<uint32_t>(history.size()), std::span(blocks).first(blocks.size()-1)));
-        impl_->failed = true;
-        if (!spans.empty() || !impl_->visuals.empty()) take(impl_->graph->visual_positions(spans));
-        impl_->visuals = std::move(spans);
-        impl_->reset();
-        impl_->failed = true;
-        impl_->mark_draft_history(history);
-        impl_->predecessors[0] = history.back();
-        if (history.size() > 1) impl_->predecessors[1] = history[history.size() - 2];
-        impl_->position = history.size();
-        impl_->failed = false;
-        return true;
-    }).transform([](bool) {});
+    }
+    auto result =
+        attempt([&] {
+            require(!blocks.empty() && blocks.back().name == "qwen4.position.v1",
+                    ErrorCode::invalid_format,
+                    "Missing position plan");
+            const auto& data = blocks.back().data;
+            const auto plan = take(json::parse({reinterpret_cast<const char*>(data.data()), data.size()}));
+            const auto& a = plan.array();
+            require(
+                a.size() == 3 && a[0].u64() == history.size(), ErrorCode::invalid_format, "Invalid position cursor");
+            std::vector<Qwen4VisualSpan> spans;
+            uint64_t end = 0;
+            int64_t delta = 0;
+            for (const auto& value : a[2].array()) {
+                const auto& entry = value.array();
+                require(entry.size() == 4, ErrorCode::invalid_format, "Visual plan fields");
+                auto start = entry[0].u64(), h = entry[1].u64(), w = entry[2].u64();
+                require(start >= end && start < history.size() && h && w && h <= history.size() &&
+                            w <= history.size() && h * w <= history.size() - start && entry[3].string().size() == 64,
+                        ErrorCode::invalid_format,
+                        "Invalid visual plan");
+                spans.push_back({uint32_t(start), uint32_t(h), uint32_t(w), {}, entry[3].string()});
+                end = start + h * w;
+                delta += int64_t(std::max(h, w)) - int64_t(h * w);
+            }
+            require(a[1].real() == delta, ErrorCode::invalid_format, "Invalid RoPE delta");
+            take(impl_->graph->restore(static_cast<uint32_t>(history.size()),
+                                       std::span(blocks).first(blocks.size() - 1)));
+            impl_->failed = true;
+            if (!spans.empty() || !impl_->visuals.empty()) {
+                take(impl_->graph->visual_positions(spans));
+            }
+            impl_->visuals = std::move(spans);
+            impl_->reset();
+            impl_->failed = true;
+            impl_->mark_draft_history(history);
+            impl_->predecessors[0] = history.back();
+            if (history.size() > 1) {
+                impl_->predecessors[1] = history[history.size() - 2];
+            }
+            impl_->position = history.size();
+            impl_->failed = false;
+            return true;
+        }).transform([](bool) {});
     // Only a layout rejection before the first state write permits live fallback.
-    if (!result && impl_->failed && result.error().code == ErrorCode::invalid_format)
+    if (!result && impl_->failed && result.error().code == ErrorCode::invalid_format) {
         return unexpected_error(ErrorCode::numerical, "Qwen4 restore failed after state write");
+    }
     return result;
 }
 

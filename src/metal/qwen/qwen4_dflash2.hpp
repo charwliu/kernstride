@@ -41,15 +41,16 @@ private:
 
     static const Tensor& lookup(const Container& container, std::string_view name) {
         const auto found = container.tensors.find(name);
-        require(found != container.tensors.end(), ErrorCode::invalid_format,
-                "Missing DFlash2 tensor " + std::string(name));
+        require(
+            found != container.tensors.end(), ErrorCode::invalid_format, "Missing DFlash2 tensor " + std::string(name));
         return found->second;
     }
 
     void retain(const Container& container, const std::string& name, std::initializer_list<uint64_t> shape) {
         const auto& tensor = lookup(container, name);
         require(tensor.dtype == DType::bf16 && std::ranges::equal(tensor.shape, shape),
-                ErrorCode::invalid_format, "DFlash2 tensor shape or precision: " + name);
+                ErrorCode::invalid_format,
+                "DFlash2 tensor shape or precision: " + name);
         weights_.emplace(name, tensor);
     }
 
@@ -72,7 +73,8 @@ private:
                     hi = std::max(hi, value);
                 }
                 require(std::ranges::all_of(values, [](float x) { return std::isfinite(x); }),
-                        ErrorCode::numerical, "Nonfinite DFlash2 projection weight");
+                        ErrorCode::numerical,
+                        "Nonfinite DFlash2 projection weight");
                 // MLX affine group-64 rounding, as used by the Splash draft loader.
                 const bool negative_edge = std::abs(lo) > std::abs(hi);
                 const float edge = negative_edge ? lo : hi;
@@ -104,9 +106,9 @@ private:
         return graph.weight("DFlash2 " + name, weights_.at(name));
     }
 
-    Id project(MetalTensorGraphBuilder& graph, MetalMatvec& device, const std::string& name,
-               Id input, uint32_t tokens, graph::Binding status, uint32_t components = 1,
-               bool round_output = true, std::optional<Table> prepared = {}) const {
+    Id project(MetalTensorGraphBuilder& graph, MetalMatvec& device, const std::string& name, Id input, uint32_t tokens,
+               graph::Binding status, uint32_t components = 1, bool round_output = true,
+               std::optional<Table> prepared = {}) const {
         const auto& shape = weights_.at(name).shape;
         const auto in = static_cast<uint32_t>(shape[0]), out = static_cast<uint32_t>(shape[1]);
         const auto matrix = weight(graph, name);
@@ -118,27 +120,39 @@ private:
             return graph.tiled_q4_prefill(device, matrix, graph.read(input), in, tokens, out, status);
         }
         const auto y = graph.floats(uint64_t{tokens} * out);
-        const bool round_in_projection = round_output &&
-            graph.supports_affine_register_tile(matrix, out, in, tokens, register_tile_);
-        graph.affine_matmul(matrix, graph.read(input), graph.write(y), status, out, in, tokens,
-                            false, AffineMath::bf16_simd_mma, {}, register_tile_, out / components,
+        const bool round_in_projection =
+            round_output && graph.supports_affine_register_tile(matrix, out, in, tokens, register_tile_);
+        graph.affine_matmul(matrix,
+                            graph.read(input),
+                            graph.write(y),
+                            status,
+                            out,
+                            in,
+                            tokens,
+                            false,
+                            AffineMath::bf16_simd_mma,
+                            {},
+                            register_tile_,
+                            out / components,
                             round_in_projection);
         return round_output && !round_in_projection ? graph.round_bf16(y) : y;
     }
 
     // The eight-row draft convolutions and attention preparation consume
     // register output directly. Other projections still have FP32 consumers.
-    Id draft_project(MetalTensorGraphBuilder& graph, MetalMatvec& device, const std::string& name,
-                     Id input, graph::Binding status, std::optional<Table> prepared = {}) const {
-        if (!register_tile_) return project(graph, device, name, input, rows, status);
+    Id draft_project(MetalTensorGraphBuilder& graph, MetalMatvec& device, const std::string& name, Id input,
+                     graph::Binding status, std::optional<Table> prepared = {}) const {
+        if (!register_tile_) {
+            return project(graph, device, name, input, rows, status);
+        }
         const auto& shape = weights_.at(name).shape;
-        const auto table = prepared ? *prepared
-                                    : graph.tiled_register_prepare_f32(graph.read(input), rows, uint32_t(shape[0]));
+        const auto table =
+            prepared ? *prepared : graph.tiled_register_prepare_f32(graph.read(input), rows, uint32_t(shape[0]));
         return graph.tiled_q4_register(device, weight(graph, name), table, uint32_t(shape[1]));
     }
 
-    std::pair<Id, std::optional<Table>> norm(MetalTensorGraphBuilder& graph, const std::string& name,
-                                              Id input, uint32_t tokens) const {
+    std::pair<Id, std::optional<Table>>
+    norm(MetalTensorGraphBuilder& graph, const std::string& name, Id input, uint32_t tokens) const {
         const auto y = graph.floats(uint64_t{tokens} * hidden);
         if (register_tile_ && tokens == rows) {
             static_assert(rows == GGUF_TABLE16_ROWS && hidden == 2048);
@@ -150,8 +164,11 @@ private:
 
     Id tiled_rotary(MetalTensorGraphBuilder& graph, Id first, uint32_t count) const {
         const auto table = graph.floats(uint64_t{count} * head_dim, "DFlash2 RoPE phases");
-        graph.kernel("tensor_tiled_draft_rope", {(count + 3) / 4, 1, 1}, 256,
-                     {graph.read(rotary_), graph.read(first), graph.write(table)}, {graph.arg(3, count)});
+        graph.kernel("tensor_tiled_draft_rope",
+                     {(count + 3) / 4, 1, 1},
+                     256,
+                     {graph.read(rotary_), graph.read(first), graph.write(table)},
+                     {graph.arg(3, count)});
         return table;
     }
 
@@ -163,28 +180,31 @@ public:
         const auto& architectures = config.at("architectures").array();
         require(architectures.size() == 1 && architectures.front().string() == "DFlash2DraftModel" &&
                     config.at("hidden_size").u64() == hidden && config.at("vocab_size").u64() == vocab &&
-                    config.at("num_hidden_layers").u64() == depth && config.at("intermediate_size").u64() == intermediate &&
-                    config.at("num_attention_heads").u64() == heads && config.at("num_key_value_heads").u64() == kv_heads &&
-                    config.at("head_dim").u64() == head_dim && config.at("sliding_window").u64() == window &&
-                    config.at("block_size").u64() == rows && config.at("is_causal").boolean() &&
-                    config.at("rope_theta").real() == 1e7 && config.at("rms_norm_eps").real() == 1e-6 &&
-                    draft.at("mask_token_id").u64() == mask_id &&
+                    config.at("num_hidden_layers").u64() == depth &&
+                    config.at("intermediate_size").u64() == intermediate &&
+                    config.at("num_attention_heads").u64() == heads &&
+                    config.at("num_key_value_heads").u64() == kv_heads && config.at("head_dim").u64() == head_dim &&
+                    config.at("sliding_window").u64() == window && config.at("block_size").u64() == rows &&
+                    config.at("is_causal").boolean() && config.at("rope_theta").real() == 1e7 &&
+                    config.at("rms_norm_eps").real() == 1e-6 && draft.at("mask_token_id").u64() == mask_id &&
                     draft.at("conv_kernel_size").u64() == 2 && draft.at("conv_group_size").u64() == 16 &&
                     draft.at("selector_rank").u64() == rank && draft.at("selector_top_k").u64() == candidates &&
                     (!reduction || reduction->string() == "next_layer_mix"),
-                ErrorCode::unsupported, "Expected a Qwen4-35B-A3B DFlash2 draft");
+                ErrorCode::unsupported,
+                "Expected a Qwen4-35B-A3B DFlash2 draft");
         const auto& taps = draft.at("target_layer_ids").array();
         require(taps.size() == depth, ErrorCode::invalid_format, "Qwen4 DFlash2 capture count");
         for (size_t i = 0; i < depth; ++i) {
             const auto tap = taps[i].u64();
             require(tap < 39 && (!i || tap + 1 > capture_layers_[i - 1]),
-                    ErrorCode::invalid_format, "Qwen4 DFlash2 capture layer");
+                    ErrorCode::invalid_format,
+                    "Qwen4 DFlash2 capture layer");
             capture_layers_[i] = static_cast<uint32_t>(tap + 1);
         }
 
         auto source = std::filesystem::is_regular_file(path / "model.safetensors.index.json")
-            ? tensor_graph_take(read_safetensors_index(path))
-            : tensor_graph_take(read_safetensors(path / "model.safetensors"));
+                          ? tensor_graph_take(read_safetensors_index(path))
+                          : tensor_graph_take(read_safetensors(path / "model.safetensors"));
         if (std::filesystem::is_regular_file(path / "mask_embedding.safetensors")) {
             auto mask = tensor_graph_take(read_safetensors(path / "mask_embedding.safetensors"));
             if (!source.tensors.contains("mask_embedding")) {
@@ -205,22 +225,27 @@ public:
         require(fd >= 0, ErrorCode::io, "Cannot create DFlash2 affine weights file");
         struct RemoveFile {
             const std::string& path;
-            ~RemoveFile() { unlink(path.c_str()); }
+            ~RemoveFile() {
+                unlink(path.c_str());
+            }
         } remove{temporary};
         close(fd);
         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
         require(bool(out), ErrorCode::io, "Cannot open DFlash2 affine weights file");
         std::vector<Projection> projections;
         uint64_t size = 0;
-        const auto pack_projections = [&](const std::string& name, uint32_t in,
-                                          std::initializer_list<std::pair<std::string, uint32_t>> components) {
+        const auto pack_projections = [&](const std::string& name,
+                                          uint32_t in,
+                                          std::initializer_list<std::pair<std::string, uint32_t>>
+                                              components) {
             std::vector<const Tensor*> tensors;
             uint32_t outputs = 0;
             for (const auto& [component, expected_rows] : components) {
                 const auto& tensor = lookup(source, component);
                 require(tensor.dtype == DType::bf16 && tensor.bytes == uint64_t{expected_rows} * in * 2 &&
                             tensor.shape == std::vector<uint64_t>{expected_rows, in},
-                        ErrorCode::invalid_format, "DFlash2 projection shape or precision: " + component);
+                        ErrorCode::invalid_format,
+                        "DFlash2 projection shape or precision: " + component);
                 tensors.push_back(&tensor);
                 outputs += expected_rows;
             }
@@ -244,19 +269,24 @@ public:
                 pack(p + conv + ".kernel_projection.weight", hidden, hidden / 4);
             }
             {
-                pack_projections(p + "self_attn.qkv_proj.weight", hidden,
-                                 {{p + "self_attn.q_proj.weight", hidden}, {p + "self_attn.k_proj.weight", kv_width},
+                pack_projections(p + "self_attn.qkv_proj.weight",
+                                 hidden,
+                                 {{p + "self_attn.q_proj.weight", hidden},
+                                  {p + "self_attn.k_proj.weight", kv_width},
                                   {p + "self_attn.v_proj.weight", kv_width}});
             }
-            pack_projections(p + "self_attn.kv_proj.weight", hidden,
+            pack_projections(p + "self_attn.kv_proj.weight",
+                             hidden,
                              {{p + "self_attn.k_proj.weight", kv_width}, {p + "self_attn.v_proj.weight", kv_width}});
             pack(p + "self_attn.o_proj.weight", hidden, hidden);
             if (register_tile_) {
                 pack(p + "mlp.gate_proj.weight", hidden, intermediate);
                 pack(p + "mlp.up_proj.weight", hidden, intermediate);
             } else {
-                pack_projections(p + "mlp.gate_up_proj.weight", hidden,
-                                 {{p + "mlp.gate_proj.weight", intermediate}, {p + "mlp.up_proj.weight", intermediate}});
+                pack_projections(
+                    p + "mlp.gate_up_proj.weight",
+                    hidden,
+                    {{p + "mlp.gate_proj.weight", intermediate}, {p + "mlp.up_proj.weight", intermediate}});
             }
             pack(p + "mlp.down_proj.weight", intermediate, hidden);
         }
@@ -271,8 +301,14 @@ public:
             Tensor scale{matrix.name + ".scales", DType::bf16, {}, matrix.offset + bytes, coeff, storage};
             Tensor bias{matrix.name + ".biases", DType::bf16, {}, matrix.offset + bytes + coeff, coeff, storage};
             auto affine = std::make_shared<AffineWeight>(AffineWeight{4, 64, std::move(scale), std::move(bias)});
-            weights_.emplace(matrix.name, Tensor{matrix.name, DType::u32, {matrix.inputs, matrix.outputs},
-                                                  matrix.offset, bytes, storage, std::move(affine)});
+            weights_.emplace(matrix.name,
+                             Tensor{matrix.name,
+                                    DType::u32,
+                                    {matrix.inputs, matrix.outputs},
+                                    matrix.offset,
+                                    bytes,
+                                    storage,
+                                    std::move(affine)});
         }
     }
 
@@ -294,15 +330,19 @@ public:
 
     std::optional<uint32_t> capture_slot(uint32_t layer) const {
         const auto found = std::ranges::find(capture_layers_, layer);
-        if (found == capture_layers_.end()) return {};
+        if (found == capture_layers_.end()) {
+            return {};
+        }
         return static_cast<uint32_t>(found - capture_layers_.begin());
     }
 
-    bool has_mask() const { return weights_.contains("mask_embedding"); }
+    bool has_mask() const {
+        return weights_.contains("mask_embedding");
+    }
 
     /** Append just the committed backbone rows. Context K/V do not traverse the draft's transformer layers. */
     void append(MetalTensorGraphBuilder& graph, MetalMatvec& device, Id capture, Id first, uint32_t tokens,
-                 std::optional<Id> committed, graph::Binding status) const {
+                std::optional<Id> committed, graph::Binding status) const {
         const auto projected = project(graph, device, "fc.weight", capture, tokens, status);
         const auto [x, table] = norm(graph, "hidden_norm.weight", projected, tokens);
         const auto phases = tiled_rotary(graph, first, tokens);
@@ -310,9 +350,14 @@ public:
         const auto begin = graph.description.nodes.size();
         const auto store = [&](uint32_t layer, Id kv, Id gain) {
             graph.kernel(parallel ? "tensor_tiled_draft_context_bf16" : "tensor_tiled_draft_context",
-                         {kv_heads, tokens, 1}, 256,
-                         {graph.read(kv), graph.read(gain), graph.read(phases), graph.read(first),
-                          graph.read(committed.value_or(first)), graph.update(cache_[layer].key),
+                         {kv_heads, tokens, 1},
+                         256,
+                         {graph.read(kv),
+                          graph.read(gain),
+                          graph.read(phases),
+                          graph.read(first),
+                          graph.read(committed.value_or(first)),
+                          graph.update(cache_[layer].key),
                           graph.update(cache_[layer].value)},
                          {graph.arg(7, std::array{capacity_, tokens, uint32_t(committed.has_value()), 0u})});
         };
@@ -323,17 +368,21 @@ public:
             const auto p = std::format("layers.{}.self_attn.", layer);
             gains[layer] = weight(graph, p + "k_norm.weight");
             if (parallel) {
-                outputs[layer] = graph.tiled_q4_register(device, weight(graph, p + "kv_proj.weight"),
-                                                        *table, 2 * kv_width);
+                outputs[layer] =
+                    graph.tiled_q4_register(device, weight(graph, p + "kv_proj.weight"), *table, 2 * kv_width);
             } else {
-                store(layer, project(graph, device, p + "kv_proj.weight", x, tokens, status, 2, true, table),
+                store(layer,
+                      project(graph, device, p + "kv_proj.weight", x, tokens, status, 2, true, table),
                       gains[layer]);
             }
         }
         if (parallel) {
-            for (uint32_t layer = 0; layer < depth; ++layer) store(layer, outputs[layer], gains[layer]);
-            for (size_t i = begin; i < graph.description.nodes.size(); ++i)
+            for (uint32_t layer = 0; layer < depth; ++layer) {
+                store(layer, outputs[layer], gains[layer]);
+            }
+            for (size_t i = begin; i < graph.description.nodes.size(); ++i) {
                 std::get<graph::Kernel>(graph.description.nodes[i].operation).concurrent = true;
+            }
         }
     }
 
@@ -343,8 +392,8 @@ public:
     };
 
     // These layers depend only on the anchor, position and committed draft KV.
-    Id layers(MetalTensorGraphBuilder& graph, MetalMatvec& device, Id first, Id embedding,
-              std::optional<Id> mask_input, graph::Binding status) const {
+    Id layers(MetalTensorGraphBuilder& graph, MetalMatvec& device, Id first, Id embedding, std::optional<Id> mask_input,
+              graph::Binding status) const {
         const auto mask = mask_input ? *mask_input : weight(graph, "mask_embedding");
         auto x = graph.prefix_fill_bf16_rounded_f32(embedding, mask, rows, hidden);
         const auto phases = tiled_rotary(graph, first, rows);
@@ -352,8 +401,8 @@ public:
             const auto p = std::format("layers.{}.", layer), a = p + "self_attn.";
             const auto sublayer = [&](Id residual, const std::string& n, const std::string& stem, auto&& branch) {
                 const auto [normalized, tile] = norm(graph, p + n, residual, rows);
-                const auto dynamic = draft_project(graph, device, p + stem + ".kernel_projection.weight",
-                                                   normalized, status, tile);
+                const auto dynamic =
+                    draft_project(graph, device, p + stem + ".kernel_projection.weight", normalized, status, tile);
                 const auto base = weight(graph, p + stem + ".base_kernel");
                 const auto prepared = graph.dynamic_conv2(normalized, dynamic, base, residual, rows, hidden, false);
                 return graph.dynamic_conv2(branch(prepared), dynamic, base, residual, rows, hidden, true);
@@ -366,18 +415,31 @@ public:
                     const auto q = graph.resource("draft grouped queries", rows * hidden * 2);
                     const auto k = graph.resource("draft grouped keys", rows * kv_width * 2);
                     const auto v = graph.resource("draft transposed values", rows * kv_width * 2);
-                    graph.kernel(register_tile_ ? "tensor_tiled_draft_prepare_bf16"
-                                                : "tensor_tiled_draft_prepare",
-                                 {rows * (heads + kv_heads), 1, 1}, 256,
-                                 {graph.read(qkv), graph.read(weight(graph, a + "q_norm.weight")),
-                                  graph.read(weight(graph, a + "k_norm.weight")), graph.read(phases),
-                                  graph.write(q), graph.write(k), graph.write(v)});
+                    graph.kernel(register_tile_ ? "tensor_tiled_draft_prepare_bf16" : "tensor_tiled_draft_prepare",
+                                 {rows * (heads + kv_heads), 1, 1},
+                                 256,
+                                 {graph.read(qkv),
+                                  graph.read(weight(graph, a + "q_norm.weight")),
+                                  graph.read(weight(graph, a + "k_norm.weight")),
+                                  graph.read(phases),
+                                  graph.write(q),
+                                  graph.write(k),
+                                  graph.write(v)});
                     const auto partial = graph.floats(rows * heads * splits * (head_dim + 2));
-                    graph.kernel("tensor_tiled_draft_causal_attention", {groups, splits, 1}, 256,
-                                 {graph.read(q), graph.read(cache_[layer].key), graph.read(cache_[layer].value),
-                                  graph.read(k), graph.read(v), graph.read(first), graph.write(partial)},
+                    graph.kernel("tensor_tiled_draft_causal_attention",
+                                 {groups, splits, 1},
+                                 256,
+                                 {graph.read(q),
+                                  graph.read(cache_[layer].key),
+                                  graph.read(cache_[layer].value),
+                                  graph.read(k),
+                                  graph.read(v),
+                                  graph.read(first),
+                                  graph.write(partial)},
                                  {graph.arg(7, window)});
-                    graph.kernel("tensor_tiled_draft_attention_reduce", {groups, 1, 1}, 256,
+                    graph.kernel("tensor_tiled_draft_attention_reduce",
+                                 {groups, 1, 1},
+                                 256,
                                  {graph.read(partial), graph.write(attended)});
                 }
                 return draft_project(graph, device, a + "o_proj.weight", attended, status);
@@ -385,19 +447,24 @@ public:
             x = sublayer(x, "post_attention_layernorm.weight", "mlp_conv", [&](Id prepared) {
                 if (register_tile_) {
                     const auto table = graph.tiled_register_prepare_f32(graph.read(prepared), rows, hidden);
-                    const auto gate = graph.tiled_q4_register(device, weight(graph, p + "mlp.gate_proj.weight"),
-                                                               table, intermediate);
-                    const auto active = graph.tiled_q4_register(device, weight(graph, p + "mlp.up_proj.weight"),
-                                                                 table, intermediate, gate);
+                    const auto gate =
+                        graph.tiled_q4_register(device, weight(graph, p + "mlp.gate_proj.weight"), table, intermediate);
+                    const auto active = graph.tiled_q4_register(
+                        device, weight(graph, p + "mlp.up_proj.weight"), table, intermediate, gate);
                     const auto down_table = graph.tiled_q8_prepare(active, rows, intermediate);
-                    return graph.tiled_q4_register(device, weight(graph, p + "mlp.down_proj.weight"),
-                                                   down_table, hidden);
+                    return graph.tiled_q4_register(
+                        device, weight(graph, p + "mlp.down_proj.weight"), down_table, hidden);
                 }
-                const auto gate_up = project(graph, device, p + "mlp.gate_up_proj.weight", prepared, rows, status,
-                                             2, false);
+                const auto gate_up =
+                    project(graph, device, p + "mlp.gate_up_proj.weight", prepared, rows, status, 2, false);
                 const auto active = graph.floats(rows * intermediate);
-                graph.swiglu(graph.read(gate_up), graph.read(gate_up, intermediate * sizeof(float)), active,
-                             rows, intermediate, 2 * intermediate, true);
+                graph.swiglu(graph.read(gate_up),
+                             graph.read(gate_up, intermediate * sizeof(float)),
+                             active,
+                             rows,
+                             intermediate,
+                             2 * intermediate,
+                             true);
                 return project(graph, device, p + "mlp.down_proj.weight", active, rows, status);
             });
         }
@@ -407,15 +474,21 @@ public:
     Id propose(MetalTensorGraphBuilder& graph, MetalMatvec& device, Id first, Id anchor_id, Id embedding,
                std::optional<Id> mask_input, Id head, Qwen4DraftVocabulary vocabulary, graph::Binding status,
                std::optional<VerifyTree> tree = {}) const {
-        return select(graph, device, layers(graph, device, first, embedding, mask_input, status),
-                      anchor_id, head, vocabulary, status, tree);
+        return select(graph,
+                      device,
+                      layers(graph, device, first, embedding, mask_input, status),
+                      anchor_id,
+                      head,
+                      vocabulary,
+                      status,
+                      tree);
     }
 
     Id select(MetalTensorGraphBuilder& graph, MetalMatvec& device, Id x, Id anchor_id, Id head,
               Qwen4DraftVocabulary vocabulary, graph::Binding status, std::optional<VerifyTree> tree) const {
         const auto [last, selector_table] = norm(graph, "norm.weight", x, rows);
-        const auto selector = project(graph, device, "candidate_selector.hidden_projection.weight", last, rows,
-                                      status, 1, true, selector_table);
+        const auto selector = project(
+            graph, device, "candidate_selector.hidden_projection.weight", last, rows, status, 1, true, selector_table);
         using Bands = Qwen4DraftVocabularyBands;
         const bool full = vocabulary == Qwen4DraftVocabulary::full;
         const uint32_t leading = full ? vocab : Bands::leading(vocabulary);
@@ -423,19 +496,32 @@ public:
         const auto head_input = graph.read(last, hidden * sizeof(float));
         const auto math = register_tile_ ? AffineMath::bf16_simd_mma : AffineMath::fp32_ordered;
         const auto leading_weights = full ? head : graph.affine_weight_rows(head, 0, leading);
-        const auto trailing_weights = full ? leading_weights : graph.affine_weight_rows(head, Bands::trailing, trailing);
+        const auto trailing_weights =
+            full ? leading_weights : graph.affine_weight_rows(head, Bands::trailing, trailing);
         std::optional<MetalTensorGraphBuilder::AffineRegisterInput> head_table;
         if (register_tile_ && graph.supports_affine_vocab_head(leading_weights, leading, hidden) &&
             (full || graph.supports_affine_vocab_head(trailing_weights, trailing, hidden))) {
             head_table = graph.tiled_register_prepare_f32(head_input, rows - 1, hidden);
         }
         const auto project_head = [&](Id weights, uint32_t columns) {
-            if (head_table) return graph.affine_register_vocab_head(device, weights, *head_table, columns);
+            if (head_table) {
+                return graph.affine_register_vocab_head(device, weights, *head_table, columns);
+            }
             const auto logits = graph.floats((rows - 1) * columns, "DFlash2 vocabulary logits");
             const auto packed = register_tile_ && columns >= Bands::narrow
-                ? std::optional(graph.pack_affine_bf16(head_input)) : std::nullopt;
-            graph.affine_matmul(weights, head_input, graph.write(logits), status, columns, hidden, rows - 1,
-                                false, math, packed, register_tile_);
+                                    ? std::optional(graph.pack_affine_bf16(head_input))
+                                    : std::nullopt;
+            graph.affine_matmul(weights,
+                                head_input,
+                                graph.write(logits),
+                                status,
+                                columns,
+                                hidden,
+                                rows - 1,
+                                false,
+                                math,
+                                packed,
+                                register_tile_);
             return logits;
         };
         const auto logits = project_head(leading_weights, leading);
@@ -446,22 +532,36 @@ public:
         const auto [partial, shards] = graph.top16_shards(logits, special, positions, leading, trailing, vocab);
         const auto merged = graph.resource("DFlash2 candidates", positions * candidates * 8ull);
         const auto edges = graph.floats(positions * candidates * candidates);
-        const auto selected = tree ? tree->tokens :
-            graph.resource("DFlash2 proposals", (rows - 1) * sizeof(uint32_t), Kind::output);
+        const auto selected =
+            tree ? tree->tokens : graph.resource("DFlash2 proposals", (rows - 1) * sizeof(uint32_t), Kind::output);
         static_assert((vocab + 2047) / 2048 <= 128);
-        graph.kernel("qwen4_dflash2_edges", {positions, 1, 1}, 256,
-                     {graph.read(partial), graph.read(selector), graph.read(anchor_id),
+        graph.kernel("qwen4_dflash2_edges",
+                     {positions, 1, 1},
+                     256,
+                     {graph.read(partial),
+                      graph.read(selector),
+                      graph.read(anchor_id),
                       graph.read(weight(graph, "candidate_selector.predecessor_codebook")),
-                      graph.read(weight(graph, "candidate_selector.successor_codebook")), graph.write(edges),
-                      graph.write(merged)}, {graph.arg(7, shards)});
+                      graph.read(weight(graph, "candidate_selector.successor_codebook")),
+                      graph.write(edges),
+                      graph.write(merged)},
+                     {graph.arg(7, shards)});
         if (tree) {
-            graph.kernel("qwen4_dflash2_select_tree", {1, 1, 1}, 32,
-                         {graph.read(merged), graph.read(edges), graph.read(anchor_id), graph.read(tree->eog),
-                          graph.write(tree->tokens), graph.write(tree->rows), graph.write(tree->length), graph.read(tree->lookup)},
+            graph.kernel("qwen4_dflash2_select_tree",
+                         {1, 1, 1},
+                         32,
+                         {graph.read(merged),
+                          graph.read(edges),
+                          graph.read(anchor_id),
+                          graph.read(tree->eog),
+                          graph.write(tree->tokens),
+                          graph.write(tree->rows),
+                          graph.write(tree->length),
+                          graph.read(tree->lookup)},
                          {graph.arg(8, tree->width)});
         } else {
-            graph.kernel("qwen4_dflash2_select", {1, 1, 1}, 32,
-                         {graph.read(merged), graph.read(edges), graph.write(selected)});
+            graph.kernel(
+                "qwen4_dflash2_select", {1, 1, 1}, 32, {graph.read(merged), graph.read(edges), graph.write(selected)});
             graph.description.observables.push_back(selected);
         }
         return selected;

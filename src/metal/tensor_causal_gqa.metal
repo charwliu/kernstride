@@ -5,9 +5,9 @@ struct TensorCausalGqaShape {
 };
 
 inline void tensor_causal_gqa_clear(thread simdgroup_float8x8 (&product)[2][2]) {
-    #pragma unroll
+#pragma unroll
     for (uint m = 0; m < 2; ++m) {
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             product[m][n] = make_filled_simdgroup_matrix<float, 8>(0.f);
         }
@@ -15,22 +15,20 @@ inline void tensor_causal_gqa_clear(thread simdgroup_float8x8 (&product)[2][2]) 
 }
 
 template <bool Transposed>
-inline void tensor_causal_gqa_multiply(
-    thread simdgroup_float8x8 (&product)[2][2], const threadgroup bfloat* a, const threadgroup bfloat* b,
-    uint pitch, uint inner, uint n_start) {
+inline void tensor_causal_gqa_multiply(thread simdgroup_float8x8 (&product)[2][2], const threadgroup bfloat* a,
+                                       const threadgroup bfloat* b, uint pitch, uint inner, uint n_start) {
     using Fragment = simdgroup_matrix<bfloat, 8, 8>;
     for (uint k = 0; k < inner; k += 8) {
         Fragment lhs[2], rhs[2];
-        #pragma unroll
+#pragma unroll
         for (uint i = 0; i < 2; ++i) {
             simdgroup_load(lhs[i], a + i * 8 * pitch + k, pitch);
             const uint n = n_start + i * 8;
-            simdgroup_load(rhs[i], b + (Transposed ? n * pitch + k : k * pitch + n), pitch,
-                           ulong2(0), Transposed);
+            simdgroup_load(rhs[i], b + (Transposed ? n * pitch + k : k * pitch + n), pitch, ulong2(0), Transposed);
         }
-        #pragma unroll
+#pragma unroll
         for (uint m = 0; m < 2; ++m) {
-            #pragma unroll
+#pragma unroll
             for (uint n = 0; n < 2; ++n) {
                 simdgroup_multiply_accumulate(product[m][n], lhs[m], rhs[n], product[m][n]);
             }
@@ -39,9 +37,9 @@ inline void tensor_causal_gqa_multiply(
 }
 
 template <typename CacheVector>
-inline void tensor_causal_gqa_qk(
-    const device float4* queries, const device CacheVector* keys, uint first, device float* scores,
-    constant TensorCausalGqaShape& p, threadgroup bfloat* q, threadgroup bfloat* k, uint3 tile, uint tid) {
+inline void tensor_causal_gqa_qk(const device float4* queries, const device CacheVector* keys, uint first,
+                                 device float* scores, constant TensorCausalGqaShape& p, threadgroup bfloat* q,
+                                 threadgroup bfloat* k, uint3 tile, uint tid) {
     const uint q_start = tile.y * 16, k_start = tile.x * 32;
     if (first >= p.history || p.tokens > p.history - first || k_start >= first + min(p.tokens, q_start + 16)) {
         return;
@@ -70,14 +68,14 @@ inline void tensor_causal_gqa_qk(
     tensor_causal_gqa_multiply<true>(product, q, k, pitch, p.width, n_start);
     const uint2 lane = tensor_mma_result_coordinates(tid % 32);
     const float scale = rsqrt(float(p.width));
-    #pragma unroll
+#pragma unroll
     for (uint m = 0; m < 2; ++m) {
         const uint query = q_start + m * 8 + lane.y;
         if (query >= p.tokens) {
             continue;
         }
         device float* row = scores + (ulong(query) * p.heads + head) * p.history;
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const uint key = k_start + n_start + n * 8 + lane.x;
             if (key <= first + query) {
@@ -90,23 +88,25 @@ inline void tensor_causal_gqa_qk(
     }
 }
 
-#define TENSOR_CAUSAL_GQA_QK(Name, CacheVector)                                                                      \
-kernel void Name(                                                                                                   \
-    const device float4* queries [[buffer(0)]], const device CacheVector* keys [[buffer(1)]],                         \
-    constant uint& first [[buffer(2)]], device float* scores [[buffer(3)]],                                           \
-    constant TensorCausalGqaShape& p [[buffer(4)]], uint3 tile [[threadgroup_position_in_grid]],                       \
-    uint tid [[thread_index_in_threadgroup]]) {                                                                      \
-    threadgroup bfloat q[16 * 264], k[32 * 264];                                                                      \
-    tensor_causal_gqa_qk(queries, keys, first, scores, p, q, k, tile, tid);                                            \
-}
+#define TENSOR_CAUSAL_GQA_QK(Name, CacheVector)                                                                        \
+    kernel void Name(const device float4* queries [[buffer(0)]],                                                       \
+                     const device CacheVector* keys [[buffer(1)]],                                                     \
+                     constant uint& first [[buffer(2)]],                                                               \
+                     device float* scores [[buffer(3)]],                                                               \
+                     constant TensorCausalGqaShape& p [[buffer(4)]],                                                   \
+                     uint3 tile [[threadgroup_position_in_grid]],                                                      \
+                     uint tid [[thread_index_in_threadgroup]]) {                                                       \
+        threadgroup bfloat q[16 * 264], k[32 * 264];                                                                   \
+        tensor_causal_gqa_qk(queries, keys, first, scores, p, q, k, tile, tid);                                        \
+    }
 TENSOR_CAUSAL_GQA_QK(tensor_causal_gqa_qk_f16, half4)
 TENSOR_CAUSAL_GQA_QK(tensor_causal_gqa_qk_bf16, bfloat4)
 #undef TENSOR_CAUSAL_GQA_QK
 
-kernel void tensor_causal_gqa_softmax_f32(
-    device float* scores [[buffer(0)]], constant uint& first [[buffer(1)]],
-    device atomic_uint* status [[buffer(2)]], constant TensorCausalGqaShape& p [[buffer(3)]],
-    uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_causal_gqa_softmax_f32(device float* scores [[buffer(0)]], constant uint& first [[buffer(1)]],
+                              device atomic_uint* status [[buffer(2)]], constant TensorCausalGqaShape& p [[buffer(3)]],
+                              uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (first >= p.history || p.tokens > p.history - first) {
         if (!lane) {
             atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
@@ -132,10 +132,9 @@ kernel void tensor_causal_gqa_softmax_f32(
 }
 
 template <typename CacheVector>
-inline void tensor_causal_gqa_pv(
-    const device float* scores, const device CacheVector* values, uint first, device float* output,
-    device atomic_uint* status, constant TensorCausalGqaShape& p, threadgroup bfloat* a, threadgroup bfloat* b,
-    uint3 tile, uint tid) {
+inline void tensor_causal_gqa_pv(const device float* scores, const device CacheVector* values, uint first,
+                                 device float* output, device atomic_uint* status, constant TensorCausalGqaShape& p,
+                                 threadgroup bfloat* a, threadgroup bfloat* b, uint3 tile, uint tid) {
     if (first >= p.history || p.tokens > p.history - first) {
         return;
     }
@@ -147,14 +146,14 @@ inline void tensor_causal_gqa_pv(
     simdgroup_float8x8 product[2][2];
     tensor_causal_gqa_clear(product);
     for (uint base = 0; base < limit; base += depth) {
-        #pragma unroll
+#pragma unroll
         for (uint j = tid; j < 16 * depth / 4; j += 64) {
             const uint query = q_start + j / 8, column = (j % 8) * 4;
             float4 weights = 0.f;
             if (query < p.tokens) {
                 const uint visible = first + query + 1;
                 const device float* row = scores + (ulong(query) * p.heads + head) * p.history;
-                #pragma unroll
+#pragma unroll
                 for (uint i = 0; i < 4; ++i) {
                     const uint key = base + column + i;
                     if (key < visible) {
@@ -164,7 +163,7 @@ inline void tensor_causal_gqa_pv(
             }
             *reinterpret_cast<threadgroup bfloat4*>(a + (j / 8) * pitch + column) = bfloat4(weights);
         }
-        #pragma unroll
+#pragma unroll
         for (uint j = tid; j < depth * 8; j += 64) {
             const uint key = base + j / 8, column = j % 8;
             bfloat4 value = bfloat4(0);
@@ -180,14 +179,14 @@ inline void tensor_causal_gqa_pv(
         }
     }
     const uint2 lane = tensor_mma_result_coordinates(tid % 32);
-    #pragma unroll
+#pragma unroll
     for (uint m = 0; m < 2; ++m) {
         const uint query = q_start + m * 8 + lane.y;
         if (query >= p.tokens) {
             continue;
         }
         device float2* row = reinterpret_cast<device float2*>(output + (ulong(query) * p.heads + head) * p.width);
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < 2; ++n) {
             const float2 result(product[m][n].thread_elements()[0], product[m][n].thread_elements()[1]);
             tensor_graph_check(result.x, status);
@@ -197,15 +196,18 @@ inline void tensor_causal_gqa_pv(
     }
 }
 
-#define TENSOR_CAUSAL_GQA_PV(Name, CacheVector)                                                                      \
-kernel void Name(                                                                                                   \
-    const device float* scores [[buffer(0)]], const device CacheVector* values [[buffer(1)]],                         \
-    constant uint& first [[buffer(2)]], device float* output [[buffer(3)]],                                           \
-    device atomic_uint* status [[buffer(4)]], constant TensorCausalGqaShape& p [[buffer(5)]],                         \
-    uint3 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {                          \
-    threadgroup bfloat a[16 * 40], b[32 * 40];                                                                       \
-    tensor_causal_gqa_pv(scores, values, first, output, status, p, a, b, tile, tid);                                  \
-}
+#define TENSOR_CAUSAL_GQA_PV(Name, CacheVector)                                                                        \
+    kernel void Name(const device float* scores [[buffer(0)]],                                                         \
+                     const device CacheVector* values [[buffer(1)]],                                                   \
+                     constant uint& first [[buffer(2)]],                                                               \
+                     device float* output [[buffer(3)]],                                                               \
+                     device atomic_uint* status [[buffer(4)]],                                                         \
+                     constant TensorCausalGqaShape& p [[buffer(5)]],                                                   \
+                     uint3 tile [[threadgroup_position_in_grid]],                                                      \
+                     uint tid [[thread_index_in_threadgroup]]) {                                                       \
+        threadgroup bfloat a[16 * 40], b[32 * 40];                                                                     \
+        tensor_causal_gqa_pv(scores, values, first, output, status, p, a, b, tile, tid);                               \
+    }
 TENSOR_CAUSAL_GQA_PV(tensor_causal_gqa_pv_f16, half4)
 TENSOR_CAUSAL_GQA_PV(tensor_causal_gqa_pv_bf16, bfloat4)
 #undef TENSOR_CAUSAL_GQA_PV
@@ -245,11 +247,10 @@ inline void tensor_sdpa_load_kv(const device half4* cache, const device half4* p
 
 // Each SIMD group owns eight query rows and keeps all of their output in registers.
 template <bool Pending, uint Width, uint QueryRows, uint KeyRows>
-inline void tensor_causal_sdpa_f16(
-    const device float4* queries, const device half4* keys, const device half4* values,
-    const device half4* pending_keys, const device half4* pending_values, uint first,
-    device float* output, device atomic_uint* status, TensorCausalSdpaShape p, uint2 group, uint tid,
-    threadgroup bfloat* q, threadgroup bfloat* kv) {
+inline void tensor_causal_sdpa_f16(const device float4* queries, const device half4* keys, const device half4* values,
+                                   const device half4* pending_keys, const device half4* pending_values, uint first,
+                                   device float* output, device atomic_uint* status, TensorCausalSdpaShape p,
+                                   uint2 group, uint tid, threadgroup bfloat* q, threadgroup bfloat* kv) {
     constexpr uint threads = QueryRows / 8 * 32, vectors = Width / 4, pitch = Width + 8;
     constexpr uint key_tiles = KeyRows / 8, value_tiles = Width / 8;
     using Bf16Tile = simdgroup_matrix<bfloat, 8, 8>;
@@ -278,25 +279,25 @@ inline void tensor_causal_sdpa_f16(
     }
 
     simdgroup_float8x8 result[value_tiles];
-    #pragma unroll
+#pragma unroll
     for (uint d = 0; d < value_tiles; ++d) {
         result[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
     }
     float maximum = -INFINITY, mass = 0.f;
     for (uint base = 0; base < limit; base += KeyRows) {
-        tensor_sdpa_load_kv<Pending, Width, KeyRows, threads>(keys, pending_keys, kv, base, limit, first,
-                                                            kv_head, p.kv_heads, tid);
+        tensor_sdpa_load_kv<Pending, Width, KeyRows, threads>(
+            keys, pending_keys, kv, base, limit, first, kv_head, p.kv_heads, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 scores[key_tiles];
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < key_tiles; ++n) {
             scores[n] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
         }
         for (uint d = 0; d < Width; d += 8) {
             Bf16Tile lhs;
             simdgroup_load(lhs, q + simd * 8 * pitch + d, pitch);
-            #pragma unroll
+#pragma unroll
             for (uint n = 0; n < key_tiles; ++n) {
                 Bf16Tile rhs;
                 simdgroup_load(rhs, kv + n * 8 * pitch + d, pitch, ulong2(0), true);
@@ -308,12 +309,13 @@ inline void tensor_causal_sdpa_f16(
         Bf16Tile probability[key_tiles];
         float2 logits[key_tiles];
         float new_max = maximum;
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < key_tiles; ++n) {
             const uint key = base + n * 8 + lane.x;
             const float2 dots(scores[n].thread_elements()[0], scores[n].thread_elements()[1]);
             const bool valid = query < valid_queries;
-            logits[n] = select(float2(-INFINITY), float2(bfloat2(dots * p.scale)),
+            logits[n] = select(float2(-INFINITY),
+                               float2(bfloat2(dots * p.scale)),
                                bool2(valid && key < visible, valid && key + 1 < visible));
             new_max = max(new_max, max(logits[n].x, logits[n].y));
         }
@@ -321,7 +323,7 @@ inline void tensor_causal_sdpa_f16(
         const float shift = query < valid_queries ? new_max : 0.f;
         const float keep = fast::exp(maximum - shift);
         float tile_mass = 0.f;
-        #pragma unroll
+#pragma unroll
         for (uint n = 0; n < key_tiles; ++n) {
             const float2 weight = fast::exp(logits[n] - shift);
             tile_mass += weight.x + weight.y;
@@ -331,14 +333,14 @@ inline void tensor_causal_sdpa_f16(
         mass = mass * keep + tensor_sdpa_row_sum(tile_mass);
         maximum = new_max;
 
-        tensor_sdpa_load_kv<Pending, Width, KeyRows, threads>(values, pending_values, kv, base, limit, first,
-                                                            kv_head, p.kv_heads, tid);
+        tensor_sdpa_load_kv<Pending, Width, KeyRows, threads>(
+            values, pending_values, kv, base, limit, first, kv_head, p.kv_heads, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
+#pragma unroll
         for (uint d = 0; d < value_tiles; ++d) {
             result[d].thread_elements()[0] *= keep;
             result[d].thread_elements()[1] *= keep;
-            #pragma unroll
+#pragma unroll
             for (uint n = 0; n < key_tiles; ++n) {
                 Bf16Tile rhs;
                 simdgroup_load(rhs, kv + n * 8 * pitch + d * 8, pitch);
@@ -350,7 +352,7 @@ inline void tensor_causal_sdpa_f16(
     if (query < valid_queries) {
         const float inverse = 1.f / mass;
         auto out = output + (ulong(q_start + query) * p.heads + head) * Width;
-        #pragma unroll
+#pragma unroll
         for (uint d = 0; d < value_tiles; ++d) {
             const float2 value = float2(result[d].thread_elements()[0], result[d].thread_elements()[1]) * inverse;
             tensor_graph_check(value.x, status);
@@ -361,26 +363,33 @@ inline void tensor_causal_sdpa_f16(
     }
 }
 
-#define TENSOR_CAUSAL_SDPA(Name, Width, Q, K)                                                                               \
-    kernel void Name(                                                               \
-        const device float4* q [[buffer(0)]], const device half4* k [[buffer(1)]],                                      \
-        const device half4* v [[buffer(2)]], const device uint& first [[buffer(3)]],                                    \
-        device float* out [[buffer(4)]], device atomic_uint* status [[buffer(5)]],                                     \
-        constant TensorCausalSdpaShape& p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],                  \
-        uint tid [[thread_index_in_threadgroup]]) {                                                                   \
-        alignas(8) threadgroup bfloat queries[Q * (Width + 8)], kv[K * (Width + 8)];                                    \
-        tensor_causal_sdpa_f16<false, Width, Q, K>(q, k, v, nullptr, nullptr, first, out, status, p, group, tid,        \
-                                                   queries, kv);                                                     \
-    }                                                                                                                \
-    kernel void Name##_pending(                                                     \
-        const device float4* q [[buffer(0)]], const device half4* k [[buffer(1)]],                                      \
-        const device half4* v [[buffer(2)]], const device uint& first [[buffer(3)]],                                    \
-        device float* out [[buffer(4)]], device atomic_uint* status [[buffer(5)]],                                     \
-        constant TensorCausalSdpaShape& p [[buffer(6)]], const device half4* pk [[buffer(7)]],                          \
-        const device half4* pv [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],                             \
-        uint tid [[thread_index_in_threadgroup]]) {                                                                   \
-        alignas(8) threadgroup bfloat queries[Q * (Width + 8)], kv[K * (Width + 8)];                                    \
-        tensor_causal_sdpa_f16<true, Width, Q, K>(q, k, v, pk, pv, first, out, status, p, group, tid, queries, kv);      \
+#define TENSOR_CAUSAL_SDPA(Name, Width, Q, K)                                                                          \
+    kernel void Name(const device float4* q [[buffer(0)]],                                                             \
+                     const device half4* k [[buffer(1)]],                                                              \
+                     const device half4* v [[buffer(2)]],                                                              \
+                     const device uint& first [[buffer(3)]],                                                           \
+                     device float* out [[buffer(4)]],                                                                  \
+                     device atomic_uint* status [[buffer(5)]],                                                         \
+                     constant TensorCausalSdpaShape& p [[buffer(6)]],                                                  \
+                     uint2 group [[threadgroup_position_in_grid]],                                                     \
+                     uint tid [[thread_index_in_threadgroup]]) {                                                       \
+        alignas(8) threadgroup bfloat queries[Q * (Width + 8)], kv[K * (Width + 8)];                                   \
+        tensor_causal_sdpa_f16<false, Width, Q, K>(                                                                    \
+            q, k, v, nullptr, nullptr, first, out, status, p, group, tid, queries, kv);                                \
+    }                                                                                                                  \
+    kernel void Name##_pending(const device float4* q [[buffer(0)]],                                                   \
+                               const device half4* k [[buffer(1)]],                                                    \
+                               const device half4* v [[buffer(2)]],                                                    \
+                               const device uint& first [[buffer(3)]],                                                 \
+                               device float* out [[buffer(4)]],                                                        \
+                               device atomic_uint* status [[buffer(5)]],                                               \
+                               constant TensorCausalSdpaShape& p [[buffer(6)]],                                        \
+                               const device half4* pk [[buffer(7)]],                                                   \
+                               const device half4* pv [[buffer(8)]],                                                   \
+                               uint2 group [[threadgroup_position_in_grid]],                                           \
+                               uint tid [[thread_index_in_threadgroup]]) {                                             \
+        alignas(8) threadgroup bfloat queries[Q * (Width + 8)], kv[K * (Width + 8)];                                   \
+        tensor_causal_sdpa_f16<true, Width, Q, K>(q, k, v, pk, pv, first, out, status, p, group, tid, queries, kv);    \
     }
 TENSOR_CAUSAL_SDPA(tensor_causal_sdpa_f16_d32, 32, 32, 16)
 TENSOR_CAUSAL_SDPA(tensor_causal_sdpa_f16_d64, 64, 32, 16)
@@ -400,9 +409,9 @@ inline uint tensor_ordered_sdpa_row(uint row, uint first_visible) {
 constant constexpr uint tensor_ordered_sdpa_kv_tile = 16;
 
 template <bool CausalEdge, uint OutputTiles>
-inline void tensor_ordered_sdpa_pv_tile(thread simdgroup_float8x8 (&result)[OutputTiles],
-                                        const threadgroup bfloat* row, const device bfloat2* value_lane,
-                                        uint tile, uint2 lane, uint value_stride, uint valid, uint visible, uint limit) {
+inline void tensor_ordered_sdpa_pv_tile(thread simdgroup_float8x8 (&result)[OutputTiles], const threadgroup bfloat* row,
+                                        const device bfloat2* value_lane, uint tile, uint2 lane, uint value_stride,
+                                        uint valid, uint visible, uint limit) {
     using Matrix = simdgroup_matrix<bfloat, 8, 8>;
     const uint col = tile + lane.x;
     const uint y = tile + lane.y;
@@ -414,7 +423,7 @@ inline void tensor_ordered_sdpa_pv_tile(thread simdgroup_float8x8 (&result)[Outp
         probability.thread_elements()[0] = row[col];
         probability.thread_elements()[1] = row[col + 1];
     }
-    #pragma unroll
+#pragma unroll
     for (uint d = 0; d < OutputTiles; ++d) {
         bfloat2 value(bfloat(0.f));
         if (!CausalEdge || y < limit) {
@@ -427,10 +436,10 @@ inline void tensor_ordered_sdpa_pv_tile(thread simdgroup_float8x8 (&result)[Outp
     }
 }
 
-inline void tensor_ordered_sdpa_f16(const device float2* queries, const device bfloat2* keys,
-                                    const device bfloat2* values, uint first, device float2* output,
-                                    device atomic_uint* status, TensorCausalSdpaShape p, uint2 group, uint tid,
-                                    threadgroup bfloat* scores) {
+inline void
+tensor_ordered_sdpa_f16(const device float2* queries, const device bfloat2* keys, const device bfloat2* values,
+                        uint first, device float2* output, device atomic_uint* status, TensorCausalSdpaShape p,
+                        uint2 group, uint tid, threadgroup bfloat* scores) {
     constexpr uint width = 256, tiles = 4, key_tiles = 2;
     if (first >= p.capacity || p.tokens > p.capacity - first) {
         if (tid == 0) {
@@ -446,7 +455,7 @@ inline void tensor_ordered_sdpa_f16(const device float2* queries, const device b
 
     {
         Matrix q[width / 8];
-        #pragma unroll
+#pragma unroll
         for (uint d = 0; d < width / 8; ++d) {
             float2 row(0.f);
             if (lane.y < valid) {
@@ -457,20 +466,21 @@ inline void tensor_ordered_sdpa_f16(const device float2* queries, const device b
         }
         for (uint tile = simd * key_tiles * 8; tile < limit; tile += tiles * key_tiles * 8) {
             simdgroup_float8x8 product[key_tiles];
-            #pragma unroll
+#pragma unroll
             for (uint n = 0; n < key_tiles; ++n) {
                 product[n] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
             }
-            #pragma unroll
+#pragma unroll
             for (uint d = 0; d < width / 8; ++d) {
                 const uint column = d * 8 + lane.y;
-                #pragma unroll
+#pragma unroll
                 for (uint n = 0; n < key_tiles; ++n) {
                     const uint key = tile + n * 8 + lane.x;
                     constexpr uint key_pairs = tensor_ordered_sdpa_kv_tile / 2;
                     const uint block = key / tensor_ordered_sdpa_kv_tile;
                     const uint offset = key % tensor_ordered_sdpa_kv_tile / 2;
-                    const auto pair = keys[((ulong(block) * p.kv_heads + kv_head) * width + column) * key_pairs + offset];
+                    const auto pair =
+                        keys[((ulong(block) * p.kv_heads + kv_head) * width + column) * key_pairs + offset];
                     Matrix rhs;
                     rhs.thread_elements()[0] = pair.x;
                     rhs.thread_elements()[1] = pair.y;
@@ -480,7 +490,7 @@ inline void tensor_ordered_sdpa_f16(const device float2* queries, const device b
             if (lane.y < valid) {
                 const auto dst = scores + tensor_ordered_sdpa_row(lane.y, first_visible);
                 const uint visible = first_visible + lane.y;
-                #pragma unroll
+#pragma unroll
                 for (uint n = 0; n < key_tiles; ++n) {
                     const uint key = tile + n * 8 + lane.x;
                     if (key < visible) {
@@ -515,7 +525,7 @@ inline void tensor_ordered_sdpa_f16(const device float2* queries, const device b
 
     constexpr uint columns_per_simd = width / tiles, output_tiles = columns_per_simd / 8;
     simdgroup_float8x8 result[output_tiles];
-    #pragma unroll
+#pragma unroll
     for (uint d = 0; d < output_tiles; ++d) {
         result[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
     }
@@ -534,7 +544,7 @@ inline void tensor_ordered_sdpa_f16(const device float2* queries, const device b
     }
     if (lane.y < valid) {
         const auto dst = output + (ulong(q_start + lane.y) * p.heads + head) * (width / 2);
-        #pragma unroll
+#pragma unroll
         for (uint d = 0; d < output_tiles; ++d) {
             const float2 value(result[d].thread_elements()[0], result[d].thread_elements()[1]);
             tensor_graph_check(value.x, status);
@@ -548,11 +558,11 @@ inline void tensor_ordered_sdpa_f16(const device float2* queries, const device b
 // Store K as [token block, KV head, column, token within block] for vector loads along the QK reduction tiles.
 template <bool Int8, typename CacheVector>
 inline void tensor_causal_sdpa_pack_kv_impl(
-    const device CacheVector* keys, const device CacheVector* values,
-    uint first, device bfloat2* packed_keys, device bfloat2* packed_values, TensorCausalSdpaShape p,
-    const device float* key_scales, const device float* value_scales,
-    threadgroup bfloat (&key_tile)[tensor_ordered_sdpa_kv_tile][tensor_ordered_sdpa_kv_tile + 1],
-    uint3 group, uint tid) {
+    const device CacheVector* keys, const device CacheVector* values, uint first, device bfloat2* packed_keys,
+    device bfloat2* packed_values, TensorCausalSdpaShape p, const device float* key_scales,
+    const device float* value_scales,
+    threadgroup bfloat (&key_tile)[tensor_ordered_sdpa_kv_tile][tensor_ordered_sdpa_kv_tile + 1], uint3 group,
+    uint tid) {
     if (first >= p.capacity || p.tokens > p.capacity - first) {
         return;
     }
@@ -586,24 +596,26 @@ inline void tensor_causal_sdpa_pack_kv_impl(
     packed_keys[destination] = bfloat2(key_tile[2 * pair][position], key_tile[2 * pair + 1][position]);
 }
 
-kernel void tensor_causal_sdpa_pack_kv(
-    const device half2* keys [[buffer(0)]], const device half2* values [[buffer(1)]],
-    constant uint& first [[buffer(2)]], device bfloat2* packed_keys [[buffer(3)]],
-    device bfloat2* packed_values [[buffer(4)]], constant TensorCausalSdpaShape& p [[buffer(5)]],
-    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_causal_sdpa_pack_kv(const device half2* keys [[buffer(0)]], const device half2* values [[buffer(1)]],
+                           constant uint& first [[buffer(2)]], device bfloat2* packed_keys [[buffer(3)]],
+                           device bfloat2* packed_values [[buffer(4)]], constant TensorCausalSdpaShape& p [[buffer(5)]],
+                           uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat key_tile[tensor_ordered_sdpa_kv_tile][tensor_ordered_sdpa_kv_tile + 1];
-    tensor_causal_sdpa_pack_kv_impl<false>(keys, values, first, packed_keys, packed_values, p,
-                                      nullptr, nullptr, key_tile, group, tid);
+    tensor_causal_sdpa_pack_kv_impl<false>(
+        keys, values, first, packed_keys, packed_values, p, nullptr, nullptr, key_tile, group, tid);
 }
 
-kernel void tensor_causal_sdpa_pack_bf16_kv(
-    const device bfloat2* keys [[buffer(0)]], const device bfloat2* values [[buffer(1)]],
-    constant uint& first [[buffer(2)]], device bfloat2* packed_keys [[buffer(3)]],
-    device bfloat2* packed_values [[buffer(4)]], constant TensorCausalSdpaShape& p [[buffer(5)]],
-    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_causal_sdpa_pack_bf16_kv(const device bfloat2* keys [[buffer(0)]], const device bfloat2* values [[buffer(1)]],
+                                constant uint& first [[buffer(2)]], device bfloat2* packed_keys [[buffer(3)]],
+                                device bfloat2* packed_values [[buffer(4)]],
+                                constant TensorCausalSdpaShape& p [[buffer(5)]],
+                                uint3 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat key_tile[tensor_ordered_sdpa_kv_tile][tensor_ordered_sdpa_kv_tile + 1];
-    tensor_causal_sdpa_pack_kv_impl<false>(keys, values, first, packed_keys, packed_values, p,
-                                      nullptr, nullptr, key_tile, group, tid);
+    tensor_causal_sdpa_pack_kv_impl<false>(
+        keys, values, first, packed_keys, packed_values, p, nullptr, nullptr, key_tile, group, tid);
 }
 
 kernel void tensor_causal_sdpa_pack_int8_kv(
@@ -613,16 +625,17 @@ kernel void tensor_causal_sdpa_pack_int8_kv(
     const device float* value_scales [[buffer(6)]], constant TensorCausalSdpaShape& p [[buffer(7)]],
     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat key_tile[tensor_ordered_sdpa_kv_tile][tensor_ordered_sdpa_kv_tile + 1];
-    tensor_causal_sdpa_pack_kv_impl<true>(keys, values, first, packed_keys, packed_values, p,
-                                     key_scales, value_scales, key_tile, group, tid);
+    tensor_causal_sdpa_pack_kv_impl<true>(
+        keys, values, first, packed_keys, packed_values, p, key_scales, value_scales, key_tile, group, tid);
 }
 
-kernel void tensor_causal_sdpa_ordered_packed_1152(
-    const device float2* q [[buffer(0)]], const device bfloat2* k [[buffer(1)]],
-    const device bfloat2* v [[buffer(2)]], const device uint& first [[buffer(3)]],
-    device float2* out [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
-    constant TensorCausalSdpaShape& p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_causal_sdpa_ordered_packed_1152(const device float2* q [[buffer(0)]], const device bfloat2* k [[buffer(1)]],
+                                       const device bfloat2* v [[buffer(2)]], const device uint& first [[buffer(3)]],
+                                       device float2* out [[buffer(4)]], device atomic_uint* status [[buffer(5)]],
+                                       constant TensorCausalSdpaShape& p [[buffer(6)]],
+                                       uint2 group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat scores[1152 * 8];
     tensor_ordered_sdpa_f16(q, k, v, first, out, status, p, group, tid, scores);
 }

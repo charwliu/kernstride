@@ -180,7 +180,9 @@ MetalMatvec::project_packed_expert_gpu(const MetalMatrix& matrix, const MetalVec
         *static_cast<uint32_t*>(status->contents()) = 0;
         const detail::PackedExpertProjectionParameters params{
             detail::packed_projection_parameters(weight.type, {0, rows_per_expert, weight.columns}),
-            selected, indices.size(), indices.expert_count()};
+            selected,
+            indices.size(),
+            indices.expert_count()};
         auto command = NS::RetainPtr(impl_->queue->commandBuffer());
         require(bool(command), ErrorCode::resource_limit, "Indirect expert command allocation");
         encode_activation(*impl_,

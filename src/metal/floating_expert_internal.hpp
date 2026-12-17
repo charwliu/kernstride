@@ -85,7 +85,9 @@ MetalMatvec::project_expert_gpu(const MetalMatrix& matrix, const MetalVector& in
         *static_cast<uint32_t*>(status->contents()) = 0;
         const detail::DenseExpertProjectionParameters params{
             detail::dense_projection_parameters(weight.type, {0, rows_per_expert, weight.columns}, order),
-            selected, indices.size(), indices.expert_count()};
+            selected,
+            indices.size(),
+            indices.expert_count()};
         auto command = NS::RetainPtr(impl_->queue->commandBuffer());
         require(bool(command), ErrorCode::resource_limit, "Floating expert command allocation");
         auto* encoder = command->computeCommandEncoder();

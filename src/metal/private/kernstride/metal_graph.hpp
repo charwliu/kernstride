@@ -2,9 +2,9 @@
  * @brief 整图编译资源及单次终态同步执行接口，公共头不暴露Metal SDK类型。
  */
 #pragma once
-#include <memory>
 #include <functional>
 #include <future>
+#include <memory>
 #include <span>
 #include <vector>
 #include "kernstride/graph.hpp"
@@ -77,7 +77,8 @@ public:
     MetalGraphTicket& operator=(MetalGraphTicket&&) noexcept;
     /** @brief Drain abandoned work and quarantine its unpublished state. */
     ~MetalGraphTicket();
-    [[nodiscard]] bool ready() const noexcept;
+    [[nodiscard]]
+    bool ready() const noexcept;
     /** @brief Cancel pending publication; a result already accepted by wait wins the race.
      * Submitted commands still drain, and a cancelled result invalidates its context. */
     void cancel() noexcept;
@@ -97,6 +98,7 @@ class MetalGraph {
     explicit MetalGraph(std::unique_ptr<Impl> impl);
     friend class MetalMatvec;
     friend class MetalGraphTicket;
+
 public:
     /** @brief 禁止复制设备执行计划。 @param other 原计划。 */
     MetalGraph(const MetalGraph& other) = delete;
@@ -140,9 +142,9 @@ public:
      * mutations must wait for this ticket. Cancelling or abandoning committed
      * work invalidates the context because its GPU state is unpublished.
      */
-    Result<MetalGraphTicket> submit(const graph::Key& key, std::span<const MetalGraphInput> inputs,
-                                   std::span<const MetalGraphRead> outputs,
-                                   std::optional<graph::NodeId> prefix_before = {}, MetalGraphTicket* after = nullptr);
+    Result<MetalGraphTicket>
+    submit(const graph::Key& key, std::span<const MetalGraphInput> inputs, std::span<const MetalGraphRead> outputs,
+           std::optional<graph::NodeId> prefix_before = {}, MetalGraphTicket* after = nullptr);
     /**
      * @brief 更新必要输入并执行整图，只commit／wait一次，SDK错误先于数值状态。
      * @param key 本次完整复用身份，任何代际／数学／输出变化都拒绝。

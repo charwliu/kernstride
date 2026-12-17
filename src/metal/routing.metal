@@ -21,8 +21,8 @@ bool routing_greater(uint a, uint b) {
     }
     return a >> 31 ? a < b : a > b;
 }
-inline void routing_f32(const device uint* logits, device uint* probabilities, device uint* weights,
-                        device uint* ids, device atomic_uint* status, constant RoutingParams& p) {
+inline void routing_f32(const device uint* logits, device uint* probabilities, device uint* weights, device uint* ids,
+                        device atomic_uint* status, constant RoutingParams& p) {
     bool valid = true;
     uint maximum = logits[0];
     for (uint i = 0; i < p.count; ++i) {
@@ -83,10 +83,10 @@ engine_routing_f32_msl400_v1(const device uint* logits [[buffer(0)]], device uin
                              device uint* weights [[buffer(2)]], device uint* ids [[buffer(3)]],
                              device atomic_uint* status [[buffer(4)]], constant RoutingParams& p [[buffer(5)]]) {
     routing_f32(logits, probabilities, weights, ids, status, p);
-}/** @brief 每元素读取同一设备权重，执行一次最近偶数F32乘法。
- * @param input 专家输出位。 @param weights 权重位。 @param output 独立输出位。
- * @param status 数值失败标志。 @param p 参数。 @param index 元素号。
- */
+} /** @brief 每元素读取同一设备权重，执行一次最近偶数F32乘法。
+   * @param input 专家输出位。 @param weights 权重位。 @param output 独立输出位。
+   * @param status 数值失败标志。 @param p 参数。 @param index 元素号。
+   */
 kernel void
 engine_routing_scale_f32_msl400_v1(const device uint* input [[buffer(0)]], const device uint* weights [[buffer(1)]],
                                    device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],

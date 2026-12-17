@@ -397,7 +397,9 @@ MetalMatvec::qwen_moe_graph(const MetalVector& input, const MetalQwenMoeParamete
             }
             const detail::PackedExpertProjectionParameters params{
                 detail::packed_projection_parameters(weight.storage_type(), {0, rows, weight.columns()}),
-                selected, shape.selected, shape.experts};
+                selected,
+                shape.selected,
+                shape.experts};
             if (native && blocks <= 256) {
                 auto* domain = scratch(checked_mul(rows, 4));
                 const auto base = expert ? 2u : 0u;

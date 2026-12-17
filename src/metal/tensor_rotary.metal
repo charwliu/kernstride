@@ -2,9 +2,9 @@
 
 template <bool Interleaved, bool Fused>
 kernel void tensor_rope_table(const device uint* input [[buffer(0)]], const device uint* positions [[buffer(1)]],
-                                     const device uint* phases [[buffer(2)]], device uint* output [[buffer(3)]],
-                                     device atomic_uint* status [[buffer(4)]], constant uint* p [[buffer(5)]],
-                                     uint2 i [[thread_position_in_grid]]) {
+                              const device uint* phases [[buffer(2)]], device uint* output [[buffer(3)]],
+                              device atomic_uint* status [[buffer(4)]], constant uint* p [[buffer(5)]],
+                              uint2 i [[thread_position_in_grid]]) {
     const uint head_width = p[0], rotary_width = p[1], row_width = p[2];
     if (i.x >= row_width || i.y >= p[3]) {
         return;
@@ -48,15 +48,15 @@ kernel void tensor_rope_table(const device uint* input [[buffer(0)]], const devi
     output[index] = result;
 }
 
-#define KS_TENSOR_ROPE_ENTRY(Name, Interleaved, Fused)                                                              \
+#define KS_TENSOR_ROPE_ENTRY(Name, Interleaved, Fused)                                                                 \
     template [[host_name(Name)]]                                                                                       \
-    kernel void tensor_rope_table<Interleaved, Fused>(const device uint*,                                       \
-                                                             const device uint*,                                       \
-                                                             const device uint*,                                       \
-                                                             device uint*,                                             \
-                                                             device atomic_uint*,                                      \
-                                                             constant uint*,                                           \
-                                                             uint2)
+    kernel void tensor_rope_table<Interleaved, Fused>(const device uint*,                                              \
+                                                      const device uint*,                                              \
+                                                      const device uint*,                                              \
+                                                      device uint*,                                                    \
+                                                      device atomic_uint*,                                             \
+                                                      constant uint*,                                                  \
+                                                      uint2)
 
 KS_TENSOR_ROPE_ENTRY("tensor_rope_split_msl400_v1", false, false);
 KS_TENSOR_ROPE_ENTRY("tensor_rope_split_fma_msl400_v1", false, true);

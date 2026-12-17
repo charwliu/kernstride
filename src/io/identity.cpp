@@ -24,8 +24,9 @@ Result<void> verify_weight_identity(const json::Value& computed, const json::Val
             for (const auto& f : list->array()) {
                 if (mlx) {
                     const auto& name = f.at("path").string();
-                    if (name == "config.json" || name == "model.safetensors.index.json" || name == "tokenizer_config.json" ||
-                        name == "tiktoken.model" || name == "tokenizer-compat/tokenizer.json") {
+                    if (name == "config.json" || name == "model.safetensors.index.json" ||
+                        name == "tokenizer_config.json" || name == "tiktoken.model" ||
+                        name == "tokenizer-compat/tokenizer.json") {
                         continue;
                     }
                 }

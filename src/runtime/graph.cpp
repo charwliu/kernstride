@@ -423,10 +423,11 @@ Result<Plan> compile(Description description, uint64_t arena_budget) {
             // Explicit concurrent segments keep graph order but need the same
             // protection against premature scratch reuse as grouped kernels.
             const bool parallel = description.group_independent_kernels ||
-                (kernel && std::get<Kernel>(description.nodes[step.node].operation).concurrent);
-            const bool next_wave = parallel &&
-                (!kernel || std::ranges::any_of(dependencies[step.node],
-                                               [&](NodeId dependency) { return positions[dependency] >= reuse_visible; }));
+                                  (kernel && std::get<Kernel>(description.nodes[step.node].operation).concurrent);
+            const bool next_wave =
+                parallel && (!kernel || std::ranges::any_of(dependencies[step.node], [&](NodeId dependency) {
+                    return positions[dependency] >= reuse_visible;
+                }));
             const auto ready_prefix = next_wave ? index : reuse_visible;
             while (!active.empty() && active.top().first < index) {
                 const auto [last_use, id] = active.top();
@@ -439,9 +440,9 @@ Result<Plan> compile(Description description, uint64_t arena_budget) {
                 const auto& resource = description.resources[id];
                 auto placed = false;
                 const auto tail = align_up(arena_bytes, resource.alignment);
-                const auto reuse_limit =
-                    parallel && tail <= arena_budget && resource.bytes <= arena_budget - tail
-                        ? ready_prefix : UINT32_MAX;
+                const auto reuse_limit = parallel && tail <= arena_budget && resource.bytes <= arena_budget - tail
+                                             ? ready_prefix
+                                             : UINT32_MAX;
                 for (size_t h = 0; h < holes.size(); ++h) {
                     const auto hole = holes[h];
                     const auto offset = align_up(hole.begin, resource.alignment);

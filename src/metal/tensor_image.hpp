@@ -5,9 +5,9 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <vector>
-#include <unistd.h>
 #include "kernstride/container.hpp"
 #include "tensor_vision.hpp"
 
@@ -103,7 +103,8 @@ struct ImageTensor : VisionTensor {
             submitted->commit();
             try {
                 prepare();
-            } catch (...) {
+            }
+            catch (...) {
                 submitted->waitUntilCompleted();
                 throw;
             }
@@ -154,7 +155,9 @@ struct ImageTensor : VisionTensor {
         return {};
     }
     ProjectionWeight mapped_weight(const Tensor& t) {
-        if (auto w = try_map_weight(t); w.mapped) return w;
+        if (auto w = try_map_weight(t); w.mapped) {
+            return w;
+        }
         return {upload(t.data().data(), t.bytes), 0};
     }
     View project(View x, View weight, unsigned m, unsigned k, unsigned n, unsigned act = 0, View bias = {},
@@ -165,7 +168,17 @@ struct ImageTensor : VisionTensor {
             zero = buffer(n * 2);
             memset(zero->contents(), 0, n * 2);
         }
-        linear(x, weight, bias ? *bias.storage : zero, y, m, k, n, act, residual ? *residual.storage : Buffer{}, 0, weightOffset);
+        linear(x,
+               weight,
+               bias ? *bias.storage : zero,
+               y,
+               m,
+               k,
+               n,
+               act,
+               residual ? *residual.storage : Buffer{},
+               0,
+               weightOffset);
         return y;
     }
     // Scope this scratch to projections that read the same immutable activation.
@@ -181,8 +194,7 @@ struct ImageTensor : VisionTensor {
     // Encode once outside the replayed step. The caller owns the expanded
     // weights for the duration of the repeated projections.
     Dot32Matrix pack_dot32_matrix(const ProjectionWeight& w, unsigned k, unsigned n) {
-        ensure(k && n && k % 256 == 0 && n % 16 == 0 && size_t(k) * n <= UINT32_MAX,
-               "Invalid ordered MMA weight tile");
+        ensure(k && n && k % 256 == 0 && n % 16 == 0 && size_t(k) * n <= UINT32_MAX, "Invalid ordered MMA weight tile");
         if (w.scales) {
             check_q4(w, k, n);
         } else {
@@ -192,11 +204,18 @@ struct ImageTensor : VisionTensor {
         }
         auto packed = temp(size_t(k) * n * 2);
         if (w.scales) {
-            run("tensor_q4_dot32_pack_b", {w.view, w.scales, w.biases, packed}, {0, k, n, 0},
-                size_t(k) * n, 128, 0, 0, {}, 0, w.offset);
+            run("tensor_q4_dot32_pack_b",
+                {w.view, w.scales, w.biases, packed},
+                {0, k, n, 0},
+                size_t(k) * n,
+                128,
+                0,
+                0,
+                {},
+                0,
+                w.offset);
         } else {
-            run("tensor_bf16_dot32_pack_b", {w.view, packed}, {0, k, n, 0},
-                size_t(k) * n, 128, 0, 0, {}, 0, w.offset);
+            run("tensor_bf16_dot32_pack_b", {w.view, packed}, {0, k, n, 0}, size_t(k) * n, 128, 0, 0, {}, 0, w.offset);
         }
         return {packed, k, n};
     }
@@ -207,9 +226,8 @@ struct ImageTensor : VisionTensor {
     View project_dot32_mma(View x, const Dot32Matrix& w, unsigned m, Dot32MmaRows* reuse = nullptr) {
         const auto& [matrix, k, n, offset] = w;
         const size_t padded = (size_t(m) + 7) & ~size_t(7);
-        ensure(m && k && k % 256 == 0 && n && n % 16 == 0 &&
-                   padded * k <= UINT32_MAX && padded * n <= UINT32_MAX && size_t(n) * k <= UINT32_MAX &&
-                   x && x->length() >= size_t(m) * k * 2 && matrix && offset % 4 == 0 &&
+        ensure(m && k && k % 256 == 0 && n && n % 16 == 0 && padded * k <= UINT32_MAX && padded * n <= UINT32_MAX &&
+                   size_t(n) * k <= UINT32_MAX && x && x->length() >= size_t(m) * k * 2 && matrix && offset % 4 == 0 &&
                    offset <= matrix->length() && size_t(n) * k * 2 <= matrix->length() - offset,
                "Invalid ordered MMA projection");
         Dot32MmaRows local;
@@ -220,54 +238,83 @@ struct ImageTensor : VisionTensor {
         }
         auto y = temp(size_t(m) * n * 2);
         if (m == 1024 && k == 4096 && n == 12288) {
-            run("tensor_dot32_mma_16x24", {rows.packed, matrix, y}, {m, k, n, m},
-                padded / 16 * (n / 24) * 256, 256, 0, 0, {}, offset);
+            run("tensor_dot32_mma_16x24",
+                {rows.packed, matrix, y},
+                {m, k, n, m},
+                padded / 16 * (n / 24) * 256,
+                256,
+                0,
+                0,
+                {},
+                offset);
             return y;
         }
         const bool square = m == 1024 && (k == 4096 || k == 12288) && (n == 4096 || n == 12288);
         const bool large = m >= 256;
-        run(square ? "tensor_dot32_mma_16x16" : large ? "tensor_dot32_mma_8sg" : "tensor_dot32_mma", {rows.packed, matrix, y},
-            {unsigned(padded), k, n, m}, padded * n * (square ? 1 : large ? 2 : 4), large ? 256 : 512, 0, 0, {}, offset);
+        run(square  ? "tensor_dot32_mma_16x16"
+            : large ? "tensor_dot32_mma_8sg"
+                    : "tensor_dot32_mma",
+            {rows.packed, matrix, y},
+            {unsigned(padded), k, n, m},
+            padded * n *
+                (square  ? 1
+                 : large ? 2
+                         : 4),
+            large ? 256 : 512,
+            0,
+            0,
+            {},
+            offset);
         return y;
     }
     // A packed input can feed both projections. The intermediate is never
     // exposed as row-major and remains leased until down has consumed it.
-    View dot32_mma_swiglu_down(const Dot32MmaRows& rows, View gate, const Dot32Matrix& up,
-                               const Dot32Matrix& down) {
+    View dot32_mma_swiglu_down(const Dot32MmaRows& rows, View gate, const Dot32Matrix& up, const Dot32Matrix& down) {
         unsigned m = rows.rows, k = rows.width, n = up.n;
         auto valid = [](const Dot32Matrix& w) {
             return w.packed && w.offset % 4 == 0 && w.offset <= w.packed->length() &&
                    size_t(w.n) * w.k * 2 <= w.packed->length() - w.offset;
         };
-        ensure(m == 1024 && k == 4096 && n == 12288 && up.k == k && down.k == n && down.n == k &&
-                   valid(up) && valid(down) && rows.packed && rows.packed->length() == size_t(m) * k * 2 &&
-                   gate && gate->length() == size_t(m) * n * 2, "Invalid ordered SwiGLU projection");
+        ensure(m == 1024 && k == 4096 && n == 12288 && up.k == k && down.k == n && down.n == k && valid(up) &&
+                   valid(down) && rows.packed && rows.packed->length() == size_t(m) * k * 2 && gate &&
+                   gate->length() == size_t(m) * n * 2,
+               "Invalid ordered SwiGLU projection");
         prepare_silu_table();
         auto packed = temp(size_t(m) * n * 2);
-        run("tensor_dot32_mma_swiglu_pack", {rows.packed, up.packed, packed, gate, silu_table},
-            {m, k, n, m}, m / 16 * (n / 24) * 256, 256, 0, 0, {}, up.offset);
+        run("tensor_dot32_mma_swiglu_pack",
+            {rows.packed, up.packed, packed, gate, silu_table},
+            {m, k, n, m},
+            m / 16 * (n / 24) * 256,
+            256,
+            0,
+            0,
+            {},
+            up.offset);
         auto y = temp(size_t(m) * k * 2);
-        run("tensor_dot32_mma_16x16", {packed, down.packed, y}, {m, n, k, m},
-            m * k, 256, 0, 0, {}, down.offset);
+        run("tensor_dot32_mma_16x16", {packed, down.packed, y}, {m, n, k, m}, m * k, 256, 0, 0, {}, down.offset);
         return y;
     }
     View project_dot32(View x, const ProjectionWeight& w, unsigned m, unsigned k, unsigned n, View skip = {},
                        Dot32Rows* reuse = nullptr, bool wide_rows = false) {
-        if (w.scales) check_q4(w, k, n);
-        ensure(m && k && n && x && w.view && w.offset % 4 == 0 &&
-                   size_t(m) * k <= UINT32_MAX && size_t(n) * k <= UINT32_MAX && size_t(m) * n <= UINT32_MAX &&
-                   x->length() >= size_t(m) * k * 2 && w.offset <= w.view->length() &&
-                   (w.scales || w.view->length() - w.offset >= size_t(n) * k * 2) &&
-                   (!skip || skip->length() >= size_t(m) * n * 2), "Invalid ordered dot projection");
+        if (w.scales) {
+            check_q4(w, k, n);
+        }
+        ensure(m && k && n && x && w.view && w.offset % 4 == 0 && size_t(m) * k <= UINT32_MAX &&
+                   size_t(n) * k <= UINT32_MAX && size_t(m) * n <= UINT32_MAX && x->length() >= size_t(m) * k * 2 &&
+                   w.offset <= w.view->length() && (w.scales || w.view->length() - w.offset >= size_t(n) * k * 2) &&
+                   (!skip || skip->length() >= size_t(m) * n * 2),
+               "Invalid ordered dot projection");
         auto y = temp(size_t(m) * n * 2);
-        const bool m16 = wide_rows && w.scales && m % 16 == 0 && m >= 64 && n >= 4096 && n % 2 == 0 &&
-                         (k == 4096 || k == 12288);
+        const bool m16 =
+            wide_rows && w.scales && m % 16 == 0 && m >= 64 && n >= 4096 && n % 2 == 0 && (k == 4096 || k == 12288);
         const unsigned rows = m16 ? 16 : w.scales ? 8 : 4;
         const bool paired = w.scales && m % rows == 0 && n % 2 == 0;
         const char* kernel = w.scales ? "tensor_q4_dot32" : "tensor_bf16_dot32";
         const unsigned cols = m16 ? 3 : paired ? 2 : 1;
         const size_t groups = ((size_t(m) + rows - 1) / rows) * ((size_t(n) + cols - 1) / cols);
-        if (paired) kernel = "tensor_q4_dot32_x2";
+        if (paired) {
+            kernel = "tensor_q4_dot32_x2";
+        }
         if (paired && m >= 64 && (k == 4096 || k == 12288) && n >= 4096) {
             Dot32Rows local;
             auto& rows4 = reuse ? *reuse : local;
@@ -280,7 +327,13 @@ struct ImageTensor : VisionTensor {
         }
         run(kernel,
             {x, w.view, y, skip ? skip : x, w.scales ? w.scales : x, w.biases ? w.biases : x},
-            {m, k, n, unsigned(bool(skip))}, groups * 32, 32, 0, 0, {}, w.offset);
+            {m, k, n, unsigned(bool(skip))},
+            groups * 32,
+            32,
+            0,
+            0,
+            {},
+            w.offset);
         return y;
     }
     static void check_q4(const ProjectionWeight& w, unsigned k, unsigned n) {
@@ -313,21 +366,28 @@ struct ImageTensor : VisionTensor {
     // epilogues and offline panels still require full stripes of 128-row tiles.
     static bool use_q4_tiles(unsigned m, unsigned k, unsigned n, bool allow_single = false) {
         const auto mode = std::getenv("KS_VISION_MPP");
-        return ((allow_single && m == 64) || (m >= 1024 && m % 512 == 0)) &&
-               (k == 4096 || k == 12288) && (n == 4096 || n == 12288) &&
-               (!mode || *mode == '1') && !std::getenv("KS_VISION_TILE");
+        return ((allow_single && m == 64) || (m >= 1024 && m % 512 == 0)) && (k == 4096 || k == 12288) &&
+               (n == 4096 || n == 12288) && (!mode || *mode == '1') && !std::getenv("KS_VISION_TILE");
     }
-    void q4_tile(const char* kernel, View x, const ProjectionWeight& w, View y, unsigned m, unsigned k,
-                 unsigned n, View gate = {}, unsigned offset = 0) {
+    void q4_tile(const char* kernel, View x, const ProjectionWeight& w, View y, unsigned m, unsigned k, unsigned n,
+                 View gate = {}, unsigned offset = 0) {
         check_q4(w, k, n);
         ensure(x && y && size_t(m) * k <= UINT32_MAX && size_t(m) * n <= UINT32_MAX &&
                    x->length() >= size_t(m) * k * 2 && y->length() == size_t(m) * n * 2 &&
-                   (!gate || gate->length() >= (size_t(offset) + n) * 2), "MLX Q4 tile extent");
+                   (!gate || gate->length() >= (size_t(offset) + n) * 2),
+               "MLX Q4 tile extent");
         // Both layouts use four threads per output column.
         const unsigned tile_rows = m == 64 ? 64 : 128;
         const unsigned threads = m == 64 ? 64 : 128;
-        run(kernel, {x, w.view, w.scales, w.biases, y, gate ? gate : x}, {m, k, n, offset},
-            size_t(m / tile_rows) * n * 4, threads, 0, 0, {}, w.offset);
+        run(kernel,
+            {x, w.view, w.scales, w.biases, y, gate ? gate : x},
+            {m, k, n, offset},
+            size_t(m / tile_rows) * n * 4,
+            threads,
+            0,
+            0,
+            {},
+            w.offset);
     }
     // Panel32 stores one copy of each projection. The output operand selects
     // plain projection, in-place SwiGLU, or the modulated residual update.
@@ -460,8 +520,15 @@ struct ImageTensor : VisionTensor {
                            x->length() >= size_t(m) * k * 2 && up.offset / 4 + size_t(n) * k / 8 <= UINT32_MAX,
                        "Q4 SwiGLU extent");
                 auto y = temp(size_t(m) * n * 2);
-                run("tensor_q4_swiglu", {x, gate.view, gate.scales, gate.biases, up.view, up.scales, up.biases, y},
-                    {m, k, n, unsigned(up.offset / 4)}, size_t(m / 128) * (n / 16) * 128, 128, 0, 0, {}, gate.offset);
+                run("tensor_q4_swiglu",
+                    {x, gate.view, gate.scales, gate.biases, up.view, up.scales, up.biases, y},
+                    {m, k, n, unsigned(up.offset / 4)},
+                    size_t(m / 128) * (n / 16) * 128,
+                    128,
+                    0,
+                    0,
+                    {},
+                    gate.offset);
                 return y;
             }
             auto y = project_weight(x, gate, m, k, n);
@@ -483,8 +550,15 @@ struct ImageTensor : VisionTensor {
             !std::getenv("KS_VISION_TILE") && size_t(m) * n <= UINT32_MAX &&
             up.offset / 2 + size_t(n) * k <= UINT32_MAX) {
             auto y = temp(size_t(m) * n * 2);
-            run("tensor_swiglu_mpp4096", {x, gate.view, up.view, y}, {n, unsigned(up.offset / 2)},
-                size_t(m / 64) * (n / 32) * 128, 128, 0, 0, {}, gate.offset);
+            run("tensor_swiglu_mpp4096",
+                {x, gate.view, up.view, y},
+                {n, unsigned(up.offset / 2)},
+                size_t(m / 64) * (n / 32) * 128,
+                128,
+                0,
+                0,
+                {},
+                gate.offset);
             return y;
         }
         auto y = project(x, gate.view, m, k, n, 0, {}, {}, gate.offset);
@@ -508,7 +582,8 @@ struct ImageTensor : VisionTensor {
     }
     View rms_ordered(View x, View gain, unsigned rows, unsigned width) {
         ensure((width == 128 || width == 4096) && x && gain && rows && rows <= UINT32_MAX / width &&
-                   x->length() >= size_t(rows) * width * 2 && gain->length() >= width * 2, "Ordered RMS extent");
+                   x->length() >= size_t(rows) * width * 2 && gain->length() >= width * 2,
+               "Ordered RMS extent");
         auto y = temp(size_t(rows) * width * 2);
         const unsigned threads = width == 128 ? 32 : 256;
         run("tensor_rms_ordered", {x, gain, y}, {width, threads}, size_t(rows) * threads, threads);
@@ -614,16 +689,23 @@ struct ImageTensor : VisionTensor {
             if (dense && m >= 256 && cached) {
                 const size_t bytes = size_t(m + cached) * kvheads * 256;
                 auto keys = temp(bytes), values = temp(bytes);
-                run("tensor_sdpa128_pack_kv", {kv.k, kv.v, prefix.k, prefix.v, keys, values},
-                    {cached, kvheads, m + cached, 0}, bytes / 8);
+                run("tensor_sdpa128_pack_kv",
+                    {kv.k, kv.v, prefix.k, prefix.v, keys, values},
+                    {cached, kvheads, m + cached, 0},
+                    bytes / 8);
                 const bool pair = m == 1024;
-                run(pair ? "tensor_sdpa128_ordered_pair" : "tensor_sdpa128_ordered_dense", {q, keys, values, y},
-                    {heads, kvheads, m + cached, m}, m * heads * (pair ? 16 : 32), 32);
+                run(pair ? "tensor_sdpa128_ordered_pair" : "tensor_sdpa128_ordered_dense",
+                    {q, keys, values, y},
+                    {heads, kvheads, m + cached, m},
+                    m * heads * (pair ? 16 : 32),
+                    32);
                 return y;
             }
             run(m + cached > 128 ? "tensor_sdpa128_ordered_long" : "tensor_sdpa128_ordered",
                 {q, kv.k, kv.v, ends, y, cached ? prefix.k : kv.k, cached ? prefix.v : kv.v},
-                {heads, kvheads, m + cached, (cached << 1) | unsigned(four_lane)}, m * heads * 32, 32);
+                {heads, kvheads, m + cached, (cached << 1) | unsigned(four_lane)},
+                m * heads * 32,
+                32);
             return y;
         }
         // Opt-in only. QK and block softmax reduce in a different order than dense4.
@@ -631,7 +713,9 @@ struct ImageTensor : VisionTensor {
         if (dense && m % 32 == 0 && mma && *mma == '1') {
             run("tensor_prefix_sdpa128_mma",
                 {q, kv.k, kv.v, cached ? prefix.k : kv.k, cached ? prefix.v : kv.v, y},
-                {heads, kvheads, cached, m}, m / 32 * heads * 128, 128);
+                {heads, kvheads, cached, m},
+                m / 32 * heads * 128,
+                128);
             return y;
         }
         if (dense && m % 4 == 0) {
@@ -656,16 +740,24 @@ struct ImageTensor : VisionTensor {
             return w * h;
         }
     };
-    void copy_rect(const Raster& src, unsigned sx, unsigned sy, const Raster& dst, unsigned dx, unsigned dy,
-                   unsigned w, unsigned h) {
+    void copy_rect(const Raster& src, unsigned sx, unsigned sy, const Raster& dst, unsigned dx, unsigned dy, unsigned w,
+                   unsigned h) {
         auto fits = [&](const Raster& a, unsigned x, unsigned y) {
             return a.x && w && h && a.c && w <= a.w && h <= a.h && x <= a.w - w && y <= a.h - h &&
                    size_t(a.w) * a.h <= UINT32_MAX / a.c && size_t(a.rows()) * a.c * 4 == a.x->length();
         };
         ensure(fits(src, sx, sy) && fits(dst, dx, dy) && src.c == dst.c && src.x.storage != dst.x.storage,
                "Invalid raster copy");
-        run("tensor_copy_rect_u32", {src.x, dst.x}, {w * src.c, src.w * src.c, dst.w * dst.c},
-            w * h * src.c, 128, 0, size_t(dy * dst.w + dx) * dst.c * 4, {}, 0, size_t(sy * src.w + sx) * src.c * 4);
+        run("tensor_copy_rect_u32",
+            {src.x, dst.x},
+            {w * src.c, src.w * src.c, dst.w * dst.c},
+            w * h * src.c,
+            128,
+            0,
+            size_t(dy * dst.w + dx) * dst.c * 4,
+            {},
+            0,
+            size_t(sy * src.w + sx) * src.c * 4);
     }
     enum class Sampling : unsigned {
         same,
@@ -711,11 +803,10 @@ struct ImageTensor : VisionTensor {
         const size_t offset = binding.offset;
         const size_t bytes = size_t(n) * a.c * k * k * sizeof(float);
         ensure(a.w && a.h && a.h <= 65535 && a.c && n && n % 4 == 0 && (k == 1 || k == 3) &&
-                   (mode == Sampling::same || mode == Sampling::up) &&
-                   weight && !binding.scales && offset % sizeof(float) == 0 && offset <= weight->length() &&
+                   (mode == Sampling::same || mode == Sampling::up) && weight && !binding.scales &&
+                   offset % sizeof(float) == 0 && offset <= weight->length() &&
                    (binding.mapped ? bytes <= weight->length() - offset : bytes == weight->length() - offset) &&
-                   bias->length() == n * 4 &&
-                   a.x->length() == size_t(a.w) * a.h * a.c * 4,
+                   bias->length() == n * 4 && a.x->length() == size_t(a.w) * a.h * a.c * 4,
                "Ordered Conv2D extent");
         const unsigned up = mode == Sampling::up, w = a.w << up, h = a.h << up;
         auto y = temp(size_t(w) * h * n * 4);
@@ -731,14 +822,18 @@ struct ImageTensor : VisionTensor {
             const bool narrow = n == 1152 && w == 16;
             const unsigned simds = n == 1152 ? 4 : 6;
             const unsigned outputs = (narrow ? 32 : 48) * simds;
-            run(narrow     ? "tensor_conv3_up_1152_small_ordered_f32"
+            run(narrow      ? "tensor_conv3_up_1152_small_ordered_f32"
                 : n == 1152 ? "tensor_conv3_up_1152_ordered_f32"
                 : n == 576  ? "tensor_conv3_up_576_ordered_f32"
                             : "tensor_conv3_up_288_ordered_f32",
                 {a.x, weight, bias, y},
                 {w, h, a.c},
                 size_t(w) * h / 16 * (n / outputs) * simds * 32,
-                simds * 32, 0, 0, {}, offset);
+                simds * 32,
+                0,
+                0,
+                {},
+                offset);
             return {y, w, h, n};
         }
         if (direct && !up && wide && w == h) {
@@ -747,19 +842,27 @@ struct ImageTensor : VisionTensor {
                 {a.x, weight, bias, y},
                 {w, h, a.c},
                 size_t(h) * (n / (8 * w)) * 128,
-                128, 0, 0, {}, offset);
+                128,
+                0,
+                0,
+                {},
+                offset);
             return {y, w, h, n};
         }
         if (direct && !up && small && w % 16 == 0) {
             const unsigned outputs = n == 576 ? 192 : 144;
             const unsigned threads = n == 576 ? 256 : 96;
-            run(n == 576 ? "tensor_conv3_576_ordered_f32"
+            run(n == 576   ? "tensor_conv3_576_ordered_f32"
                 : n == 288 ? "tensor_conv3_288_ordered_f32"
                            : "tensor_conv3_144_ordered_f32",
                 {a.x, weight, bias, y},
                 {w, h, a.c},
                 size_t(w) * h / 16 * (n / outputs) * threads,
-                threads, 0, 0, {}, offset);
+                threads,
+                0,
+                0,
+                {},
+                offset);
             return {y, w, h, n};
         }
         auto packed = weight;
@@ -768,7 +871,13 @@ struct ImageTensor : VisionTensor {
             run(ohwi && k > 1 ? "tensor_pack_ohwi_ordered_f32" : "tensor_pack_hwio_f32",
                 {weight, packed},
                 {a.c * k * k, n, 1, 0},
-                bytes / 4, 128, 0, 0, {}, 0, offset);
+                bytes / 4,
+                128,
+                0,
+                0,
+                {},
+                0,
+                offset);
         }
         // Pointwise inputs are already dense NHWC rows. No lowering is needed.
         if (!up && k == 1 && a.c % 8 == 0 && n % 16 == 0 && n < 65536 && a.rows() % 16 == 0) {
@@ -806,7 +915,9 @@ struct ImageTensor : VisionTensor {
                         size_t(count) * n / 8,
                         64,
                         0,
-                        size_t(start) * n * sizeof(float), {}, offset);
+                        size_t(start) * n * sizeof(float),
+                        {},
+                        offset);
                     continue;
                 }
                 run("tensor_conv2d_ordered_mma_f32",
@@ -863,9 +974,11 @@ struct ImageTensor : VisionTensor {
             constexpr unsigned slab = 256;
             auto scores = temp(size_t(slab) * n * 4);
             for (unsigned start = 0; start < n; start += slab) {
-                run("tensor_spatial_slab_f32", {qkv.x, y, scores},
+                run("tensor_spatial_slab_f32",
+                    {qkv.x, y, scores},
                     {n, d, std::bit_cast<unsigned>(float(1.0 / std::sqrt(double(d)))), start},
-                    std::min(slab, n - start) * 32, 32);
+                    std::min(slab, n - start) * 32,
+                    32);
             }
         } else if (ordered) {
             run("tensor_spatial_ordered_f32",

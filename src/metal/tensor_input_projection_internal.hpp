@@ -22,8 +22,8 @@ MetalMatvec::rms_project_packed_group_impl(const MetalVector& input, const Metal
     bool submitted = false, input_rejected = false;
     detail::SubmissionIsolation isolation(impl_ ? &impl_->failed : nullptr, submitted);
     auto result = attempt([&] {
-        require(impl_ && !impl_->failed && input.impl_ && input.impl_->context == impl_ &&
-                    weight.impl_ && weight.impl_->context == impl_ && weight.size() == input.size(),
+        require(impl_ && !impl_->failed && input.impl_ && input.impl_->context == impl_ && weight.impl_ &&
+                    weight.impl_->context == impl_ && weight.size() == input.size(),
                 ErrorCode::invalid_argument,
                 "Metal input projection group ownership/state");
         require(std::isfinite(epsilon) && epsilon > 0,
@@ -39,12 +39,12 @@ MetalMatvec::rms_project_packed_group_impl(const MetalVector& input, const Metal
         const uint64_t certificate_bytes = certificate ? 64 : 0;
         /** @brief 完整投影原参数及分配计划；不复用量化结果或改变原native选择。 */
         struct Plan {
-            const MetalMatrix::Impl* matrix; ///< 同上下文不可变权重。
+            const MetalMatrix::Impl* matrix;           ///< 同上下文不可变权重。
             detail::PackedProjectionParameters params; ///< 原完整行范围和格式。
-            DType activation;                ///< 临时 Q8 激活格式。
-            uint64_t temporary_bytes;        ///< 本投影独占Q8临时激活。
-            uint64_t output_bytes;           ///< 全部输出行。
-            bool native = false;             ///< 与原串行预算/能力选择一致。
+            DType activation;                          ///< 临时 Q8 激活格式。
+            uint64_t temporary_bytes;                  ///< 本投影独占Q8临时激活。
+            uint64_t output_bytes;                     ///< 全部输出行。
+            bool native = false;                       ///< 与原串行预算/能力选择一致。
         };
         std::vector<Plan> plans;
         plans.reserve(matrices.size());

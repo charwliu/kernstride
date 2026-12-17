@@ -19,11 +19,14 @@ kernel void tensor_image_q4_gather(device const uint* ids [[buffer(0)]], device 
 }
 
 // Full DiT tiles only. Keep each dequantized panel local across all query rows.
-#define IMAGE_Q4_ARGS device bfloat* input [[buffer(0)]], device const uint* codes [[buffer(1)]], \
-    device const bfloat* scales [[buffer(2)]], device const bfloat* biases [[buffer(3)]], \
-    device bfloat* out [[buffer(4)]], device const bfloat* gate [[buffer(5)]], constant uint4& p [[buffer(7)]], \
-    uint tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-template<int Post, bool Packed = false, int M = 128>
+#define IMAGE_Q4_ARGS                                                                                                  \
+    device bfloat *input [[buffer(0)]], device const uint *codes [[buffer(1)]],                                        \
+        device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],                          \
+        device bfloat *out [[buffer(4)]], device const bfloat *gate [[buffer(5)]], constant uint4 &p [[buffer(7)]],    \
+        uint tile [[threadgroup_position_in_grid]]                                                                     \
+        ,                                                                                                              \
+        uint tid [[thread_index_in_threadgroup]]
+template <int Post, bool Packed = false, int M = 128>
 kernel void image_q4_tile(IMAGE_Q4_ARGS) {
     using namespace mpp::tensor_ops;
     // Each panel spans two independent 64-value quantization groups.
@@ -37,11 +40,14 @@ kernel void image_q4_tile(IMAGE_Q4_ARGS) {
     const uint r = (tile / (cols * stripe) * stripe + tile % stripe) * M, c = tile / stripe % cols * N;
     auto input_rows = tensor(input + r * k, dextents<int, 2>{int(k), M}, array<int, 2>{1, int(k)});
     using B = tensor<threadgroup bfloat, extents<int, K, N>, tensor_inline>;
-    constexpr auto desc = matmul2d_descriptor(M, N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc =
+        matmul2d_descriptor(M, N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<S>> op;
     auto a = input_rows.template slice<K, M>(0, 0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a), B, float>();
-    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
+    for (uint i = 0; i < acc.get_capacity(); ++i) {
+        acc[i] = 0.f;
+    }
     for (uint base = 0; base < k; base += K) {
         // Alternate storage so the next iteration cannot overwrite an in-flight panel.
         threadgroup bfloat* panel = panels + (Packed ? (base / K % 2) * N * K : 0);
@@ -69,33 +75,47 @@ kernel void image_q4_tile(IMAGE_Q4_ARGS) {
         auto left = input_rows.template slice<K, M>(base, 0);
         B b(panel, extents<int, K, N>{});
         op.run(left, b, acc);
-        if constexpr (!Packed) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (!Packed) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    for (uint i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) {
-        auto xy = acc.get_multidimensional_index(i);
-        uint col = c + xy[0], idx = (r + xy[1]) * n + col;
-        float v = rounded(acc[i] + 0.f);
-        if constexpr (Post == 1) {
-            float g = rotary_bf16(tanh(float(gate[p.w + col])));
-            out[idx] = bfloat(float(out[idx]) + rotary_bf16(g * v));
-        } else if constexpr (Post == 2) {
-            // The previous projection left the BF16 gate in this output tile.
-            float g = out[idx];
-            out[idx] = bfloat(rounded(g / (1 + exp(-g))) * v);
-        } else {
-            out[idx] = bfloat(v);
+    for (uint i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto xy = acc.get_multidimensional_index(i);
+            uint col = c + xy[0], idx = (r + xy[1]) * n + col;
+            float v = rounded(acc[i] + 0.f);
+            if constexpr (Post == 1) {
+                float g = rotary_bf16(tanh(float(gate[p.w + col])));
+                out[idx] = bfloat(float(out[idx]) + rotary_bf16(g * v));
+            } else if constexpr (Post == 2) {
+                // The previous projection left the BF16 gate in this output tile.
+                float g = out[idx];
+                out[idx] = bfloat(rounded(g / (1 + exp(-g))) * v);
+            } else {
+                out[idx] = bfloat(v);
+            }
         }
     }
 }
-template [[host_name("image_q4_project64")]] kernel void image_q4_tile<0, false, 64>(IMAGE_Q4_ARGS);
-template [[host_name("image_q4_project")]] kernel void image_q4_tile<0>(IMAGE_Q4_ARGS);
-template [[host_name("image_q4_gated")]] kernel void image_q4_tile<1>(IMAGE_Q4_ARGS);
-template [[host_name("image_q4_swiglu")]] kernel void image_q4_tile<2>(IMAGE_Q4_ARGS);
-template [[host_name("image_panel_q4")]] kernel void image_q4_tile<0, true>(IMAGE_Q4_ARGS);
-template [[host_name("image_panel_q4_swiglu")]] kernel void image_q4_tile<2, true>(IMAGE_Q4_ARGS);
+template [[host_name("image_q4_project64")]]
+kernel void image_q4_tile<0, false, 64>(IMAGE_Q4_ARGS);
+template [[host_name("image_q4_project")]]
+kernel void image_q4_tile<0>(IMAGE_Q4_ARGS);
+template [[host_name("image_q4_gated")]]
+kernel void image_q4_tile<1>(IMAGE_Q4_ARGS);
+template [[host_name("image_q4_swiglu")]]
+kernel void image_q4_tile<2>(IMAGE_Q4_ARGS);
+template [[host_name("image_panel_q4")]]
+kernel void image_q4_tile<0, true>(IMAGE_Q4_ARGS);
+template [[host_name("image_panel_q4_swiglu")]]
+kernel void image_q4_tile<2, true>(IMAGE_Q4_ARGS);
 #undef IMAGE_Q4_ARGS
 
-#define IMAGE_PANEL_ARGS device bfloat* x [[buffer(0)]],device bfloat* w [[buffer(1)]],device bfloat* y [[buffer(2)]],device bfloat* gate [[buffer(3)]],constant uint4& p [[buffer(7)]],uint tile [[threadgroup_position_in_grid]]
+#define IMAGE_PANEL_ARGS                                                                                               \
+    device bfloat *x [[buffer(0)]], device bfloat *w [[buffer(1)]], device bfloat *y [[buffer(2)]],                    \
+        device bfloat *gate [[buffer(3)]], constant uint4 &p [[buffer(7)]]                                             \
+                                           ,                                                                           \
+        uint tile [[threadgroup_position_in_grid]]
 inline void image_panel_store(device bfloat* y, device const bfloat* gate, uint4 p, uint row, uint col, float value) {
     uint index = row * p.y + col;
     float v = rounded(value + 0.f);
@@ -128,8 +148,10 @@ kernel void image_panel(IMAGE_PANEL_ARGS) {
         }
     }
 }
-template [[host_name("image_panel4096")]] kernel void image_panel<4096>(IMAGE_PANEL_ARGS);
-template [[host_name("image_panel12288")]] kernel void image_panel<12288>(IMAGE_PANEL_ARGS);
+template [[host_name("image_panel4096")]]
+kernel void image_panel<4096>(IMAGE_PANEL_ARGS);
+template [[host_name("image_panel12288")]]
+kernel void image_panel<12288>(IMAGE_PANEL_ARGS);
 #undef IMAGE_PANEL_ARGS
 
 // G64 gate and up share the input tile. Only the final BF16 product leaves the group.
@@ -147,11 +169,14 @@ kernel void tensor_q4_swiglu(device bfloat* input [[buffer(0)]], device const ui
     auto rows = tensor(input + r * k, dextents<int, 2>{int(k), M}, array<int, 2>{1, int(k)});
     using Panel = tensor<threadgroup bfloat, extents<int, K, 2 * N>, tensor_inline>;
     Panel g(gp, extents<int, K, 2 * N>{});
-    constexpr auto desc = matmul2d_descriptor(M, 2 * N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc =
+        matmul2d_descriptor(M, 2 * N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<S>> op;
     using Left = decltype(rows.template slice<K, M>(0, 0));
     auto ga = op.template get_destination_cooperative_tensor<Left, Panel, float>();
-    for (uint i = 0; i < ga.get_capacity(); ++i) ga[i] = 0.f;
+    for (uint i = 0; i < ga.get_capacity(); ++i) {
+        ga[i] = 0.f;
+    }
     up += p.w;
     for (uint base = 0; base < k; base += K) {
 #pragma unroll
@@ -173,16 +198,22 @@ kernel void tensor_q4_swiglu(device bfloat* input [[buffer(0)]], device const ui
     }
     // Reuse the dead weight panel to pair columns independently of MPP lane layout.
     threadgroup bfloat* values = gp;
-    for (uint i = 0; i < ga.get_capacity(); ++i) if (ga.is_valid_element(i)) {
-        auto xy = ga.get_multidimensional_index(i);
-        if (xy[0] < N) values[xy[1] * N + xy[0]] = bfloat(ga[i] + 0.f);
+    for (uint i = 0; i < ga.get_capacity(); ++i) {
+        if (ga.is_valid_element(i)) {
+            auto xy = ga.get_multidimensional_index(i);
+            if (xy[0] < N) {
+                values[xy[1] * N + xy[0]] = bfloat(ga[i] + 0.f);
+            }
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < ga.get_capacity(); ++i) if (ga.is_valid_element(i)) {
-        auto xy = ga.get_multidimensional_index(i);
-        if (xy[0] >= N) {
-            float v = values[xy[1] * N + xy[0] - N];
-            out[(r + xy[1]) * n + c + xy[0] - N] = bfloat(rounded(v / (1 + exp(-v))) * rounded(ga[i] + 0.f));
+    for (uint i = 0; i < ga.get_capacity(); ++i) {
+        if (ga.is_valid_element(i)) {
+            auto xy = ga.get_multidimensional_index(i);
+            if (xy[0] >= N) {
+                float v = values[xy[1] * N + xy[0] - N];
+                out[(r + xy[1]) * n + c + xy[0] - N] = bfloat(rounded(v / (1 + exp(-v))) * rounded(ga[i] + 0.f));
+            }
         }
     }
 }
@@ -202,15 +233,19 @@ kernel void tensor_image_q4(device const bfloat* input [[buffer(0)]], device con
     uint y = ((lane / 4) & 4) + ((lane / 2) % 4), x = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     using BF = simdgroup_matrix<bfloat, 8, 8>;
     simdgroup_float8x8 acc[2][4];
-    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 4; ++j)
-        acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 4; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.f);
+        }
+    }
     for (uint base = 0; base < k; base += 64) {
         for (uint t = tid; t < 256; t += 128) {
             // Prefix and non-tile-aligned rows read the same offline panels.
             if (p.w & 16) {
                 auto w = reinterpret_cast<device const bfloat*>(codes);
-                for (uint j = 0; j < 8; ++j)
+                for (uint j = 0; j < 8; ++j) {
                     panel[t / 8 * stride + t % 8 * 8 + j] = w[c * k + (base + t % 8 * 8 + j) * 32 + t / 8];
+                }
                 continue;
             }
             uint word;
@@ -244,27 +279,34 @@ kernel void tensor_image_q4(device const bfloat* input [[buffer(0)]], device con
             for (uint j = 0; j < 4; ++j) {
                 BF b;
                 simdgroup_load(b, panel + j * 8 * stride + d, stride, ulong2(0), true);
-                for (uint i = 0; i < 2; ++i)
+                for (uint i = 0; i < 2; ++i) {
                     simdgroup_multiply_accumulate(acc[i][j], a[i], b, acc[i][j]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 4; ++j) for (uint z = 0; z < 2; ++z) {
-        uint row = r + y + i * 8, col = c + x + j * 8 + z;
-        if (row < m && col < n) {
-            uint idx = row * n + col;
-            float v = rounded(acc[i][j].thread_elements()[z] + ((p.w & 8) ? float(bias[col]) : 0.f));
-            out[idx] = bfloat(activate(v, p.w & 3) + ((p.w & 4) ? float(skip[idx]) : 0.f));
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 4; ++j) {
+            for (uint z = 0; z < 2; ++z) {
+                uint row = r + y + i * 8, col = c + x + j * 8 + z;
+                if (row < m && col < n) {
+                    uint idx = row * n + col;
+                    float v = rounded(acc[i][j].thread_elements()[z] + ((p.w & 8) ? float(bias[col]) : 0.f));
+                    out[idx] = bfloat(activate(v, p.w & 3) + ((p.w & 4) ? float(skip[idx]) : 0.f));
+                }
+            }
         }
     }
 }
 
 // DiT attention and MLP outputs. Each tile owns its residual elements in place.
-#define GATED_ARGS device bfloat* input [[buffer(0)]], device bfloat* weights [[buffer(1)]], \
-    device const bfloat* gate [[buffer(2)]], device bfloat* x [[buffer(3)]], \
-    constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]]
-template<int K, int N>
+#define GATED_ARGS                                                                                                     \
+    device bfloat *input [[buffer(0)]], device bfloat *weights [[buffer(1)]], device const bfloat *gate [[buffer(2)]], \
+        device bfloat *x [[buffer(3)]], constant uint4 &p [[buffer(7)]]                                                \
+                                        ,                                                                              \
+        uint tile [[threadgroup_position_in_grid]]
+template <int K, int N>
 kernel void tensor_gated_mpp(GATED_ARGS) {
     using namespace mpp::tensor_ops;
     constexpr int M = 64, cols = 4096 / N;
@@ -277,16 +319,20 @@ kernel void tensor_gated_mpp(GATED_ARGS) {
     matmul2d<desc, execution_simdgroups<4>> op;
     auto acc = op.template get_destination_cooperative_tensor<A, B, float>();
     op.run(a, b, acc);
-    for (uint i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) {
-        auto xy = acc.get_multidimensional_index(i);
-        uint col = c + xy[0], index = (r + xy[1]) * 4096 + col;
-        // Preserve the projection store, gate and product rounding boundaries.
-        float g = rounded(tanh(float(gate[p.x + col])));
-        x[index] = bfloat(float(x[index]) + rounded(g * rounded(acc[i] + 0.f)));
+    for (uint i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto xy = acc.get_multidimensional_index(i);
+            uint col = c + xy[0], index = (r + xy[1]) * 4096 + col;
+            // Preserve the projection store, gate and product rounding boundaries.
+            float g = rounded(tanh(float(gate[p.x + col])));
+            x[index] = bfloat(float(x[index]) + rounded(g * rounded(acc[i] + 0.f)));
+        }
     }
 }
-template [[host_name("tensor_gated_mpp4096")]] kernel void tensor_gated_mpp<4096, 64>(GATED_ARGS);
-template [[host_name("tensor_gated_mpp12288")]] kernel void tensor_gated_mpp<12288, 32>(GATED_ARGS);
+template [[host_name("tensor_gated_mpp4096")]]
+kernel void tensor_gated_mpp<4096, 64>(GATED_ARGS);
+template [[host_name("tensor_gated_mpp12288")]]
+kernel void tensor_gated_mpp<12288, 32>(GATED_ARGS);
 #undef GATED_ARGS
 
 // Bias-free BF16 SwiGLU. Keep both projection results local to the tile.
@@ -308,11 +354,13 @@ kernel void tensor_swiglu_mpp4096(device bfloat* input [[buffer(0)]], device bfl
     auto rhs = op.template get_destination_cooperative_tensor<A, B, float>();
     op.run(a, g, lhs);
     op.run(a, u, rhs);
-    for (uint i = 0; i < rhs.get_capacity(); ++i) if (rhs.is_valid_element(i)) {
-        auto xy = rhs.get_multidimensional_index(i);
-        // Preserve both projection stores and the SiLU rounding before multiplication.
-        float v = rounded(lhs[i] + 0.f);
-        output[(r + xy[1]) * p.x + c + xy[0]] = bfloat(rounded(v / (1 + exp(-v))) * rounded(rhs[i] + 0.f));
+    for (uint i = 0; i < rhs.get_capacity(); ++i) {
+        if (rhs.is_valid_element(i)) {
+            auto xy = rhs.get_multidimensional_index(i);
+            // Preserve both projection stores and the SiLU rounding before multiplication.
+            float v = rounded(lhs[i] + 0.f);
+            output[(r + xy[1]) * p.x + c + xy[0]] = bfloat(rounded(v / (1 + exp(-v))) * rounded(rhs[i] + 0.f));
+        }
     }
 }
 
@@ -330,9 +378,10 @@ inline float ordered_inverse_root(float mean) {
 // BF16 LayerNorm, following ATen CPU RowwiseMoments (moments_utils.h).
 // Each group of 8 lanes handles 16 vectors. Merge four half-vectors
 // sequentially per pair of chunks, then fold equal-size pairs as a tree.
-kernel void tensor_layer_mod_ordered(device const bfloat* x [[buffer(0)]], device const bfloat* gain [[buffer(1)]],
-                                     device bfloat* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
-                                     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_layer_mod_ordered(device const bfloat* x [[buffer(0)]], device const bfloat* gain [[buffer(1)]],
+                         device bfloat* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
+                         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp reassociate(off) contract(off)
     x += row * 4096;
     y += row * 4096;
@@ -407,7 +456,9 @@ kernel void tensor_rms_ordered(device const bfloat* x [[buffer(0)]], device cons
         blocks[tid] = sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         sum = 0;
-        for (uint i = 0; i < 16; ++i) sum += blocks[i * 16 + lane % 16];
+        for (uint i = 0; i < 16; ++i) {
+            sum += blocks[i * 16 + lane % 16];
+        }
     } else {
         for (uint i = lane % 16; i < 128; i += 16) {
             float a = float(x[i]);
@@ -415,14 +466,17 @@ kernel void tensor_rms_ordered(device const bfloat* x [[buffer(0)]], device cons
         }
     }
     float partial = sum;
-    for (ushort i = 4; i < 16; i += 4)
+    for (ushort i = 4; i < 16; i += 4) {
         partial += simd_shuffle_xor(sum, i);
+    }
     float total = simd_broadcast(partial, 0);
-    for (ushort i = 1; i < 4; ++i)
+    for (ushort i = 1; i < 4; ++i) {
         total += simd_broadcast(partial, i);
+    }
     float scale = ordered_inverse_root(total / float(width) + 1e-6f);
-    for (uint i = tid; i < width; i += p.y)
+    for (uint i = tid; i < width; i += p.y) {
         y[i] = bfloat(rounded(float(x[i]) * scale) * float(gain[i]));
+    }
 }
 
 // Contiguous BF16 rows. The modulation vector is shared by all rows in a block.
@@ -476,11 +530,12 @@ kernel void tensor_rms_rope128(device const bfloat* x [[buffer(0)]], device cons
 }
 // One SIMD group owns eight query rows. Four groups reuse a 32-row KV tile.
 // Keep the prefix and image on separate tile boundaries for online softmax.
-kernel void tensor_prefix_sdpa128_mma(device bfloat* q [[buffer(0)]], device bfloat* k [[buffer(1)]],
-                                     device bfloat* v [[buffer(2)]], device bfloat* pk [[buffer(3)]],
-                                     device bfloat* pv [[buffer(4)]], device bfloat* out [[buffer(5)]],
-                                     constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]],
-                                     uint sg [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void
+tensor_prefix_sdpa128_mma(device bfloat* q [[buffer(0)]], device bfloat* k [[buffer(1)]],
+                          device bfloat* v [[buffer(2)]], device bfloat* pk [[buffer(3)]],
+                          device bfloat* pv [[buffer(4)]], device bfloat* out [[buffer(5)]],
+                          constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     constexpr int M = 8, N = 32, H = 128, groups = 4;
     const uint tiles = p.w / (M * groups), head = tile / tiles;
@@ -488,8 +543,8 @@ kernel void tensor_prefix_sdpa128_mma(device bfloat* q [[buffer(0)]], device bfl
     const uint qs = p.x * H, ks = p.y * H, off = head / (p.x / p.y) * H;
     alignas(16) threadgroup bfloat key[N * H], value[N * H];
     constexpr auto qkDesc = matmul2d_descriptor(M, N, H, false, true, false);
-    constexpr auto pvDesc = matmul2d_descriptor(M, H, N, false, false, true,
-                                               matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto pvDesc =
+        matmul2d_descriptor(M, H, N, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<qkDesc, execution_simdgroups<1>> qk;
     matmul2d<pvDesc, execution_simdgroups<1>> pvOp;
     auto query = qk.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
@@ -502,7 +557,9 @@ kernel void tensor_prefix_sdpa128_mma(device bfloat* q [[buffer(0)]], device bfl
     auto scores = qk.get_destination_cooperative_tensor<decltype(query), decltype(keys), float>();
     auto prob = pvOp.get_left_input_cooperative_tensor<float, bfloat, float>();
     auto acc = pvOp.get_destination_cooperative_tensor<decltype(prob), decltype(vals), float>();
-    for (uint j = 0; j < acc.get_capacity(); ++j) acc[j] = 0.f;
+    for (uint j = 0; j < acc.get_capacity(); ++j) {
+        acc[j] = 0.f;
+    }
     float peak = -INFINITY, mass = 0;
     const uint padded = (p.z + N - 1) / N * N;
     for (uint base = 0; base < padded + p.w; base += N) {
@@ -537,14 +594,18 @@ kernel void tensor_prefix_sdpa128_mma(device bfloat* q [[buffer(0)]], device bfl
         float scale = exp(peak - next), sum = 0;
         for (uint j = 0; j < scores.get_capacity(); ++j) {
             scores[j] = exp(scores[j] - next);
-            if (j % 2 == 1) sum += scores[j - 1] + scores[j];
+            if (j % 2 == 1) {
+                sum += scores[j - 1] + scores[j];
+            }
         }
         sum += simd_shuffle_xor(sum, 1);
         sum += simd_shuffle_xor(sum, 8);
         mass = mass * scale + sum;
         peak = next;
         if (simd_any(scale != 1.f)) {
-            for (uint j = 0; j < acc.get_capacity(); ++j) acc[j] *= scale;
+            for (uint j = 0; j < acc.get_capacity(); ++j) {
+                acc[j] *= scale;
+            }
         }
         prob = pvOp.get_left_input_cooperative_tensor<float, bfloat, float>(scores);
         if (tail) {
@@ -604,33 +665,34 @@ kernel void tensor_axis_rotate(device bfloat* x [[buffer(0)]], device const floa
     x[b] = bfloat(v * cs.x + u * cs.y);
 }
 // Keep the interleaved FP32 dot products and horizontal order of ARM BF16 GEMM.
-inline void store_dot32(float4 acc, device const bfloat* residual, device bfloat* output,
-                        uint4 p, uint row, uint col, uint lane) {
+inline void
+store_dot32(float4 acc, device const bfloat* residual, device bfloat* output, uint4 p, uint row, uint col, uint lane) {
     acc += simd_shuffle_xor(acc, 16);
     acc += simd_shuffle_xor(acc, 8);
     acc += simd_shuffle_xor(acc, 4);
     acc += simd_shuffle_xor(acc, 1);
     acc += simd_shuffle_xor(acc, 2);
-    if (lane == 0)
+    if (lane == 0) {
         for (uint j = 0; j < 4 && row + j < p.x; ++j) {
             uint index = (row + j) * p.z + col;
             // Match separate BF16 projection and residual stores in one dispatch.
             output[index] = p.w ? bfloat(rounded(acc[j]) + float(residual[index])) : bfloat(acc[j]);
         }
+    }
 }
 
-kernel void tensor_bf16_dot32(device const bfloat* input [[buffer(0)]],
-                               device const bfloat* weight [[buffer(1)]],
-                               device const bfloat* residual [[buffer(3)]],
-                               device bfloat* output [[buffer(2)]], constant uint4& p [[buffer(7)]],
-                               uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void tensor_bf16_dot32(device const bfloat* input [[buffer(0)]], device const bfloat* weight [[buffer(1)]],
+                              device const bfloat* residual [[buffer(3)]], device bfloat* output [[buffer(2)]],
+                              constant uint4& p [[buffer(7)]], uint group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
     uint row = group / p.z * 4, col = group % p.z;
     float4 acc = 0;
     for (uint k = lane; k < p.y; k += 32) {
         uint idx = col * p.y + k;
         float w = float(weight[idx]);
-        for (uint j = 0; j < 4; ++j)
+        for (uint j = 0; j < 4; ++j) {
             acc[j] = fma(float(input[min(row + j, p.x - 1) * p.y + k]), w, acc[j]);
+        }
     }
     store_dot32(acc, residual, output, p, row, col, lane);
 }
@@ -644,13 +706,14 @@ kernel void tensor_pack_rows4(device const bfloat* x [[buffer(0)]], device bfloa
 
 // Each G64 supplies two consecutive K iterations for each tile.
 // Round each decoded weight to BF16 before the two ordered FP32 FMAs.
-#define Q4_DOT32_ARGS device const bfloat* input [[buffer(0)]], \
-    device const uint* weight [[buffer(1)]], \
-    device const bfloat* scales [[buffer(4)]], device const bfloat* biases [[buffer(5)]], \
-    device const bfloat* residual [[buffer(3)]], \
-    device bfloat* output [[buffer(2)]], constant uint4& p [[buffer(7)]], \
-    uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-template<uint cols, bool packed = false, uint rows = 8>
+#define Q4_DOT32_ARGS                                                                                                  \
+    device const bfloat *input [[buffer(0)]], device const uint *weight [[buffer(1)]],                                 \
+        device const bfloat *scales [[buffer(4)]], device const bfloat *biases [[buffer(5)]],                          \
+        device const bfloat *residual [[buffer(3)]], device bfloat *output [[buffer(2)]],                              \
+        constant uint4 &p [[buffer(7)]], uint group [[threadgroup_position_in_grid]]                                   \
+                                         ,                                                                             \
+        uint lane [[thread_index_in_simdgroup]]
+template <uint cols, bool packed = false, uint rows = 8>
 kernel void image_q4_dot32(Q4_DOT32_ARGS) {
     // Packed rows favor adjacent column pairs. The ordinary paired
     // layout instead reuses the same weights across neighboring groups.
@@ -680,8 +743,9 @@ kernel void image_q4_dot32(Q4_DOT32_ARGS) {
                 auto v = reinterpret_cast<device const bfloat4*>(input) + (row / 4 + j) * p.y + base + lane;
                 float4 x = float4(v[0]), y = float4(v[32]);
 #pragma unroll
-                for (uint c = 0; c < cols; ++c)
+                for (uint c = 0; c < cols; ++c) {
                     acc[c][j] = fma(y, float4(w[c].y), fma(x, float4(w[c].x), acc[c][j]));
+                }
             }
         } else {
 #pragma unroll
@@ -702,20 +766,26 @@ kernel void image_q4_dot32(Q4_DOT32_ARGS) {
 #pragma unroll
     for (uint c = 0; c < cols; ++c)
 #pragma unroll
-        for (uint j = 0; j < rows / 4; ++j)
-            if (cols != 3 || col + c < p.z)
+        for (uint j = 0; j < rows / 4; ++j) {
+            if (cols != 3 || col + c < p.z) {
                 store_dot32(acc[c][j], residual, output, p, row + j * 4, col + c, lane);
+            }
+        }
 }
-template [[host_name("tensor_q4_dot32")]] kernel void image_q4_dot32<1>(Q4_DOT32_ARGS);
-template [[host_name("tensor_q4_dot32_x2")]] kernel void image_q4_dot32<2>(Q4_DOT32_ARGS);
-template [[host_name("tensor_q4_dot32_rows4")]] kernel void image_q4_dot32<2, true>(Q4_DOT32_ARGS);
-template [[host_name("tensor_q4_dot32_m16")]] kernel void image_q4_dot32<3, true, 16>(Q4_DOT32_ARGS);
+template [[host_name("tensor_q4_dot32")]]
+kernel void image_q4_dot32<1>(Q4_DOT32_ARGS);
+template [[host_name("tensor_q4_dot32_x2")]]
+kernel void image_q4_dot32<2>(Q4_DOT32_ARGS);
+template [[host_name("tensor_q4_dot32_rows4")]]
+kernel void image_q4_dot32<2, true>(Q4_DOT32_ARGS);
+template [[host_name("tensor_q4_dot32_m16")]]
+kernel void image_q4_dot32<3, true, 16>(Q4_DOT32_ARGS);
 #undef Q4_DOT32_ARGS
 
 // In each 256-wide stripe, chain i visits i, i+32, ..., i+224.
 // Lay out the 8x8 fragments in MMA order, transposing only the weights.
 kernel void tensor_dot32_pack_a(device const bfloat* x [[buffer(0)]], device bfloat* out [[buffer(1)]],
-                               constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+                                constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
     uint row = i / p.y, chain = i % 32, step = i / 32 % 8;
     uint tile = row / 8 * p.y * 8 + (i % p.y / 256) * 2048;
     out[tile + chain * 64 + row % 8 * 8 + step] = row < p.x ? x[i] : bfloat(0.f);
@@ -728,13 +798,13 @@ inline uint dot32_weight_index(uint i, uint k) {
 }
 
 kernel void tensor_bf16_dot32_pack_b(device const ushort* w [[buffer(0)]], device ushort* out [[buffer(1)]],
-                                    constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+                                     constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
     out[dot32_weight_index(i, p.y)] = w[i];
 }
 
 kernel void tensor_q4_dot32_pack_b(device const uint* w [[buffer(0)]], device const bfloat* scales [[buffer(1)]],
-                                  device const bfloat* biases [[buffer(2)]], device bfloat* out [[buffer(3)]],
-                                  constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+                                   device const bfloat* biases [[buffer(2)]], device bfloat* out [[buffer(3)]],
+                                   constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
     float q = float((w[i / 8] >> (i % 8 * 4)) & 15u);
     out[dot32_weight_index(i, p.y)] = bfloat(fma(q, float(scales[i / 64]), float(biases[i / 64])));
 }
@@ -742,9 +812,8 @@ kernel void tensor_q4_dot32_pack_b(device const uint* w [[buffer(0)]], device co
 // For long inputs each SIMD owns four of the 32 independent dot chains.
 // Fold XOR 16 and 8 in registers, then XOR 4, 1, 2 across SIMD groups.
 template <uint Groups, bool RowPair, uint Columns, bool SwiGLU>
-inline void dot32_mma_tile(device const bfloat2* a, device const bfloat2* b, device bfloat2* out,
-                           constant uint4& p, uint tile, uint l, uint sg,
-                           device const bfloat2* gate, device const bfloat* table,
+inline void dot32_mma_tile(device const bfloat2* a, device const bfloat2* b, device bfloat2* out, constant uint4& p,
+                           uint tile, uint l, uint sg, device const bfloat2* gate, device const bfloat* table,
                            threadgroup float2 (*parts)[RowPair ? 2 * Columns : Columns][32]) {
 #pragma clang fp reassociate(off) contract(off)
     using BF = simdgroup_matrix<bfloat, 8, 8>;
@@ -768,8 +837,11 @@ inline void dot32_mma_tile(device const bfloat2* a, device const bfloat2* b, dev
         row = tile / p.z * 128 + tile % 16 * 8;
     }
     simdgroup_float8x8 sums[32 / Groups][fragments];
-    for (uint i = 0; i < 32 / Groups; ++i)
-        for (uint c = 0; c < fragments; ++c) sums[i][c] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    for (uint i = 0; i < 32 / Groups; ++i) {
+        for (uint c = 0; c < fragments; ++c) {
+            sums[i][c] = make_filled_simdgroup_matrix<float, 8>(0.f);
+        }
+    }
     constexpr uint unroll_count = RowPair ? 1 : 4;
 #pragma unroll unroll_count
     for (uint base = 0; base < p.y; base += 256) {
@@ -792,8 +864,9 @@ inline void dot32_mma_tile(device const bfloat2* a, device const bfloat2* b, dev
                 right.thread_elements()[0] = w.x;
                 right.thread_elements()[1] = w.y;
                 simdgroup_multiply_accumulate(sums[i][c], left, right, sums[i][c]);
-                if constexpr (RowPair)
+                if constexpr (RowPair) {
                     simdgroup_multiply_accumulate(sums[i][c + Columns], lower, right, sums[i][c + Columns]);
+                }
             }
         }
     }
@@ -805,8 +878,11 @@ inline void dot32_mma_tile(device const bfloat2* a, device const bfloat2* b, dev
             auto e = sums[i][c].thread_elements();
             v[i] = float2(e[0], e[1]);
         }
-        if constexpr (Groups == 8) parts[sg][c][l] = (v[0] + v[2]) + (v[1] + v[3]);
-        else parts[sg][c][l] = v[0] + v[1];
+        if constexpr (Groups == 8) {
+            parts[sg][c][l] = (v[0] + v[2]) + (v[1] + v[3]);
+        } else {
+            parts[sg][c][l] = v[0] + v[1];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Groups == 16) {
@@ -821,7 +897,9 @@ inline void dot32_mma_tile(device const bfloat2* a, device const bfloat2* b, dev
 #pragma unroll
         for (uint i = 0; i < 4; ++i) {
             v[i] = parts[i][sg][l];
-            if constexpr (Groups == 8) v[i] += parts[i + 4][sg][l];
+            if constexpr (Groups == 8) {
+                v[i] += parts[i + 4][sg][l];
+            }
         }
         float2 total = (v[0] + v[1]) + (v[2] + v[3]);
         uint r = row + y + sg / Columns * 8, c = col + sg % Columns * 8 + u;
@@ -843,42 +921,47 @@ inline void dot32_mma_tile(device const bfloat2* a, device const bfloat2* b, dev
 }
 template <uint Groups, bool RowPair = false, uint Columns = 2>
 kernel void tensor_dot32_mma_impl(device const bfloat2* a [[buffer(0)]], device const bfloat2* b [[buffer(1)]],
-                            device bfloat2* out [[buffer(2)]], constant uint4& p [[buffer(7)]],
-                            uint tile [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]]) {
+                                  device bfloat2* out [[buffer(2)]], constant uint4& p [[buffer(7)]],
+                                  uint tile [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float2 parts[Groups][RowPair ? 2 * Columns : Columns][32];
     dot32_mma_tile<Groups, RowPair, Columns, false>(a, b, out, p, tile, l, sg, nullptr, nullptr, parts);
 }
-kernel void tensor_dot32_mma_swiglu_pack(device const bfloat2* a [[buffer(0)]],
-                                         device const bfloat2* b [[buffer(1)]],
-                                         device bfloat2* out [[buffer(2)]],
-                                         device const bfloat2* gate [[buffer(3)]],
-                                         device const bfloat* table [[buffer(4)]],
-                                         constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]],
-                                         uint l [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_dot32_mma_swiglu_pack(device const bfloat2* a [[buffer(0)]], device const bfloat2* b [[buffer(1)]],
+                             device bfloat2* out [[buffer(2)]], device const bfloat2* gate [[buffer(3)]],
+                             device const bfloat* table [[buffer(4)]], constant uint4& p [[buffer(7)]],
+                             uint tile [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float2 parts[8][6][32];
     dot32_mma_tile<8, true, 3, true>(a, b, out, p, tile, l, sg, gate, table, parts);
 }
 #define DOT32_ARGS device const bfloat2*, device const bfloat2*, device bfloat2*, constant uint4&, uint, uint, uint
-template [[host_name("tensor_dot32_mma")]] kernel void tensor_dot32_mma_impl<16>(DOT32_ARGS);
-template [[host_name("tensor_dot32_mma_8sg")]] kernel void tensor_dot32_mma_impl<8>(DOT32_ARGS);
-template [[host_name("tensor_dot32_mma_16x16")]] kernel void tensor_dot32_mma_impl<8, true>(DOT32_ARGS);
-template [[host_name("tensor_dot32_mma_16x24")]] kernel void tensor_dot32_mma_impl<8, true, 3>(DOT32_ARGS);
+template [[host_name("tensor_dot32_mma")]]
+kernel void tensor_dot32_mma_impl<16>(DOT32_ARGS);
+template [[host_name("tensor_dot32_mma_8sg")]]
+kernel void tensor_dot32_mma_impl<8>(DOT32_ARGS);
+template [[host_name("tensor_dot32_mma_16x16")]]
+kernel void tensor_dot32_mma_impl<8, true>(DOT32_ARGS);
+template [[host_name("tensor_dot32_mma_16x24")]]
+kernel void tensor_dot32_mma_impl<8, true, 3>(DOT32_ARGS);
 #undef DOT32_ARGS
 
 // Same range reduction and Horner order as image21_vae_audit.hpp.
 inline float image_activation_exp(float x) {
 #pragma clang fp reassociate(off) contract(off)
-    if (abs(x) > 87.f) return precise::exp(x);
+    if (abs(x) > 87.f) {
+        return precise::exp(x);
+    }
     float n = rint(x * as_type<float>(0x3fb8aa3bu));
     float r = fma(n, as_type<float>(0xb5bfbe8eu), fma(n, as_type<float>(0xbf317200u), x));
     float a = as_type<float>(0x39502bdau);
-    a = fma(a,r,as_type<float>(0x3ab696c9u));
-    a = fma(a,r,as_type<float>(0x3c0888a6u));
-    a = fma(a,r,as_type<float>(0x3d2aaa7au));
-    a = fma(a,r,as_type<float>(0x3e2aaaabu));
-    a = fma(a,r,as_type<float>(0x3f000000u));
-    return ldexp(1.f + fma(a, r*r, r), int(n));
+    a = fma(a, r, as_type<float>(0x3ab696c9u));
+    a = fma(a, r, as_type<float>(0x3c0888a6u));
+    a = fma(a, r, as_type<float>(0x3d2aaa7au));
+    a = fma(a, r, as_type<float>(0x3e2aaaabu));
+    a = fma(a, r, as_type<float>(0x3f000000u));
+    return ldexp(1.f + fma(a, r * r, r), int(n));
 }
 
 // Range reduction and cubic coefficients follow PyTorch ATen's ARM
@@ -893,10 +976,10 @@ inline float2 short_sdpa_exp(float2 x) {
 // Short ARM-compatible SDPA. A lane owns one key per 32-key panel.
 // The scalar exponential tail depends on the physical width, not the causal end.
 kernel void tensor_sdpa128_ordered(device const bfloat4* q [[buffer(0)]], device const bfloat4* k [[buffer(1)]],
-                                    device const bfloat4* v [[buffer(2)]], device const uint* ends [[buffer(3)]],
-                                    device bfloat4* out [[buffer(4)]],
-                                    device const bfloat4* pk [[buffer(5)]], device const bfloat4* pv_cache [[buffer(6)]], constant uint4& p [[buffer(7)]],
-                                    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                                   device const bfloat4* v [[buffer(2)]], device const uint* ends [[buffer(3)]],
+                                   device bfloat4* out [[buffer(4)]], device const bfloat4* pk [[buffer(5)]],
+                                   device const bfloat4* pv_cache [[buffer(6)]], constant uint4& p [[buffer(7)]],
+                                   uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp reassociate(off) contract(off)
     uint cached = p.w >> 1;
     uint count = cached + ends[row / p.x], kv = row % p.x / (p.x / p.y);
@@ -905,8 +988,9 @@ kernel void tensor_sdpa128_ordered(device const bfloat4* q [[buffer(0)]], device
         device const bfloat4* keys = j < cached ? pk : k;
         uint base = ((j < cached ? j : j - cached) * p.y + kv) * 32;
         float4 dot4 = 0;
-        for (uint t = 0; t < 32; ++t)
+        for (uint t = 0; t < 32; ++t) {
             dot4 += float4(q[row * 32 + t]) * float4(keys[base + t]);
+        }
         scores[j / 32] = (dot4.x + dot4.y + dot4.z + dot4.w) * 0.08838834764831845f;
     }
     float4 delta = scores - simd_max(max(max(scores.x, scores.y), max(scores.z, scores.w)));
@@ -917,22 +1001,31 @@ kernel void tensor_sdpa128_ordered(device const bfloat4* q [[buffer(0)]], device
     uint tail = p.w ? p.z / 4 * 4 : pairs;
     // A one-ULP error in a scalar tail weight can cross a BF16 midpoint
     // before PV. Use the same ordered exponential as the FP32 decoder.
-    for (uint j = tail; j < count; ++j)
-        if (lane == j % 32) w[j / 32] = image_activation_exp(delta[j / 32]);
+    for (uint j = tail; j < count; ++j) {
+        if (lane == j % 32) {
+            w[j / 32] = image_activation_exp(delta[j / 32]);
+        }
+    }
     float sum = 0;
-    for (uint j = 0; j < pairs; j += 8)
+    for (uint j = 0; j < pairs; j += 8) {
         sum += simd_shuffle(w[j / 32], ushort(j % 32 + lane % 8));
+    }
     if (tail > pairs) {
         float extra = simd_shuffle(w[pairs / 32], ushort(pairs % 32 + lane % 4));
-        if ((lane & 4) == 0) sum += extra;
+        if ((lane & 4) == 0) {
+            sum += extra;
+        }
     }
     sum += simd_shuffle_xor(sum, 4);
     sum += simd_shuffle_xor(sum, 2);
     sum += simd_shuffle_xor(sum, 1);
-    for (uint j = tail; j < count; ++j)
+    for (uint j = tail; j < count; ++j) {
         sum += simd_broadcast(w[j / 32], j % 32);
+    }
 
-    for (uint i = 0; i < 4; ++i) w[i] = rotary_bf16(w[i]);
+    for (uint i = 0; i < 4; ++i) {
+        w[i] = rotary_bf16(w[i]);
+    }
     float4 pv[4] = {};
     // ATen's four-way dot adds the scalar remainder to accumulator zero.
     // Masked keys still occupy columns in the physical GEMM reduction.
@@ -952,139 +1045,78 @@ kernel void tensor_sdpa128_ordered(device const bfloat4* q [[buffer(0)]], device
 // and the last 0–3 keys. Split 2^(i/128) so the final FP32 rounding
 // includes the low bits of the table entry.
 constant float2 sdpa_exp_table[128] = {
-    float2(1.000000000e+00f, 0.000000000e+00f),
-    float2(1.005429864e+00f, 3.718305419e-08f),
-    float2(1.010889292e+00f, -5.711605189e-09f),
-    float2(1.016378284e+00f, 3.141028171e-08f),
-    float2(1.021897197e+00f, -4.811559773e-08f),
-    float2(1.027445912e+00f, 3.675761873e-08f),
-    float2(1.033024907e+00f, -2.809089317e-08f),
-    float2(1.038634062e+00f, 4.014802424e-08f),
-    float2(1.044273734e+00f, 4.833470135e-08f),
-    float2(1.049944043e+00f, 4.264120235e-08f),
-    float2(1.055645227e+00f, -4.907169382e-08f),
-    float2(1.061377168e+00f, 5.958754090e-08f),
-    float2(1.067140460e+00f, -5.933751956e-08f),
-    float2(1.072934866e+00f, 1.574437469e-09f),
-    float2(1.078760743e+00f, 5.461594554e-08f),
-    float2(1.084618330e+00f, 3.221147815e-08f),
-    float2(1.090507746e+00f, -1.307754016e-08f),
-    float2(1.096429110e+00f, -2.775698738e-08f),
-    float2(1.102382541e+00f, 4.260502107e-08f),
-    float2(1.108368397e+00f, 1.496464552e-08f),
-    float2(1.114386797e+00f, -5.435540151e-08f),
-    float2(1.120437741e+00f, 1.113000470e-08f),
-    float2(1.126521587e+00f, 3.123641568e-08f),
-    float2(1.132638574e+00f, -5.404782621e-08f),
-    float2(1.138788581e+00f, 5.386222135e-08f),
-    float2(1.144972086e+00f, 5.847904538e-08f),
-    float2(1.151189208e+00f, 2.192228199e-08f),
-    float2(1.157440066e+00f, 7.296165672e-09f),
-    float2(1.163724899e+00f, -4.051441471e-08f),
-    float2(1.170043826e+00f, -5.641996026e-08f),
-    float2(1.176396966e+00f, 2.566975144e-08f),
-    float2(1.182784677e+00f, 3.443252217e-08f),
-    float2(1.189207077e+00f, 3.797635384e-08f),
-    float2(1.195664406e+00f, -1.378292658e-08f),
-    float2(1.202156782e+00f, -5.069756548e-08f),
-    float2(1.208684325e+00f, -1.591619059e-09f),
-    float2(1.215247393e+00f, -3.267394999e-08f),
-    float2(1.221845984e+00f, 4.851383428e-08f),
-    float2(1.228480577e+00f, -4.136200205e-08f),
-    float2(1.235151052e+00f, 1.146195783e-08f),
-    float2(1.241857767e+00f, 4.496838146e-08f),
-    float2(1.248600960e+00f, 1.741137279e-08f),
-    float2(1.255380750e+00f, 7.322237483e-09f),
-    float2(1.262197375e+00f, -2.490329565e-08f),
-    float2(1.269050956e+00f, 1.419333318e-09f),
-    float2(1.275941730e+00f, 4.885079874e-08f),
-    float2(1.282870054e+00f, -3.816621685e-08f),
-    float2(1.289835930e+00f, -5.646393975e-08f),
-    float2(1.296839595e+00f, -4.018999378e-08f),
-    float2(1.303881288e+00f, -2.238283225e-08f),
-    float2(1.310961246e+00f, -3.496571410e-08f),
-    float2(1.318079591e+00f, 1.046863973e-08f),
-    float2(1.325236678e+00f, -3.496373280e-08f),
-    float2(1.332432508e+00f, 3.861453357e-08f),
-    float2(1.339667559e+00f, -3.461674103e-08f),
-    float2(1.346941829e+00f, -4.249477636e-08f),
-    float2(1.354255557e+00f, -1.012334905e-08f),
-    float2(1.361608982e+00f, 3.855204311e-08f),
-    float2(1.369002461e+00f, -3.845882013e-08f),
-    float2(1.376435995e+00f, -2.434739854e-08f),
-    float2(1.383909941e+00f, -5.875577247e-08f),
-    float2(1.391424417e+00f, -4.172380130e-08f),
-    float2(1.398979664e+00f, 8.689434283e-09f),
-    float2(1.406576037e+00f, -4.358790595e-08f),
-    float2(1.414213538e+00f, 2.420323431e-08f),
-    float2(1.421892643e+00f, -4.080568794e-08f),
-    float2(1.429613352e+00f, -1.342992939e-08f),
-    float2(1.437376022e+00f, -2.488988482e-08f),
-    float2(1.445180774e+00f, 3.324200026e-08f),
-    float2(1.453027964e+00f, 3.221074696e-08f),
-    float2(1.460917830e+00f, -3.628657708e-08f),
-    float2(1.468850374e+00f, 5.911518008e-08f),
-    float2(1.476826191e+00f, -4.500898698e-08f),
-    float2(1.484845161e+00f, 4.434764111e-09f),
-    float2(1.492907763e+00f, -3.423620099e-08f),
-    float2(1.501014113e+00f, -4.379978291e-08f),
-    float2(1.509164453e+00f, -2.495937257e-08f),
-    float2(1.517359018e+00f, 2.287240908e-08f),
-    float2(1.525598168e+00f, -1.762856949e-08f),
-    float2(1.533882022e+00f, -2.406303579e-08f),
-    float2(1.542210817e+00f, 8.070904611e-09f),
-    float2(1.550584912e+00f, -3.461510989e-08f),
-    float2(1.559004426e+00f, -2.576466551e-08f),
-    float2(1.567469597e+00f, 4.310276003e-08f),
-    float2(1.575980902e+00f, -5.661025315e-08f),
-    float2(1.584538221e+00f, 4.389324082e-08f),
-    float2(1.593142152e+00f, -4.903135675e-10f),
-    float2(1.601792812e+00f, -5.666471870e-08f),
-    float2(1.610490322e+00f, 9.836217174e-09f),
-    float2(1.619235158e+00f, -2.277175004e-08f),
-    float2(1.628027439e+00f, -1.726008381e-08f),
-    float2(1.636867404e+00f, 4.578289459e-08f),
-    float2(1.645755529e+00f, -5.124972158e-08f),
-    float2(1.654691815e+00f, -4.772008744e-08f),
-    float2(1.663676620e+00f, -3.920298774e-08f),
-    float2(1.672710180e+00f, -6.409961451e-10f),
-    float2(1.681792855e+00f, -2.475532734e-08f),
-    float2(1.690924764e+00f, 3.558980088e-08f),
-    float2(1.700106382e+00f, -2.865147164e-08f),
-    float2(1.709337711e+00f, 5.176623441e-08f),
-    float2(1.718619347e+00f, -4.849617441e-08f),
-    float2(1.727951288e+00f, -5.726142893e-08f),
-    float2(1.737333894e+00f, -5.850223372e-08f),
-    float2(1.746767402e+00f, -1.549608242e-08f),
-    float2(1.756252170e+00f, -9.235770371e-09f),
-    float2(1.765788436e+00f, -2.701394664e-12f),
-    float2(1.775376439e+00f, 5.343197773e-08f),
-    float2(1.785016656e+00f, -4.460300107e-08f),
-    float2(1.794709086e+00f, -1.141504469e-08f),
-    float2(1.804454207e+00f, -3.961372519e-08f),
-    float2(1.814252138e+00f, 3.736258147e-08f),
-    float2(1.824103355e+00f, 2.999933857e-08f),
-    float2(1.834008098e+00f, -1.123927817e-08f),
-    float2(1.843966603e+00f, -3.432048779e-08f),
-    float2(1.853979111e+00f, 1.436561203e-08f),
-    float2(1.864046097e+00f, -4.840396883e-08f),
-    float2(1.874167681e+00f, -4.663005648e-08f),
-    float2(1.884344220e+00f, -4.112910346e-08f),
-    float2(1.894575953e+00f, 2.810338406e-08f),
-    float2(1.904863358e+00f, -1.572627117e-08f),
-    float2(1.915206552e+00f, 9.845328552e-09f),
-    float2(1.925605893e+00f, 5.050105423e-08f),
-    float2(1.936061740e+00f, 5.357072452e-08f),
-    float2(1.946574450e+00f, -3.195995135e-08f),
-    float2(1.957144141e+00f, -1.702180441e-08f),
-    float2(1.967771173e+00f, 5.070967735e-08f),
-    float2(1.978456020e+00f, 6.032726318e-09f),
-    float2(1.989198804e+00f, 4.306559398e-08f)
-};
+    float2(1.000000000e+00f, 0.000000000e+00f),  float2(1.005429864e+00f, 3.718305419e-08f),
+    float2(1.010889292e+00f, -5.711605189e-09f), float2(1.016378284e+00f, 3.141028171e-08f),
+    float2(1.021897197e+00f, -4.811559773e-08f), float2(1.027445912e+00f, 3.675761873e-08f),
+    float2(1.033024907e+00f, -2.809089317e-08f), float2(1.038634062e+00f, 4.014802424e-08f),
+    float2(1.044273734e+00f, 4.833470135e-08f),  float2(1.049944043e+00f, 4.264120235e-08f),
+    float2(1.055645227e+00f, -4.907169382e-08f), float2(1.061377168e+00f, 5.958754090e-08f),
+    float2(1.067140460e+00f, -5.933751956e-08f), float2(1.072934866e+00f, 1.574437469e-09f),
+    float2(1.078760743e+00f, 5.461594554e-08f),  float2(1.084618330e+00f, 3.221147815e-08f),
+    float2(1.090507746e+00f, -1.307754016e-08f), float2(1.096429110e+00f, -2.775698738e-08f),
+    float2(1.102382541e+00f, 4.260502107e-08f),  float2(1.108368397e+00f, 1.496464552e-08f),
+    float2(1.114386797e+00f, -5.435540151e-08f), float2(1.120437741e+00f, 1.113000470e-08f),
+    float2(1.126521587e+00f, 3.123641568e-08f),  float2(1.132638574e+00f, -5.404782621e-08f),
+    float2(1.138788581e+00f, 5.386222135e-08f),  float2(1.144972086e+00f, 5.847904538e-08f),
+    float2(1.151189208e+00f, 2.192228199e-08f),  float2(1.157440066e+00f, 7.296165672e-09f),
+    float2(1.163724899e+00f, -4.051441471e-08f), float2(1.170043826e+00f, -5.641996026e-08f),
+    float2(1.176396966e+00f, 2.566975144e-08f),  float2(1.182784677e+00f, 3.443252217e-08f),
+    float2(1.189207077e+00f, 3.797635384e-08f),  float2(1.195664406e+00f, -1.378292658e-08f),
+    float2(1.202156782e+00f, -5.069756548e-08f), float2(1.208684325e+00f, -1.591619059e-09f),
+    float2(1.215247393e+00f, -3.267394999e-08f), float2(1.221845984e+00f, 4.851383428e-08f),
+    float2(1.228480577e+00f, -4.136200205e-08f), float2(1.235151052e+00f, 1.146195783e-08f),
+    float2(1.241857767e+00f, 4.496838146e-08f),  float2(1.248600960e+00f, 1.741137279e-08f),
+    float2(1.255380750e+00f, 7.322237483e-09f),  float2(1.262197375e+00f, -2.490329565e-08f),
+    float2(1.269050956e+00f, 1.419333318e-09f),  float2(1.275941730e+00f, 4.885079874e-08f),
+    float2(1.282870054e+00f, -3.816621685e-08f), float2(1.289835930e+00f, -5.646393975e-08f),
+    float2(1.296839595e+00f, -4.018999378e-08f), float2(1.303881288e+00f, -2.238283225e-08f),
+    float2(1.310961246e+00f, -3.496571410e-08f), float2(1.318079591e+00f, 1.046863973e-08f),
+    float2(1.325236678e+00f, -3.496373280e-08f), float2(1.332432508e+00f, 3.861453357e-08f),
+    float2(1.339667559e+00f, -3.461674103e-08f), float2(1.346941829e+00f, -4.249477636e-08f),
+    float2(1.354255557e+00f, -1.012334905e-08f), float2(1.361608982e+00f, 3.855204311e-08f),
+    float2(1.369002461e+00f, -3.845882013e-08f), float2(1.376435995e+00f, -2.434739854e-08f),
+    float2(1.383909941e+00f, -5.875577247e-08f), float2(1.391424417e+00f, -4.172380130e-08f),
+    float2(1.398979664e+00f, 8.689434283e-09f),  float2(1.406576037e+00f, -4.358790595e-08f),
+    float2(1.414213538e+00f, 2.420323431e-08f),  float2(1.421892643e+00f, -4.080568794e-08f),
+    float2(1.429613352e+00f, -1.342992939e-08f), float2(1.437376022e+00f, -2.488988482e-08f),
+    float2(1.445180774e+00f, 3.324200026e-08f),  float2(1.453027964e+00f, 3.221074696e-08f),
+    float2(1.460917830e+00f, -3.628657708e-08f), float2(1.468850374e+00f, 5.911518008e-08f),
+    float2(1.476826191e+00f, -4.500898698e-08f), float2(1.484845161e+00f, 4.434764111e-09f),
+    float2(1.492907763e+00f, -3.423620099e-08f), float2(1.501014113e+00f, -4.379978291e-08f),
+    float2(1.509164453e+00f, -2.495937257e-08f), float2(1.517359018e+00f, 2.287240908e-08f),
+    float2(1.525598168e+00f, -1.762856949e-08f), float2(1.533882022e+00f, -2.406303579e-08f),
+    float2(1.542210817e+00f, 8.070904611e-09f),  float2(1.550584912e+00f, -3.461510989e-08f),
+    float2(1.559004426e+00f, -2.576466551e-08f), float2(1.567469597e+00f, 4.310276003e-08f),
+    float2(1.575980902e+00f, -5.661025315e-08f), float2(1.584538221e+00f, 4.389324082e-08f),
+    float2(1.593142152e+00f, -4.903135675e-10f), float2(1.601792812e+00f, -5.666471870e-08f),
+    float2(1.610490322e+00f, 9.836217174e-09f),  float2(1.619235158e+00f, -2.277175004e-08f),
+    float2(1.628027439e+00f, -1.726008381e-08f), float2(1.636867404e+00f, 4.578289459e-08f),
+    float2(1.645755529e+00f, -5.124972158e-08f), float2(1.654691815e+00f, -4.772008744e-08f),
+    float2(1.663676620e+00f, -3.920298774e-08f), float2(1.672710180e+00f, -6.409961451e-10f),
+    float2(1.681792855e+00f, -2.475532734e-08f), float2(1.690924764e+00f, 3.558980088e-08f),
+    float2(1.700106382e+00f, -2.865147164e-08f), float2(1.709337711e+00f, 5.176623441e-08f),
+    float2(1.718619347e+00f, -4.849617441e-08f), float2(1.727951288e+00f, -5.726142893e-08f),
+    float2(1.737333894e+00f, -5.850223372e-08f), float2(1.746767402e+00f, -1.549608242e-08f),
+    float2(1.756252170e+00f, -9.235770371e-09f), float2(1.765788436e+00f, -2.701394664e-12f),
+    float2(1.775376439e+00f, 5.343197773e-08f),  float2(1.785016656e+00f, -4.460300107e-08f),
+    float2(1.794709086e+00f, -1.141504469e-08f), float2(1.804454207e+00f, -3.961372519e-08f),
+    float2(1.814252138e+00f, 3.736258147e-08f),  float2(1.824103355e+00f, 2.999933857e-08f),
+    float2(1.834008098e+00f, -1.123927817e-08f), float2(1.843966603e+00f, -3.432048779e-08f),
+    float2(1.853979111e+00f, 1.436561203e-08f),  float2(1.864046097e+00f, -4.840396883e-08f),
+    float2(1.874167681e+00f, -4.663005648e-08f), float2(1.884344220e+00f, -4.112910346e-08f),
+    float2(1.894575953e+00f, 2.810338406e-08f),  float2(1.904863358e+00f, -1.572627117e-08f),
+    float2(1.915206552e+00f, 9.845328552e-09f),  float2(1.925605893e+00f, 5.050105423e-08f),
+    float2(1.936061740e+00f, 5.357072452e-08f),  float2(1.946574450e+00f, -3.195995135e-08f),
+    float2(1.957144141e+00f, -1.702180441e-08f), float2(1.967771173e+00f, 5.070967735e-08f),
+    float2(1.978456020e+00f, 6.032726318e-09f),  float2(1.989198804e+00f, 4.306559398e-08f)};
 inline float sdpa_rescale(float x) {
 #pragma clang fp reassociate(off) contract(off)
-    if (x == 0.f) return 1.f;
-    if (x < -87.f) return precise::exp(x);
+    if (x == 0.f) {
+        return 1.f;
+    }
+    if (x < -87.f) {
+        return precise::exp(x);
+    }
     constexpr float2 factor = float2(1.846649628e+02f, 2.465232626e-06f);
     float product = x * factor.x;
     float error = fma(x, factor.y, fma(x, factor.x, -product));
@@ -1108,9 +1140,8 @@ inline float sdpa_rescale(float x) {
 
 // Both masked and dense variants must fold the denominator in the same
 // order. The scalar exponential tail follows physical panel width.
-inline float ordered_panel_softmax(threadgroup float* weights, uint size, uint visible, uint tail,
-                                   uint lane, uint start, float peak, thread float& maximum,
-                                   thread float& denominator) {
+inline float ordered_panel_softmax(threadgroup float* weights, uint size, uint visible, uint tail, uint lane,
+                                   uint start, float peak, thread float& maximum, thread float& denominator) {
 #pragma clang fp reassociate(off) contract(off)
     peak = max(maximum, simd_max(peak));
     float scale = start ? sdpa_rescale(maximum - peak) : 0.f;
@@ -1122,13 +1153,18 @@ inline float ordered_panel_softmax(threadgroup float* weights, uint size, uint v
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     float sum = 0;
-    for (uint j = 0; j < pairs; j += 8)
+    for (uint j = 0; j < pairs; j += 8) {
         sum += weights[j + lane % 8];
-    if (tail > pairs && (lane & 4) == 0) sum += weights[pairs + lane % 4];
+    }
+    if (tail > pairs && (lane & 4) == 0) {
+        sum += weights[pairs + lane % 4];
+    }
     sum += simd_shuffle_xor(sum, 4);
     sum += simd_shuffle_xor(sum, 2);
     sum += simd_shuffle_xor(sum, 1);
-    for (uint j = tail; j < visible; ++j) sum += weights[j];
+    for (uint j = tail; j < visible; ++j) {
+        sum += weights[j];
+    }
     denominator = fma(scale, denominator, sum);
 
     return scale;
@@ -1136,11 +1172,12 @@ inline float ordered_panel_softmax(threadgroup float* weights, uint size, uint v
 
 // Long DiT SDPA follows the CPU 512-key streaming order. Each SIMD
 // keeps only its current panel, even when it straddles the cached prefix.
-kernel void tensor_sdpa128_ordered_long(device const bfloat4* q [[buffer(0)]], device const bfloat4* k [[buffer(1)]],
-                                    device const bfloat4* v [[buffer(2)]], device const uint* ends [[buffer(3)]],
-                                    device bfloat4* out [[buffer(4)]],
-                                    device const bfloat4* pk [[buffer(5)]], device const bfloat4* pv_cache [[buffer(6)]], constant uint4& p [[buffer(7)]],
-                                    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_sdpa128_ordered_long(device const bfloat4* q [[buffer(0)]], device const bfloat4* k [[buffer(1)]],
+                            device const bfloat4* v [[buffer(2)]], device const uint* ends [[buffer(3)]],
+                            device bfloat4* out [[buffer(4)]], device const bfloat4* pk [[buffer(5)]],
+                            device const bfloat4* pv_cache [[buffer(6)]], constant uint4& p [[buffer(7)]],
+                            uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp reassociate(off) contract(off)
     threadgroup float weights[512];
     uint cached = p.w >> 1, count = cached + ends[row / p.x];
@@ -1158,8 +1195,9 @@ kernel void tensor_sdpa128_ordered_long(device const bfloat4* q [[buffer(0)]], d
                 device const bfloat4* keys = key < cached ? pk : k;
                 uint base = ((key < cached ? key : key - cached) * p.y + kv) * 32;
                 float4 dot4 = 0;
-                for (uint t = 0; t < 32; ++t)
+                for (uint t = 0; t < 32; ++t) {
                     dot4 += float4(q[row * 32 + t]) * float4(keys[base + t]);
+                }
                 score = (dot4.x + dot4.y + dot4.z + dot4.w) * 0.08838834764831845f;
             }
             weights[j] = score;
@@ -1197,10 +1235,11 @@ kernel void tensor_sdpa128_pack_kv(device const bfloat4* k [[buffer(0)]], device
 // Dense rows share the same visible span. Preserve the ordered long
 // kernel's 512-key streaming softmax and four independent PV sums.
 template <uint Rows>
-kernel void tensor_sdpa128_ordered_dense_impl(device const bfloat4* q [[buffer(0)]], device const bfloat4* k [[buffer(1)]],
-                                         device const bfloat4* v [[buffer(2)]], device bfloat4* out [[buffer(3)]],
-                                         constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]],
-                                         uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_sdpa128_ordered_dense_impl(device const bfloat4* q [[buffer(0)]], device const bfloat4* k [[buffer(1)]],
+                                  device const bfloat4* v [[buffer(2)]], device bfloat4* out [[buffer(3)]],
+                                  constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp reassociate(off) contract(off)
     // Adjacent queries of one head share K and V loads, never softmax state.
     alignas(16) threadgroup float weights[Rows][512];
@@ -1211,20 +1250,25 @@ kernel void tensor_sdpa128_ordered_dense_impl(device const bfloat4* q [[buffer(0
     float maximum[Rows], denominator[Rows] = {};
     float4 acc[Rows] = {};
 #pragma unroll
-    for (uint r = 0; r < Rows; ++r) maximum[r] = -INFINITY;
+    for (uint r = 0; r < Rows; ++r) {
+        maximum[r] = -INFINITY;
+    }
     for (uint start = 0; start < count; start += 512) {
         uint size = min(512u, count - start);
         float peak[Rows], scale[Rows];
 #pragma unroll
-        for (uint r = 0; r < Rows; ++r) peak[r] = -INFINITY;
+        for (uint r = 0; r < Rows; ++r) {
+            peak[r] = -INFINITY;
+        }
         for (uint j = lane; j < size; j += 32) {
             float4 dots[Rows] = {};
 #pragma unroll
             for (uint t = 0; t < 32; ++t) {
                 float4 key = float4(k[start + t * count + j]);
 #pragma unroll
-                for (uint r = 0; r < Rows; ++r)
+                for (uint r = 0; r < Rows; ++r) {
                     dots[r] += float4(q[(row + r * p.x) * 32 + t]) * key;
+                }
             }
 #pragma unroll
             for (uint r = 0; r < Rows; ++r) {
@@ -1236,13 +1280,17 @@ kernel void tensor_sdpa128_ordered_dense_impl(device const bfloat4* q [[buffer(0
         }
         uint tail = size / 4 * 4;
 #pragma unroll
-        for (uint r = 0; r < Rows; ++r)
-            scale[r] = ordered_panel_softmax(weights[r], size, size, tail, lane, start, peak[r], maximum[r], denominator[r]);
+        for (uint r = 0; r < Rows; ++r) {
+            scale[r] =
+                ordered_panel_softmax(weights[r], size, size, tail, lane, start, peak[r], maximum[r], denominator[r]);
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
             auto batches = reinterpret_cast<threadgroup float4*>(weights[r]);
-            for (uint i = lane; i < tail / 4; i += 32) batches[i] = float4(bfloat4(batches[i]));
+            for (uint i = lane; i < tail / 4; i += 32) {
+                batches[i] = float4(bfloat4(batches[i]));
+            }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         float4 pv[Rows][4] = {};
@@ -1251,13 +1299,16 @@ kernel void tensor_sdpa128_ordered_dense_impl(device const bfloat4* q [[buffer(0
             for (uint i = 0; i < 4; ++i) {
                 float4 value = float4(v[(start + j + i) * 32 + lane]);
 #pragma unroll
-                for (uint r = 0; r < Rows; ++r) pv[r][i] += weights[r][j + i] * value;
+                for (uint r = 0; r < Rows; ++r) {
+                    pv[r][i] += weights[r][j + i] * value;
+                }
             }
         }
 #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
-            for (uint j = tail; j < size; ++j)
+            for (uint j = tail; j < size; ++j) {
                 pv[r][0] += rotary_bf16(weights[r][j]) * float4(v[(start + j) * 32 + lane]);
+            }
             acc[r] = acc[r] * scale[r] + (pv[r][0] + pv[r][1] + pv[r][2] + pv[r][3]);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1269,9 +1320,12 @@ kernel void tensor_sdpa128_ordered_dense_impl(device const bfloat4* q [[buffer(0
         out[(row + r * p.x) * 32 + lane] = bfloat4(acc[r] * inv);
     }
 }
-#define DENSE_ARGS device const bfloat4*, device const bfloat4*, device const bfloat4*, device bfloat4*, constant uint4&, uint, uint
-template [[host_name("tensor_sdpa128_ordered_dense")]] kernel void tensor_sdpa128_ordered_dense_impl<1>(DENSE_ARGS);
-template [[host_name("tensor_sdpa128_ordered_pair")]] kernel void tensor_sdpa128_ordered_dense_impl<2>(DENSE_ARGS);
+#define DENSE_ARGS                                                                                                     \
+    device const bfloat4*, device const bfloat4*, device const bfloat4*, device bfloat4*, constant uint4&, uint, uint
+template [[host_name("tensor_sdpa128_ordered_dense")]]
+kernel void tensor_sdpa128_ordered_dense_impl<1>(DENSE_ARGS);
+template [[host_name("tensor_sdpa128_ordered_pair")]]
+kernel void tensor_sdpa128_ordered_dense_impl<2>(DENSE_ARGS);
 #undef DENSE_ARGS
 
 // One SIMD per query/head. Stream the prefix and the current block without
@@ -1291,7 +1345,9 @@ kernel void tensor_prefix_sdpa128(device const bfloat4* q [[buffer(0)]], device 
         float2 scores = -INFINITY;
         for (uint j = 0; j < count; ++j) {
             float s = simd_sum(dot(query, float4(k[j * p.y * 32 + kv]))) * rsqrt(128.f);
-            if (l == (j & 31)) scores[j >> 5] = s;
+            if (l == (j & 31)) {
+                scores[j >> 5] = s;
+            }
         }
         m = simd_max(max(scores.x, scores.y));
         float2 w = short_sdpa_exp(scores - m);
@@ -1372,7 +1428,9 @@ kernel void tensor_prefix_sdpa128_dense4(device const bfloat4* q [[buffer(0)]], 
             for (uint i = 0; i < 4; ++i) {
 #pragma unroll
                 for (uint t = 0; t < 2; ++t) {
-                    if (t && !pair) break;
+                    if (t && !pair) {
+                        break;
+                    }
                     float s = t ? s1[i] : s0[i];
                     float nm = max(m[i], s), w = exp(-abs(m[i] - s));
                     float a = s > m[i] ? w : 1.f, b = s > m[i] ? 1.f : w;
@@ -1444,10 +1502,11 @@ kernel void tensor_conv_lower3_pair_f32(device const float* x [[buffer(0)]], dev
 // SIMD groups share a lowered panel of M adjacent pixels and K/9 channels.
 // The ordinary 1152-channel specializations cover one full scanline of an M x M raster.
 template <int Channels, int N, int Simds, int K, int M = 16, bool Up = false>
-kernel void tensor_conv3_ordered_impl(device const float* x [[buffer(0)]], device float* weight [[buffer(1)]],
-                                     device const float* bias [[buffer(2)]], device float* out [[buffer(3)]],
-                                     constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]],
-                                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+kernel void
+tensor_conv3_ordered_impl(device const float* x [[buffer(0)]], device float* weight [[buffer(1)]],
+                          device const float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+                          constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     constexpr int groups = Channels / (Simds * N);
     static_assert(Channels % (Simds * N) == 0 && K % 9 == 0 && Channels * 9 % K == 0);
@@ -1459,12 +1518,15 @@ kernel void tensor_conv3_ordered_impl(device const float* x [[buffer(0)]], devic
     uint r = tile / groups * M, c = (tile % groups * Simds + sg) * N, depth = inputs * 9;
     auto a = tensor(panel, extents<int, K, M>{}, array<int, 2>{1, K});
     auto b = tensor(weight + c * depth, dextents<int, 2>{int(depth), N}, array<int, 2>{1, int(depth)});
-    constexpr auto desc = matmul2d_descriptor(M, N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc =
+        matmul2d_descriptor(M, N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<1>> op;
     using B = decltype(b.slice<K, N>(0, 0));
     auto acc = op.template get_destination_cooperative_tensor<decltype(a), B, float>();
     for (uint i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) acc[i] = bias[c + acc.get_multidimensional_index(i)[0]];
+        if (acc.is_valid_element(i)) {
+            acc[i] = bias[c + acc.get_multidimensional_index(i)[0]];
+        }
     }
     uint ox = r % width, oy = r / width;
     for (uint t = 0; t < depth; t += K) {
@@ -1482,9 +1544,8 @@ kernel void tensor_conv3_ordered_impl(device const float* x [[buffer(0)]], devic
 #pragma unroll
                     for (uint l = 0; l < 3; ++l) {
                         uint u = x0 + l, v = y0 + j;
-                        patch[j][l] = u < width / 2 && v < height / 2
-                                          ? x[(v * (width / 2) + u) * inputs + t / 9 + ch]
-                                          : 0.f;
+                        patch[j][l] =
+                            u < width / 2 && v < height / 2 ? x[(v * (width / 2) + u) * inputs + t / 9 + ch] : 0.f;
                     }
                 }
 #pragma unroll
@@ -1527,59 +1588,66 @@ kernel void tensor_conv3_ordered_impl(device const float* x [[buffer(0)]], devic
 }
 
 template [[host_name("tensor_conv3_144_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<144, 48, 3, 144>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void tensor_conv3_ordered_impl<144, 48, 3, 144>(device const float*, device float*, device const float*,
+                                                       device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_288_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<288, 48, 3, 288>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void tensor_conv3_ordered_impl<288, 48, 3, 288>(device const float*, device float*, device const float*,
+                                                       device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_576_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<576, 24, 8, 288>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void tensor_conv3_ordered_impl<576, 24, 8, 288>(device const float*, device float*, device const float*,
+                                                       device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_1152_8_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<1152, 16, 4, 576, 8>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void tensor_conv3_ordered_impl<1152, 16, 4, 576, 8>(device const float*, device float*, device const float*,
+                                                           device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_1152_16_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<1152, 32, 4, 288>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void tensor_conv3_ordered_impl<1152, 32, 4, 288>(device const float*, device float*, device const float*,
+                                                        device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_up_1152_small_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<1152, 32, 4, 288, 16, true>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_conv3_ordered_impl<1152, 32, 4, 288, 16, true>(device const float*, device float*, device const float*,
+                                                      device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_up_1152_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<1152, 48, 4, 288, 16, true>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_conv3_ordered_impl<1152, 48, 4, 288, 16, true>(device const float*, device float*, device const float*,
+                                                      device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_up_576_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<576, 48, 6, 288, 16, true>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_conv3_ordered_impl<576, 48, 6, 288, 16, true>(device const float*, device float*, device const float*,
+                                                     device float*, constant uint4&, uint, uint, uint);
 
 template [[host_name("tensor_conv3_up_288_ordered_f32")]]
-kernel void tensor_conv3_ordered_impl<288, 48, 6, 288, 16, true>(
-    device const float*, device float*, device const float*, device float*, constant uint4&, uint, uint, uint);
+kernel void
+tensor_conv3_ordered_impl<288, 48, 6, 288, 16, true>(device const float*, device float*, device const float*,
+                                                     device float*, constant uint4&, uint, uint, uint);
 
 // Each OIHW row is already in the reduction order used by the lowered input.
 // Accumulate contiguous K panels into a bias-initialized FP32 tile.
 template <int K, int Tail = 0>
 kernel void tensor_conv_ordered_oihw_impl(device float* rows [[buffer(0)]], device float* weights [[buffer(1)]],
-                                         device const float* bias [[buffer(2)]], device float* out [[buffer(3)]],
-                                         constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]]) {
+                                          device const float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+                                          constant uint4& p [[buffer(7)]], uint tile [[threadgroup_position_in_grid]]) {
     using namespace mpp::tensor_ops;
     constexpr int M = 32, N = 16;
     uint depth = p.x, n = p.y, r = tile / (n / N) * M, c = tile % (n / N) * N;
     auto a = tensor(rows + r * depth, dextents<int, 2>{int(depth), M}, array<int, 2>{1, int(depth)});
     auto b = tensor(weights + c * depth, dextents<int, 2>{int(depth), N}, array<int, 2>{1, int(depth)});
-    constexpr auto desc = matmul2d_descriptor(M, N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc =
+        matmul2d_descriptor(M, N, K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<2>> op;
     using A = decltype(a.slice<K, M>(0, 0));
     using B = decltype(b.slice<K, N>(0, 0));
     auto acc = op.template get_destination_cooperative_tensor<A, B, float>();
     for (uint i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) acc[i] = bias[c + acc.get_multidimensional_index(i)[0]];
+        if (acc.is_valid_element(i)) {
+            acc[i] = bias[c + acc.get_multidimensional_index(i)[0]];
+        }
     }
     for (uint t = 0; t < depth - Tail; t += K) {
         auto left = a.slice<K, M>(t, 0);
@@ -1587,8 +1655,8 @@ kernel void tensor_conv_ordered_oihw_impl(device float* rows [[buffer(0)]], devi
         op.run(left, right, acc);
     }
     if constexpr (Tail != 0) {
-        constexpr auto last = matmul2d_descriptor(M, N, Tail, false, true, true,
-                                                  matmul2d_descriptor::mode::multiply_accumulate);
+        constexpr auto last =
+            matmul2d_descriptor(M, N, Tail, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<last, execution_simdgroups<2>> end;
         auto left = a.slice<Tail, M>(depth - Tail, 0);
         auto right = b.slice<Tail, N>(depth - Tail, 0);
@@ -1604,16 +1672,16 @@ kernel void tensor_conv_ordered_oihw_impl(device float* rows [[buffer(0)]], devi
 
 template [[host_name("tensor_conv_ordered_oihw_f32")]]
 kernel void tensor_conv_ordered_oihw_impl<144>(device float*, device float*, device const float*, device float*,
-                                              constant uint4&, uint);
+                                               constant uint4&, uint);
 
 template [[host_name("tensor_conv_ordered_oihw_k96_f32")]]
 kernel void tensor_conv_ordered_oihw_impl<96>(device float*, device float*, device const float*, device float*,
-                                             constant uint4&, uint);
+                                              constant uint4&, uint);
 
 // 144 input channels x 9 taps = 5 full panels and a final 16 products.
 template [[host_name("tensor_conv_ordered_oihw_k1296_f32")]]
 kernel void tensor_conv_ordered_oihw_impl<256, 16>(device float*, device float*, device const float*, device float*,
-                                                  constant uint4&, uint);
+                                                   constant uint4&, uint);
 
 // Nearest-neighbor expansion maps the nine taps to four source pixels.
 // Keep all nine products in the original order, including padded zeros.
@@ -1692,8 +1760,7 @@ kernel void tensor_conv2d_impl(device const float* x [[buffer(0)]], device const
                         a[i].thread_elements()[z] =
                             addr[i] != 0xffffffff && k + u + z < C ? x[addr[i] + k + u + z] : 0.f;
                         uint col = c + 8 * i + z;
-                        uint wi = (p.w & (1u << 24)) ? (col * K * K + t) * C + k + y
-                                                       : (col * C + k + y) * K * K + t;
+                        uint wi = (p.w & (1u << 24)) ? (col * K * K + t) * C + k + y : (col * C + k + y) * K * K + t;
                         b[i].thread_elements()[z] = col < N && k + y < C ? w[wi] : 0.f;
                     }
                 }
@@ -1836,21 +1903,20 @@ kernel void tensor_pack_ohwi_ordered_f32(device const float* src [[buffer(0)]], 
 
 // Ordered FP32 kernels for comparison with the ARM CPU decoder.
 // Each lane accumulates four output channels in OIHW reduction order.
-kernel void tensor_conv2d_ordered_f32(device const float* x [[buffer(0)]],
-                                      device const float4* w [[buffer(1)]],
-                                      device const float4* bias [[buffer(2)]],
-                                      device float4* y [[buffer(3)]],
+kernel void tensor_conv2d_ordered_f32(device const float* x [[buffer(0)]], device const float4* w [[buffer(1)]],
+                                      device const float4* bias [[buffer(2)]], device float4* y [[buffer(3)]],
                                       constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
 #pragma clang fp reassociate(off) contract(off)
     uint width = p.x, channels = p.y, cols = p.z / 4, k = p.w & 15;
     uint up = (p.w >> 4) & 1, ow = width << up, oh = (p.w >> 16) << up;
     uint col = i % cols, row = i / cols;
-    int xx = int(row % ow) - int(k/2), yy = int(row / ow) - int(k/2);
+    int xx = int(row % ow) - int(k / 2), yy = int(row / ow) - int(k / 2);
     float4 acc = bias[col];
     if (k == 1) {
         uint base = ((uint(yy) >> up) * width + (uint(xx) >> up)) * channels;
-        for (uint c = 0; c < channels; ++c)
+        for (uint c = 0; c < channels; ++c) {
             acc = fma(w[c * cols + col], float4(x[base + c]), acc);
+        }
     } else {
         // Keep all nine addresses in registers. Tap order is observable in FP32.
         uint offset[9];
@@ -1873,10 +1939,8 @@ kernel void tensor_conv2d_ordered_f32(device const float* x [[buffer(0)]],
 // Sliding 3x3 window. Consecutive pixels share two columns, and nearest
 // upsampling duplicates input coordinates without materializing a raster.
 template <bool Up, uint Pixels>
-kernel void tensor_conv_window(device const float* x [[buffer(0)]],
-                               device const float4* w [[buffer(1)]],
-                               device const float4* bias [[buffer(2)]],
-                               device float4* y [[buffer(3)]],
+kernel void tensor_conv_window(device const float* x [[buffer(0)]], device const float4* w [[buffer(1)]],
+                               device const float4* bias [[buffer(2)]], device float4* y [[buffer(3)]],
                                constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
 #pragma clang fp reassociate(off) contract(off)
     uint width = p.x, channels = p.y, cols = p.z / 4, height = p.w >> 16;
@@ -1897,14 +1961,17 @@ kernel void tensor_conv_window(device const float* x [[buffer(0)]],
     }
     float4 acc[Pixels];
 #pragma unroll
-    for (uint j = 0; j < Pixels; ++j) acc[j] = bias[col];
+    for (uint j = 0; j < Pixels; ++j) {
+        acc[j] = bias[col];
+    }
     for (uint c = 0; c < channels; ++c) {
         float a[Rows][Count];
 #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
 #pragma unroll
-            for (uint j = 0; j < Count; ++j)
+            for (uint j = 0; j < Count; ++j) {
                 a[r][j] = base[r][j] == 0xffffffffu ? 0.f : x[base[r][j] + c];
+            }
         }
 #pragma unroll
         for (uint t = 0; t < 9; ++t) {
@@ -1925,14 +1992,16 @@ kernel void tensor_conv_window(device const float* x [[buffer(0)]],
         }
     }
 #pragma unroll
-    for (uint j = 0; j < Pixels; ++j) y[(row + j) * cols + col] = acc[j];
+    for (uint j = 0; j < Pixels; ++j) {
+        y[(row + j) * cols + col] = acc[j];
+    }
 }
 template [[host_name("tensor_conv_window_f32")]]
-kernel void tensor_conv_window<false, 4>(device const float*, device const float4*, device const float4*, device float4*,
-                                         constant uint4&, uint);
+kernel void tensor_conv_window<false, 4>(device const float*, device const float4*, device const float4*,
+                                         device float4*, constant uint4&, uint);
 template [[host_name("tensor_conv_window_up_f32")]]
 kernel void tensor_conv_window<true, 8>(device const float*, device const float4*, device const float4*, device float4*,
-                                         constant uint4&, uint);
+                                        constant uint4&, uint);
 
 // Correct the hardware reciprocal using the exact remainder.
 inline float image_div(float a, float b) {
@@ -1943,10 +2012,9 @@ inline float image_div(float a, float b) {
     return fma(fma(-q, b, a), inv, q);
 }
 
-kernel void tensor_channel_norm_ordered_f32(device const float* x [[buffer(0)]],
-                                            device const float* gain [[buffer(1)]],
-                                            device float* y [[buffer(2)]],
-                                            constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+kernel void tensor_channel_norm_ordered_f32(device const float* x [[buffer(0)]], device const float* gain [[buffer(1)]],
+                                            device float* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
+                                            uint i [[thread_position_in_grid]]) {
 #pragma clang fp reassociate(off) contract(off)
     uint base = i * p.x;
     float sum = 0;
@@ -1955,18 +2023,21 @@ kernel void tensor_channel_norm_ordered_f32(device const float* x [[buffer(0)]],
         sum = fma(a, a, sum);
     }
     float root = precise::sqrt(sum);
-    if (root > 0.f) root = fma(fma(-root, root, sum), 0.5f/root, root);
-    for (uint j = 0; j < p.x; ++j)
+    if (root > 0.f) {
+        root = fma(fma(-root, root, sum), 0.5f / root, root);
+    }
+    for (uint j = 0; j < p.x; ++j) {
         y[base + j] = image_div(x[base + j], max(root, 1e-12f)) * as_type<float>(p.y) * gain[j];
+    }
 }
 
 // A SIMD group loads one row cooperatively. Broadcast in channel order
 // so the squared norm follows the scalar FMA chain without a tree reduction.
-kernel void tensor_channel_norm_ordered_simd_f32(device const float* x [[buffer(0)]],
-                                            device const float* gain [[buffer(1)]],
-                                            device float* y [[buffer(2)]],
-                                            constant uint4& p [[buffer(7)]], uint row [[threadgroup_position_in_grid]],
-                                            uint lane [[thread_index_in_simdgroup]]) {
+kernel void
+tensor_channel_norm_ordered_simd_f32(device const float* x [[buffer(0)]], device const float* gain [[buffer(1)]],
+                                     device float* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
+                                     uint row [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp reassociate(off) contract(off)
     uint base = row * p.x;
     float sum = 0;
@@ -1979,9 +2050,12 @@ kernel void tensor_channel_norm_ordered_simd_f32(device const float* x [[buffer(
         }
     }
     float root = precise::sqrt(sum);
-    if (root > 0.f) root = fma(fma(-root, root, sum), 0.5f/root, root);
-    for (uint j = lane; j < p.x; j += 32)
+    if (root > 0.f) {
+        root = fma(fma(-root, root, sum), 0.5f / root, root);
+    }
+    for (uint j = lane; j < p.x; j += 32) {
         y[base + j] = image_div(x[base + j], max(root, 1e-12f)) * as_type<float>(p.y) * gain[j];
+    }
 }
 
 kernel void tensor_silu_ordered_f32(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
@@ -1991,19 +2065,20 @@ kernel void tensor_silu_ordered_f32(device float* x [[buffer(0)]], uint i [[thre
 
 inline float image_score_exp(float x) {
 #pragma clang fp reassociate(off) contract(off)
-    if (abs(x) > 0x1.5d5e2ap+6f) return image_activation_exp(x);
+    if (abs(x) > 0x1.5d5e2ap+6f) {
+        return image_activation_exp(x);
+    }
     float n = round(x * 0x1.715476p+0f);
     float r = fma(-n, 0x1.7f7d1cp-20f, fma(-n, 0x1.62e4p-1f, x));
     float p = fma(r, 0x1.0e4020p-7f, 0x1.573e2ep-5f);
     float q = fma(r, 0x1.555e66p-3f, 0x1.fffdb6p-2f);
-    q = fma(p, r*r, q);
-    return ldexp(1.f + fma(q, r*r, 0x1.ffffecp-1f * r), int(n));
+    q = fma(p, r * r, q);
+    return ldexp(1.f + fma(q, r * r, 0x1.ffffecp-1f * r), int(n));
 }
 
 template <typename Scores>
-inline void spatial_ordered(device const float* x, device float* y,
-                            uint4 p, Scores scores, mem_flags flags,
-                            uint r, uint l) {
+inline void
+spatial_ordered(device const float* x, device float* y, uint4 p, Scores scores, mem_flags flags, uint r, uint l) {
 #pragma clang fp reassociate(off) contract(off)
     uint n = p.x, d = p.y;
     // Stream 512 keys per panel. Scale the previous PV before continuing the FMA chain.
@@ -2013,24 +2088,31 @@ inline void spatial_ordered(device const float* x, device float* y,
         float previous = peak;
         for (uint i = start + l; i < end; i += 32) {
             float dot = 0;
-            for (uint j = 0; j < d; ++j)
-                dot = fma(x[r*3*d+j], x[(i*3+1)*d+j], dot);
+            for (uint j = 0; j < d; ++j) {
+                dot = fma(x[r * 3 * d + j], x[(i * 3 + 1) * d + j], dot);
+            }
             scores[i] = dot * as_type<float>(p.z);
             peak = max(peak, scores[i]);
         }
         peak = simd_max(peak);
-        for (uint i = start + l; i < end; i += 32) scores[i] = image_score_exp(scores[i] - peak);
+        for (uint i = start + l; i < end; i += 32) {
+            scores[i] = image_score_exp(scores[i] - peak);
+        }
         simdgroup_barrier(flags);
         float panel = 0;
-        for (uint i = start + l%4; i < end; i += 4) panel += scores[i];
+        for (uint i = start + l % 4; i < end; i += 4) {
+            panel += scores[i];
+        }
         panel += simd_shuffle_xor(panel, 2);
         panel += simd_shuffle_xor(panel, 1);
         float scale = start ? sdpa_rescale(previous - peak) : 0.f;
         sum = fma(scale, sum, panel);
         for (uint j = l; j < d; j += 32) {
-            float a = start ? y[r*d+j] * scale : 0.f;
-            for (uint i = start; i < end; ++i) a = fma(scores[i], x[(i*3+2)*d+j], a);
-            y[r*d+j] = end == n ? a * image_div(1.f, sum) : a;
+            float a = start ? y[r * d + j] * scale : 0.f;
+            for (uint i = start; i < end; ++i) {
+                a = fma(scores[i], x[(i * 3 + 2) * d + j], a);
+            }
+            y[r * d + j] = end == n ? a * image_div(1.f, sum) : a;
         }
     }
 }
@@ -2050,10 +2132,10 @@ kernel void tensor_copy_rect_u32(device const uint* src [[buffer(0)]], device ui
     uint row = i / p.x, col = i % p.x;
     dst[row * p.z + col] = src[row * p.y + col];
 }
-kernel void tensor_unscale_ordered_f32(device const bfloat* z [[buffer(0)]],
-                                       device const float* stats [[buffer(1)]], device float* y [[buffer(2)]],
-                                       constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+kernel void tensor_unscale_ordered_f32(device const bfloat* z [[buffer(0)]], device const float* stats [[buffer(1)]],
+                                       device float* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
+                                       uint i [[thread_position_in_grid]]) {
 #pragma clang fp contract(off)
     uint c = i % p.x;
-    y[i] = float(z[i]) * stats[c+p.x] + stats[c];
+    y[i] = float(z[i]) * stats[c + p.x] + stats[c];
 }

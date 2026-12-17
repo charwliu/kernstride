@@ -2,9 +2,9 @@
  * @brief Metal常驻投影提供者；供CPU归一化、注意力和MoE控制的混合会话使用。 */
 #pragma once
 #include <memory>
+#include "../../model_tensor_sessions.hpp"
 #include "kernstride/metal_matvec.hpp"
 #include "kernstride/resident_greedy.hpp"
-#include "../../model_tensor_sessions.hpp"
 
 namespace engine::gpu {
 /**

@@ -70,11 +70,13 @@ engine_argmax_final_f32_bits_msl400_v1(const device uint2* partials [[buffer(0)]
 }
 
 /** @brief 用一个 SIMD 合并同一组块候选，原位比较、平局和空候选规则保持一致。 */
-kernel void engine_argmax_final_simd_f32_bits_msl400_v1(
-    const device uint2* partials [[buffer(0)]], device uint* output [[buffer(1)]],
-    device atomic_uint* status [[buffer(2)]], constant ArgmaxParams& p [[buffer(3)]],
-    uint lane [[thread_index_in_threadgroup]], uint width [[threads_per_simdgroup]],
-    uint3 size [[threads_per_threadgroup]]) {
+kernel void
+engine_argmax_final_simd_f32_bits_msl400_v1(const device uint2* partials [[buffer(0)]],
+                                            device uint* output [[buffer(1)]], device atomic_uint* status [[buffer(2)]],
+                                            constant ArgmaxParams& p [[buffer(3)]],
+                                            uint lane [[thread_index_in_threadgroup]],
+                                            uint width [[threads_per_simdgroup]],
+                                            uint3 size [[threads_per_threadgroup]]) {
     if (p.count == 0 || width != 32 || size.x != 32 || size.y != 1 || size.z != 1) {
         if (lane == 0) {
             atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);

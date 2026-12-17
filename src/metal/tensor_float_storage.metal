@@ -14,7 +14,9 @@ struct TensorFloat;
 template <>
 struct TensorFloat<TensorFloatStorage::f32> {
     using Word = uint;
-    static constexpr Word exponent_mask() { return 0x7f800000u; }
+    static constexpr Word exponent_mask() {
+        return 0x7f800000u;
+    }
     static uint bits(uint value) {
         return value;
     }
@@ -23,7 +25,9 @@ struct TensorFloat<TensorFloatStorage::f32> {
 template <>
 struct TensorFloat<TensorFloatStorage::f16> {
     using Word = ushort;
-    static constexpr Word exponent_mask() { return 0x7c00u; }
+    static constexpr Word exponent_mask() {
+        return 0x7c00u;
+    }
     static uint bits(ushort value) {
         const uint h = value;
         if ((h & 0x7c00u) == 0x7c00u) {
@@ -36,7 +40,9 @@ struct TensorFloat<TensorFloatStorage::f16> {
 template <>
 struct TensorFloat<TensorFloatStorage::bf16> {
     using Word = ushort;
-    static constexpr Word exponent_mask() { return 0x7f80u; }
+    static constexpr Word exponent_mask() {
+        return 0x7f80u;
+    }
     static uint bits(ushort value) {
         return uint(value) << 16;
     }

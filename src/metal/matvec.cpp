@@ -13,18 +13,18 @@
 #include <atomic>
 #include <bit>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <format>
-#include <map>
 #include <future>
+#include <map>
 #include <mutex>
-#include <cstdlib>
-#include <chrono>
+#include <sys/resource.h>
 #include <type_traits>
 #include <unistd.h>
-#include <sys/resource.h>
 
 #include "../runtime/tensor_projection_internal.hpp"
 #include "../runtime/tensor_routing_internal.hpp"

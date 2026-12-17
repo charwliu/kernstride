@@ -1,14 +1,14 @@
 #pragma once
 #include <Metal/Metal.hpp>
 #include <array>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include "device_budget.hpp"
-#include "tensor_dispatch_plan.hpp"
 #include "library_identity_internal.hpp"
+#include "tensor_dispatch_plan.hpp"
 
 namespace engine::gpu {
 using Buffer = NS::SharedPtr<MTL::Buffer>;
@@ -68,15 +68,21 @@ struct VisionTensor {
         return b;
     }
     std::array<unsigned, 4> image_statistics(MTL::Texture* texture) {
-        ensure(texture && texture->width() && texture->height() &&
-                   texture->width() <= UINT32_MAX / texture->height(), "Invalid statistics texture");
+        ensure(texture && texture->width() && texture->height() && texture->width() <= UINT32_MAX / texture->height(),
+               "Invalid statistics texture");
         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         std::array<unsigned, 4> counts{};
         auto out = buffer(sizeof(counts));
         std::memcpy(out->contents(), counts.data(), sizeof(counts));
         begin();
-        run("image_statistics", {out}, {unsigned(texture->width()), unsigned(texture->height())},
-            texture->width() * texture->height(), 128, 0, 0, {texture});
+        run("image_statistics",
+            {out},
+            {unsigned(texture->width()), unsigned(texture->height())},
+            texture->width() * texture->height(),
+            128,
+            0,
+            0,
+            {texture});
         finish();
         std::memcpy(counts.data(), out->contents(), sizeof(counts));
         return counts;
@@ -111,7 +117,8 @@ struct VisionTensor {
         }
         if (capture) {
             ensure(!textures.size(), "Texture in buffer plan");
-            capture->bind(name, pipeline, buffers, params, threads, group, scratch, outputOffset, weightOffset, inputOffset);
+            capture->bind(
+                name, pipeline, buffers, params, threads, group, scratch, outputOffset, weightOffset, inputOffset);
             return;
         }
         auto enc = commands->computeCommandEncoder();
@@ -119,7 +126,10 @@ struct VisionTensor {
         enc->setComputePipelineState(pipeline.get());
         size_t i = 0;
         for (const auto& b : buffers) {
-            const auto offset = i + 1 == buffers.size() ? outputOffset : i == 1 ? weightOffset : i == 0 ? inputOffset : 0;
+            const auto offset = i + 1 == buffers.size() ? outputOffset
+                                : i == 1                ? weightOffset
+                                : i == 0                ? inputOffset
+                                                        : 0;
             enc->setBuffer(b.get(), offset, i);
             ++i;
         }

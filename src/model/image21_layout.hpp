@@ -12,8 +12,9 @@ template <class F>
 void for_mma(F fn) {
     for (unsigned i = 0; i < 32; ++i) {
         auto block = "transformer_blocks." + std::to_string(i) + ".";
-        for (auto name : {"to_q", "to_k", "to_v", "to_out.0"})
+        for (auto name : {"to_q", "to_k", "to_v", "to_out.0"}) {
             fn(block + "attn." + name, 4096u, 4096u);
+        }
         fn(block + "img_mlp.gate_layer", 12288u, 4096u);
         fn(block + "img_mlp.proj", 12288u, 4096u);
         fn(block + "img_mlp.out", 4096u, 12288u);

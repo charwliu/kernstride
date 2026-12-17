@@ -323,7 +323,7 @@ inline void rms_ieee_row(const device uint* input, const device uint* weight, de
         uint mean = 0;
         if (valid) {
             mean = reduction == 2 ? rms_f64_to_f32(rms_f64_divide(precise_sum, rms_f64_count(p.count)))
-                                    : activation_divide(sum, rms_count_bits(p.count));
+                                  : activation_divide(sum, rms_count_bits(p.count));
         }
         uint shifted = rms_add(mean, p.epsilon, valid);
         uint root = valid ? rms_sqrt_bits(shifted) : 0;
@@ -369,19 +369,19 @@ engine_rms_f32_ieee_msl400_v1(const device uint* input [[buffer(0)]], const devi
 
 template <uint Reduction>
 kernel void tensor_ieee_rms(const device uint* input [[buffer(0)]], const device uint* gain [[buffer(1)]],
-                                    device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
-                                    constant RmsParams& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
-                                    uint lane [[thread_index_in_threadgroup]]) {
+                            device uint* output [[buffer(2)]], device atomic_uint* status [[buffer(3)]],
+                            constant RmsParams& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
     threadgroup uint partial[16], failures[16], control[2];
     const ulong start = ulong(row) * p.count;
-    rms_ieee_row<Reduction, false>(input + start, gain, output + start, status, p, nullptr, lane,
-                                   partial, failures, control);
+    rms_ieee_row<Reduction, false>(
+        input + start, gain, output + start, status, p, nullptr, lane, partial, failures, control);
 }
 
-#define KS_TENSOR_IEEE_RMS(Name, Reduction) \
-    template [[host_name(Name)]] \
-    kernel void tensor_ieee_rms<Reduction>(const device uint*, const device uint*, device uint*, \
-                                                   device atomic_uint*, constant RmsParams&, uint, uint)
+#define KS_TENSOR_IEEE_RMS(Name, Reduction)                                                                            \
+    template [[host_name(Name)]]                                                                                       \
+    kernel void tensor_ieee_rms<Reduction>(                                                                            \
+        const device uint*, const device uint*, device uint*, device atomic_uint*, constant RmsParams&, uint, uint)
 
 KS_TENSOR_IEEE_RMS("tensor_rms_sequential_msl400_v1", 0);
 KS_TENSOR_IEEE_RMS("tensor_rms_cascade_msl400_v1", 1);

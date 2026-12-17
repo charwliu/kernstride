@@ -5,8 +5,8 @@
 #include <cfenv>
 #include <cmath>
 #include <map>
-#include "kernstride/metal_projection.hpp"
 #include "floating_expert_sources.hpp"
+#include "kernstride/metal_projection.hpp"
 #include "library_identity_internal.hpp"
 #include "model_tensor_sessions.hpp"
 #include "tensor_dispatch_internal.hpp"
@@ -312,7 +312,8 @@ MetalProjectionBackend::rms_norm(const Tensor& weight, std::span<const float> in
         const auto& norm = impl_->norm(weight, input.size());
         auto vector = take(impl_->executor.upload_vector(input));
         impl_->rms_used = true;
-        auto normalized = take(impl_->executor.rms_norm(vector, &norm, {epsilon, detail::rms_math(reduction), detail::rms_gain(gain)}));
+        auto normalized = take(
+            impl_->executor.rms_norm(vector, &norm, {epsilon, detail::rms_math(reduction), detail::rms_gain(gain)}));
         auto output = take(impl_->executor.download(normalized));
         ++impl_->rms_calls;
         return output;
@@ -371,7 +372,8 @@ Result<ResidentValue> MetalProjectionBackend::rms_resident(const Tensor& weight,
         require(std::fegetround() == FE_TONEAREST, ErrorCode::unsupported, "Metal RMS backend requires nearest-even");
         const auto& norm = impl_->norm(weight, vector.size());
         impl_->rms_used = true;
-        auto value = impl_->wrap(take(impl_->executor.rms_norm(vector, &norm, {epsilon, detail::rms_math(reduction), detail::rms_gain(gain)})));
+        auto value = impl_->wrap(take(
+            impl_->executor.rms_norm(vector, &norm, {epsilon, detail::rms_math(reduction), detail::rms_gain(gain)})));
         ++impl_->counters.norms;
         ++impl_->rms_calls;
         return value;

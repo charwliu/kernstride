@@ -1,13 +1,19 @@
 // Time-major FP32 activations. BF16 row weights are converted in registers.
-#define AP constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]
+#define AP                                                                                                             \
+    constant uint4 &p [[buffer(7)]]                                                                                    \
+    ,                                                                                                                  \
+        uint i [[thread_position_in_grid]]
 #define AL AP, uint l [[thread_index_in_simdgroup]]
-kernel void audio_dense(device const float *x, device const bfloat *w, device float *y, AL) {
-    uint r=i/32, c=r%p.y;
-    float4 s=0;
-    for(uint k=l*4;k<p.x;k+=128)
-        s+=float4(*(device const bfloat4*)(w+c*p.x+k))*(*(device const float4*)(x+(r/p.y)*p.x+k));
-    float a=simd_sum(s.x+s.y+s.z+s.w);
-    if(!l)y[r]=a;
+kernel void audio_dense(device const float* x, device const bfloat* w, device float* y, AL) {
+    uint r = i / 32, c = r % p.y;
+    float4 s = 0;
+    for (uint k = l * 4; k < p.x; k += 128) {
+        s += float4(*(device const bfloat4*)(w + c * p.x + k)) * (*(device const float4*)(x + (r / p.y) * p.x + k));
+    }
+    float a = simd_sum(s.x + s.y + s.z + s.w);
+    if (!l) {
+        y[r] = a;
+    }
 }
 inline uint audio_panel_index(uint c, uint o, uint tap, uint inputs, uint taps) {
     uint panel = ((o / 16) * taps + tap) * inputs * 16 + (c / 8) * 128;
@@ -42,68 +48,122 @@ kernel void audio_conv(device const float* x, device const float* w, device cons
             sum += x[uint(a) * p.x + h] * w[index];
         }
     }
-    sum=simd_sum(sum);
-    if(!l)y[r]=sum+((p.w&524288)?b[c]:0.f);
+    sum = simd_sum(sum);
+    if (!l) {
+        y[r] = sum + ((p.w & 524288) ? b[c] : 0.f);
+    }
 }
-kernel void audio_norm(device const float *x,device const float *w,device const float *b,device float *y,AL) {
-    uint a=i/32*p.x;
-    float m=0,v=0;
-    if(p.y){for(uint j=l;j<p.x;j+=32)m+=x[a+j];m=simd_sum(m)/p.x;}
-    for(uint j=l;j<p.x;j+=32){float u=x[a+j]-m;v+=u*u;}
-    v=rsqrt(simd_sum(v)/p.x+as_type<float>(p.z));
-    for(uint j=l;j<p.x;j+=32)y[a+j]=(x[a+j]-m)*v*w[j]+(p.y?b[j]:0.f);
+kernel void audio_norm(device const float* x, device const float* w, device const float* b, device float* y, AL) {
+    uint a = i / 32 * p.x;
+    float m = 0, v = 0;
+    if (p.y) {
+        for (uint j = l; j < p.x; j += 32) {
+            m += x[a + j];
+        }
+        m = simd_sum(m) / p.x;
+    }
+    for (uint j = l; j < p.x; j += 32) {
+        float u = x[a + j] - m;
+        v += u * u;
+    }
+    v = rsqrt(simd_sum(v) / p.x + as_type<float>(p.z));
+    for (uint j = l; j < p.x; j += 32) {
+        y[a + j] = (x[a + j] - m) * v * w[j] + (p.y ? b[j] : 0.f);
+    }
 }
-kernel void audio_point(device const float *x,device const float *b,device const float *g,device float *y,AP) {
-    float a=x[i];uint c=i%p.x;
-    switch(p.y){
-    case 0:a+=b[i];break;
-    case 1:a+=b[i]*g[c];break;
-    case 2:a=a/(1+exp(-a));break;
-    case 3:a=a/(1+exp(-a))*b[i];break;
-    case 4:{
+kernel void audio_point(device const float* x, device const float* b, device const float* g, device float* y, AP) {
+    float a = x[i];
+    uint c = i % p.x;
+    switch (p.y) {
+    case 0:
+        a += b[i];
+        break;
+    case 1:
+        a += b[i] * g[c];
+        break;
+    case 2:
+        a = a / (1 + exp(-a));
+        break;
+    case 3:
+        a = a / (1 + exp(-a)) * b[i];
+        break;
+    case 4:
+    {
         // Gaussian CDF via the Abramowitz-Stegun 7.1.26 erf approximation.
-        float u=abs(a)*0.70710678118f,t=1.f/(1.f+0.3275911f*u);
-        float tail=(((((1.061405429f*t-1.453152027f)*t+1.421413741f)*t-0.284496736f)*t+0.254829592f)*t)*exp(-u*u);
-        a*=a<0?0.5f*tail:1.f-0.5f*tail;break;
+        float u = abs(a) * 0.70710678118f, t = 1.f / (1.f + 0.3275911f * u);
+        float tail =
+            (((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t) *
+            exp(-u * u);
+        a *= a < 0 ? 0.5f * tail : 1.f - 0.5f * tail;
+        break;
     }
-    case 5:a=max(a,0.f);break;
-    case 6:a=a<0?exp(a)-1:a;break;
-    case 7:{float z=sin(exp(b[c])*a);a+=z*z/(exp(g[c])+1e-9f);break;}
-    case 8:a+=b[c];break;
-    case 9:a/=1+exp(-b[c]);break;
-    case 10:a=tanh(clamp(a,-10.f,10.f));break;
+    case 5:
+        a = max(a, 0.f);
+        break;
+    case 6:
+        a = a < 0 ? exp(a) - 1 : a;
+        break;
+    case 7:
+    {
+        float z = sin(exp(b[c]) * a);
+        a += z * z / (exp(g[c]) + 1e-9f);
+        break;
     }
-    y[i]=a;
+    case 8:
+        a += b[c];
+        break;
+    case 9:
+        a /= 1 + exp(-b[c]);
+        break;
+    case 10:
+        a = tanh(clamp(a, -10.f, 10.f));
+        break;
+    }
+    y[i] = a;
 }
-kernel void audio_rope(device const float *x,device float *y,AP) {
-    uint h=p.x/2,j=i%h,a=i/h*p.x;
-    float angle=float(p.z+i/h/p.y)*pow(float(p.w&0x7fffffff),-float(j)/h);
-    float c=cos(angle),s=sin(angle);
-    y[(p.w>>31?0:p.z)*p.x*p.y+a+j]=c*x[a+j]-s*x[a+j+h];
-    y[(p.w>>31?0:p.z)*p.x*p.y+a+j+h]=s*x[a+j]+c*x[a+j+h];
+kernel void audio_rope(device const float* x, device float* y, AP) {
+    uint h = p.x / 2, j = i % h, a = i / h * p.x;
+    float angle = float(p.z + i / h / p.y) * pow(float(p.w & 0x7fffffff), -float(j) / h);
+    float c = cos(angle), s = sin(angle);
+    y[(p.w >> 31 ? 0 : p.z) * p.x * p.y + a + j] = c * x[a + j] - s * x[a + j + h];
+    y[(p.w >> 31 ? 0 : p.z) * p.x * p.y + a + j + h] = s * x[a + j] + c * x[a + j + h];
 }
-kernel void audio_store(device const float *x,device float *y,AP){y[p.x+i]=x[i];}
+kernel void audio_store(device const float* x, device float* y, AP) {
+    y[p.x + i] = x[i];
+}
 // One SIMD group per causal query head. Each lane holds 2 or 4 dimensions.
-kernel void audio_causal(device const float *q,device const float *k,device const float *v,device float *y,AL){
-    uint h=i/32,t=h/p.y+p.w,kv=(h%p.y)/(p.y/p.z),dim=p.x&255,window=p.x>>8;
-    uint start=t+1>window?t+1-window:0;
-    float4 a=0,b=0;
-    for(uint j=0;j<dim/32;j++)a[j]=q[h*dim+l+32*j]*rsqrt(float(dim));
-    float m=-INFINITY,z=0;
-    for(uint r=start;r<=t;r++){
-        uint o=(r*p.z+kv)*dim+l;
-        float u=0;
-        for(uint j=0;j<dim/32;j++)u+=a[j]*k[o+32*j];
-        u=simd_sum(u);
-        float mx=max(m,u),f=exp(m-mx),g=exp(u-mx);
-        z=z*f+g;m=mx;
-        for(uint j=0;j<dim/32;j++)b[j]=b[j]*f+g*v[o+32*j];
+kernel void audio_causal(device const float* q, device const float* k, device const float* v, device float* y, AL) {
+    uint h = i / 32, t = h / p.y + p.w, kv = (h % p.y) / (p.y / p.z), dim = p.x & 255, window = p.x >> 8;
+    uint start = t + 1 > window ? t + 1 - window : 0;
+    float4 a = 0, b = 0;
+    for (uint j = 0; j < dim / 32; j++) {
+        a[j] = q[h * dim + l + 32 * j] * rsqrt(float(dim));
     }
-    for(uint j=0;j<dim/32;j++)y[h*dim+l+32*j]=b[j]/z;
+    float m = -INFINITY, z = 0;
+    for (uint r = start; r <= t; r++) {
+        uint o = (r * p.z + kv) * dim + l;
+        float u = 0;
+        for (uint j = 0; j < dim / 32; j++) {
+            u += a[j] * k[o + 32 * j];
+        }
+        u = simd_sum(u);
+        float mx = max(m, u), f = exp(m - mx), g = exp(u - mx);
+        z = z * f + g;
+        m = mx;
+        for (uint j = 0; j < dim / 32; j++) {
+            b[j] = b[j] * f + g * v[o + 32 * j];
+        }
+    }
+    for (uint j = 0; j < dim / 32; j++) {
+        y[h * dim + l + 32 * j] = b[j] / z;
+    }
 }
 #undef AP
 #undef AL
-#define AP constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]
+#define AP                                                                                                             \
+    constant uint4 &p [[buffer(7)]]                                                                                    \
+    ,                                                                                                                  \
+        uint i [[thread_position_in_grid]]
 #define AL AP, uint l [[thread_index_in_simdgroup]]
 // Reflect-padded Hann STFT and triangular mel filters.
 kernel void audio_spectrum(device const float* x, device const float2* basis, device float* y, AL) {
@@ -121,46 +181,63 @@ kernel void audio_spectrum(device const float* x, device const float2* basis, de
         }
     }
 #pragma unroll
-    for(uint h=0;h<4;h++){
-        float2 v=simd_sum(a[h]);
-        if(!l && frame+h<p.y)y[(frame+h)*513+f]=length(v);
-    }
-}
-kernel void audio_logmel(device const float *x,device const float *bank,device float *y,AL){
-    uint r=i/32;
-    float s=0;
-    for(uint j=l;j<513;j+=32)s+=x[r/p.x*513+j]*bank[r%p.x*513+j];
-    s=simd_sum(s);
-    if(!l)y[r]=log(max(1e-5f,s));
-}
-kernel void audio_slice(device const float *x,device float *y,AP){
-    y[(i/p.x)*p.z+i%p.x+(p.w>>16)]=x[(i/p.x)*p.y+i%p.x+(p.w&65535)];
-}
-kernel void audio_stats(device const float *x,device const float *a,device float *y,AL){
-    uint c=i/32;
-    float m=-INFINITY;
-    if(p.z){
-        for(uint j=l;j<p.x;j+=32)m=max(m,a[j*p.y+c]);
-        m=simd_max(m);
-    }
-    float z=0,s=0,v=0;
-    for(uint j=l;j<p.x;j+=32){
-        uint k=j*p.y+c;
-        float w=p.z?exp(a[k]-m):1.f;
-        s+=w*x[k];z+=w;
-    }
-    z=simd_sum(z);s=simd_sum(s)/z;
-    for(uint j=l;j<p.x;j+=32){
-        uint k=j*p.y+c;
-        float d=x[k]-s;
-        v+=(p.z?exp(a[k]-m):1.f)*d*d;
-    }
-    v=sqrt(max(simd_sum(v)/z,1e-12f));
-    if(p.w){
-        for(uint j=l;j<p.x;j+=32){
-            y[j*3*p.y+c]=x[j*p.y+c];y[j*3*p.y+p.y+c]=s;y[j*3*p.y+2*p.y+c]=v;
+    for (uint h = 0; h < 4; h++) {
+        float2 v = simd_sum(a[h]);
+        if (!l && frame + h < p.y) {
+            y[(frame + h) * 513 + f] = length(v);
         }
-    }else if(!l){y[c]=s;if(p.z)y[p.y+c]=v;}
+    }
+}
+kernel void audio_logmel(device const float* x, device const float* bank, device float* y, AL) {
+    uint r = i / 32;
+    float s = 0;
+    for (uint j = l; j < 513; j += 32) {
+        s += x[r / p.x * 513 + j] * bank[r % p.x * 513 + j];
+    }
+    s = simd_sum(s);
+    if (!l) {
+        y[r] = log(max(1e-5f, s));
+    }
+}
+kernel void audio_slice(device const float* x, device float* y, AP) {
+    y[(i / p.x) * p.z + i % p.x + (p.w >> 16)] = x[(i / p.x) * p.y + i % p.x + (p.w & 65535)];
+}
+kernel void audio_stats(device const float* x, device const float* a, device float* y, AL) {
+    uint c = i / 32;
+    float m = -INFINITY;
+    if (p.z) {
+        for (uint j = l; j < p.x; j += 32) {
+            m = max(m, a[j * p.y + c]);
+        }
+        m = simd_max(m);
+    }
+    float z = 0, s = 0, v = 0;
+    for (uint j = l; j < p.x; j += 32) {
+        uint k = j * p.y + c;
+        float w = p.z ? exp(a[k] - m) : 1.f;
+        s += w * x[k];
+        z += w;
+    }
+    z = simd_sum(z);
+    s = simd_sum(s) / z;
+    for (uint j = l; j < p.x; j += 32) {
+        uint k = j * p.y + c;
+        float d = x[k] - s;
+        v += (p.z ? exp(a[k] - m) : 1.f) * d * d;
+    }
+    v = sqrt(max(simd_sum(v) / z, 1e-12f));
+    if (p.w) {
+        for (uint j = l; j < p.x; j += 32) {
+            y[j * 3 * p.y + c] = x[j * p.y + c];
+            y[j * 3 * p.y + p.y + c] = s;
+            y[j * 3 * p.y + 2 * p.y + c] = v;
+        }
+    } else if (!l) {
+        y[c] = s;
+        if (p.z) {
+            y[p.y + c] = v;
+        }
+    }
 }
 // Residual vector quantization. Scores are squared Euclidean distances.
 kernel void
@@ -185,26 +262,33 @@ audio_distance(device const float* x, device const float* book, device const flo
 }
 kernel void audio_quantize(device float* x, device const float* book, device const float* count,
                            device const float* score, device uint* ids, AL) {
-    uint r=i/32,c=0;
-    float m=INFINITY;
-    for(uint j=l;j<p.y;j+=32){
-        float s=score[r*p.y+j];
-        if(s<m){c=j;m=s;}
+    uint r = i / 32, c = 0;
+    float m = INFINITY;
+    for (uint j = l; j < p.y; j += 32) {
+        float s = score[r * p.y + j];
+        if (s < m) {
+            c = j;
+            m = s;
+        }
     }
-    float best=simd_min(m);
-    c=simd_min(best==m?c:p.y);
-    if(!l)ids[r*p.z+p.w]=c;
-    for(uint j=l;j<p.x;j+=32)x[r*p.x+j]-=book[c*p.x+j]/max(1e-5f,count[c]);
+    float best = simd_min(m);
+    c = simd_min(best == m ? c : p.y);
+    if (!l) {
+        ids[r * p.z + p.w] = c;
+    }
+    for (uint j = l; j < p.x; j += 32) {
+        x[r * p.x + j] -= book[c * p.x + j] / max(1e-5f, count[c]);
+    }
 }
 #undef AP
 #undef AL
 
 // Gather one codebook and accumulate it into a time-major decoder input.
-kernel void audio_dequantize(device const uint *ids,device const float *book,
- device const float *count,device float *y,constant uint4& p [[buffer(7)]],uint i [[thread_position_in_grid]]){
-    uint id=ids[i/p.x*p.y+p.z];
-    float a=book[id*p.x+i%p.x]/max(1e-5f,count[id]);
-    y[i]=p.w?a+y[i]:a;
+kernel void audio_dequantize(device const uint* ids, device const float* book, device const float* count,
+                             device float* y, constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    uint id = ids[i / p.x * p.y + p.z];
+    float a = book[id * p.x + i % p.x] / max(1e-5f, count[id]);
+    y[i] = p.w ? a + y[i] : a;
 }
 
 // Pack one 8x16 MMA panel per input-channel group. Taps are kept in
