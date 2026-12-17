@@ -209,13 +209,31 @@ with tempfile.TemporaryDirectory() as directory:
                            pinned_bytes=0, command="", phase="idle", failure_code="", batch_width=0,
                            recovery_attempts=0, recovery_stage="", recovery_reason="")
             MiB = 1 << 20
+            # WorkerMemory::Header has eight progress records, nine counters, eleven allocations,
+            # two expert offsets, eight sets of fourteen counters and 32 snapshot directory entries.
+            header = 8 * (8 + 9 + 11 * 5 + 2 + 8 * 14) + 32 * (4 * 8 + 2 * 64)
+            page = os.sysconf("SC_PAGE_SIZE")
+            aligned_header = (header + page - 1) // page * page
+
+            def reservation(reply):
+                pool = reply["shared_expert_bytes"]
+                fixed = aligned_header + 40 * page if pool else header
+                slots = [*reply["sessions"], *reply["media"].values()]
+                return (fixed + pool + reply["shared_ram_bytes"] + reply["preview_host_bytes"] +
+                        reply["preview_device_bytes"] + sum(w["reserved_bytes"] for w in slots))
+
             totals = dict(queued=0, ram_hits=0, preview_denials=0, preview_host_bytes=7, preview_device_bytes=2,
                           shared_ram_bytes=MiB, shared_expert_bytes=0, device_limit_bytes=5, device_bytes=3,
-                          reserved_bytes=2 * MiB, budget_bytes=2 * MiB)
+                          budget_bytes=2 * MiB)
             report = dict(totals, sessions=[session], media=media, media_models={}, mode="native", kv_format="bf16",
                           admission_policy="session_round_robin")
 
             def runtime_status(reply, ok):
+                if "reserved_bytes" not in reply:
+                    reply = dict(reply, reserved_bytes=reservation(reply))
+                check_runtime(reply, ok)
+
+            def check_runtime(reply, ok):
                 admin.reply = reply
                 result = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
                 if ok:
@@ -232,14 +250,17 @@ with tempfile.TemporaryDirectory() as directory:
                                   (MiB, 1, True), (65536 * MiB, 1, True), (65537 * MiB, 0, False)):
                 total = ram + MiB
                 runtime_status(dict(report, sessions=[], device_bytes=2, shared_ram_bytes=ram, ram_hits=hits,
-                                    reserved_bytes=total, budget_bytes=total), ok)
+                                    budget_bytes=total), ok)
             # A rejected sample remains visible until the failed worker closes.
             runtime_status(dict(report, sessions=[dict(session, denied_bytes=1)], device_limit_bytes=4), True)
-            for key in (*totals, "mode", "kv_format", "admission_policy"):
-                runtime_status({k: v for k, v in report.items() if k != key}, False)
-            for key in totals:
+            balanced = dict(report, reserved_bytes=reservation(report))
+            for delta in (-1, 0, 1, 1024):
+                check_runtime(dict(report, reserved_bytes=reservation(report) + delta), delta == 0)
+            for key in (*totals, "reserved_bytes", "mode", "kv_format", "admission_policy"):
+                check_runtime({k: v for k, v in balanced.items() if k != key}, False)
+            for key in (*totals, "reserved_bytes"):
                 for value in (-1, 1.5, "0", False):
-                    runtime_status(dict(report, **{key: value}), False)
+                    check_runtime(dict(balanced, **{key: value}), False)
             for patch in (
                 dict(mode=False), dict(mode="unknown"), dict(kv_format="fp32"), dict(admission_policy="fifo"),
                 dict(device_bytes=2), dict(device_bytes=4), dict(device_limit_bytes=2 * MiB + 1),
@@ -249,7 +270,7 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(sessions=[dict(session, device_bytes=2**64 - 1, reserved_bytes=2**64 - 1,
                                     device_peak_bytes=2**64 - 1)], device_bytes=1),
             ):
-                runtime_status(dict(report, **patch), False)
+                check_runtime(dict(balanced, **patch), False)
             running = dict(session, busy=True, phase="ready", idle_unload_seconds=None, execution_ms=0)
             failed = dict(session, phase="failed", failure="warming", failure_code="service_timeout", execution_ms=0,
                           idle_unload_seconds=None, position=0, reserved_bytes=0, device_bytes=0, device_peak_bytes=0)
@@ -262,6 +283,9 @@ with tempfile.TemporaryDirectory() as directory:
             # Keep totals consistent so only the failed slot's stale state can cause rejection.
             closed = dict(report, device_bytes=2, sessions=[failed])
             runtime_status(dict(closed, sessions=[dict(failed, denied_bytes=4096, command="select", batch_width=1)]), True)
+            for amount in (0, 1, 4096):
+                denied = dict(failed, failure_code="device_memory_limit", denied_bytes=amount)
+                runtime_status(dict(closed, sessions=[denied]), amount > 0)
             for patch in (dict(reserved_bytes=1), dict(device_peak_bytes=1), dict(position=1),
                           dict(prefill_row_limit=1), dict(reserved_bytes=1, device_bytes=1, device_peak_bytes=1)):
                 stale = dict(failed, **patch)
@@ -287,7 +311,7 @@ with tempfile.TemporaryDirectory() as directory:
                 for field in fields:
                     original = target[field]
                     target[field] = "duration"
-                    wire = json.dumps(report).encode()
+                    wire = json.dumps(balanced).encode()
                     target[field] = original
                     for literal, ok in ((b"-0.0e12", True), (b"1e-300", True), (b"-1e-400", False)):
                         admin.reply = wire.replace(b'"duration"', literal)
@@ -483,7 +507,7 @@ with tempfile.TemporaryDirectory() as directory:
                              ((14 << 20) + 1, False), (32640 << 20, True), (32641 << 20, False)):
                 total = pool + 2 * MiB
                 runtime_status(dict(report, sessions=[], device_bytes=2, shared_expert_bytes=pool,
-                                    reserved_bytes=total, budget_bytes=total, device_limit_bytes=total), ok)
+                                    budget_bytes=total, device_limit_bytes=total), ok)
             runtime_status(dict(report, sessions=[dict(session, prefill_row_limit=32)]), True)
             for key in experts.keys() - {"expert_slots", "prefill_row_limit"}:
                 runtime_status(dict(report, sessions=[dict(session, **{key: 1})]), False)
@@ -493,7 +517,7 @@ with tempfile.TemporaryDirectory() as directory:
             def expert_report(worker, mib, mode="native"):
                 pool = mib << 20
                 return dict(report, sessions=[worker], mode=mode, shared_expert_bytes=pool,
-                            device_limit_bytes=pool + 5, reserved_bytes=pool + 2 * MiB, budget_bytes=pool + 2 * MiB)
+                            device_limit_bytes=pool + 5, budget_bytes=pool + 2 * MiB)
 
             # MTP publishes the requested warmup width before dispatch, but generates at most three rows.
             for phase, limit in (("verify", 3), ("warming_verify", 8), ("recovering", 8)):
@@ -505,6 +529,16 @@ with tempfile.TemporaryDirectory() as directory:
                 for width in (limit, limit + 1):
                     diagnostic = dict(failed, failure=phase, command="verify_adaptive", batch_width=width)
                     runtime_status(dict(closed, mode="mtp", sessions=[diagnostic]), width == limit)
+
+            # MTP publishes the clipped request, then the tree or two-row fallback dispatch.
+            for capacity, allowed in ((3, (2,)), (5, (2, 3, 4)), (8, (2, 3, 7)), (4096, (2, 3, 8))):
+                for width in (1, 2, 3, 4, 7, 8):
+                    probe = dict(running, phase="warming_verify", position=0, capacity=capacity,
+                                 command="verify_adaptive", batch_width=width)
+                    diagnostic = dict(failed, failure="warming_verify", capacity=capacity,
+                                      command="verify_adaptive", batch_width=width)
+                    runtime_status(dict(report, mode="mtp", sessions=[probe]), width in allowed)
+                    runtime_status(dict(closed, mode="mtp", sessions=[diagnostic]), width in allowed)
 
             # The smallest possible service-wide DFlash2 configuration is 4, 8 or 16 rows.
             for width, required_rows in ((4, 4), (5, 8), (8, 8), (9, 16), (16, 16)):
@@ -637,14 +671,11 @@ with tempfile.TemporaryDirectory() as directory:
                 other = (816 if mib == 432 else 432) * MiB // 256
                 mixed = dict(one, expert_read_bytes=other, expert_staging_bound=other)
                 runtime_status(expert_report(mixed, mib), False)
-            # The header occupies one 16 KiB page or two 4 KiB pages.
-            page = os.sysconf("SC_PAGE_SIZE")
-            aligned_header = max(page, 8192)
             for ram in (0, MiB):
                 exact = (216 << 20) + aligned_header + ram + 40 * page + 3 * 123 + 7 + 2
                 pool_report = dict(expert_report(worker, 216), shared_ram_bytes=ram)
-                for missing in (0, 1, 40 * page):
-                    runtime_status(dict(pool_report, reserved_bytes=exact - missing), missing == 0)
+                for delta in (-40 * page, -1, 0, 1, MiB):
+                    runtime_status(dict(pool_report, reserved_bytes=exact + delta, budget_bytes=exact + MiB), delta == 0)
             runtime_status(dict(expert_report(worker, 216), device_limit_bytes=(216 << 20) + 4), False)
             for rows in (0, 17):
                 runtime_status(expert_report(dict(worker, prefill_row_limit=rows), 216), False)
@@ -743,7 +774,7 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(session, command="vision.encode", batch_width=4097),
                 *({k: v for k, v in session.items() if k != key}
                   for key in ("position", "batch_width", "command", "recovery_attempts")),
-                None, {}, dict(session, slot=8), dict(session, slot=-1), dict(session, slot=0.5),
+                dict(session, slot=8), dict(session, slot=-1), dict(session, slot=0.5),
                 dict(session, model=""), dict(session, capacity=0), dict(session, busy=1),
                 dict(session, busy=True), dict(session, failure="warming"), dict(session, failure=False),
                 dict(session, idle_unload_seconds=None), dict(session, idle_unload_seconds=301),
@@ -751,19 +782,22 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(session, device_bytes=True), dict(session, device_peak_bytes=1.5),
                 {k: v for k, v in session.items() if k != "denied_bytes"},
             ]
-            for malformed in (None, {}, dict(report, sessions=[session, session]),
-                              dict(report, sessions=[session] * 9),
-                              *(dict(report, sessions=[item], device_bytes=2 if item and item.get("phase") == "failed" else 3)
-                                for item in invalid_sessions),
-                              *(dict(report, media=dict(media, **{key: dict(resources, **change)}))
-                                for key in media for change in (dict(reserved_bytes=0), dict(device_peak_bytes=0))),
-                              dict(report, media=None), dict(report, media=dict(image=resources)),
-                              dict(report, media=dict(media, image=dict(resources, queue_ms="0"))),
-                              dict(report, media=dict(media, speech=dict(resources, denied_bytes=-1))),
-                              *(dict(report, media_models={key: loaded}) for key in bad_media_ids),
-                              dict(report, media_models={"error": dict(loaded, loaded=1)}),
-                              dict(report, media_models={"bad": dict(loaded, architecture="")})):
-                runtime_status(malformed, False)
+            for item in invalid_sessions:
+                runtime_status(dict(report, sessions=[item], device_bytes=2 + item["device_bytes"]), False)
+            for key in media:
+                for change in (dict(reserved_bytes=0), dict(device_peak_bytes=0)):
+                    runtime_status(dict(report, media=dict(media, **{key: dict(resources, **change)})), False)
+            for count in (2, 9):
+                runtime_status(dict(report, sessions=[session] * count, device_bytes=2 + count,
+                                    device_limit_bytes=4 + count), False)
+            for malformed in (None, {}, dict(balanced, sessions=[None]), dict(balanced, sessions=[{}]),
+                              dict(balanced, media=None), dict(balanced, media=dict(image=resources)),
+                              dict(balanced, media=dict(media, image=dict(resources, queue_ms="0"))),
+                              dict(balanced, media=dict(media, speech=dict(resources, denied_bytes=-1))),
+                              *(dict(balanced, media_models={key: loaded}) for key in bad_media_ids),
+                              dict(balanced, media_models={"error": dict(loaded, loaded=1)}),
+                              dict(balanced, media_models={"bad": dict(loaded, architecture="")})):
+                check_runtime(malformed, False)
             admin.expected = ("ps", "")
             ps({"0": dict(slot, reserved_bytes=0)})
             ps({"0": dict(slot, idle_unload_seconds=0, reserved_bytes=0)})

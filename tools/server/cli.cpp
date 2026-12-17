@@ -374,7 +374,8 @@ namespace {
         } else {
             check(!busy && phase == "failed" && active(failure) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
-                       code == "device_memory_limit" || code == "worker_timeout" || code == "worker_write" ||
+                       (code == "device_memory_limit" && bounded("denied_bytes") > 0) ||
+                       code == "worker_timeout" || code == "worker_write" ||
                        code == "worker_exit" || code == "invalid_worker_reply" || code == "worker_execution_failed" ||
                        (code == "worker_initialization_failed" && initializing(failure)) ||
                        (code == "worker_recovery_exhausted" && attempts == 2 &&
@@ -535,6 +536,13 @@ namespace {
             std::erase_if(candidates, [&](unsigned tree_rows) {
                 const auto limit = warming && mode != "native" ? tree_rows :
                                    verification_rows(mode.as_string(), tree_rows, pair);
+                // MTP warmup starts with reset draft history. Before dispatch we
+                // see the clipped request, then a pair or a three-row tree.
+                if (warming && mode == "mtp") {
+                    const auto requested = std::min<uint64_t>(tree_rows, capacity - 1);
+                    return width < 2 || width > requested ||
+                           (width != requested && width > verification_rows("mtp", tree_rows, false));
+                }
                 // Generation emits the first output before verification. Only
                 // DFlash2 with eight rows can pad a shorter tail to KV capacity.
                 const bool padded = mode == "dflash2" && tree_rows == 8 && width == 8;
@@ -671,7 +679,7 @@ namespace {
             validate_allocation(entry);
             validate_resources(entry);
         }
-        check(remaining_device == 0 && device - rejected <= available &&
+        check(remaining_device == 0 && remaining_reserved == 0 && device - rejected <= available &&
                   reserved - rejected <= budget, error);
     }
 
