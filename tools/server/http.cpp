@@ -23,6 +23,7 @@
 #include "media_endpoints.hpp"
 #include "model.hpp"
 #include "native.hpp"
+#include "video_plan.hpp"
 namespace ks {
 namespace net = boost::asio;
 namespace http = boost::beast::http;
@@ -851,7 +852,8 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
             return true;
         }
         const auto* stats = plan[4].if_array();
-        return stats && stats->size() == 5 && integer(stats->front(), 1, 1024 * 1024) &&
+        const auto extent = std::min<int64_t>(1024, std::max(w, h));
+        return stats && stats->size() == 5 && integer(stats->front(), 1, extent * extent) &&
                std::ranges::all_of(*stats, [&](const V& n) { return integer(n, 0, stats->front().as_int64()); });
     }
     if (args[3] != "video" || args.size() < 7 || plan.size() != 9 || !plan[3].is_bool() ||
@@ -866,7 +868,9 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
     const auto start = plan[7].as_int64(), end = plan[8].as_int64();
     const auto& frames = plan[4].as_array();
     const bool overlap = plan[3].as_bool();
-    if (start >= end || args[4] != std::to_string(start) || (args[5] != "-1" && args[5] != std::to_string(end)) ||
+    const auto samples = overlap ? (times.size() + 1) / 2 : times.size();
+    if (start >= end || samples > video_sample_limit(end - start) ||
+        args[4] != std::to_string(start) || (args[5] != "-1" && args[5] != std::to_string(end)) ||
         (overlap && (args[6] == "paired" || times.size() < 3 || times.size() % 2 == 0)) ||
         w * h * int64_t((times.size() + 1) / 2) > 33554432) {
         return false;

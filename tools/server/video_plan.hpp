@@ -1,9 +1,14 @@
 #pragma once
 #include <algorithm>
+#include <cstdint>
 #include <span>
 #include <vector>
 
 namespace ks {
+inline size_t video_sample_limit(int64_t duration_us) {
+    return size_t(std::clamp<int64_t>(duration_us / 500000, 4, 16));
+}
+
 // Indices into the source PTS table. The last slot is padded by the decoder.
 // In a sparse clip every sampled frame can carry a distinct scene. Give each
 // frame a leading temporal slot without losing the cross-frame projections.
@@ -13,7 +18,7 @@ video_slots(std::span<const int64_t> pts, int64_t duration_us, bool paired, size
     if (!n || duration_us <= 0) {
         return {};
     }
-    const size_t count = std::min(n, size_t(std::clamp<int64_t>(duration_us / 500000, 4, 16)));
+    const size_t count = std::min(n, video_sample_limit(duration_us));
     std::vector<size_t> slots;
     if (!paired && n == count && n >= 2 && n <= std::min<size_t>(8, max_groups) &&
         std::adjacent_find(pts.begin(), pts.end(), [](auto a, auto b) { return b - a <= 500000; }) == pts.end()) {
