@@ -90,6 +90,18 @@ static void vision_preflight_test(O cfg, const O& image, const O& video, bool of
         check(!visual(model), "duplicate vision configuration key");
         atomic(path, raw);
     };
+    auto text_only = cfg;
+    text_only["language_model_only"] = true;
+    atomic(root.path / "config.json", serialize(text_only));
+    check(!visual(model), "language-only checkpoint with complete vision weights");
+    atomic(root.path / "config.json", serialize(cfg));
+    const auto processor = root.path / "processor_config.json";
+    atomic(processor, R"({"processor_class":"CLIPProcessor"})");
+    check(!visual(model), "incompatible shared processor");
+    atomic(processor, R"({"processor_class":"Qwen4VLProcessor","auto_map":{"AutoProcessor":"other.Processor"}})");
+    check(!visual(model), "conflicting processor auto map");
+    atomic(processor, R"({"processor_class":"Qwen4VLProcessor"})");
+    duplicate("processor_config.json", "processor_class");
     duplicate("config.json", "image_token_id");
     duplicate("preprocessor_config.json", "patch_size");
     duplicate("video_preprocessor_config.json", "merge_size");
@@ -1612,13 +1624,18 @@ int main(int argc, char** argv) {
             {"merge_size", 2},
             {"image_mean", A{.5, .5, .5}},
             {"image_std", A{.5, .5, .5}}};
+    image["processor_class"] = "Qwen4VLProcessor";
+    image["auto_map"] = O{{"AutoProcessor", "processing_qwen4.Qwen4VLProcessor"}};
     O video = image;
+    image["image_processor_type"] = "Qwen2VLImageProcessorFast";
+    video["video_processor_type"] = "Qwen3VLVideoProcessor";
     video["size"] = O{{"shortest_edge", 4096}, {"longest_edge", 25165824}};
     O rope{{"mrope_interleaved", true},
            {"mrope_section", A{11, 11, 10}},
            {"rope_theta", 10000000},
            {"partial_rotary_factor", .25}};
-    O tower{{"in_channels", 3},
+    O tower{{"model_type", "qwen4_moe_vision"},
+            {"in_channels", 3},
             {"intermediate_size", 4304},
             {"num_position_embeddings", 2304},
             {"hidden_act", "gelu_pytorch_tanh"},
@@ -1640,6 +1657,24 @@ int main(int argc, char** argv) {
 #ifdef ENGINE_HAS_METAL_PROJECTION
     vision_preflight_test(cfg, image, video, false);
 #endif
+    cfg["language_model_only"] = true;
+    check(!vision_config_supported(cfg, image, video), "language-only checkpoint");
+    cfg["language_model_only"] = 0;
+    check(!vision_config_supported(cfg, image, video), "non-boolean language-only flag");
+    cfg["language_model_only"] = false;
+    O wrong_tower = cfg;
+    wrong_tower.at("vision_config").as_object()["model_type"] = "clip_vision_model";
+    check(!vision_config_supported(wrong_tower, image, video), "incompatible tower");
+    for (auto proc : {&image, &video}) {
+        const auto saved = *proc;
+        (*proc)["processor_class"] = "CLIPProcessor";
+        check(!vision_config_supported(cfg, image, video), "conflicting processor class");
+        *proc = saved;
+        (*proc)[proc == &image ? "image_processor_type" : "video_processor_type"] = "CLIPImageProcessor";
+        check(!vision_config_supported(cfg, image, video), "incompatible modality processor");
+        *proc = saved;
+    }
+    check(vision_config_supported(cfg, image, video), "explicit multimodal checkpoint");
     O invalid_width = cfg;
     invalid_width.at("text_config").as_object()["hidden_size"] = 4096;
     check(!vision_config_supported(invalid_width, image, video), "vision projection width mismatch");
@@ -1673,7 +1708,9 @@ int main(int argc, char** argv) {
 #ifdef ENGINE_HAS_METAL_PROJECTION
     vision_preflight_test(cfg, image, video, true);
 #endif
-    check(!vision_config_supported(cfg, video, image), "swapped processor sizes");
+    std::swap(image.at("size"), video.at("size"));
+    check(!vision_config_supported(cfg, image, video), "swapped processor sizes");
+    std::swap(image.at("size"), video.at("size"));
     cfg.at("text_config").at("rope_parameters").as_object()["mrope_section"] = A{10, 11, 11};
     check(!vision_config_supported(cfg, image, video), "unsupported M-RoPE");
     rejects([] { keys(O{{"image_url detail", 1}}, "type image_url detail"); });

@@ -34,8 +34,21 @@ S base64(S s, bool decode) {
     out.resize(n);
     return out;
 }
+static bool qwen4_processor(const O& proc) {
+    const auto mapping = proc.if_contains("auto_map");
+    return proc.at("processor_class") == "Qwen4VLProcessor" &&
+           (!mapping || mapping->at("AutoProcessor") == "processing_qwen4.Qwen4VLProcessor");
+}
+
 bool vision_config_supported(const O& cfg, const O& image, const O& video) {
     try {
+        const auto text_only = cfg.if_contains("language_model_only");
+        if ((text_only && *text_only != false) || cfg.at("vision_config").at("model_type") != "qwen4_moe_vision" ||
+            !qwen4_processor(image) || !qwen4_processor(video) ||
+            image.at("image_processor_type") != "Qwen2VLImageProcessorFast" ||
+            video.at("video_processor_type") != "Qwen3VLVideoProcessor") {
+            return false;
+        }
         const auto& text = cfg.at("text_config");
         const auto& rope = text.at("rope_parameters");
         if (rope.at("mrope_interleaved") != true || rope.at("mrope_section") != A{11, 11, 10} ||
@@ -105,12 +118,18 @@ bool visual(const O& model) {
     try {
         P root = field(model, "path");
         auto config = [&](const char* file) {
+            check(fs::is_regular_file(root / file), "missing vision configuration");
             const auto raw = read(root / file);
             check(bool(engine::json::parse(raw)), "invalid vision configuration");
             return j::parse(raw, {}, {.numbers = j::number_precision::precise}).as_object();
         };
         auto cfg = config("config.json");
         if (!cfg.contains("quantization") && !cfg.contains("quantization_config")) {
+            return false;
+        }
+        // Some exports keep the shared processor declaration only in the two modality files.
+        if (fs::exists(fs::symlink_status(root / "processor_config.json")) &&
+            !qwen4_processor(config("processor_config.json"))) {
             return false;
         }
         if (!vision_config_supported(cfg, config("preprocessor_config.json"), config("video_preprocessor_config.json"))) {
