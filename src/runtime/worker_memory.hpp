@@ -227,6 +227,14 @@ struct WorkerMemory {
         }
         data = static_cast<Header*>(p);
     }
+    static uint64_t expert_padding(uint64_t capacity) {
+        const auto page = uint64_t(getpagesize());
+        // Capacity can come from an untrusted runtime report. Reduce before adding the header.
+        return (page - (sizeof(Header) + capacity % page) % page) % page;
+    }
+    static uint64_t expert_directory_bytes() {
+        return 40 * uint64_t(getpagesize());
+    }
     void create(std::string directory, uint64_t limit, uint64_t device, uint64_t capacity, uint64_t experts = 0) {
         std::string name = "/ks" + std::to_string(getpid()) + "-" + std::to_string(arc4random());
         fd = shm_open(name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
@@ -244,9 +252,9 @@ struct WorkerMemory {
         if (capacity >= limit - sizeof(Header)) {
             capacity = 0;
         }
-        auto page = uint64_t(getpagesize());
-        auto offset = (sizeof(Header) + capacity + page - 1) / page * page;
-        auto meta = experts ? 40 * page : 0;
+        const auto padding = expert_padding(capacity);
+        const auto offset = sizeof(Header) + capacity + padding;
+        const auto meta = experts ? expert_directory_bytes() : 0;
         if (experts && (experts > device || offset + experts + meta > limit)) {
             throw std::runtime_error("expert memory budget");
         }
@@ -261,11 +269,11 @@ struct WorkerMemory {
         data->expert_offset = offset;
         data->expert_size = experts;
         data->workers[10].planned = experts;
-        data->workers[10].host = experts ? meta + offset - sizeof(Header) - capacity : 0;
+        data->workers[10].host = experts ? meta + padding : 0;
     }
     std::byte* expert_base() const {
         if (!data || !data->expert_size || data->expert_offset > size ||
-            data->expert_size + 40 * uint64_t(getpagesize()) > size - data->expert_offset) {
+            data->expert_size + expert_directory_bytes() > size - data->expert_offset) {
             throw std::runtime_error("invalid expert mapping");
         }
         return reinterpret_cast<std::byte*>(data) + data->expert_offset;

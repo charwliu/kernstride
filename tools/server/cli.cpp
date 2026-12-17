@@ -295,7 +295,8 @@ namespace {
         validate_allocation(entry);
         const auto idle = entry.if_contains("idle_unload_seconds");
         constexpr auto max_idle = uint64_t(language_idle_timeout.count());
-        check(idle && (idle->is_null() || (valid_count(idle) && idle->to_number<uint64_t>() <= max_idle)), error);
+        check(idle && (idle->is_null() || (valid_count(idle) && idle->to_number<uint64_t>() <= max_idle &&
+                                          entry.at("reserved_bytes").to_number<uint64_t>() > 0)), error);
     }
 
     void validate_slot(std::string_view key, const O& entry) {
@@ -413,6 +414,7 @@ namespace {
         }
         const auto& command = text("command");
         const auto width = bounded("batch_width", UINT32_MAX);
+        check(phase != "idle" || command.empty(), error);
         check(((command.empty() || command == "cache.pin" || command == "cache.resume" || command == "cache.save") &&
                width == 0) ||
                   (command == "select" && width == 1) || (command == "verify_next" && width == 2) ||
@@ -449,8 +451,14 @@ namespace {
         auto remaining_device = device;
         auto remaining_reserved = reserved;
         auto available = limit;
-        deduct(remaining_reserved, sizeof(engine::runtime::WorkerMemory::Header));
-        deduct(remaining_reserved, count("shared_ram_bytes"));
+        using Memory = engine::runtime::WorkerMemory;
+        const auto ram = count("shared_ram_bytes");
+        deduct(remaining_reserved, sizeof(Memory::Header));
+        deduct(remaining_reserved, ram);
+        if (count("shared_expert_bytes")) {
+            deduct(remaining_reserved, Memory::expert_padding(ram));
+            deduct(remaining_reserved, Memory::expert_directory_bytes());
+        }
         deduct(remaining_reserved, count("preview_host_bytes"));
         for (auto key : {"shared_expert_bytes", "preview_device_bytes"}) {
             const auto bytes = count(key);
@@ -496,7 +504,6 @@ namespace {
             validate_allocation(entry);
             validate_resources(entry);
         }
-        // The expert pool can also have alignment padding and directory metadata.
         check(remaining_device == 0 && device - rejected <= available &&
                   reserved - rejected <= budget, error);
     }

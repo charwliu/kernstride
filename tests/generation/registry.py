@@ -246,6 +246,12 @@ with tempfile.TemporaryDirectory() as directory:
             running = dict(session, busy=True, phase="ready", idle_unload_seconds=None)
             failed = dict(session, phase="failed", failure="warming", failure_code="service_timeout",
                           idle_unload_seconds=None, position=0, reserved_bytes=0, device_bytes=0, device_peak_bytes=0)
+            # Idle slots still own the resident model, even when no device allocation is sampled.
+            idle = dict(session, device_bytes=0, idle_unload_seconds=0)
+            runtime_status(dict(report, sessions=[idle], device_bytes=2), True)
+            runtime_status(dict(report, sessions=[dict(idle, reserved_bytes=0)], device_bytes=2), False)
+            for command, width in (("select", 1), ("cache.pin", 0)):
+                runtime_status(dict(report, sessions=[dict(session, command=command, batch_width=width)]), False)
             # Keep totals consistent so only the failed slot's stale state can cause rejection.
             closed = dict(report, device_bytes=2, sessions=[failed])
             runtime_status(dict(closed, sessions=[dict(failed, denied_bytes=4096, command="select", batch_width=1)]), True)
@@ -306,6 +312,15 @@ with tempfile.TemporaryDirectory() as directory:
             worker = dict(session, expert_slots=128, prefill_row_limit=16, expert_hits=2, expert_cross_session_hits=2,
                           expert_evictions=1, expert_misses=1, expert_independent_gpu_ns=100, expert_overlap_ns=100)
             runtime_status(expert_report(worker, 216), True)
+            # The header occupies one 16 KiB page or two 4 KiB pages. Non-page-sized
+            # RAM tests that the header and RAM are aligned together, not separately.
+            page = os.sysconf("SC_PAGE_SIZE")
+            aligned_header = max(page, 8192)
+            for ram, extra in ((1, 0), (page - 1, page)):
+                exact = (216 << 20) + aligned_header + extra + 40 * page + 3 * 123 + 7 + 2
+                pool_report = dict(expert_report(worker, 216), shared_ram_bytes=ram)
+                for missing in (0, 1, 40 * page):
+                    runtime_status(dict(pool_report, reserved_bytes=exact - missing), missing == 0)
             runtime_status(dict(expert_report(worker, 216), device_limit_bytes=(216 << 20) + 4), False)
             for rows in (0, 17):
                 runtime_status(expert_report(dict(worker, prefill_row_limit=rows), 216), False)
@@ -381,6 +396,7 @@ with tempfile.TemporaryDirectory() as directory:
                               dict(report, media_models={"bad": dict(loaded, architecture="")})):
                 runtime_status(malformed, False)
             admin.expected = ("ps", "")
+            ps({"0": dict(slot, idle_unload_seconds=0, reserved_bytes=0)})
             ps(b'{"0":null,"0":' + json.dumps(slot).encode() + b'}')
             ps(b'{"0":')
             ps([])
@@ -540,7 +556,9 @@ with tempfile.TemporaryDirectory() as directory:
         with subprocess.Popen(serve + [option, value], env=env) as server:
             try:
                 wait_ready(server)
-                query("ps", "--json", ok=True)
+                actual = json.loads(query("ps", "--json", ok=True))
+                if option == "--expert-cache-mib":
+                    assert actual["reserved_bytes"] == (432 << 20) + aligned_header + 40 * page, actual
                 record.write_text(json.dumps(intact))
                 index.write_bytes(b"[]")
                 error = request("responses", 503, text_request)["error"]
