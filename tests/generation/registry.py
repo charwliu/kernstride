@@ -329,10 +329,14 @@ with tempfile.TemporaryDirectory() as directory:
             assert request("models", 200)["data"] == [item]
             record.write_text('{"id":"org/fixture","created":false}')
             assert request("models/" + model, 503)["error"]["code"] == "invalid_registration"
-            control.rename(saved)
-            control.write_text("keep")
-            # Keep a partial upload open past the shared drain deadline.
-            with socket.create_connection(("127.0.0.1", port), timeout=8) as upload:
+            # Both protocols must drain against the same deadline, even with partial input.
+            with socket.create_connection(("127.0.0.1", port), timeout=8) as upload, \
+                    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as admin_client:
+                admin_client.connect(str(control))
+                admin_client.sendall(b'["ps",')
+                assert management(["ps", ""]) == {}
+                control.rename(saved)
+                control.write_text("keep")
                 upload.sendall((f"POST /v1/responses HTTP/1.1\r\nHost: {host}\r\n"
                                 "Authorization: Bearer registry-test\r\nContent-Length: 10\r\n"
                                 "Expect: 100-continue\r\n\r\n").encode())

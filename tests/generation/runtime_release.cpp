@@ -592,22 +592,42 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
                                 A{512, 8, "ssd"}, A{256, 0, "ram"}, A{1.5, 1, "ssd"}, A{1, -1, "ram"}, A{1}}) {
             expect_error(503, "invalid_worker_reply", [&] { permit.pin(bad, 512); });
         }
+        for (auto source : {"ram", "ssd"}) {
+            expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, 1024, source}, 512); });
+        }
+        opt.disk = 8192;
+        expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, snapshot_limit + 1, "ssd"}, 512); });
+        opt.disk = 1;
+        expect_error(503, "invalid_worker_reply", [&] { permit.pin(A{256, 1048577, "ssd"}, 512); });
         permit.pin(A{128, 0, "live"}, 128);
         permit.pin(A{0, 0, "cold"}, 512);
-        permit.pin(A{256, 1024, "ram"}, 512);
+        permit.pin(A{256, 1024, "ssd"}, 512);
         auto activate = [&](const S& lines) {
             slot.child.pending = lines + "\n";
             return prepare_prefix(permit, request, *model);
         };
-        for (auto bad : {R"({"cached":123,"source":"ram","restore_ms":0})",
-                         R"({"cached":256,"source":"ssd","restore_ms":0})",
-                         R"({"cached":256.0,"source":"ram","restore_ms":0})",
+        for (auto bad : {R"({"cached":123,"source":"ssd","restore_ms":0})",
+                         R"({"cached":256,"source":"ram","restore_ms":0})",
+                         R"({"cached":256.0,"source":"ssd","restore_ms":0})",
                          R"([256,1024,"ssd"])", R"([256,0,"live"])"}) {
             expect_error(503, "invalid_worker_reply", [&] { activate(bad); });
-            permit.pin(A{256, 1024, "ram"}, 512);
+            permit.pin(A{256, 1024, "ssd"}, 512);
         }
+        auto invalid_decode = [&](A indices) {
+            expect_error(503, "invalid_worker_reply", [&] {
+                activate(serialize(O{{"decode", indices}}) + "\n" + R"({"cached":256,"source":"ssd","restore_ms":0})");
+            });
+            permit.pin(A{256, 1024, "ssd"}, 512);
+        };
+        invalid_decode({0}); // No media in the request.
+        request.media.jobs.push_back({{}, A{32, 32, A{0, 1, 2}}});
+        for (const auto& bad : {A{}, A{-1}, A{1.5}, A{"1"}, A{2}, A{1, 1}, A{1, 0}}) {
+            invalid_decode(bad);
+        }
+        request.media.jobs.clear();
         auto result = activate(R"([128,0,"live"])" "\n" R"({"cached":128,"source":"live","restore_ms":0})");
         check(Output::cached_count(result, 512) == 128 && slot.pinned_source == "live", "shorter lease");
+        opt.disk = 0;
         permit.healthy = true;
     }
     slot.child.close();

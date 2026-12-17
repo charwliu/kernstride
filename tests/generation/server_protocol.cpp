@@ -107,7 +107,10 @@ static void tool_probe_test() {
                 S answer;
                 for (auto& item : body.at("input").as_array()) {
                     if (item.as_object().contains("output")) {
-                        answer += str(item.at("output")) + (fault == "suffix" ? "_wrong " : " ");
+                        auto value = str(item.at("output"));
+                        if (fault == "unicode") answer += "α" + value + "β";
+                        else if (fault == "punctuation") answer += "状态【" + value + "】。";
+                        else answer += value + (fault == "suffix" ? "_wrong " : " ");
                     }
                 }
                 O part{{"type", fault == "part" ? "input_text" : "output_text"}, {"text", wrong ? "guess" : answer}};
@@ -143,6 +146,10 @@ static void tool_probe_test() {
     check(trial(2, false, false) && trial(3, false, false) && !trial(2, true, false) && !trial(3, true, false),
           "forced tool probes");
     check(!trial(false, true, false) && !trial(true, false, true), "unverified tool capabilities");
+    check(trial(0, false, false, "punctuation") && !trial(0, false, false, "unicode"), "Unicode probe boundary");
+    check(!contains_challenge("中KS_x", "KS_x") && !contains_challenge("KS_x́", "KS_x") &&
+          !contains_challenge("KS_x９", "KS_x") && contains_challenge("αKS_x，KS_x！", "KS_x"),
+          "whole status value");
     for (auto fault : {"error", "details", "model", "replay", "partial", "namespace", "same_id", "duplicate_key",
                        "role", "part", "unfinished", "suffix", "call_error", "call_details", "message_error",
                        "message_details", "part_error", "part_details", "chat", "event", "wrapped", "event_type",
@@ -965,6 +972,7 @@ int main(int argc, char** argv) {
         if (S(argv[2]) == "exit") return 1;
         if (S(argv[2]) == "invalid") { puts("media_invalid"); return 2; }
         if (S(argv[2]) == "wait") { sleep(3); return 0; }
+        if (S(argv[2]) == "fixture") { puts(argv[3]); return 0; }
         const bool decode = S(argv[2]) == "decode";
         if (!decode && S(argv[4]) == "image" && read(argv[3]).ends_with("grid")) {
             std::cout << (argc == 8 && S(argv[7]) == "statistics" ?
@@ -991,8 +999,8 @@ int main(int argc, char** argv) {
                 atomic(S(argv[3]) + ".patches." + std::to_string(i), S(14 * 6 * 4 * 1536 * 2, char(i)));
             }
         }
-        std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[],0,"
-                                             : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[],0,")
+        std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,"
+                                             : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[1,0,0,1,0,0],0,")
                   << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << "]" << std::endl;
         return 0;
     }
@@ -1010,6 +1018,23 @@ int main(int argc, char** argv) {
     worker_error("resource", {}, 503, "media_worker_failed");
     worker_error("exit", {}, 503, "media_worker_failed");
     worker_error("invalid", {}, 400, "invalid_request");
+    auto bad_plan = [](const S& data, S kind = "image", S mode = "") {
+        std::vector<S> args{"--media-worker", "fixture", data, kind, "0", "-1"};
+        if (!mode.empty()) args.push_back(mode);
+        try {
+            media_plan(args);
+        } catch (const Error& e) {
+            check(e.status == 503 && e.code == "media_worker_failed", "invalid media plan classification");
+            return;
+        }
+        throw Error("accepted invalid media plan");
+    };
+    for (S data : {R"(["bad",32,[0],1])", "[0,32,[0],1]", "[32,32,[],1]", "[32,32,[0.5],1]",
+                   "[32,32,[0],9]", "[8192,8192,[0],1]", "[32,32,[0],1,[]]"}) bad_plan(data);
+    bad_plan("[32,32,[0],1,[8,9,0,0,0]]", "image", "statistics");
+    for (S data : {"[32,32,[0],false,[0],1,[],0,10]", "[32,32,[0,1],false,[0],1,[1,0,0,1,0,0],0,10]",
+                   "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10]",
+                   "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10]"}) bad_plan(data, "video", "auto");
     MediaControl slow;
     slow.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
     worker_error("wait", slow, 504, "service_timeout");
@@ -1584,6 +1609,20 @@ int main(int argc, char** argv) {
             invalid({3, false, 13, 1, details});
             invalid({3, false, 12, 4, details});
             invalid({3, true, 12, 3, details});
+            opt.mode = "native";
+            invalid(record);
+            opt.mode = "mtp";
+            invalid(record);
+            auto mtp = record;
+            mtp.at(4).at("max_physical_rows") = 3;
+            request.media.jobs.emplace_back();
+            invalid(mtp);
+            request.media.jobs.clear();
+            opt.mode = "dflash2";
+            opt.rows = 4;
+            auto wide = record;
+            wide.at(4).at("max_physical_rows") = 8;
+            invalid(wide);
             auto noBatch = details;
             noBatch["verification_batches"] = 0;
             invalid({3, false, 12, 1, noBatch});
@@ -1640,6 +1679,8 @@ int main(int argc, char** argv) {
             eog.start();
             eog.finish_worker(A{2, true, 11, 0, pair}, 3, next);
             check(next == 11, "matched end token needs no bonus position");
+            opt.mode = "native";
+            opt.rows = 8;
             request.temperature = 0.5;
             Output immediate{request, [](O) {}, 10, 10};
             immediate.start();

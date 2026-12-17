@@ -1,4 +1,5 @@
 #pragma once
+#include "server_limits.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -56,7 +57,7 @@ class PrefixCache {
         }
     };
     static constexpr uint64_t MiB = 1ull << 20;
-    static constexpr uint64_t image_limit = 4096 * MiB;
+    static constexpr uint64_t image_limit = ks::snapshot_limit;
     static constexpr uint64_t free_floor = 1024 * MiB;
     static std::string env(const char* name, const char* fallback = "") {
         const auto value = std::getenv(name);

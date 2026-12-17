@@ -345,6 +345,18 @@ namespace {
         child.require_reply(prefix.is_object());
         if (auto* needed = prefix.as_object().if_contains("decode")) {
             child.require_reply(needed->is_array() && prefix.as_object().size() == 1);
+            size_t groups = 0;
+            for (const auto& job : r.media.jobs) {
+                groups += (job.plan.at(2).as_array().size() + 1) / 2;
+            }
+            const auto& indices = needed->as_array();
+            child.require_reply(!indices.empty() && indices.size() <= groups);
+            uint64_t next = 0;
+            for (const auto& index : indices) {
+                const auto i = child.reply_count(index);
+                child.require_reply(i >= next && i < groups);
+                next = i + 1;
+            }
             r.media.resolve(scope, &needed->as_array(), {child.deadline, child.cancelled});
             child.send("go");
             prefix = child.receive();
@@ -382,6 +394,36 @@ namespace {
         S line;
         std::getline(std::istream(&b), line);
         return line;
+    }
+    S management_line(Local::socket& socket) {
+        constexpr size_t limit = 65536;
+        S line;
+        auto idle = AdmissionClock::now() + std::chrono::seconds(30);
+        while (line.size() < limit) {
+            check_drain();
+            check(AdmissionClock::now() < idle, "management timeout");
+            pollfd p{socket.native_handle(), POLLIN, 0};
+            int ready = poll(&p, 1, 100);
+            if (!ready || (ready < 0 && errno == EINTR)) {
+                continue;
+            }
+            check(ready > 0, "management read");
+            char data[4096];
+            auto size = recv(p.fd, data, std::min(sizeof(data), limit - line.size()), MSG_DONTWAIT);
+            if (size < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                continue;
+            }
+            check(size > 0, "management read");
+            std::string_view chunk(data, size);
+            auto end = chunk.find('\n');
+            line.append(chunk.substr(0, end));
+            if (end != S::npos) {
+                check_drain();
+                return line;
+            }
+            idle = AdmissionClock::now() + std::chrono::seconds(30);
+        }
+        throw Error("management request too long");
     }
     bool valid_management_request(const V& args) {
         if (!args.is_array() || args.as_array().size() != 2 || !args.at(0).is_string() || !args.at(1).is_string()) {
@@ -783,6 +825,64 @@ void preview_released() {
     runtime.queue.released();
     runtime.changed.notify_all();
 }
+// The image and video workers emit different positional records. Validate the
+// complete record before using any field to budget memory or render a prompt.
+static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
+    auto integer = [](const V& v, int64_t min, int64_t max) {
+        return v.is_int64() && v.as_int64() >= min && v.as_int64() <= max;
+    };
+    if (args.size() < 6 || plan.size() < 4 || !integer(plan[0], 1, 8192) || !integer(plan[1], 1, 8192) ||
+        !plan[2].is_array()) {
+        return false;
+    }
+    const auto w = plan[0].as_int64(), h = plan[1].as_int64();
+    const auto& times = plan[2].as_array();
+    if (w * h > 16777216 || std::max(w, h) > 64 * std::min(w, h) || times.empty() ||
+        times.size() > MediaLimits::sampledFrames) {
+        return false;
+    }
+    if (args[3] == "image") {
+        const bool preview = args.back() == "statistics";
+        if (plan.size() != (preview ? 5 : 4) || times.size() != 1 || !integer(times[0], 0, 0) ||
+            !integer(plan[3], 0, 8)) {
+            return false;
+        }
+        if (!preview) {
+            return true;
+        }
+        const auto* stats = plan[4].if_array();
+        return stats && stats->size() == 5 && integer(stats->front(), 1, 1024 * 1024) &&
+               std::ranges::all_of(*stats, [&](const V& n) { return integer(n, 0, stats->front().as_int64()); });
+    }
+    if (args[3] != "video" || args.size() < 7 || plan.size() != 9 || !plan[3].is_bool() ||
+        !plan[4].is_array() || plan[4].as_array().size() != times.size() ||
+        !integer(plan[5], INT32_MIN, INT32_MAX) || !plan[6].is_array() || plan[6].as_array().size() != 6 ||
+        !std::ranges::all_of(plan[6].as_array(), [](const V& n) {
+            return n.is_number() && std::isfinite(n.to_number<double>());
+        }) || !integer(plan[7], 0, MediaLimits::videoDurationUs) ||
+        !integer(plan[8], 1, MediaLimits::videoDurationUs)) {
+        return false;
+    }
+    const auto start = plan[7].as_int64(), end = plan[8].as_int64();
+    const auto& frames = plan[4].as_array();
+    const bool overlap = plan[3].as_bool();
+    if (start >= end || args[4] != std::to_string(start) || (args[5] != "-1" && args[5] != std::to_string(end)) ||
+        (overlap && (args[6] == "paired" || times.size() < 3 || times.size() % 2 == 0)) ||
+        w * h * int64_t((times.size() + 1) / 2) > 33554432) {
+        return false;
+    }
+    for (size_t i = 0; i < times.size(); ++i) {
+        if (!integer(times[i], start, end - 1) || !integer(frames[i], 0, 71999) ||
+            (i && times[i].as_int64() < times[i - 1].as_int64())) {
+            return false;
+        }
+        if (overlap && i && (i % 2 ? times[i].as_int64() - times[i - 1].as_int64() <= 500000
+                                   : times[i] != times[i - 1] || frames[i] != frames[i - 1])) {
+            return false;
+        }
+    }
+    return true;
+}
 A media_plan(const std::vector<S>& args, const MediaControl& control) {
     Child p;
     p.deadline = std::min(control.deadline, AdmissionClock::now() + std::chrono::seconds(45));
@@ -806,7 +906,7 @@ A media_plan(const std::vector<S>& args, const MediaControl& control) {
     check(result != "media_invalid", "media decode");
     boost::system::error_code ec;
     auto plan = j::parse(result, ec);
-    if (ec || !plan.is_array() || plan.as_array().size() < 4 || !plan.at(2).is_array()) {
+    if (ec || !plan.is_array() || !valid_media_plan(plan.as_array(), args)) {
         throw Error("media worker reply", 503, "media_worker_failed");
     }
     return std::move(plan.as_array());
@@ -961,7 +1061,7 @@ int serve() {
                     try {
                         timeout(x.native_handle(), 30);
                         boost::system::error_code ec;
-                        auto args = j::parse(readline(x, 65536), ec);
+                        auto args = j::parse(management_line(x), ec);
                         if (ec || !valid_management_request(args)) {
                             net::write(x, net::buffer(serialize(O{{"error", "invalid management request"}}) + "\n"));
                             return;

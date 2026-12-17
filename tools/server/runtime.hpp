@@ -433,11 +433,13 @@ struct Runtime {
             child.require_reply(reply.is_array() && reply.as_array().size() == 3 && reply.at(2).is_string());
             const auto at = child.reply_count(reply.at(0)), bytes = child.reply_count(reply.at(1));
             auto source = str(reply.at(2));
+            const auto capacity = source == "ram" ? effective_ram_bytes() : uint64_t(std::min(opt.disk, opt.global)) << 20;
             // Only a live cursor with a retained greedy selection can cover the entire prompt.
             child.require_reply((!replacement || at < limit) &&
                                 ((source == "cold" && !at && !bytes) ||
                                  (source == "live" && at && at == next && at <= limit && !bytes) ||
-                                 ((source == "ram" || source == "ssd") && at && at < limit && bytes)));
+                                 ((source == "ram" || source == "ssd") && at && at < limit && bytes &&
+                                  bytes <= std::min(capacity, snapshot_limit))));
             std::lock_guard lock(owner.mutex);
             check(generation == slot.generation && slot.committed == position, "stale prefix lease", 409);
             // The worker has already reserved the payload before copying it.

@@ -592,8 +592,11 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     batch.draft_depth = 1;
                 } else {
                     runtime::DeviceTurn turn;
-                    runtime::memory.executing(Command::adaptive, uint32_t(std::min<uint64_t>(tree_rows, left)));
-                    batch = unwrap(session.verify_adaptive(next, decoder.model_end_tokens(), left, false, tree_rows));
+                    // Bound linear fallbacks by the same width advertised for tree verification.
+                    const auto width = ks::verification_rows(mode, tree_rows, !media.empty());
+                    const auto steps = std::min<uint64_t>(width, left);
+                    runtime::memory.executing(Command::adaptive, uint32_t(steps));
+                    batch = unwrap(session.verify_adaptive(next, decoder.model_end_tokens(), steps, false, width));
                 }
                 require(!batch.steps.empty() && batch.steps.size() <= left &&
                             batch.next_position == committed.size() + batch.steps.size(),

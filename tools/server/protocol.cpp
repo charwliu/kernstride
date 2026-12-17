@@ -1156,6 +1156,7 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
                        counter(details, "rejected_draft_tokens") == draft - accepted);
     auto rows = counter(details, "max_valid_rows"), depth = counter(details, "max_draft_depth");
     auto physical = counter(details, "max_physical_rows");
+    require_accounting(physical <= verification_rows(opt.mode, opt.rows, !r.media.jobs.empty()));
     require_accounting(rows ? rows <= physical && depth < rows : physical == 0 && depth == 0);
     auto batches = counter(details, "verification_batches");
     require_accounting(batches < count && (batches ? rows > 0 && r.temperature == 0 && batches + 1 < uint64_t(budget)

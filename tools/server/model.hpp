@@ -58,12 +58,11 @@ inline S engine_identity() {
 // Use one field order for the server's digest and the launcher's independent reconstruction.
 inline O capability_profile(const O& entry, const S& identity, const S& mode, const S& kv, int rows,
                             bool image, bool video) {
-    const int verify = mode == "mtp" ? 3 : mode == "dflash2" ? rows : 0;
     O profile{{"identity", identity},
               {"mode", mode},
               {"kv_format", kv},
-              {"verify_rows", verify},
-              {"visual_verify_rows", image ? (mode == "mtp" ? 2 : verify) : 0},
+              {"verify_rows", verification_rows(mode, rows, false)},
+              {"visual_verify_rows", image ? verification_rows(mode, rows, true) : 0},
               {"image", image},
               {"video", image && video},
               {"max_visual_tokens", MediaLimits::visualTokens},

@@ -247,12 +247,6 @@ namespace {
         check(plan.size() == 5 && metadata.size() == 4 && std::equal(metadata.begin(), metadata.end(), plan.begin()),
               "preview plan changed",
               503);
-        const auto& counts = plan.back().as_array();
-        const auto pixels = counts.at(0).to_number<unsigned>();
-        check(counts.size() == 5 && pixels && pixels <= 1024 * 1024, "image preview size");
-        for (const auto& count : counts) {
-            check(count.to_number<unsigned>() <= pixels, "image statistics");
-        }
         std::lock_guard lock(mappingMutex);
         if (previews.size() >= 4096) {
             previews.erase(previews.begin());

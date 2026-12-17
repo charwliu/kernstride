@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <CoreFoundation/CFCharacterSet.h>
+#include <boost/locale/utf.hpp>
 #include "kernstride/json.hpp"
 #include "native.hpp"
 
@@ -75,6 +77,28 @@ inline bool accepts_red_probe(const V& result, const S& model) {
     static const std::regex red(R"(red[.!]?)", std::regex::icase);
     return ((tokens.is_int64() && tokens.as_int64() > 64) || (tokens.is_uint64() && tokens.as_uint64() > 64)) &&
            std::regex_match(trim(str(*text)), red);
+}
+
+// Treat Unicode letters, marks, numbers, connector punctuation and join controls
+// as identifier characters on either side of an ASCII challenge.
+inline bool contains_challenge(std::string_view text, std::string_view value) {
+    auto word = [&](size_t offset) {
+        while (offset && (static_cast<unsigned char>(text[offset]) & 0xc0) == 0x80) {
+            --offset;
+        }
+        auto first = text.begin() + offset;
+        auto c = boost::locale::utf::utf_traits<char>::decode(first, text.end());
+        return CFCharacterSetIsLongCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetAlphaNumeric), c) ||
+               c == '_' || c == 0x200c || c == 0x200d || c == 0x203f || c == 0x2040 || c == 0x2054 ||
+               c == 0xfe33 || c == 0xfe34 || (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f;
+    };
+    for (size_t i = text.find(value); i != text.npos; i = text.find(value, i + 1)) {
+        auto end = i + value.size();
+        if ((!i || !word(i - 1)) && (end == text.size() || !word(end))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Never invoke a host tool. Only the synthetic tool result contains the challenge.
@@ -159,10 +183,9 @@ bool probe_tools(const S& model, int mode, Send send) {
     if (!answer) {
         return false;
     }
-    // The challenge is generated locally from ASCII word characters only.
     auto text = str(*answer);
     for (const auto& value : challenges) {
-        if (!std::regex_search(text, std::regex("\\b" + value + "\\b"))) {
+        if (!contains_challenge(text, value)) {
             return false;
         }
     }
