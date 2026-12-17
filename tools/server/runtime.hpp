@@ -4,7 +4,8 @@
 
 using SharedMemory = engine::runtime::WorkerMemory;
 auto& shared_memory = engine::runtime::memory;
-bool evict_idle_speech();
+enum class Eviction { language, speech };
+bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {});
 struct Resident {
     size_t index = 0;
     uint64_t denied = 0;
@@ -261,7 +262,7 @@ struct Runtime {
             check(!stopping, "shutdown", 503);
             AdmissionDeadline{end, Clock::time_point::max()}.check_at(Clock::now());
         };
-        struct RetryAfterDrain {};
+        struct RetryAdmission {};
         const auto verify_model = [&](const std::function<void()>& verify) {
             // Keep this modality’s turn while unrelated queues use the admission mutex.
             verifying_media[speech] = true;
@@ -279,17 +280,17 @@ struct Runtime {
             if (failure) {
                 std::rethrow_exception(failure);
             }
-            if (draining) {
-                throw RetryAfterDrain{};
+            if (draining || media_busy[speech]) {
+                throw RetryAdmission{};
             }
         };
         const auto id = queue.push(name, name, end);
-        const auto evict = [&] {
+        const auto evict = [&](Eviction target) {
             validate();
-            const bool freed = evict_language(lock, id);
+            const bool freed = target == Eviction::speech ? evict_idle_speech(lock, id) : evict_language(lock, id);
             validate();
-            if (draining) {
-                throw RetryAfterDrain{};
+            if (draining || media_busy[speech]) {
+                throw RetryAdmission{};
             }
             return freed;
         };
@@ -311,7 +312,7 @@ struct Runtime {
                         changed.notify_all();
                         return;
                     }
-                    catch (const RetryAfterDrain&) {
+                    catch (const RetryAdmission&) {
                         continue;
                     }
                     catch (const Error& e) {
@@ -597,7 +598,7 @@ struct Runtime {
                     requested += temporary;
                     if (selected && (live > maximum || requested > maximum - live)) {
                         validate();
-                        if (evict_idle_speech()) {
+                        if (evict_idle_speech(lock, id)) {
                             continue;
                         }
                     }
@@ -634,7 +635,7 @@ struct Runtime {
                             }
                             if (shortage) {
                                 validate();
-                                if (!evict_idle_speech() && !evict_language(lock, id)) {
+                                if (!evict_idle_speech(lock, id) && !evict_language(lock, id)) {
                                     wait_for_memory();
                                 }
                                 continue;

@@ -51,6 +51,8 @@ func recognize(_ file: AVAudioFile, _ locale: Locale, segments: Bool) async thro
                                    reportingOptions: [], attributeOptions: [.audioTimeRange])
     let analyzer = SpeechAnalyzer(modules: [module])
     async let processing: Void = startAnalysis(analyzer, file)
+    let rate = file.processingFormat.sampleRate
+    let duration = Double(file.length) / rate
     var transcript = ""
     for try await result in module.results where result.isFinal {
         let text = String(result.text.characters)
@@ -61,8 +63,14 @@ func recognize(_ file: AVAudioFile, _ locale: Locale, segments: Bool) async thro
         }
         transcript += text
         if segments {
+            // Resampling can place the last endpoint a fraction of a source
+            // frame past EOF. Normalize it before emitting integer microseconds.
+            guard start <= duration, end <= duration + 1 / rate else {
+                throw Failure("Speech time range exceeds input")
+            }
             try emit(["type": "speech.segment", "text": text,
-                      "start_us": Int64((start * 1e6).rounded()), "end_us": Int64((end * 1e6).rounded())])
+                      "start_us": Int64((start * 1e6).rounded()),
+                      "end_us": Int64((min(end, duration) * 1e6).rounded())])
         }
     }
     try await processing

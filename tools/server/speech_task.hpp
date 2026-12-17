@@ -30,6 +30,46 @@ inline O speech_event(Child& child, const std::atomic<bool>* cancelled = nullptr
     return event;
 }
 
+inline void require_speech_event(bool valid) {
+    if (!valid) {
+        throw Error("invalid speech event", 503, "invalid_speech_event");
+    }
+}
+
+inline KSAudioFormat speech_ready(const O& event, bool recognize, bool clone) {
+    require_speech_event(get(event, "type") == "ready");
+    if (!recognize) {
+        const auto voice = get(event, "voice");
+        require_speech_event(voice.is_string() && !trim(str(voice)).empty() &&
+                             voice.as_string().find('\0') == j::string::npos && (!clone || voice == "clone"));
+        if (!clone) {
+            return {};
+        }
+    }
+    auto positive = [&](const char* key) {
+        const auto* v = event.if_contains(key);
+        require_speech_event(v && ((v->is_uint64() && v->as_uint64()) || (v->is_int64() && v->as_int64() > 0)));
+        return v->to_number<uint64_t>();
+    };
+    const auto rate = positive("sample_rate"), channels = positive("channels"), frames = positive("frames");
+    require_speech_event(rate >= 8000 && rate <= 96000 && channels <= 2 &&
+                         (clone ? frames >= rate && frames <= 30 * rate : frames <= 600 * rate));
+    return {frames, uint32_t(rate), uint32_t(channels)};
+}
+
+inline S clone_mode(const O& params, const O& request) {
+    const auto mode = get(params, "mode"), transcript = get(params, "transcript");
+    require_speech_event(get(params, "type") == "speech.prepared" && transcript.is_string() &&
+                         transcript.as_string().size() <= 8192 && transcript.as_string().find('\0') == j::string::npos);
+    if (request.contains("transcript")) {
+        require_speech_event(mode == "icl" && transcript == request.at("transcript"));
+    } else {
+        require_speech_event((mode == "x-vector" && transcript.as_string().empty()) ||
+                             (mode == "icl-auto" && !trim(str(transcript)).empty()));
+    }
+    return str(mode);
+}
+
 // Probe only the copied, private input. The probe never starts analysis and
 // exits before admission. Recheck its format or selected voice at execution.
 struct SpeechPlan {
@@ -128,13 +168,10 @@ struct SpeechPlan {
         probe.send(serialize(request));
         shutdown(probe.fd, SHUT_WR);
         format = speech_event(probe);
-        check(field(format, "type") == "ready", "speech preparation", 503);
+        audio = speech_ready(format, recognize, !reference.empty());
         // System speech assets live in an OS-managed service. Budget the
         // worker and a conservative full float decode of the source.
         if (recognize || !reference.empty()) {
-            audio.audio_frames = format.at("frames").to_number<uint64_t>();
-            audio.sample_rate = format.at("sample_rate").to_number<uint32_t>();
-            audio.channels = format.at("channels").to_number<uint32_t>();
             resources.estimated_bytes += audio.audio_frames * (audio.channels * sizeof(float) + 8);
         } else {
             request["voice"] = format.at("voice");
@@ -208,6 +245,10 @@ inline uint32_t pcm_integer(const O& obj, const char* key) {
 struct Transcript {
     S text;
     uint64_t last_start = 0;
+    uint64_t duration_us;
+    explicit Transcript(KSAudioFormat audio) :
+        duration_us(audio.sample_rate ? (audio.audio_frames * 1000000 + audio.sample_rate / 2) / audio.sample_rate : 0) {
+    }
 
     static void require(bool valid) {
         if (!valid) {
@@ -228,7 +269,7 @@ struct Transcript {
             return value->to_number<uint64_t>();
         };
         const auto start = timestamp("start_us"), end = timestamp("end_us");
-        require(start >= last_start && start <= end && end <= 600000000);
+        require(start >= last_start && start <= end && end <= duration_us);
         last_start = start;
         text += str(*part);
     }
@@ -244,12 +285,13 @@ struct SpeechTask {
     std::unique_ptr<WaveFile> wave;
     S event;
     Transcript transcript;
+    S mode;
     uint32_t frames = 0, rate = 0;
     bool done = false;
     template <class Verify, class Evict>
     SpeechTask(std::shared_ptr<const SpeechPlan> p, const std::function<void()>& validate,
                const Verify& verify_model, const Evict& evict) :
-        plan(std::move(p)) {
+        plan(std::move(p)), transcript(plan->audio), mode(field(plan->request, "mode")) {
         // Runtime::admit_media holds the admission mutex.
         check(!runtime.media_busy[1], "speech busy", 429);
         for (;;) {
@@ -290,10 +332,10 @@ struct SpeechTask {
             }
             validate();
             if (replace) {
-                QwenSpeech::evict();
+                evict(Eviction::speech);
                 continue;
             }
-            if (!evict()) {
+            if (!evict(Eviction::language)) {
                 throw Error("speech memory budget", 503, "memory_busy");
             }
         }
@@ -315,21 +357,24 @@ struct SpeechTask {
         if (plan->qwen && plan->qwen->base) {
             unlink((plan->files.path / "audio.pcm").c_str());
         }
-        std::lock_guard admission(runtime.mutex);
-        runtime.media_busy[1] = false;
-        runtime.queue.released();
         if (!completed && plan->qwen && plan->qwen->worker.pid > 0) {
             kill(plan->qwen->worker.pid, SIGKILL);
             plan->qwen->worker.close();
         }
+        std::lock_guard admission(runtime.mutex);
+        runtime.media_busy[1] = false;
         SharedMemory::Lease lock(shared_memory, 0);
         auto& slot = shared_memory.data->workers[9];
+        const auto previous = slot.charge();
         QwenSpeech::resident = completed ? plan->qwen.get() : nullptr;
         if (QwenSpeech::resident) {
             slot.planned = 0;
             slot.host = 256ULL << 20;
         } else {
             slot = {};
+        }
+        if (slot.charge() < previous) {
+            runtime.queue.released();
         }
         runtime.changed.notify_all();
     }
@@ -351,16 +396,18 @@ struct SpeechTask {
                 if (!plan->qwen || plan->qwen->base) {
                     child.start({}, {}, plan->worker);
                     child.send(serialize(plan->request));
-                    check(speech_event(child, &cancelled) == plan->format, "speech format changed", 409);
+                    auto ready = speech_event(child, &cancelled);
+                    speech_ready(ready, plan->recognize, bool(plan->qwen));
+                    check(ready == plan->format, "speech format changed", 409);
                     child.send("begin");
                 }
                 if (plan->qwen) {
                     auto request = plan->request;
                     if (plan->qwen->base) {
                         auto params = speech_event(child, &cancelled);
-                        check(field(params, "type") == "speech.prepared", "reference preparation failed");
+                        mode = clone_mode(params, request);
                         child.close();
-                        request["mode"] = params.at("mode");
+                        request["mode"] = mode;
                         request["transcript"] = params.at("transcript");
                     }
                     check(!cancelled, "cancelled", 499);
@@ -394,6 +441,9 @@ struct SpeechTask {
                 auto type = field(obj, "type");
                 if (type == "speech.completed") {
                     if (plan->qwen) {
+                        require_speech_event(get(obj, "model") == "Qwen3-TTS" &&
+                                             get(obj, "voice") == plan->request.at("voice") &&
+                                             get(obj, "mode") == V(mode));
                         plan->qwen->verify();
                         SharedMemory::Lease ledger(shared_memory, 0);
                         auto& slot = shared_memory.data->workers[9];

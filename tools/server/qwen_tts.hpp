@@ -12,10 +12,27 @@ struct QwenSpeech {
     static inline const QwenSpeech* resident = nullptr;
     mutable Child worker;
     // Caller holds runtime.mutex. Only idle workers can be replaced.
-    static void evict() {
+    static void evict(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {}) {
         if (resident) {
-            resident->worker.close();
+            // The last model reference can disappear while waiting. Detach the
+            // transport under the mutex and keep the slot charged until exit.
+            Child retiring;
+            retiring.fd = std::exchange(resident->worker.fd, -1);
+            retiring.pid = std::exchange(resident->worker.pid, -1);
+            resident->worker.pending.clear();
             resident = nullptr;
+            runtime.media_busy[1] = true;
+            if (ticket) {
+                (*ticket)->reclaiming = true;
+            }
+            runtime.changed.notify_all();
+            lock.unlock();
+            retiring.close();
+            lock.lock();
+            if (ticket) {
+                (*ticket)->reclaiming = false;
+            }
+            runtime.media_busy[1] = false;
             {
                 SharedMemory::Lease ledger(shared_memory, 0);
                 shared_memory.data->workers[9] = {};
@@ -25,9 +42,9 @@ struct QwenSpeech {
         }
     }
     ~QwenSpeech() {
-        std::lock_guard admission(runtime.mutex);
+        std::unique_lock admission(runtime.mutex);
         if (resident == this) {
-            evict();
+            evict(admission);
         }
     }
     P root, codec;

@@ -919,13 +919,13 @@ int serve() {
 
 namespace ks {
 namespace {
-    bool evict_idle_speech() {
+    bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket) {
         using Speech = embedded::QwenSpeech;
         // All admission paths hold runtime.mutex.
         if (runtime.media_busy[1] || !Speech::resident) {
             return false;
         }
-        Speech::evict();
+        Speech::evict(lock, ticket);
         return true;
     }
 } // namespace

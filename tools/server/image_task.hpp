@@ -83,7 +83,7 @@ struct ImageTask {
             }
             validate();
             // Closing a worker takes the accounting lock independently.
-            if (!evict_idle_speech() && !evict()) {
+            if (!evict(Eviction::speech) && !evict(Eviction::language)) {
                 throw Error("image memory budget", 503, "memory_busy");
             }
         }

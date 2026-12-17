@@ -221,6 +221,44 @@ static void image_failures(const KSModel& model) {
 }
 #endif
 
+static void speech_formats() {
+    auto invalid = [](const O& event, bool recognize = true, bool clone = false) {
+        expect_error(503, "invalid_speech_event", [&] { embedded::speech_ready(event, recognize, clone); });
+    };
+    const O ready{{"type", "ready"}, {"sample_rate", 8000}, {"frames", 4800000}, {"channels", 2}};
+    check(embedded::speech_ready(ready, true, false).audio_frames == 4800000, "ten minute ASR");
+    for (const auto& [key, value] : O{{"frames", 4800001}, {"sample_rate", 0}, {"channels", 3}}) {
+        auto bad = ready;
+        bad[key] = value;
+        invalid(bad);
+        bad.erase(key);
+        invalid(bad);
+    }
+    for (const V& value : A{0, -1, 1.5, "2", UINT64_MAX}) {
+        auto bad = ready;
+        bad["frames"] = value;
+        invalid(bad);
+    }
+    for (const V& value : A{42, nullptr, "", " ", S("a\0b", 3)}) {
+        invalid(O{{"type", "ready"}, {"voice", value}}, false);
+    }
+    auto clone = ready;
+    clone["voice"] = "clone";
+    for (int frames : {7999, 8000, 240000, 240001}) {
+        clone["frames"] = frames;
+        if (frames == 7999 || frames == 240001) {
+            invalid(clone, false, true);
+        } else {
+            check(embedded::speech_ready(clone, false, true).sample_rate == 8000, "clone duration");
+        }
+    }
+    O params{{"type", "speech.prepared"}, {"mode", "icl-auto"}, {"transcript", "text"}};
+    check(embedded::clone_mode(params, {}) == "icl-auto", "automatic mode");
+    expect_error(503, "invalid_speech_event", [&] { embedded::clone_mode(params, O{{"transcript", "text"}}); });
+    params["mode"] = "x-vector";
+    expect_error(503, "invalid_speech_event", [&] { embedded::clone_mode(params, {}); });
+}
+
 // Reserve real CustomVoice plans, simulating completion without launching a GPU worker.
 static void speech_release(const ks::P& root, const KSModel& model) {
     using namespace ks;
@@ -233,8 +271,8 @@ static void speech_release(const ks::P& root, const KSModel& model) {
             task = std::make_unique<embedded::SpeechTask>(plan, validate, verify_model, evict);
         });
         {
-            std::lock_guard lock(runtime.mutex);
-            check(!evict_idle_speech(), "evicted active speech");
+            std::unique_lock lock(runtime.mutex);
+            check(!evict_idle_speech(lock), "evicted active speech");
         }
         return task;
     };
@@ -296,6 +334,7 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     // Supply worker events directly, without depending on installed ASR assets.
     plan->qwen.reset();
     plan->recognize = true;
+    plan->audio = {24000, 24000, 1};
     for (auto bad : {"[]", "{bad", R"({"type":"speech.completed","text":"wrong","text":""})"}) {
         Child worker;
         worker.pending = S(bad) + "\n";
@@ -310,28 +349,51 @@ static void speech_release(const ks::P& root, const KSModel& model) {
                      O{{"type", "speech.segment"}, {"start_us", 21}, {"end_us", 22}},
                      O{{"type", "speech.segment"}, {"text", "b"}, {"start_us", 22}, {"end_us", 21}},
                      O{{"type", "speech.segment"}, {"text", "b"}, {"start_us", 9}, {"end_us", 30}},
+                     O{{"type", "speech.segment"}, {"text", "b"}, {"start_us", 20}, {"end_us", 1000001}},
                      O{{"type", "speech.completed"}}, O{{"type", "speech.completed"}, {"text", "wrong"}}}) {
         Child worker;
         worker.pending = serialize(segment) + "\n" + serialize(bad) + "\n";
         auto task = reserve();
         task->output = &worker;
-        check(j::parse(task->next()) == segment, "valid speech segment");
+        check(task->transcript.duration_us == 1000000, "expected one second transcript");
+        try {
+            check(j::parse(task->next()) == segment, "valid speech segment");
+        } catch (const Error& e) {
+            throw Error("initial segment before " + serialize(bad) + ": " + e.what());
+        }
         expect_error(503, "invalid_speech_transcript", [&] { task->next(); });
         check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "invalid transcript leaked slot");
     }
-    embedded::Transcript empty;
+    check(plan->audio.audio_frames == 24000 && plan->audio.sample_rate == 24000, "changed ASR format");
+    embedded::Transcript empty(plan->audio);
     empty.accept(O{{"type", "speech.completed"}, {"text", ""}});
-    embedded::Transcript valid;
+    embedded::Transcript valid(plan->audio);
+    check(valid.duration_us == 1000000, "invalid ASR duration");
     valid.accept(segment);
-    valid.accept(O{{"type", "speech.segment"}, {"text", " b"}, {"start_us", 20}, {"end_us", 30}});
+    valid.accept(O{{"type", "speech.segment"}, {"text", " b"}, {"start_us", 20}, {"end_us", 1000000}});
+    check(valid.text == "a b", "segment accumulation");
     valid.accept(O{{"type", "speech.completed"}, {"text", "a b"}});
     plan->recognize = false;
     plan->qwen = speech;
 
+    const O terminal{{"type", "speech.completed"}, {"sample_rate", 24000}, {"channels", 1}, {"frames", 1},
+                     {"voice", "vivian"}, {"model", "Qwen3-TTS"}, {"mode", "custom_voice"}};
+    for (const auto& [key, value] : O{{"model", "wrong"}, {"voice", "clone"}, {"mode", "icl-auto"}}) {
+        auto bad = terminal;
+        bad[key] = value;
+        Child child;
+        child.pending = serialize(pcm) + "\n" + serialize(bad) + "\n";
+        plan->output = tmp.path / "wrong.wav";
+        auto task = reserve();
+        task->output = &child;
+        task->wave = std::make_unique<embedded::WaveFile>();
+        expect_error(503, "invalid_speech_event", [&] { task->next(); });
+        check(!runtime.media_busy[1] && !fs::exists(plan->output), "mismatched speech published");
+        plan->output.clear();
+    }
     auto complete = [&] {
         Child worker;
-        worker.pending = serialize(pcm) + "\n" +
-                         R"({"type":"speech.completed","sample_rate":24000,"channels":1,"frames":1})" "\n";
+        worker.pending = serialize(pcm) + "\n" + serialize(terminal) + "\n";
         auto task = reserve();
         task->output = &worker;
         check(j::parse(task->next()) == pcm, "valid PCM event");
@@ -340,7 +402,13 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     auto& worker = shared_memory.data->workers[9];
     for (bool unload : {false, true}) {
         complete();
-        complete(); // Reuse an already resident slot.
+        worker.current = speech->deviceBytes;
+        const auto start = AdmissionClock::now();
+        auto waiting = runtime.queue.push("other", "backoff", start + 1s);
+        runtime.queue.pressure(waiting, start);
+        complete(); // Reuse the same resident slot without releasing memory.
+        check(runtime.queue.backing_off(waiting, start + 1ms), "unchanged TTS charge interrupted backoff");
+        runtime.queue.cancel(waiting);
         check(worker.charge() && embedded::QwenSpeech::resident == speech.get(), "speech residency");
         if (!unload) {
             auto other = std::make_shared<embedded::QwenSpeech>(root, object(root / "config.json"), "");
@@ -366,8 +434,24 @@ static void speech_release(const ks::P& root, const KSModel& model) {
             plan.reset();
             speech.reset();
         } else {
+            speech->worker.start({"--slow-release"});
+            std::jthread evict([] {
+                std::unique_lock lock(runtime.mutex);
+                evict_idle_speech(lock);
+            });
+            {
+                std::unique_lock lock(runtime.mutex);
+                check(runtime.changed.wait_for(lock, 2s, [&] { return runtime.media_busy[1]; }),
+                      "speech exit held admission lock");
+                check(worker.charge() && runtime.unavailable("@speech", ""), "early speech slot release");
+            }
+            runtime.admit_media(false, 100ms, [] {}, [&](const auto& validate, const auto&, const auto&) {
+                validate();
+                check(runtime.media_busy[1], "image blocked on speech exit");
+            });
             std::lock_guard lock(runtime.mutex);
-            check(evict_idle_speech(), "idle speech eviction");
+            runtime.media_busy[0] = false;
+            runtime.changed.notify_all();
         }
         check(!worker.charge() && !embedded::QwenSpeech::resident, "speech charge retained");
         check(!runtime.queue.backing_off(ticket, now + 1ms), unload ? "speech unload retry" : "speech eviction retry");
@@ -468,6 +552,7 @@ int main(int argc, char** argv) try {
         runtime.slots[i].index = i;
     }
     worker_errors();
+    speech_formats();
     stopping = true;
     const auto end = shutdown_deadline();
     check_drain(end - 1ms);
