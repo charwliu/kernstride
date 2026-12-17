@@ -380,10 +380,21 @@ namespace {
             // Final failures are captured after open() exits. In-flight reports
             // can sample the phase and retry counter on opposite sides of a retry.
             const bool denied = bounded("denied_bytes") != 0;
+            if (spawning(failure)) {
+                check(!denied, error);
+            }
+            if (failure == "recovering") {
+                // Only a read failure can leave warmup progress during backoff.
+                // Starting the next process clears both progress and the error.
+                check(command.empty() || (attempts && reason != "spawn"), error);
+                if (code == "worker_exit" || code == "worker_timeout") {
+                    check(code == reason, error);
+                }
+            }
             check(!busy && phase == "failed" && active(failure) &&
                       (failure != "loading" || (!attempts && command.empty())) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
-                       (code == "device_memory_limit" && denied && !spawning(failure)) ||
+                       (code == "device_memory_limit" && denied) ||
                        (code == "invalid_worker_reply" && !spawning(failure)) ||
                        (code == "worker_write" && writes) ||
                        (failure != "loading" && (code == "worker_timeout" || (code == "worker_exit" && !denied))) ||

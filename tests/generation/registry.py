@@ -780,6 +780,32 @@ with tempfile.TemporaryDirectory() as directory:
                 retry = dict(diagnostic, failure="recovering", recovery_attempts=1,
                              recovery_stage="warming", recovery_reason="worker_exit")
                 runtime_status(dict(closed, mode="mtp", sessions=[retry]), True)
+                no_retry = dict(diagnostic, failure="recovering")
+                runtime_status(dict(closed, mode="mtp", sessions=[no_retry]), not command)
+                for stage, count in (("loading", 1), ("recovering", 2)):
+                    spawn = dict(retry, recovery_stage=stage, recovery_reason="spawn", recovery_attempts=count)
+                    runtime_status(dict(closed, mode="mtp", sessions=[spawn]), not command)
+
+            # The ledger is cleared before backoff. A live snapshot can precede that reset.
+            for stage in ("loading", "recovering", "warming"):
+                diagnostic = dict(failed, failure=stage, denied_bytes=4096)
+                runtime_status(dict(closed, sessions=[diagnostic]), stage == "warming")
+            backoff = dict(failed, failure="recovering", recovery_attempts=1, recovery_stage="warming",
+                           recovery_reason="worker_timeout", denied_bytes=4096)
+            runtime_status(dict(closed, sessions=[backoff]), False)
+            transition = dict(running, phase="recovering", recovery_stage="warming",
+                              recovery_reason="worker_timeout", denied_bytes=4096)
+            runtime_status(dict(report, sessions=[transition]), True)
+
+            # An interrupted backoff can retain only the last read error.
+            for code in ("worker_exit", "worker_timeout"):
+                for reason, stage in (("", ""), ("spawn", "loading"), ("worker_exit", "warming"),
+                                      ("worker_timeout", "warming")):
+                    event = dict(failed, failure="recovering", failure_code=code, recovery_reason=reason,
+                                 recovery_stage=stage, recovery_attempts=int(bool(reason)))
+                    runtime_status(dict(closed, sessions=[event]), code == reason)
+                    runtime_status(dict(closed, sessions=[dict(event, failure="warming")]), True)
+
             # Unlike a final failure, a running snapshot can sample the phase before the retry counter.
             racing = dict(running, phase="loading", recovery_stage="loading", recovery_reason="spawn")
             runtime_status(dict(report, sessions=[racing]), True)
