@@ -295,8 +295,7 @@ namespace {
         validate_allocation(entry);
         const auto idle = entry.if_contains("idle_unload_seconds");
         constexpr auto max_idle = uint64_t(language_idle_timeout.count());
-        check(idle && (idle->is_null() || (valid_count(idle) && idle->to_number<uint64_t>() <= max_idle &&
-                                          entry.at("reserved_bytes").to_number<uint64_t>() > 0)), error);
+        check(idle && (idle->is_null() || (valid_count(idle) && idle->to_number<uint64_t>() <= max_idle)), error);
     }
 
     void validate_slot(std::string_view key, const O& entry) {
@@ -306,6 +305,8 @@ namespace {
         auto [ptr, ec] = std::from_chars(key.data(), end, index);
         check(ec == std::errc{} && ptr == end && index < max_language_sessions && key == std::to_string(index), error);
         validate_session(entry, "id");
+        // Plain ps only includes residents. Failed slots appear only in the runtime report.
+        check(positive_integer(entry.at("reserved_bytes")), error);
     }
 
     bool valid_duration(const V* value) {
@@ -353,6 +354,7 @@ namespace {
         };
         check(entry.at("idle_unload_seconds").is_null() == (busy || !failure.empty()), error);
         if (failure.empty()) {
+            check(bounded("reserved_bytes") > 0, error);
             check(code.empty() && (busy ? active(phase) || phase == "unloading" : phase == "idle"), error);
         } else {
             check(!busy && phase == "failed" && active(failure) &&
@@ -414,13 +416,34 @@ namespace {
         }
         const auto& command = text("command");
         const auto width = bounded("batch_width", UINT32_MAX);
-        check(phase != "idle" || command.empty(), error);
-        check(((command.empty() || command == "cache.pin" || command == "cache.resume" || command == "cache.save") &&
-               width == 0) ||
-                  (command == "select" && width == 1) || (command == "verify_next" && width == 2) ||
-                  (command == "verify_adaptive" && width > 0 && width <= 16) ||
-                  (command == "consume_prefix" && width > 0 && width <= 2048) ||
-                  (command == "vision.encode" && width > 0 && width <= MediaLimits::visualTokens),
+        const auto& current = failure.empty() ? phase : failure;
+        const auto& mode = report.at("mode");
+        check(mode != "native" || (current != "warming_verify" && stage != "warming_verify"), error);
+
+        using Memory = engine::runtime::WorkerMemory;
+        using Command = Memory::Command;
+        auto matches = [&](Command op) {
+            const Memory::Progress progress{op, 0};
+            if (command != progress.name()) {
+                return false;
+            }
+            // Warmup notifications and progress travel separately. During retries the
+            // previous warmup command may remain visible until the next child starts.
+            if (startup(current)) {
+                return op == Command::none || op == Command::prefix || op == Command::decode || op == Command::adaptive;
+            }
+            if (current == "unloading") {
+                return true;
+            }
+            return op == Command::none ? current == "ready" || current == "idle" : current == progress.stage();
+        };
+        check((width == 0 && (matches(Command::none) || matches(Command::pin) || matches(Command::resume) ||
+                              matches(Command::save))) ||
+                  (width == 1 && (matches(Command::select) || matches(Command::decode))) ||
+                  (mode == "mtp" && width == 2 && matches(Command::pair)) ||
+                  (mode != "native" && width > 0 && width <= 16 && matches(Command::adaptive)) ||
+                  (width > 0 && width <= 2048 && matches(Command::prefix)) ||
+                  (width > 0 && width <= MediaLimits::visualTokens && matches(Command::encode)),
               error);
     }
 

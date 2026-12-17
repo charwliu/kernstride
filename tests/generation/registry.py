@@ -288,13 +288,37 @@ with tempfile.TemporaryDirectory() as directory:
                         assert result.returncode == (0 if ok else 1), (field, literal, result)
                         if not ok:
                             assert not result.stdout and result.stderr.strip() == b"invalid model status"
-            for command, width in (("cache.pin", 0), ("cache.resume", 0), ("cache.save", 0), ("select", 1),
-                                   ("verify_next", 2), ("verify_adaptive", 16), ("consume_prefix", 2048),
-                                   ("vision.encode", 17)):
-                active = dict(running, command=command, batch_width=width,
+            for phase in ("loading", "ready", "unloading"):
+                resident = dict(running, phase=phase, device_bytes=0)
+                runtime_status(dict(report, sessions=[resident], device_bytes=2), True)
+                runtime_status(dict(report, sessions=[dict(resident, reserved_bytes=0)], device_bytes=2), False)
+
+            for phase, command, width in (
+                ("pin", "cache.pin", 0), ("restore", "cache.resume", 0), ("prefill", "cache.save", 0),
+                ("prefill", "select", 1), ("decode", "select", 1), ("prefill", "consume_prefix", 2048),
+                ("vision", "vision.encode", 17), ("verify", "verify_next", 2), ("verify", "verify_adaptive", 3),
+            ):
+                active = dict(running, phase=phase, command=command, batch_width=width,
                               recovery_attempts=2, recovery_stage="warming", recovery_reason="worker_exit",
                               reserved_bytes=1, device_peak_bytes=10)
-                runtime_status(dict(report, sessions=[active]), True)
+                diagnostic = dict(failed, failure=phase, command=command, batch_width=width)
+                for mode in ("native", "mtp", "dflash2"):
+                    ok = phase != "verify" or mode == "mtp" or (mode == "dflash2" and command == "verify_adaptive")
+                    runtime_status(dict(report, mode=mode, sessions=[active]), ok)
+                    runtime_status(dict(closed, mode=mode, sessions=[diagnostic]), ok)
+                wrong = "decode" if phase == "vision" else "vision"
+                runtime_status(dict(report, mode="mtp", sessions=[dict(active, phase=wrong)]), False)
+                runtime_status(dict(closed, mode="mtp", sessions=[dict(diagnostic, failure=wrong)]), False)
+            for phase, command, width, mode, ok in (
+                ("ready", "select", 1, "native", False), ("decode", "", 0, "native", False),
+                ("verify", "verify_next", 1, "mtp", False), ("verify", "verify_adaptive", 16, "dflash2", True),
+                ("verify", "verify_adaptive", 17, "dflash2", False),
+                ("warming_prefill", "select", 1, "native", True), ("warming_verify", "", 0, "native", False),
+                ("warming_verify", "verify_adaptive", 8, "mtp", True),
+                ("recovering", "consume_prefix", 8, "native", True), ("warming", "cache.pin", 0, "mtp", False),
+            ):
+                worker = dict(running, phase=phase, command=command, batch_width=width)
+                runtime_status(dict(report, mode=mode, sessions=[worker]), ok)
 
             def expert_report(worker, mib, mode="native"):
                 pool = mib << 20
@@ -329,7 +353,7 @@ with tempfile.TemporaryDirectory() as directory:
             exhausted = dict(failed, failure_code="worker_recovery_exhausted", recovery_attempts=2,
                              recovery_stage="warming_verify", recovery_reason="worker_timeout")
             for valid in (
-                exhausted, dict(running, phase="unloading"),
+                dict(running, phase="unloading"),
                 dict(running, phase="recovering", recovery_stage="loading", recovery_reason="spawn"),
                 dict(session, recovery_attempts=1, recovery_stage="compiling", recovery_reason="worker_exit"),
                 dict(running, pinned_source="cold"), dict(running, pinned_source="live", pinned_position=4096),
@@ -337,14 +361,16 @@ with tempfile.TemporaryDirectory() as directory:
                 dict(running, pinned_source="ssd", pinned_position=4095, pinned_bytes=4 << 30),
             ):
                 runtime_status(dict(report, sessions=[valid], device_bytes=2 + valid["device_bytes"]), True)
+            runtime_status(dict(closed, mode="mtp", sessions=[exhausted]), True)
             invalid_sessions = [
+                exhausted,
                 dict(failed, identity=False), dict(failed, identity=""), dict(failed, identity="z" * 64),
                 dict(failed, phase="ready"), dict(failed, busy=True), dict(failed, failure="unknown"),
                 dict(failed, failure_code=""), dict(failed, failure_code="unknown"),
                 dict(session, generation=0), dict(session, failure_code="worker_exit"),
                 dict(session, recovery_reason="spawn"), dict(running, phase="unknown"),
-                dict(exhausted, recovery_attempts=1), dict(exhausted, recovery_stage="decode"),
-                dict(exhausted, recovery_reason="unknown"), dict(exhausted, recovery_reason=""),
+                dict(exhausted, recovery_attempts=1, recovery_stage="warming"), dict(exhausted, recovery_stage="decode"),
+                dict(exhausted, recovery_stage="warming", recovery_reason="unknown"), dict(exhausted, recovery_stage="warming", recovery_reason=""),
                 dict(running, pinned_source="unknown"), dict(session, pinned_source="cold"),
                 dict(running, pinned_position=1), dict(running, pinned_source="cold", pinned_position=1),
                 dict(running, pinned_source="live"), dict(running, pinned_source="live", pinned_position=2, pinned_bytes=1),
@@ -396,6 +422,7 @@ with tempfile.TemporaryDirectory() as directory:
                               dict(report, media_models={"bad": dict(loaded, architecture="")})):
                 runtime_status(malformed, False)
             admin.expected = ("ps", "")
+            ps({"0": dict(slot, reserved_bytes=0)})
             ps({"0": dict(slot, idle_unload_seconds=0, reserved_bytes=0)})
             ps(b'{"0":null,"0":' + json.dumps(slot).encode() + b'}')
             ps(b'{"0":')
