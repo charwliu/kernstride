@@ -35,12 +35,11 @@ public:
     class MinimumTokens {
         std::string suffix_;
         std::vector<size_t> costs_{0};
-        size_t replacement_ = 0;
 
     public:
         /// 追加任意分片的显示字节。整个段须使用同一个词表。
         void push(const QwenTokenizer& tokenizer, std::string_view bytes);
-        /// 返回当前下限。包含 UTF-8 替换字符的词元按最大显示长度保守估计。
+        /// 返回当前下限。包含 UTF-8 替换字符时按词表片段的解码结果估计。
         size_t count() const { return costs_.back(); }
     };
 

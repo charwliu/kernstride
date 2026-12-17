@@ -55,7 +55,8 @@ void qwen4_tokenizer(const std::filesystem::path& path) {
     minimum.push(tokenizer, std::string(1024, 'a') + "\xef");
     minimum.push(tokenizer, "\xbf\xbd");
     minimum.push(tokenizer, std::string(1024, 'a'));
-    require(minimum.count() > 100 && minimum.count() <= 257, ErrorCode::numerical, "Local UTF-8 replacement bound");
+    require(minimum.count() == 257, ErrorCode::numerical, "Local UTF-8 replacement bound");
+    std::vector<std::string_view> fragments;
     for (uint32_t id = 0; id < 248320; ++id) {
         const auto literal = take(decoder.piece(id, SpecialTokenRendering::literal));
         const auto visible = take(decoder.piece(id, SpecialTokenRendering::omit_control));
@@ -66,8 +67,29 @@ void qwen4_tokenizer(const std::filesystem::path& path) {
         } else {
             require(minimum.count() == size_t(!literal.empty()), ErrorCode::numerical, "Single output piece split");
         }
+        if (!json::valid_utf8(literal)) {
+            fragments.push_back(literal);
+            IncrementalUtf8 utf8;
+            auto display = take(utf8.push(literal));
+            display += take(utf8.finish());
+            minimum = {};
+            minimum.push(tokenizer, display);
+            require(minimum.count() == 1, ErrorCode::numerical, "Lossy single token split");
+        }
         require(literal.empty() == (id >= 248077) && (id < 248044 ? visible == literal : visible.empty()),
                 ErrorCode::numerical, "Qwen4 token rendering");
+    }
+    // A continuation in the second piece can complete a scalar or share
+    // the first piece's replacement. Neither case may require a third token.
+    for (auto first : fragments) {
+        for (auto second : fragments) {
+            IncrementalUtf8 utf8;
+            minimum = {};
+            minimum.push(tokenizer, take(utf8.push(first)));
+            minimum.push(tokenizer, take(utf8.push(second)));
+            minimum.push(tokenizer, take(utf8.finish()));
+            require(minimum.count() <= 2, ErrorCode::numerical, "UTF-8 pair overcounted");
+        }
     }
     std::println("PASS Qwen4 reference body IDs, chat template, EOS and 248320 token rendering policies");
 }

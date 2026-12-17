@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <queue>
+#include <set>
 #include <unordered_map>
 
 #include "kernstride/qwen_tokenizer.hpp"
@@ -160,16 +161,37 @@ struct QwenTokenizer::Impl {
     std::unordered_map<std::string_view, uint32_t> ranks; ///< Qwen4 字节片段的词表秩。
     std::vector<Trie> trie{1};                            ///< 显式启用时匹配控制标记。
     // Decoding can emit control pieces even when ordinary BPE cannot.
-    std::unordered_map<std::string_view, uint32_t> controls;
+    std::set<std::string, std::less<>> display, after_replacement;
     std::array<std::vector<size_t>, 256> ending_lengths;
     size_t longest = 1;
     void index_output() {
-        for (const auto& piece : byte_pieces) {
-            if (piece.size() <= 1) continue;
+        auto index = [&](std::string_view piece) {
+            if (piece.size() <= 1) return;
             longest = std::max(longest, piece.size());
             auto& lengths = ending_lengths[uint8_t(piece.back())];
             if (std::ranges::find(lengths, piece.size()) == lengths.end()) lengths.push_back(piece.size());
+        };
+        for (std::string_view piece : byte_pieces) {
+            index(piece);
+            if (json::valid_utf8(piece)) continue;
+            // Leading continuation bytes can complete an earlier scalar.
+            // Keep them for valid joins, or charge a shared replacement to
+            // the first token of an invalid maximal subpart (at most 3 bytes).
+            for (size_t n = 0;; ++n) {
+                IncrementalUtf8 decoder;
+                auto body = take(decoder.push(piece.substr(n)));
+                auto pending = piece.substr(piece.size() - decoder.pending_bytes());
+                auto add = [&](const std::string& rendered) {
+                    display.emplace(std::string(piece.substr(0, n)) + rendered);
+                    if (n && n <= 2 && !rendered.empty()) after_replacement.emplace(rendered);
+                };
+                if (!pending.empty()) add(body + std::string(pending));
+                add(body + take(decoder.finish()));
+                if (n == 3 || n == piece.size() || (uint8_t(piece[n]) & 0xc0) != 0x80) break;
+            }
         }
+        for (const auto& piece : display) index(piece);
+        for (const auto& piece : after_replacement) index(piece);
         for (auto& lengths : ending_lengths) std::ranges::sort(lengths);
     }
     /** @brief 对一个普通片段合并。 @param word 原始字节。 @param out 输出追加位置。 */
@@ -327,7 +349,7 @@ Result<QwenTokenizer> QwenTokenizer::from_metadata(const json::Value& metadata) 
             // The worker counts an end token but never emits its literal bytes.
             if (!std::ranges::contains(decoder.model_end_tokens(), id)) {
                 impl->byte_pieces[id] = text;
-                impl->controls.emplace(impl->byte_pieces[id], id);
+                impl->display.emplace(text);
             }
             size_t node = 0;
             for (uint8_t byte : text) {
@@ -371,7 +393,7 @@ Result<QwenTokenizer> QwenTokenizer::from_metadata(const json::Value& metadata) 
 }
 void QwenTokenizer::MinimumTokens::push(const QwenTokenizer& tokenizer, std::string_view bytes) {
     const auto& vocab = *tokenizer.impl_;
-    const auto window = 3 * vocab.longest;
+    const auto window = vocab.longest + 3; // Keep a possible preceding U+FFFD.
     for (char byte : bytes) {
         suffix_ += byte;
         // Every byte has a token. Try all longer pieces ending here, even
@@ -382,27 +404,18 @@ void QwenTokenizer::MinimumTokens::push(const QwenTokenizer& tokenizer, std::str
             const auto start = suffix_.size() - length;
             if (costs_[start] + 1 >= best) continue;
             const auto piece = std::string_view(suffix_).substr(start);
-            if (vocab.ranks.contains(piece) || vocab.controls.contains(piece)) best = costs_[start] + 1;
-        }
-        costs_.push_back(best);
-        // Invalid UTF-8 can expand each raw byte to three bytes. Allow any
-        // piece crossing U+FFFD up to that bound. Its three bytes can span
-        // several tokens, so revisit all three endpoints when it completes.
-        const auto end = suffix_.size();
-        const bool replaced = suffix_.ends_with("\xef\xbf\xbd");
-        if (replaced) replacement_ = end;
-        if (replacement_ && end - replacement_ < window) {
-            for (size_t i = replaced ? end - 2 : end; i <= end; ++i) {
-                const auto first = costs_.begin() + (i > window ? i - window : 0);
-                const auto last = costs_.begin() + std::min(i, replacement_);
-                costs_[i] = std::min(costs_[i], 1 + *std::min_element(first, last));
+            if (vocab.ranks.contains(piece) || vocab.display.contains(piece) ||
+                (std::string_view(suffix_).substr(0, start).ends_with("\xef\xbf\xbd") &&
+                 vocab.after_replacement.contains(piece))) {
+                best = costs_[start] + 1;
             }
         }
+        costs_.push_back(best);
+        const auto end = suffix_.size();
         // Amortize compaction while retaining every possible unfinished piece.
         if (end >= 2 * window) {
             suffix_.erase(0, window);
             costs_.erase(costs_.begin(), costs_.begin() + window);
-            replacement_ = replacement_ > window ? replacement_ - window : 0;
         }
     }
 }

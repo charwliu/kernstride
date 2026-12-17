@@ -44,6 +44,11 @@ static void output_minimum(const engine::QwenTokenizer& tokenizer) {
         // Qwen4 has an eight-byte 'a' piece. A longer split is legal too.
         trial("<|im_end|>", 2, 0, false);
         trial("errawing", 3, 0, true);
+        trial(repeated + "�", 2, 0, false);
+        trial(repeated + "�", 18, 0, false);
+        trial(repeated + "�", 19, 0, true);
+        trial("<think>�" + repeated + "</think>", 20, 17, false);
+        trial("<think>�" + repeated + "</think>", 21, 18, true);
         trial(repeated, 2, 0, false);
         trial(repeated, 17, 0, false);
         trial(repeated, 18, 0, true);

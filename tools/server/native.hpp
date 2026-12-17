@@ -224,6 +224,7 @@ struct Output {
     std::function<void(O)> emit;
     int tokens, cached;
     const engine::QwenTokenizer* tokenizer = nullptr;
+    S media_prefix;
     S text, id = uid(r.chat ? "chatcmpl-" : "resp_"), mid = uid("msg_");
     long created = time(nullptr);
     int seq = 0;
@@ -238,6 +239,7 @@ struct Output {
     void start();
     void push(S);
     void append(S);
+    void publish_text(S);
     O finish(int, bool, int reasoningTokens = 0, O diagnostics = {}, size_t max_calls = SIZE_MAX);
     O response(S, V = nullptr, V = nullptr);
     O chat(A, V = nullptr, bool = true);

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <utility>
 #include <boost/locale/utf.hpp>
 #include "kernstride/json.hpp"
 #include "native.hpp"
@@ -746,11 +747,12 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
         }
     }
+    constexpr std::string_view media_markers[] = {
+        "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"};
     // Adjacent text parts are concatenated. Scan the join as well as the
     // new text, without repeatedly scanning the entire preceding message.
     void check_media_markers(std::string_view text, const S& path, size_t offset = 0) {
-        for (std::string_view marker :
-             {"<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"}) {
+        for (auto marker : media_markers) {
             auto start = offset >= marker.size() ? offset - marker.size() + 1 : 0;
             if (text.find(marker, start) != text.npos) {
                 throw Error(path);
@@ -1278,7 +1280,7 @@ A Request::calls(S raw) const {
         ws();
         check(convert_arguments(rawArgs, schema, args, schema, rawArgs), "arguments");
         for (const auto& field : args) {
-            render_argument(field.value(), "arguments");
+            check_media_markers(render_argument(field.value(), "arguments"), "arguments");
         }
         O call{{"name", name}, {"arguments", serialize(args)}, {"call_id", uid("call_")}};
         if (namespaces.contains(name)) {
@@ -1504,6 +1506,27 @@ void Output::start() {
     }
 }
 void Output::append(S t) {
+    // Check the same visible concatenation that history will replay, including
+    // joins across hidden reasoning. Never stream a reserved marker prefix.
+    if (!media_prefix.empty()) {
+        t.insert(0, media_prefix);
+        media_prefix.clear();
+    }
+    for (auto marker : media_markers) {
+        if (t.contains(marker)) {
+            throw Error("Reserved media marker in generated text", 502, "invalid_model_output");
+        }
+    }
+    if (auto start = t.rfind('<'); start != S::npos) {
+        auto tail = std::string_view(t).substr(start);
+        if (std::ranges::any_of(media_markers, [&](auto marker) { return marker.starts_with(tail); })) {
+            media_prefix = tail;
+            t.resize(start);
+        }
+    }
+    publish_text(std::move(t));
+}
+void Output::publish_text(S t) {
     if (t.empty()) {
         return;
     }
@@ -1549,6 +1572,7 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
     }
     try {
         parser.finish(stopped, [&](S t) { append(std::move(t)); });
+        publish_text(std::exchange(media_prefix, {}));
     }
     catch (const engine::cli::OutputParser::Invalid& e) {
         throw Error(e.message, 502, e.code);

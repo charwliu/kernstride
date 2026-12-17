@@ -1990,6 +1990,43 @@ int main(int argc, char** argv) {
             accounting(true, "x</think>" + ping, 5, true, 1, false);
             accounting(true, "x</think>" + ping, 6, true, 1, true);
             request.reasoning = false;
+            const auto tool_value = [](const S& value) {
+                return "<tool_call><function=ping><parameter=v>" + value +
+                       "</parameter></function></tool_call>";
+            };
+            auto forbidden = [&](const S& bytes, const S& code) {
+                A events;
+                Output sample{request, [&](O e) { events.emplace_back(std::move(e)); }, 10, 0};
+                sample.start();
+                sample.push("safe");
+                const auto size = events.size();
+                uint64_t position = 7;
+                try {
+                    for (char c : bytes) sample.push(S(1, c));
+                    sample.finish_worker(A{64, true, 73, 0, zero}, 64, position);
+                    throw std::runtime_error("published reserved media marker");
+                } catch (const Error& e) {
+                    check(e.status == 502 && e.code == code, "media output classification");
+                }
+                check(sample.text == "safe" && events.size() == size && !sample.terminal && position == 7,
+                      "media marker escaped before failure");
+            };
+            for (S marker : {"<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"}) {
+                forbidden(marker, "invalid_model_output");
+                forbidden(ping + tool_value(marker), "invalid_tool_call");
+            }
+            forbidden("<|image_<think>hidden</think>pad|>", "invalid_model_output");
+            accounting(false, "<think><|image_pad|></think>ok", 5, true, 1, true);
+            accounting(false, tool_value("<|image_pad!>"), 32, true, 0, true);
+            request.tools.at("ping").at("parameters").as_object()["properties"] =
+                O{{"v", O{{"type", "object"}}}};
+            forbidden(tool_value(R"({"nested":"\u003c|image_pad|>"})"), "invalid_tool_call");
+            accounting(false, tool_value(R"({"nested":"ok"})"), 32, true, 0, true);
+            Output near{request, [](O) {}, 10, 0};
+            near.start();
+            near.push("a<|image_pad!>b<|video_");
+            near.finish(15, true);
+            check(near.text == "a<|image_pad!>b<|video_", "ordinary marker prefix lost");
 
             Output failed{request, [&](O event) { emitted.emplace_back(std::move(event)); }, 10, 5};
             failed.start();
