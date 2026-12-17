@@ -409,8 +409,6 @@ namespace {
                       !position && !slots && !rows,
                   error);
         } else if (pool) {
-            // Runtime reports omit the quantization width. Both supported layouts share the same pool.
-            check(slots == expert_slot_count(pool, 4) || slots == expert_slot_count(pool, 8), error);
             const auto& mode = report.at("mode");
             // DFlash2 does not report its configured verification width here. Four rows is the minimum.
             const unsigned minimum = mode == "native" ? 8 : mode == "mtp" ? 72 : 32;
@@ -423,18 +421,38 @@ namespace {
         bounded("expert_cross_session_hits", bounded("expert_hits", maximum));
         const auto misses = bounded("expert_misses", maximum);
         bounded("expert_evictions", misses);
-        // Each miss can hit one packed plane for each of gate, up and down.
-        bounded("expert_packed_planes", misses > UINT64_MAX / 3 ? UINT64_MAX : 3 * misses);
+        const auto reads = bounded("expert_read_bytes", maximum);
+        const auto staging = bounded("expert_staging_bound", maximum);
+        const auto packed = bounded("expert_packed_planes", maximum);
+        const auto unavailable = bounded("expert_disk_unavailable", maximum);
+        const auto disk = bounded("expert_worker_disk_bytes", maximum);
+        bounded("expert_load_ns", reads ? maximum : 0);
         bounded("expert_overlap_ns", bounded("expert_independent_gpu_ns", maximum));
-        for (auto key : {"expert_read_bytes",
-                         "expert_load_ns",
-                         "expert_worker_disk_bytes",
-                         "expert_disk_unavailable",
-                         "expert_gpu_unavailable",
-                         "expert_staging_bound",
-                         "expert_wait_ns"}) {
-            bounded(key, maximum);
-        }
+        bounded("expert_gpu_unavailable", maximum);
+        bounded("expert_wait_ns", maximum);
+
+        // Misses are published before I/O. Only completed batches publish all three
+        // projections, their staging peak and one disk sample under the ledger lock.
+        auto matches_layout = [&](unsigned bits) {
+            const auto stride = expert_slot_bytes(bits);
+            const auto completed = reads / stride;
+            if ((failure.empty() && slots != expert_slot_count(pool, bits)) || reads % stride ||
+                completed > misses || packed > 3 * completed) {
+                return false;
+            }
+            if (!completed) {
+                return !staging && !unavailable && !disk;
+            }
+            // Double buffering requires at least one batch with five or more misses.
+            const bool pipeline = staging == 8 * stride;
+            if (pipeline ? completed < 5 : staging != stride) {
+                return false;
+            }
+            const auto max_batches = completed - (pipeline ? 4 : 0);
+            return unavailable <= max_batches && (!disk || unavailable < max_batches);
+        };
+        // The report omits bit width. Slot count and statistics must fit the same layout.
+        check(matches_layout(4) || matches_layout(8), error);
         const auto& command = text("command");
         const auto width = bounded("batch_width", UINT32_MAX);
         const auto& current = failure.empty() ? phase : failure;

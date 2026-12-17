@@ -370,13 +370,36 @@ with tempfile.TemporaryDirectory() as directory:
             worker = dict(session, expert_slots=128, prefill_row_limit=16, expert_hits=2, expert_cross_session_hits=2,
                           expert_evictions=1, expert_misses=1, expert_independent_gpu_ns=100, expert_overlap_ns=100)
             runtime_status(expert_report(worker, 216), True)
-            # A miss can hit at most three packed projections. Do not wrap the uint64 limit.
-            maximum = 2**64 - 1
-            for misses, packed, ok in ((0, 1, False), (1, 3, True), (1, 4, False), (2, 6, True), (2, 7, False),
-                                       (maximum // 3 - 1, maximum, False), (maximum // 3, maximum, True),
-                                       (maximum // 3 + 1, maximum, True), (maximum, maximum, True)):
-                stats = dict(session, expert_slots=256, expert_misses=misses, expert_packed_planes=packed)
-                runtime_status(expert_report(stats, 432), ok)
+            # Misses precede the asynchronous reads. All completion counters use the same layout.
+            for mib in (432, 816):
+                stride = mib * MiB // 256
+                one = dict(session, expert_slots=256, expert_misses=1, expert_read_bytes=stride,
+                           expert_staging_bound=stride)
+                for patch in ({}, dict(expert_disk_unavailable=1), dict(expert_packed_planes=3),
+                              dict(expert_misses=2), dict(expert_read_bytes=0, expert_staging_bound=0),
+                              dict(expert_misses=2**64 - 1, expert_packed_planes=3)):
+                    runtime_status(expert_report(dict(one, **patch), mib), True)
+                for patch in (dict(expert_read_bytes=2 * stride), dict(expert_read_bytes=stride - 1),
+                              dict(expert_read_bytes=0), dict(expert_read_bytes=2**64 - 1),
+                              dict(expert_staging_bound=1), dict(expert_staging_bound=0),
+                              dict(expert_disk_unavailable=2), dict(expert_packed_planes=4),
+                              dict(expert_misses=2**64 - 1, expert_packed_planes=2**64 - 1),
+                              dict(expert_misses=2, expert_disk_unavailable=2),
+                              dict(expert_disk_unavailable=1, expert_worker_disk_bytes=1)):
+                    runtime_status(expert_report(dict(one, **patch), mib), False)
+                pending = dict(one, expert_read_bytes=0, expert_staging_bound=0)
+                for key in ("expert_disk_unavailable", "expert_worker_disk_bytes", "expert_packed_planes", "expert_load_ns"):
+                    runtime_status(expert_report(dict(pending, **{key: 1}), mib), False)
+                for completed, unavailable, ok in ((4, 0, False), (5, 1, True), (5, 2, False), (6, 2, True)):
+                    batch = dict(one, expert_misses=6, expert_read_bytes=completed * stride,
+                                 expert_staging_bound=8 * stride, expert_disk_unavailable=unavailable)
+                    runtime_status(expert_report(batch, mib), ok)
+                # A failed slot loses its slot count, but still reports its previous reads.
+                retained = dict(failed, expert_misses=1, expert_read_bytes=stride, expert_staging_bound=stride)
+                runtime_status(dict(expert_report(retained, mib), device_bytes=2), True)
+                other = (816 if mib == 432 else 432) * MiB // 256
+                mixed = dict(one, expert_read_bytes=other, expert_staging_bound=other)
+                runtime_status(expert_report(mixed, mib), False)
             # The header occupies one 16 KiB page or two 4 KiB pages.
             page = os.sysconf("SC_PAGE_SIZE")
             aligned_header = max(page, 8192)
