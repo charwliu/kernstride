@@ -437,6 +437,8 @@ struct Runtime {
         }
         bool pinned = false, extra_restore = false;
         bool greedy_request = false;
+        uint64_t live_floor = 0;
+        std::vector<PreparedRequest::VisualSpan> visual;
         bool valid_live(uint64_t at, uint64_t limit) const {
             // A full hit skips the last prompt token and needs its saved greedy selection.
             return at && at == next &&
@@ -453,9 +455,14 @@ struct Runtime {
             if (replacement) {
                 child.require_reply((slot.pinned_source == "ram" || slot.pinned_source == "ssd") && at < limit);
             }
-            child.require_reply((source == "cold" && !at && !bytes) ||
+            // The live cursor remains available after an incompatible snapshot.
+            // No recovery point may split a visual group.
+            child.require_reply(std::ranges::none_of(visual, [at](const auto& span) {
+                return span.start < at && at < span.end;
+            }));
+            child.require_reply((source == "cold" && !live_floor && !at && !bytes) ||
                                 (source == "live" && !bytes && valid_live(at, limit)) ||
-                                ((source == "ram" || source == "ssd") && at && at < limit && bytes &&
+                                ((source == "ram" || source == "ssd") && at > live_floor && at < limit && bytes &&
                                  bytes <= std::min(capacity, snapshot_limit)));
             std::lock_guard lock(owner.mutex);
             check(generation == slot.generation && slot.committed == position, "stale prefix lease", 409);

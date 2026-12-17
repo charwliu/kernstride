@@ -775,11 +775,11 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
             permit.pin(A{256, 1024, "ssd"}, 512);
         };
         invalid_decode({0}); // No media in the request.
-        request.media.jobs.push_back({{}, A{32, 32, A{0, 1, 2}}});
+        permit.visual = {{260, 264}, {270, 274}};
         for (const auto& bad : {A{}, A{-1}, A{1.5}, A{"1"}, A{2}, A{1, 1}, A{1, 0}}) {
             invalid_decode(bad);
         }
-        request.media.jobs.clear();
+        permit.visual.clear();
         auto result = activate(R"([128,0,"live"])" "\n" R"({"cached":128,"source":"live","restore_ms":0})");
         check(Output::cached_count(result, 512) == 128 && slot.pinned_source == "live", "shorter lease");
         permit.pin(A{128, 0, "live"}, 512);
@@ -831,6 +831,67 @@ static void prefix_replies(const std::shared_ptr<Model>& model) {
     live(0.9, 128, 128, false);
     live(0, 128, 0, true);
     live(0, 256, 64, false); // A live cursor cannot claim a partial match below its committed position.
+    runtime.release();
+}
+
+static void prefix_boundaries(const std::shared_ptr<Model>& model) {
+    auto& slot = runtime.slots[0];
+    opt.disk = 1;
+    Request request(O{{"model", "fixture"}, {"input", S(2048, 'a')}}, false, false);
+    auto prepared = model->prepare(request);
+    auto trial = [&](int ready, A pin, A retry, A decode, bool valid) {
+        if (!slot.model) {
+            slot.model = model;
+            slot.child.start({"--slow-release"});
+        }
+        slot.busy = true;
+        slot.committed = 128;
+        const auto& last = retry.empty() ? pin : retry;
+        slot.child.pending = serialize(A{prepared.tokens, ready}) + "\n" + serialize(pin) + "\n";
+        if (!retry.empty()) slot.child.pending += serialize(retry) + "\n";
+        if (!decode.empty()) slot.child.pending += serialize(O{{"decode", decode}}) + "\n";
+        slot.child.pending += serialize(O{{"cached", last[0]}, {"source", last[2]}, {"restore_ms", 0}}) + "\n";
+        Runtime::Permit permit(runtime, slot, 0, "boundary-audit");
+        permit.media = request.media.pin(model->digest);
+        auto run = [&] {
+            pin_prefix(permit, request, prepared, *model);
+            auto result = prepare_prefix(permit, request, *model);
+            check(result.at("cached") == last[0], "unexpected restore position");
+            permit.healthy = true;
+        };
+        if (valid) run();
+        else expect_error(503, "invalid_worker_reply", run);
+    };
+    auto ssd = [](int at) { return A{at, 1024, "ssd"}; };
+    trial(128, {0, 0, "cold"}, {}, {}, false);
+    trial(128, ssd(64), {}, {}, false);
+    trial(128, ssd(128), {}, {}, false);
+    trial(128, ssd(192), ssd(64), {}, false);
+    trial(128, ssd(192), {128, 0, "live"}, {}, true);
+
+    // Two verified images separated by text. Measure boundaries using the real tokenizer.
+    auto image = [&](S name) {
+        S path = request.media.root.path / name;
+        atomic(path, name);
+        auto& job = request.media.jobs.emplace_back(Media::Job{
+            {"--media-worker", "decode", path, "image", "0", "-1"}, A{64, 64, A{0}, 1},
+            request.segments.size(), 3, 2, 2, sha(name), {sha("patch" + name)}, true});
+        job.render(request.segments);
+        request.segments.emplace_back(A{false, "after"});
+    };
+    const int start = prepared.tokens + 1; // vision_start
+    image("first");
+    const int second = model->prepare(request).tokens + 1;
+    image("second");
+    prepared = model->prepare(request);
+    trial(0, ssd(start + 1), {}, {}, false);
+    trial(0, ssd(second + 4), ssd(second + 2), {}, false);
+    trial(0, ssd(start), {}, {0, 1}, true);
+    trial(0, ssd(start + 4), {}, {0}, false);
+    trial(0, ssd(start + 4), {}, {1}, true);
+    trial(0, ssd(second + 4), {}, {1}, false);
+    trial(0, ssd(second + 4), ssd(second), {1}, true);
+    opt.disk = 0;
     runtime.release();
 }
 
@@ -953,6 +1014,7 @@ int main(int argc, char** argv) try {
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
     prefix_replies(fixture);
+    prefix_boundaries(fixture);
     slot.model = fixture;
     slot.identity = fixture->digest;
     slot.busy = true;

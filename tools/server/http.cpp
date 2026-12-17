@@ -395,6 +395,8 @@ namespace {
                             child.reply_count(ready.at(0)) == uint64_t(prepared.tokens));
         const auto live = child.reply_count(ready.at(1));
         child.require_reply(!live || (r.media.jobs.empty() && permit.valid_live(live, prepared.tokens)));
+        permit.live_floor = live;
+        permit.visual = prepared.visual;
         const auto& scope = model.digest;
         if (r.media.jobs.empty()) {
             child.send("go");
@@ -424,16 +426,13 @@ namespace {
         child.require_reply(prefix.is_object());
         if (auto* needed = prefix.as_object().if_contains("decode")) {
             child.require_reply(needed->is_array() && prefix.as_object().size() == 1);
-            size_t groups = 0;
-            for (const auto& job : r.media.jobs) {
-                groups += (job.plan.at(2).as_array().size() + 1) / 2;
-            }
+            const auto& groups = permit.visual;
             const auto& indices = needed->as_array();
-            child.require_reply(!indices.empty() && indices.size() <= groups);
+            child.require_reply(!indices.empty() && indices.size() <= groups.size());
             uint64_t next = 0;
             for (const auto& index : indices) {
                 const auto i = child.reply_count(index);
-                child.require_reply(i >= next && i < groups);
+                child.require_reply(i >= next && i < groups.size() && groups[i].start >= permit.slot.pinned_position);
                 next = i + 1;
             }
             r.media.resolve(scope, &needed->as_array(), {child.deadline, child.cancelled});

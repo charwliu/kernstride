@@ -139,8 +139,12 @@ inline uint64_t streamed_savings(const P& root, const O& entry) {
     return total; // Shared pool is charged separately, once per server.
 }
 struct PreparedRequest {
+    struct VisualSpan {
+        uint64_t start, end;
+    };
     S payload;
     int tokens, budget;
+    std::vector<VisualSpan> visual;
 };
 struct Model {
     O entry;
@@ -152,11 +156,14 @@ struct Model {
         const int capacity = entry.at("context").to_number<int>();
         for (;;) {
             int count = 0;
+            std::vector<PreparedRequest::VisualSpan> visual;
             A parts;
             for (auto& segment : r.segments) {
                 auto& v = segment.at(1);
                 if (v.is_array()) {
+                    const auto start = count;
                     count += v.at(1).to_number<int>() * v.at(2).to_number<int>();
+                    visual.push_back({uint64_t(start), uint64_t(count)});
                     parts.emplace_back(segment);
                 } else {
                     auto ids = tokenizer.encode(str(v), segment.at(0).as_bool());
@@ -177,7 +184,7 @@ struct Model {
             check(count > 0, "empty input");
             if (count <= capacity - std::max(1, r.limit)) {
                 const int budget = r.limit ? r.limit : std::min(4096, capacity - count);
-                return {serialize(A{parts, r.limit, r.temperature, r.top, r.reasoning}), count, budget};
+                return {serialize(A{parts, r.limit, r.temperature, r.top, r.reasoning}), count, budget, std::move(visual)};
             }
             if (!r.media.compact(r.segments)) {
                 throw Error(r.limit ? r.limit_field : r.chat ? "messages" : "input", 400, "context_length_exceeded");
