@@ -5,6 +5,9 @@
 #include "native.hpp"
 
 namespace ks {
+// Checks registration metadata only. Snapshot identity is verified separately on load.
+bool valid_registration(const O& entry);
+
 inline S snapshot_url(const S& repo, const S& revision, const S& file) {
     return "https://huggingface.co/" + repo + "/resolve/" + revision + "/" + file;
 }

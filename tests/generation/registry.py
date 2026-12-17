@@ -81,6 +81,26 @@ with tempfile.TemporaryDirectory() as directory:
     bad_revisions = ("", " ", "rev_\n", "rev_" + "0" * 31, "rev_" + "A" * 32,
                      "rev_" + "0" * 31 + "\0", "bad_" + "0" * 32, registration["revision"] + "\n")
 
+    # Offline publication validates the selected metadata without requiring local weights.
+    catalog_home = home / "codex"
+    env["CODEX_HOME"] = str(catalog_home)
+    offline = ["launch", "codex", "--config"]
+    for invalid in (dict(revision=" "), dict(manifest=False), dict(manifest={}), dict(created=False),
+                    dict(bits=False), dict(descriptor=[]), dict(path=False)):
+        first.write_text(json.dumps(dict(registration, id="alpha", **invalid)))
+        query(*offline, "--model", "alpha")
+        query(*offline)
+        assert not catalog_home.exists() or not list(catalog_home.iterdir())
+    first.write_text(json.dumps(dict(registration, id="alpha")))
+    query(*offline, ok=True)
+    published = {f: f.read_bytes() for f in catalog_home.iterdir() if f.is_file()}
+    assert catalog_home / "kernstride.config.toml" in published
+    for invalid in (dict(created=False), dict(path=False), dict(bits=False), dict(descriptor=[])):
+        first.write_text(json.dumps(dict(id="alpha", context=128, **invalid)))
+        query(*offline)
+    assert {f: f.read_bytes() for f in catalog_home.iterdir() if f.is_file()} == published
+    first.unlink()
+
     class Status(socketserver.StreamRequestHandler):
         def handle(self):
             op, name = json.loads(self.rfile.readline())
@@ -675,6 +695,15 @@ with tempfile.TemporaryDirectory() as directory:
             for name in required:
                 (snapshot / name).write_bytes(b"{}")
             assert request("models/" + model, 200) == item
+            # An intact text-only snapshot rejects media. A missing or truncated shard is a server error.
+            visual = dict(model=model, input=[dict(role="user", content=[image])])
+            assert request("responses", 400, visual)["error"]["param"] == "input[0].content[0].type"
+            shard = snapshot / "model-01.safetensors"
+            shard.unlink()
+            assert request("responses", 503, visual)["error"]["code"] == "invalid_registration"
+            shard.write_bytes(b"x")
+            assert request("responses", 503, visual)["error"]["code"] == "invalid_registration"
+            shard.write_bytes(b"{}")
             error = request("responses", 503, dict(model=model, input="hi"))["error"]
             assert error["code"] == "invalid_registration" and error["message"] == "artifact identity", error
             # Both protocols must drain against the same deadline, even with partial input.

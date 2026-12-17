@@ -236,21 +236,39 @@ namespace {
         return value.to_number<int>();
     }
 
-    void validate_display(const O& entry, const S& cmd) {
-        const S error = cmd == "ps" ? "invalid model status" : "invalid model registration";
+    bool valid_count(const V* value) {
+        return value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0));
+    }
+
+    void validate_display_fields(const O& entry, bool require_descriptor, const S& error) {
         const auto bits = entry.if_contains("bits");
         const auto path = entry.if_contains("path");
         const auto descriptor = entry.if_contains("descriptor");
         check(bits && (positive_integer(*bits) || (bits->is_string() && bits->as_string() == "GGUF")) && path &&
                   path->is_string() && !path->as_string().empty() && path->as_string().find('\0') == j::string::npos &&
-                  (cmd != "show" || (descriptor && descriptor->is_object())),
+                  (!require_descriptor || (descriptor && descriptor->is_object())),
               error);
+    }
+
+    void validate_local_metadata(const O& entry) {
+        // Legacy offline records predate both the manifest and the revision.
+        if (entry.contains("manifest") || entry.contains("revision")) {
+            check(valid_registration(entry), "invalid model registration");
+        } else if (const auto created = entry.if_contains("created")) {
+            check(valid_count(created), "invalid model registration");
+        }
+    }
+
+    void validate_display(const O& entry, const S& cmd) {
+        const S error = cmd == "ps" ? "invalid model status" : "invalid model registration";
+        validate_display_fields(entry, cmd == "show", error);
         checked_context(get(entry, "context"), error);
         // ps describes running slots. Legacy records without a local snapshot
         // can still be listed, but cannot advertise a verified capability.
         if (cmd != "ps") {
+            validate_local_metadata(entry);
             try {
-                const P root = str(*path);
+                const P root = field(entry, "path");
                 if (!entry.contains("manifest") && !fs::exists(root)) {
                     return;
                 }
@@ -260,10 +278,6 @@ namespace {
                 throw Error(error);
             }
         }
-    }
-
-    bool valid_count(const V* value) {
-        return value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0));
     }
 
     void validate_allocation(const O& entry) {
@@ -684,7 +698,12 @@ namespace {
         const bool online = socket.has_value();
         check(online || (config && !fs::exists(fs::symlink_status(opt.admin))),
               "No matching KernStride control socket");
-        if (online) {
+        if (!online) {
+            validate_local_metadata(m);
+            if (!m.contains("manifest") && (m.contains("path") || m.contains("bits") || m.contains("descriptor"))) {
+                validate_display_fields(m, m.contains("descriptor"), "invalid model registration");
+            }
+        } else {
             auto send = [&](const O& request) { return probe_response(request, *socket); };
             auto profile = control("capabilities", name);
             socket->verify();

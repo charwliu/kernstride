@@ -44,6 +44,17 @@ for args in (['rm', 'test:v1', '--dry-run'], ['clear-cache', '--dry-run'], ['ps'
     bad = subprocess.run([exe, *args], capture_output=True)
     assert bad.returncode and b'argument' in bad.stderr, (args, bad)
 subprocess.run([exe, 'show', 'test:v1'], check=True, capture_output=True)
+# Keep the real snapshot intact and vary only fields that describe() cannot verify.
+original = json.loads((home / 'model-test:v1.json').read_text())
+copy = home / 'model-zeta.json'
+try:
+    for change in (dict(revision=" "), dict(manifest={}), dict(created=False)):
+        copy.write_text(json.dumps(dict(original, id="zeta", **change)))
+        for args in (["list"], ["ls"], ["show", "zeta"]):
+            bad = subprocess.run([exe, *args], capture_output=True)
+            assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == b"invalid model registration", bad
+finally:
+    copy.unlink(missing_ok=True)
 bad = subprocess.run([exe, 'create', 'apple-speech', '-f', home / 'Modelfile'], capture_output=True)
 assert bad.returncode and b'model id in use' in bad.stderr, bad
 listed = {m['id']:m for m in request('models', 200)['data']}

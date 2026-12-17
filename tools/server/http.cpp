@@ -116,26 +116,28 @@ namespace {
         }
     }
 
-    // The server returns the same registration metadata in a language load acknowledgement.
-    bool valid_registration(const O& entry) {
-        try {
-            registration_count(entry.at("created"));
-            const auto& revision = entry.at("revision").as_string();
-            check(revision.size() == 36 && revision.starts_with("rev_") &&
-                      revision.find_first_not_of("0123456789abcdef", 4) == j::string::npos,
-                  "revision");
-            const P path(registration_text(entry.at("path")));
-            check(path.is_absolute(), "path");
-            const bool gguf = entry.at("descriptor").at("format") == "gguf-v3";
-            validate_descriptor(entry, gguf);
-            validate_manifest(entry.at("manifest").as_object(), path, gguf);
-            return true;
-        }
-        catch (const std::exception&) {
-            return false;
-        }
-    }
+} // namespace
 
+bool valid_registration(const O& entry) {
+    try {
+        registration_count(entry.at("created"));
+        const auto& revision = entry.at("revision").as_string();
+        check(revision.size() == 36 && revision.starts_with("rev_") &&
+                  revision.find_first_not_of("0123456789abcdef", 4) == j::string::npos,
+              "revision");
+        const P path(registration_text(entry.at("path")));
+        check(path.is_absolute(), "path");
+        const bool gguf = entry.at("descriptor").at("format") == "gguf-v3";
+        validate_descriptor(entry, gguf);
+        validate_manifest(entry.at("manifest").as_object(), path, gguf);
+        return true;
+    }
+    catch (const std::exception&) {
+        return false;
+    }
+}
+
+namespace {
     void validate_http_registration(const O& entry) {
         if (!valid_registration(entry)) {
             throw Error("invalid model registration", 503, "invalid_registration");
@@ -143,7 +145,7 @@ namespace {
     }
 
     // Check the snapshot before capability selection can misreport a missing model as bad media input.
-    O registration_for_load(const S& name) {
+    O registration_for_load(const S& name, bool probe_vision = false) {
         auto entry = registered_model(name);
         validate_http_registration(entry);
         const P path = field(entry, "path");
@@ -154,6 +156,17 @@ namespace {
                                        fs::is_regular_file(path / "model.safetensors.index.json", ec);
         if (!present) {
             throw Error("model snapshot unavailable", 503, "invalid_registration");
+        }
+        if (probe_vision && entry.at("bits") != "GGUF") {
+            // A missing shard also makes the vision probe fail. Distinguish it from a text-only model.
+            for (const auto& row : entry.at("manifest").at("files").as_array()) {
+                const auto file = path / str(row.at(0));
+                struct stat info{};
+                if (stat(file.c_str(), &info) || !S_ISREG(info.st_mode) ||
+                    uint64_t(info.st_size) != row.at(1).to_number<uint64_t>()) {
+                    throw Error("artifact identity", 503, "invalid_registration");
+                }
+            }
         }
         return entry;
     }
@@ -922,7 +935,7 @@ namespace {
             auto body = Request::parse_body(req.body(), "body");
             O m;
             auto resolve = [&](const S& name, const S& first_media) {
-                m = registration_for_load(name);
+                m = registration_for_load(name, !first_media.empty());
                 return request_profile(m, first_media);
             };
             auto connected = [&] {
