@@ -1379,6 +1379,17 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
     // The last selection is returned without consuming it into the resident session.
     require_accounting(position == uint64_t(tokens) + count - 1 && reasoning <= count - uint64_t(stopped));
     const auto& details = record[4].as_object();
+    // UTF-8 decoding can combine multiple tokens into one piece. Qwen type 5
+    // tokens decode to no bytes and must be accounted for separately.
+    const auto* empty = details.if_contains("empty_reasoning_tokens");
+    const auto empty_count = empty ? counter(*empty) : 0;
+    require_accounting(empty_count <= reasoning && (!reasoning || parser.saw_reasoning));
+    const auto nonempty = reasoning - empty_count;
+    // A truncated marker belongs to the current segment until complete.
+    const auto hidden = parser.reasoning_bytes + (parser.thinking ? parser.pending.size() : 0);
+    const bool ordinary = !text.empty() || !parser.raw.empty() || (!parser.thinking && !parser.pending.empty());
+    require_accounting((nonempty != 0) == (hidden != 0) && nonempty <= hidden);
+    require_accounting(parser.reasoning_markers + uint64_t(ordinary) <= count - uint64_t(stopped) - reasoning);
     auto draft = counter(details, "draft_tokens"), accepted = counter(details, "accepted_draft_tokens");
     const auto rejected = counter(details, "rejected_draft_tokens");
     require_accounting(accepted <= draft && accepted < count && rejected == draft - accepted);

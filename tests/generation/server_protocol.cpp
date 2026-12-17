@@ -1671,7 +1671,7 @@ int main(int argc, char** argv) {
         }
         O details{{"draft_tokens", 2}, {"accepted_draft_tokens", 1}, {"rejected_draft_tokens", 1},
                   {"verification_batches", 1}, {"max_physical_rows", 4}, {"max_valid_rows", 3}, {"max_draft_depth", 1}};
-        A record{3, false, 12, 1, details};
+        A record{3, false, 12, 0, details};
         for (bool chat : {false, true}) {
             O input{{"model", "q"}, {"stream", true}, {"stream_options", O{{"include_usage", true}}}};
             input[chat ? "messages" : "input"] = A{O{{"role", "user"}, {"content", "hi"}}};
@@ -1694,11 +1694,11 @@ int main(int argc, char** argv) {
                 check(emitted.size() == before && next == 7 && !out.terminal, "published invalid accounting");
             };
             invalid({});
-            invalid({3.0, false, 12, 1, details});
+            invalid({3.0, false, 12, 0, details});
             invalid({0, true, 9, 0, details});
-            invalid({4, true, 13, 1, details});
-            invalid({2, false, 11, 1, details});
-            invalid({3, false, 13, 1, details});
+            invalid({4, true, 13, 0, details});
+            invalid({2, false, 11, 0, details});
+            invalid({3, false, 13, 0, details});
             invalid({3, false, 12, 4, details});
             invalid({3, true, 12, 3, details});
             opt.mode = "native";
@@ -1709,7 +1709,7 @@ int main(int argc, char** argv) {
             mtp.at(4).at("max_physical_rows") = 3;
             invalid(mtp); // Only two selections remain after the first token.
             request.media.jobs.emplace_back();
-            invalid({3, true, 12, 1, mtp.at(4)}, 4);
+            invalid({3, true, 12, 0, mtp.at(4)}, 4);
             auto pair = details;
             pair["draft_tokens"] = 1;
             pair["rejected_draft_tokens"] = 0;
@@ -1817,34 +1817,34 @@ int main(int argc, char** argv) {
             auto false_match = pair;
             false_match["matched_pair_end"] = true;
             invalid({2, true, 11, 0, false_match});
-            const A short_record{3, false, 12, 1, pair};
+            const A short_record{3, false, 12, 0, pair};
             auto wide = short_record;
             wide.at(4).at("max_physical_rows") = 8;
             invalid(wide);
             auto noBatch = details;
             noBatch["verification_batches"] = 0;
-            invalid({3, false, 12, 1, noBatch});
+            invalid({3, false, 12, 0, noBatch});
             for (auto name : {"draft_tokens", "accepted_draft_tokens", "rejected_draft_tokens"}) noBatch[name] = 0;
-            invalid({3, false, 12, 1, noBatch});
+            invalid({3, false, 12, 0, noBatch});
             auto tooMany = details;
             tooMany["verification_batches"] = 2;
-            invalid({3, false, 12, 1, tooMany});
-            invalid({3, true, 12, 1, tooMany});
+            invalid({3, false, 12, 0, tooMany});
+            invalid({3, true, 12, 0, tooMany});
             tooMany["accepted_draft_tokens"] = 0;
             tooMany["rejected_draft_tokens"] = 2;
-            invalid({3, false, 12, 1, tooMany});
+            invalid({3, false, 12, 0, tooMany});
             auto overAccepted = details;
             overAccepted["accepted_draft_tokens"] = 2;
             overAccepted["rejected_draft_tokens"] = 0;
-            invalid({3, false, 12, 1, overAccepted});
-            invalid({3, true, 12, 1, overAccepted});
+            invalid({3, false, 12, 0, overAccepted});
+            invalid({3, true, 12, 0, overAccepted});
             request.temperature = 0.5;
             invalid(short_record);
             request.temperature = 0;
             auto noRows = details;
             for (auto key : {"max_valid_rows", "max_physical_rows", "max_draft_depth"}) noRows[key] = 0;
-            invalid({3, false, 12, 1, noRows});
-            invalid({3, false, 12, 1, O{}});
+            invalid({3, false, 12, 0, noRows});
+            invalid({3, false, 12, 0, O{}});
             for (auto key : {"draft_tokens", "accepted_draft_tokens", "rejected_draft_tokens",
                              "max_valid_rows", "max_draft_depth", "verification_batches"}) {
                 auto bad = short_record;
@@ -1854,7 +1854,7 @@ int main(int argc, char** argv) {
             auto inflated = details;
             inflated["accepted_draft_tokens"] = 3;
             inflated["rejected_draft_tokens"] = 1;
-            invalid({3, false, 12, 1, inflated});
+            invalid({3, false, 12, 0, inflated});
             auto extra = short_record;
             extra.at(4).as_object()["worker_private"] = "internal";
             auto result = out.finish_worker(extra, 3, next);
@@ -1922,6 +1922,50 @@ int main(int argc, char** argv) {
             immediate.start();
             auto stopped = immediate.finish_worker(A{1, true, 10, 0, zero}, 3, next);
             check(next == 10 && stopped.at("usage").at("total_tokens") == 11, "first token stop");
+
+            auto accounting = [&](bool medium, S bytes, int count, bool stop, int reasoning, bool ok, int empty = 0) {
+                request.reasoning = medium;
+                A events;
+                Output sample{request, [&](O e) { events.emplace_back(std::move(e)); }, 10, 0};
+                sample.start();
+                for (char c : bytes) sample.push(S(1, c)); // Split even the control markers.
+                auto size = events.size();
+                uint64_t position = 7;
+                try {
+                    auto stats = zero;
+                    if (empty) stats["empty_reasoning_tokens"] = empty;
+                    auto result = sample.finish_worker(A{count, stop, count + 9, reasoning, stats}, count, position);
+                    check(!serialize(result).contains("empty_reasoning_tokens"), "internal reasoning counter leaked");
+                } catch (const Error& e) {
+                    check(!ok && e.status == 502 && e.code == "invalid_model_output", "output accounting error");
+                    check(!sample.terminal && events.size() == size && position == 7, "published invalid output");
+                    return;
+                }
+                check(ok && sample.terminal && position == uint64_t(count + 9), "unexpected output accounting");
+            };
+            accounting(false, "x", 1, true, 0, false);
+            accounting(false, "<", 1, true, 0, false);
+            accounting(false, "x", 2, true, 1, false);
+            accounting(false, "x", 2, true, 0, true);
+            accounting(false, "x", 1, false, 0, true);
+            accounting(true, "x</think>", 3, true, 0, false);
+            accounting(true, "x</think>", 3, true, 2, false);
+            accounting(true, "x</think>", 3, true, 1, true);
+            accounting(true, "x</think>", 5, true, 2, false);
+            accounting(true, "</think>", 2, true, 0, true);
+            accounting(true, "x</think>y", 3, true, 1, false);
+            accounting(true, "x</think>y", 4, true, 1, true);
+            accounting(true, "x</th", 2, false, 2, true);
+            accounting(true, "x", 1, false, 1, true);
+            accounting(true, "中", 3, false, 3, true);
+            accounting(true, "", 1, false, 1, true, 1);
+            accounting(true, "x", 1, false, 1, false, 1);
+            accounting(true, "", 1, false, 1, false, 2);
+            accounting(false, "", 1, false, 1, false, 1);
+            accounting(false, "</think>", 3, true, 1, false, 1);
+            accounting(false, "<think>x</think>", 4, true, 1, true);
+            accounting(false, "<think>x</think>", 3, true, 1, false);
+            request.reasoning = false;
 
             Output failed{request, [&](O event) { emitted.emplace_back(std::move(event)); }, 10, 5};
             failed.start();

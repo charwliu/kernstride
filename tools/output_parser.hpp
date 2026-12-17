@@ -13,6 +13,10 @@ struct OutputParser {
     static constexpr std::string_view tool = "<tool_call>";
     bool thinking = false;
     std::string pending, raw;
+    // Keep only lengths, never a copy of hidden text. The opening marker
+    // supplied by the prompt is outside the generated token budget.
+    std::size_t reasoning_bytes = 0, reasoning_markers = 0;
+    bool saw_reasoning = thinking;
 
     void push(std::string_view piece, auto&& append) {
         if (!raw.empty()) {
@@ -26,15 +30,20 @@ struct OutputParser {
             if (i != 0) {
                 if (!thinking) {
                     append(pending.substr(0, i));
+                } else {
+                    reasoning_bytes += i == std::string::npos ? pending.size() : i;
                 }
                 pending.erase(0, i);
             } else if (pending.starts_with(begin)) {
                 if (thinking) {
                     throw Invalid{"Nested reasoning marker"};
                 }
+                ++reasoning_markers;
+                saw_reasoning = true;
                 thinking = true;
                 pending.erase(0, begin.size());
             } else if (pending.starts_with(end)) {
+                ++reasoning_markers;
                 thinking = false;
                 pending.erase(0, end.size());
             } else if (begin.starts_with(pending) || end.starts_with(pending)) {
@@ -47,6 +56,8 @@ struct OutputParser {
             } else {
                 if (!thinking) {
                     append("<");
+                } else {
+                    ++reasoning_bytes;
                 }
                 pending.erase(0, 1);
             }

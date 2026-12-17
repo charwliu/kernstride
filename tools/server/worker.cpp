@@ -516,7 +516,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         const auto budget = limit ? limit : std::min<uint64_t>(4096, request.capacity - ids.size());
         IncrementalUtf8 utf8;
         bool stopped = false;
-        uint64_t count = 0, reasoning_tokens = 0;
+        uint64_t count = 0, reasoning_tokens = 0, empty_reasoning_tokens = 0;
         bool thinking = args.size() > 4 && args.at(4).boolean();
         bool tool_body = false;
         uint64_t proposed = 0, accepted = 0, rounds = 0, verified = 0;
@@ -542,6 +542,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                         thinking = false;
                     } else if (thinking) {
                         ++reasoning_tokens;
+                        empty_reasoning_tokens += bytes.empty();
                     } else if (bytes == "<tool_call>") {
                         tool_body = true;
                     }
@@ -719,6 +720,7 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                                     {"rejected_draft_tokens", json::number(proposed - accepted)},
                                     {"verification_batches", json::number(rounds)},
                                     {"matched_pair_end", V(matched_pair_end)},
+                                    {"empty_reasoning_tokens", json::number(empty_reasoning_tokens)},
                                     {"max_physical_rows", json::number(uint64_t(physical))},
                                     {"max_valid_rows", json::number(uint64_t(valid))},
                                     {"max_draft_depth", json::number(uint64_t(depth))}})}));
