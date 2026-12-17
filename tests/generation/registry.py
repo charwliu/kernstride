@@ -373,6 +373,12 @@ with tempfile.TemporaryDirectory() as directory:
                                      pinned_bytes=0 if source == "live" else 1024)
                         runtime_status(dict(report, sessions=[lease]), at <= (127 if source == "live" else 126))
 
+            for capacity in (1, 2):
+                unpinned = dict(pinning, capacity=capacity, position=0)
+                diagnostic = dict(failed, failure="pin", command="cache.pin", capacity=capacity)
+                runtime_status(dict(report, sessions=[unpinned]), capacity == 2)
+                runtime_status(dict(closed, sessions=[diagnostic]), capacity == 2)
+
             for phase, command, width in (("restore", "cache.resume", 0), ("prefill", "select", 1)):
                 for capacity in (1, 2):
                     cold = dict(running, phase=phase, command=command, batch_width=width, capacity=capacity,
@@ -495,17 +501,23 @@ with tempfile.TemporaryDirectory() as directory:
                 remaining = 8 if mode == "dflash2" and width == 8 else 1 + max(2, width)
                 verify = dict(running, phase="verify", command=command, batch_width=width,
                               position=0, pinned_source="cold")
-                for capacity in (1, remaining, remaining + 1):
+                minimum = remaining + (3 if command == "verify_next" else 1)
+                for capacity in sorted({1, remaining, remaining + 1, minimum - 1, minimum}):
                     runtime_status(dict(report, mode=mode, sessions=[dict(verify, capacity=capacity)]),
-                                   capacity > remaining)
+                                   capacity >= minimum)
                     diagnostic = dict(failed, failure="verify", command=command, batch_width=width, capacity=capacity)
-                    runtime_status(dict(closed, mode=mode, sessions=[diagnostic]), capacity > remaining)
+                    runtime_status(dict(closed, mode=mode, sessions=[diagnostic]), capacity >= minimum)
                 for source in ("live", "ram", "ssd"):
                     limit = 128 - remaining - (source != "live")
                     for at in (limit, limit + 1):
                         hit = dict(verify, capacity=128, position=at if source == "live" else 0, pinned_source=source,
                                    pinned_position=at, pinned_bytes=0 if source == "live" else 1024)
                         runtime_status(dict(report, mode=mode, sessions=[hit]), at == limit)
+
+            for capacity in (5, 6):
+                teardown = dict(running, phase="unloading", command="verify_next", batch_width=2,
+                                position=0, capacity=capacity)
+                runtime_status(dict(report, mode="mtp", sessions=[teardown]), capacity == 6)
 
             # A second session can rule out eight-row tail reuse and require a wider warmup reserve.
             tail = dict(running, phase="verify", command="verify_adaptive", batch_width=8,
@@ -598,14 +610,16 @@ with tempfile.TemporaryDirectory() as directory:
                 for order in ([verifying, small], [small, verifying]):
                     runtime_status(dict(pair, sessions=order), width == 8)
 
-            # Every missing visual group consumes at least one uncached token, plus one output per request.
-            for width in (27, 28, 127, 128, 512):
+            # Missing groups need both boundary markers. Only the first start marker can be pinned.
+            for width in (1, 2, 42, 43, 127, 128, 512):
                 vision = dict(running, phase="vision", command="vision.encode", batch_width=width,
                               capacity=128, position=0, pinned_source="cold")
-                runtime_status(dict(report, sessions=[vision]), width < 128)
-                runtime_status(dict(report, sessions=[dict(vision, **snapshot)]), width < 28)
+                runtime_status(dict(report, sessions=[vision]), 3 * width < 128)
                 diagnostic = dict(failed, failure="vision", command="vision.encode", capacity=128, batch_width=width)
-                runtime_status(dict(closed, sessions=[diagnostic]), width < 128)
+                runtime_status(dict(closed, sessions=[diagnostic]), 3 * width < 128)
+                for capacity in (100 + 3 * width - 1, 100 + 3 * width):
+                    hit = dict(vision, capacity=capacity, **snapshot)
+                    runtime_status(dict(report, sessions=[hit]), capacity == 100 + 3 * width)
 
             # The Q4/Q8 models share a service limit, but small pools cap each independently.
             for mib, left, right, ok in (

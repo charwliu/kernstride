@@ -563,13 +563,16 @@ namespace {
             check(!candidates.empty(), error);
             return;
         }
+        // Each group has a start marker, at least one visual token and an end marker.
+        constexpr uint64_t min_group_tokens = 3;
         if (matches(Command::adaptive) || matches(Command::pair)) {
             const bool pair = matches(Command::pair);
             check(width && (!pair || (mode == "mtp" && width == 2)), error);
             std::erase_if(candidates, [&](unsigned tree_rows) {
                 // The worker first publishes the clipped request. The graph may
                 // replace it with a narrower dispatch after resetting draft history.
-                if (warming) {
+                // A pair always belongs to generation, including during teardown.
+                if (warming && !pair) {
                     const auto requested = std::min<uint64_t>(tree_rows, capacity - 1);
                     if (mode == "native" || width < 2 || width > requested) {
                         return true;
@@ -589,7 +592,9 @@ namespace {
                 // Generation emits the first output before verification. Only
                 // DFlash2 with eight rows can pad a shorter tail to KV capacity.
                 const bool padded = mode == "dflash2" && tree_rows == 8 && width == 8;
-                const auto end = min_prompt + std::max<uint64_t>(2, width) + !padded;
+                // Only visual MTP uses verify_next, even on a full prefix hit.
+                const auto prompt = pair ? std::max(min_prompt, min_group_tokens) : min_prompt;
+                const auto end = prompt + std::max<uint64_t>(2, width) + !padded;
                 return width > limit || end > uint64_t(capacity);
             });
             check(!candidates.empty(), error);
@@ -600,11 +605,14 @@ namespace {
         // The first output precedes the decode loop. Warmup only consumes a seed.
         const bool selection_fits = current == "decode" ? min_prompt + 2 <= uint64_t(capacity) :
                                     current != "prefill" || at + 2 <= uint64_t(capacity);
-        check((width == 0 && (matches(Command::none) || matches(Command::pin) ||
-                              (capacity >= 2 && matches(Command::resume)) ||
+        // A pinned prefix may already include the first missing group's start
+        // marker. It cannot split a visual span or include any later markers.
+        const auto vision_end = (at ? at - 1 : 0) + width * min_group_tokens;
+        check((width == 0 && (matches(Command::none) ||
+                              (capacity >= 2 && (matches(Command::pin) || matches(Command::resume))) ||
                               (save_end <= uint64_t(capacity) && matches(Command::save)))) ||
                   (width == 1 && selection_fits && (matches(Command::select) || matches(Command::decode))) ||
-                  (width > 0 && width <= MediaLimits::visualTokens && at + width < uint64_t(capacity) &&
+                  (width > 0 && width <= MediaLimits::visualTokens && vision_end < uint64_t(capacity) &&
                    matches(Command::encode)),
               error);
     }
