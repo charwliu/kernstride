@@ -55,6 +55,7 @@ namespace {
             fail(ErrorCode::invalid_argument, "Image request cancelled");
         }
     }
+    constexpr U condition_limit = 8192;
     struct Checkpoint {
         Container text, dit, vae;
         vector<float> stats;
@@ -85,7 +86,12 @@ namespace {
             auto ae = component("vae", "AutoencoderKLQwenImage21", "config.json", "_class_name");
             auto scheduler =
                 component("scheduler", "FlowMatchEulerDiscreteScheduler", "scheduler_config.json", "_class_name");
-            auto expect = [](const json::Value& c, initializer_list<pair<string, double>> fields) {
+            auto expect = [](const json::Value& c, initializer_list<pair<string, U>> fields) {
+                for (auto& [k, n] : fields) {
+                    check(c.at(k).u64() == n, "Unsupported image model field " + k);
+                }
+            };
+            auto expect_real = [](const json::Value& c, initializer_list<pair<string, double>> fields) {
                 for (auto& [k, n] : fields) {
                     check(c.at(k).real() == n, "Unsupported image model field " + k);
                 }
@@ -98,9 +104,17 @@ namespace {
                     {"<|image_pad|>", 151655}});
             expect(vl,
                    {{"image_token_id", 151655}, {"vision_start_token_id", 151652}, {"vision_end_token_id", 151653}});
-            check(!vl.at("text_config").at("attention_bias").boolean() &&
-                      vl.at("text_config").at("hidden_act").string() == "silu" &&
-                      vl.at("vision_config").at("hidden_act").string() == "gelu_pytorch_tanh",
+            const auto& language = vl.at("text_config");
+            const auto& vision = vl.at("vision_config");
+            const auto& rope = language.at("rope_scaling");
+            check(vl.at("model_type").string() == "qwen3_vl" && language.at("model_type").string() == "qwen3_vl_text" &&
+                      vision.at("model_type").string() == "qwen3_vl",
+                  "Unsupported image encoder model type");
+            check(language.at("max_position_embeddings").u64() >= condition_limit, "Insufficient encoder context");
+            check(rope.at("mrope_interleaved").boolean() && rope.at("rope_type").string() == "default",
+                  "Unsupported image encoder RoPE");
+            check(!language.at("attention_bias").boolean() && language.at("hidden_act").string() == "silu" &&
+                      vision.at("hidden_act").string() == "gelu_pytorch_tanh",
                   "Unsupported encoder activation or bias");
             auto axes = [](const json::Value& a, initializer_list<U> values) {
                 auto& array = a.array();
@@ -109,27 +123,37 @@ namespace {
                       "Unexpected model axes");
             };
             axes(transformer.at("axes_dims_rope"), {16, 56, 56});
-            axes(vl.at("text_config").at("rope_scaling").at("mrope_section"), {24, 20, 20});
-            axes(vl.at("vision_config").at("deepstack_visual_indexes"), {8, 16, 24});
+            axes(rope.at("mrope_section"), {24, 20, 20});
+            axes(vision.at("deepstack_visual_indexes"), {8, 16, 24});
             axes(ae.at("dim_mult"), {1, 2, 4, 8, 8});
             expect(processor, {{"patch_size", 16}, {"merge_size", 2}, {"temporal_patch_size", 2}});
+            check(processor.at("data_format").string() == "channels_first", "Unsupported image channel layout");
+            for (auto k : {"do_convert_rgb", "do_normalize", "do_rescale", "do_resize"}) {
+                check(processor.at(k).boolean(), "Required image preprocessing step " + string(k));
+            }
+            expect_real(processor, {{"rescale_factor", 1.0 / 255}});
             for (auto k : {"image_mean", "image_std"}) {
                 auto& a = processor.at(k).array();
                 check(a.size() == 3 && all_of(a.begin(), a.end(), [](auto& n) { return n.real() == 0.5; }),
                       "Invalid color normalization");
             }
-            expect(vl.at("text_config"),
+            expect(language,
                    {{"num_hidden_layers", 36},
                     {"hidden_size", 4096},
                     {"intermediate_size", 12288},
                     {"num_attention_heads", 32},
                     {"num_key_value_heads", 8},
-                    {"rope_theta", 5000000},
                     {"head_dim", 128},
-                    {"rms_norm_eps", 1e-6}});
-            expect(vl.at("vision_config"),
+                    {"vocab_size", 151936}});
+            expect_real(language, {{"rope_theta", 5000000}, {"rms_norm_eps", 1e-6}});
+            expect(vision,
                    {{"depth", 27},
                     {"hidden_size", 1152},
+                    {"in_channels", 3},
+                    {"intermediate_size", 4304},
+                    {"num_position_embeddings", 2304},
+                    {"spatial_merge_size", 2},
+                    {"temporal_patch_size", 2},
                     {"patch_size", 16},
                     {"num_heads", 16},
                     {"out_hidden_size", 4096}});
@@ -139,16 +163,20 @@ namespace {
                     {"in_channels", 64},
                     {"out_channels", 64},
                     {"num_attention_heads", 32},
-                    {"eps", 1e-6},
+                    {"context_in_dim", 4096},
+                    {"mlp_ratio", 3},
                     {"patch_size", 1}});
+            expect_real(transformer, {{"eps", 1e-6}});
             check(transformer.at("causal_condition").boolean(), "Condition KV reuse requires causal DiT");
             expect(ae,
                    {{"z_dim", 64},
                     {"in_channels", 4},
                     {"out_channels", 4},
                     {"scale_factor_spatial", 16},
+                    {"num_res_blocks", 2},
                     {"base_dim", 96},
                     {"decoder_base_dim", 144}});
+            check(ae.at("is_residual").boolean(), "Expected residual image VAE");
             auto& temporal = ae.at("temperal_downsample").array();
             check(temporal.size() == 4 && !temporal[0].boolean() && temporal[1].boolean() && temporal[2].boolean() &&
                       temporal[3].boolean(),
@@ -163,12 +191,8 @@ namespace {
                 }
             }
             expect(scheduler,
-                   {{"base_image_seq_len", 256},
-                    {"max_image_seq_len", 8192},
-                    {"base_shift", 0.5},
-                    {"max_shift", 0.9},
-                    {"shift_terminal", 0.02},
-                    {"num_train_timesteps", 1000}});
+                   {{"base_image_seq_len", 256}, {"max_image_seq_len", 8192}, {"num_train_timesteps", 1000}});
+            expect_real(scheduler, {{"base_shift", 0.5}, {"max_shift", 0.9}, {"shift_terminal", 0.02}});
             check(scheduler.at("use_dynamic_shifting").boolean() &&
                       scheduler.at("time_shift_type").string() == "exponential",
                   "Unsupported Euler schedule");
@@ -392,7 +416,7 @@ namespace {
             append("\n");
             ids.push_back(151644);
             append("assistant\n");
-            check(ids.size() <= 8192, "Qwen3-VL condition exceeds 8192 tokens");
+            check(ids.size() <= condition_limit, "Qwen3-VL condition exceeds 8192 tokens");
         }
     };
     struct Positions {

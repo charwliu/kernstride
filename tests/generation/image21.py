@@ -40,7 +40,83 @@ def validate(directory, width, height, channels, steps):
     return report
 
 
+def test_config(cli, model, root):
+    # Copy only metadata. A supported configuration must reach the missing weights index.
+    snapshot = root / "config"
+    processor = "processor/preprocessor_config.json"
+    encoder = "text_encoder/config.json"
+    dit = "transformer/config.json"
+    vae = "vae/config.json"
+    scheduler = "scheduler/scheduler_config.json"
+    tokens = "processor/added_tokens.json"
+    for name in ("model_index.json", tokens, processor, encoder, dit, vae, scheduler):
+        path = snapshot / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((model / name).read_bytes())
+
+    def check(expected, field):
+        output = root / "unexpected"
+        result = subprocess.run([cli, "image", "generate", snapshot, "--prompt", "x", "--output", output],
+                                capture_output=True, timeout=30)
+        assert result.returncode == 1 and expected in result.stderr, (field, result.stderr)
+        assert not output.exists()
+
+    index = b"model.safetensors.index.json"
+    check(index, "control")
+
+    def change(name, fields, value, expected):
+        path = snapshot / name
+        original = path.read_bytes()
+        for field in fields.split():
+            obj = json.loads(original)
+            target = obj
+            *parents, key = field.split(".")
+            for part in parents:
+                target = target[part]
+            old = target[key]
+            target[key] = value
+            raw = json.dumps(obj)
+            if value == "fraction":
+                # Keep the low digits that a Python float would round away.
+                raw = raw.replace('"fraction"', str(old) + ".000000000000000001")
+            path.write_text(raw)
+            check(expected, (name, field))
+        path.write_bytes(original)
+
+    integer = b"Expected exact uint64 JSON integer"
+    for name, field in [(tokens, "<|im_start|>"), (processor, "patch_size"), (encoder, "image_token_id"),
+                        (encoder, "text_config.head_dim vision_config.depth"), (dit, "num_layers"),
+                        (vae, "z_dim"), (scheduler, "num_train_timesteps")]:
+        change(name, field, "fraction", integer)
+    change(dit, "num_layers", 32.0, integer)
+    change(encoder, "text_config.max_position_embeddings", "fraction", integer)
+    if json.loads((snapshot / dit).read_bytes()).get("mlx_format"):
+        for name in (encoder, dit):
+            change(name, "quantization.bits quantization.group_size", "fraction", integer)
+    for name, fields in [
+        (encoder, "text_config.vocab_size vision_config.in_channels vision_config.intermediate_size "
+                  "vision_config.num_position_embeddings vision_config.spatial_merge_size vision_config.temporal_patch_size"),
+        (dit, "context_in_dim mlp_ratio"),
+        (vae, "num_res_blocks"),
+    ]:
+        change(name, fields, 0, b"Unsupported image model field")
+        change(name, fields, "fraction", integer)
+    change(processor, "do_convert_rgb do_rescale do_normalize do_resize", False, b"Required image preprocessing")
+    change(processor, "data_format", "channels_last", b"Unsupported image channel")
+    change(processor, "rescale_factor", 1.0, b"Unsupported image model field")
+    change(encoder, "model_type text_config.model_type vision_config.model_type", "other", b"encoder model type")
+    change(encoder, "text_config.rope_scaling.rope_type", "linear", b"encoder RoPE")
+    change(encoder, "text_config.rope_scaling.mrope_interleaved", False, b"encoder RoPE")
+    change(encoder, "text_config.max_position_embeddings", 8191, b"Insufficient encoder context")
+    change(encoder, "text_config.max_position_embeddings", 8192, index)
+    change(encoder, "text_config.rope_theta", 5000000.0, index)
+    change(vae, "is_residual", False, b"residual image VAE")
+    change(scheduler, "shift", 2.0, index)
+    change(vae, "dropout", 0.1, index)
+
+
 def test(cli, model, root):
+    test_config(cli, model, root)
     common = ["--width", "128", "--height", "160", "--steps", "2"]
     prompt = ["--prompt", "A flower in a vase."]
     generate = [cli, "image", "generate", model, *common, *prompt]
