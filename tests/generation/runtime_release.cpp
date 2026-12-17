@@ -25,6 +25,11 @@ static void worker_errors() {
         check(worker.failure_code == S(bytes ? "device_memory_limit" : "worker_execution_failed"), "diagnostic code");
     }
     denied = 0;
+    for (auto raw : {"{bad", R"({"cached":5,"cached":9})", R"([{"a":1,"\u0061":2}])"}) {
+        worker.pending = S(raw) + "\n";
+        expect_error(503, "invalid_worker_reply", [&] { worker.receive(); });
+        check(S(worker.failure_code) == "invalid_worker_reply", "malformed worker diagnostic");
+    }
     worker.slot = 9;
     auto& speech = shared_memory.data->workers[9];
     for (auto bytes : {4096, 0}) {
@@ -333,6 +338,21 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     }
     // Supply worker events directly, without depending on installed ASR assets.
     plan->qwen.reset();
+    for (bool missing : {false, true}) {
+        O end{{"type", "speech.completed"}, {"frames", 1}, {"sample_rate", 24000}, {"channels", 1}};
+        if (!missing) {
+            end["voice"] = "wrong";
+        }
+        Child worker;
+        worker.pending = serialize(pcm) + "\n" + serialize(end) + "\n";
+        plan->output = tmp.path / "system.wav";
+        auto task = reserve();
+        task->output = &worker;
+        task->wave = std::make_unique<embedded::WaveFile>();
+        expect_error(503, "invalid_speech_event", [&] { task->next(); });
+        check(!runtime.media_busy[1] && !fs::exists(plan->output), "wrong system voice published");
+        plan->output.clear();
+    }
     plan->recognize = true;
     plan->audio = {24000, 24000, 1};
     for (auto bad : {"[]", "{bad", R"({"type":"speech.completed","text":"wrong","text":""})"}) {
@@ -393,11 +413,17 @@ static void speech_release(const ks::P& root, const KSModel& model) {
     }
     auto complete = [&] {
         Child worker;
-        worker.pending = serialize(pcm) + "\n" + serialize(terminal) + "\n";
+        auto audio = pcm, end = terminal;
+        audio["transcript"] = end["transcript"] = "private";
+        end["wav"] = "/fake.wav";
+        end["worker_generation"] = 3;
+        worker.pending = serialize(audio) + "\n" + serialize(end) + "\n";
         auto task = reserve();
         task->output = &worker;
-        check(j::parse(task->next()) == pcm, "valid PCM event");
-        check(j::parse(task->next()).at("type") == "speech.completed", "speech completion");
+        check(j::parse(task->next()) == pcm, "leaked PCM metadata");
+        auto result = j::parse(task->next()).as_object();
+        check(result.at("type") == "speech.completed" && result.at("worker_generation") == 3 &&
+                  !result.contains("transcript") && !result.contains("wav"), "speech completion metadata");
     };
     auto& worker = shared_memory.data->workers[9];
     for (bool unload : {false, true}) {
@@ -531,6 +557,45 @@ static void reclamation(const KSModel& fixture) {
     }
 }
 
+static void prefix_replies(const std::shared_ptr<Model>& model) {
+    auto& slot = runtime.slots[0];
+    slot.model = model;
+    slot.committed = 128;
+    Request request(O{{"model", "fixture"}, {"input", "hello"}}, false, false);
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "prefix transport");
+    slot.child.fd = pair[0];
+    Child peer;
+    peer.fd = pair[1];
+    {
+        slot.busy = true;
+        Runtime::Permit permit(runtime, slot, 0, "prefix-audit");
+        for (const auto& bad : {A{256, 0, "cold"}, A{0, 1, "cold"}, A{64, 0, "live"}, A{128, 1, "live"},
+                                A{512, 8, "ssd"}, A{256, 0, "ram"}, A{1.5, 1, "ssd"}, A{1, -1, "ram"}, A{1}}) {
+            expect_error(503, "invalid_worker_reply", [&] { permit.pin(bad, 512); });
+        }
+        permit.pin(A{128, 0, "live"}, 128);
+        permit.pin(A{0, 0, "cold"}, 512);
+        permit.pin(A{256, 1024, "ram"}, 512);
+        auto activate = [&](const S& lines) {
+            slot.child.pending = lines + "\n";
+            return prepare_prefix(permit, request, *model);
+        };
+        for (auto bad : {R"({"cached":123,"source":"ram","restore_ms":0})",
+                         R"({"cached":256,"source":"ssd","restore_ms":0})",
+                         R"({"cached":256.0,"source":"ram","restore_ms":0})",
+                         R"([256,1024,"ssd"])", R"([256,0,"live"])"}) {
+            expect_error(503, "invalid_worker_reply", [&] { activate(bad); });
+            permit.pin(A{256, 1024, "ram"}, 512);
+        }
+        auto result = activate(R"([128,0,"live"])" "\n" R"({"cached":128,"source":"live","restore_ms":0})");
+        check(Output::cached_count(result, 512) == 128 && slot.pinned_source == "live", "shorter lease");
+        permit.healthy = true;
+    }
+    slot.child.close();
+    runtime.release();
+}
+
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
@@ -611,11 +676,29 @@ int main(int argc, char** argv) try {
     check(!denied(), "stale device denial on reuse");
     runtime.release();
     opt.exe = fs::canonical(argv[0]).string();
+    install();
+    slot.child.start({"--slow-release"});
+    {
+        auto reaper = start_idle_reaper();
+        std::unique_lock lock(runtime.mutex);
+        check(runtime.changed.wait_for(lock, 2s, [&] { return slot.busy && slot.discard_on_release; }),
+              "idle expiry blocked caller");
+        lock.unlock();
+        runtime.admit_media(true, 100ms, [] {}, [&](const auto& validate, const auto&, const auto&) {
+            validate();
+            check(slot.busy && slot.model, "independent admission waited for idle expiry");
+        });
+        lock.lock();
+        runtime.media_busy[1] = false;
+        runtime.changed.notify_all();
+    }
+    check(!slot.busy && !slot.model, "idle reaper failed to drain");
     reclamation(model);
     auto fixture = std::make_shared<Model>(*model.model);
     fixture->entry["path"] = argv[1];
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
+    prefix_replies(fixture);
     slot.model = fixture;
     slot.identity = fixture->digest;
     slot.busy = true;

@@ -220,8 +220,22 @@ namespace {
                 pending.append(b, n);
             }
         }
+        void require_reply(bool valid) {
+            if (!valid) {
+                failure_code = "invalid_worker_reply";
+                throw Error("invalid worker reply", 503, failure_code);
+            }
+        }
+        uint64_t reply_count(const V& value) {
+            require_reply(value.is_uint64() || (value.is_int64() && value.as_int64() >= 0));
+            return value.to_number<uint64_t>();
+        }
         V receive() {
-            auto v = j::parse(line());
+            auto raw = line();
+            boost::system::error_code ec;
+            auto v = j::parse(raw, ec);
+            // Only containers can hide duplicate keys during Boost.JSON parsing.
+            require_reply(!ec && (!(v.is_object() || v.is_array()) || engine::json::parse(raw)));
             if (v.is_object() && v.as_object().contains("worker_failure")) {
                 check_device_denial();
                 failure_code = "worker_execution_failed";
@@ -276,7 +290,10 @@ namespace {
     void pin_prefix(Runtime::Permit& permit, Request& r, const PreparedRequest& prepared, const Model& model) {
         auto& child = permit.begin();
         child.send(prepared.payload);
-        check(child.receive().at(0).to_number<int>() == prepared.tokens, "prepared input", 503);
+        const auto ready = child.receive();
+        child.require_reply(ready.is_array() && ready.as_array().size() == 2 &&
+                            child.reply_count(ready.at(0)) == uint64_t(prepared.tokens) &&
+                            child.reply_count(ready.at(1)) <= std::min<uint64_t>(prepared.tokens, permit.next));
         const auto& scope = model.digest;
         if (r.media.jobs.empty()) {
             child.send("go");
@@ -292,29 +309,41 @@ namespace {
             }
             child.send(serialize(patches));
         }
-        auto reply = child.receive();
-        const auto& pin = reply.as_array();
-        permit.pin(pin.at(0).to_number<uint64_t>(), pin.at(1).to_number<uint64_t>(), str(pin.at(2)), prepared.tokens);
+        permit.pin(child.receive(), prepared.tokens);
     }
     V prepare_prefix(Runtime::Permit& permit, Request& r, const Model& model) {
         auto& child = permit.activate();
         const auto& scope = model.digest;
         auto prefix = child.receive();
         while (prefix.is_array()) {
-            const auto& replacement = prefix.as_array();
-            const auto at = replacement.at(0).to_number<uint64_t>();
-            check(at < permit.slot.pinned_position, "invalid replacement prefix", 503);
-            permit.pin(
-                at, replacement.at(1).to_number<uint64_t>(), str(replacement.at(2)), int(permit.slot.pinned_position));
+            permit.pin(prefix, permit.slot.pinned_position, true);
             permit.activate();
             prefix = child.receive();
         }
+        child.require_reply(prefix.is_object());
         if (auto* needed = prefix.as_object().if_contains("decode")) {
+            child.require_reply(needed->is_array() && prefix.as_object().size() == 1);
             r.media.resolve(scope, &needed->as_array(), {child.deadline, child.cancelled});
             child.send("go");
             prefix = child.receive();
         }
+        child.require_reply(prefix.is_object() &&
+                            get(prefix.as_object(), "source") == V(permit.slot.pinned_source) &&
+                            child.reply_count(get(prefix.as_object(), "cached")) == permit.slot.pinned_position &&
+                            get(prefix.as_object(), "restore_ms").is_number());
         return prefix;
+    }
+    // Never wait for worker exit on the HTTP or control socket accept path.
+    std::jthread start_idle_reaper() {
+        return std::jthread([](std::stop_token stop) {
+            std::mutex mutex;
+            std::condition_variable_any wake;
+            std::unique_lock lock(mutex);
+            while (!stop.stop_requested() && !stopping) {
+                runtime.status(true);
+                wake.wait_for(lock, stop, std::chrono::milliseconds(500), [] { return false; });
+            }
+        });
     }
     void stop(int) {
         stopping = 1;
@@ -843,9 +872,9 @@ int serve() {
     std::cerr << "KernStride http://" << opt.host << "/v1\n";
     net::thread_pool pool(8), admin_pool(1), queries(2);
     std::counting_semaphore<8> slots(8);
+    auto reaper = start_idle_reaper();
     while (!stopping) {
         pollfd p[] = {{http.native_handle(), POLLIN, 0}, {admin.native_handle(), POLLIN, 0}};
-        runtime.status(true);
         if (poll(p, 2, 500) > 0) {
             if (p[0].revents & POLLIN) {
                 auto socket = http.accept();
@@ -907,9 +936,11 @@ int serve() {
     if (bound.matches()) {
         unlink(opt.admin.c_str());
     }
+    reaper.request_stop();
     pool.join();
     queries.join();
     admin_pool.join();
+    reaper.join();
     runtime.release();
     return 0;
 }

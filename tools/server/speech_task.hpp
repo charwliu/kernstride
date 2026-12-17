@@ -439,25 +439,45 @@ struct SpeechTask {
                     transcript.accept(obj);
                 }
                 auto type = field(obj, "type");
+                // Publish only fields belonging to this event. Paths and device counters
+                // are supplied by the parent, never by the worker.
+                auto select = [&](std::initializer_list<const char*> fields) {
+                    O result{{"type", type}};
+                    for (auto key : fields) {
+                        result[key] = std::move(obj.at(key));
+                    }
+                    return result;
+                };
                 if (type == "speech.completed") {
+                    if (!plan->recognize) {
+                        require_speech_event(get(obj, "voice") == plan->request.at("voice"));
+                        check_pcm(frames && pcm_integer(obj, "frames") == frames &&
+                                  pcm_integer(obj, "sample_rate") == rate && pcm_integer(obj, "channels") == 1);
+                    }
+                    auto result = plan->recognize ? select({"text"}) : select({"voice", "frames", "sample_rate", "channels"});
+                    auto copy_counter = [&](const char* key) {
+                        if (const auto* field = obj.if_contains(key)) {
+                            require_speech_event(field->is_uint64() || (field->is_int64() && field->as_int64() >= 0));
+                            result[key] = *field;
+                        }
+                    };
+                    copy_counter("worker_peak_rss_bytes");
                     if (plan->qwen) {
                         require_speech_event(get(obj, "model") == "Qwen3-TTS" &&
-                                             get(obj, "voice") == plan->request.at("voice") &&
                                              get(obj, "mode") == V(mode));
+                        result["model"] = "Qwen3-TTS";
+                        result["mode"] = mode;
+                        copy_counter("worker_generation");
                         plan->qwen->verify();
                         SharedMemory::Lease ledger(shared_memory, 0);
                         auto& slot = shared_memory.data->workers[9];
-                        obj["device_bytes"] = slot.current;
-                        obj["device_peak_bytes"] = slot.peak;
+                        result["device_bytes"] = slot.current;
+                        result["device_peak_bytes"] = slot.peak;
                     }
-                    if (!plan->recognize) {
-                        check_pcm(frames && pcm_integer(obj, "frames") == frames &&
-                                  pcm_integer(obj, "sample_rate") == rate && pcm_integer(obj, "channels") == 1);
-                        if (wave) {
-                            obj["wav"] = plan->output.string();
-                        }
+                    if (wave) {
+                        result["wav"] = plan->output.string();
                     }
-                    event = serialize(obj);
+                    event = serialize(result);
                     if (wave) {
                         wave->publish(plan->output, frames, rate, cancelled, service_end);
                     }
@@ -487,7 +507,8 @@ struct SpeechTask {
                         continue;
                     }
                 }
-                event = serialize(obj);
+                event = serialize(plan->recognize ? select({"text", "start_us", "end_us"})
+                                                  : select({"format", "channels", "sample_rate", "start_frame", "frames", "audio"}));
                 return event.c_str();
             }
         }
