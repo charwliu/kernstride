@@ -88,7 +88,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         error = {"message": "service timeout", "code": "service_timeout"}
 
         def event(data, complete=True):
-            self.wfile.write(b"data: " + json.dumps(data).encode() + (b"\n\n" if complete else b"\n"))
+            payload = json.dumps(data).encode()
+            # Preserve decimal tails that Python float would round away.
+            payload = payload.replace(b'"rounded-score"', b'-0.50000000000000001').replace(b'"tiny-score"', b'1e-400')
+            payload = payload.replace(b'"equal-score"', b'-50e-2')
+            self.wfile.write(b"data: " + payload + (b"\n\n" if complete else b"\n"))
 
         if self.path.endswith("/responses"):
             mode = self.server.media
@@ -98,7 +102,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 nonlocal seq
                 if mode != "missing_event":
                     name = "other" if mode == "wrong_event" else kind
-                    self.wfile.write(f"event: response.{name}\n".encode())
+                    if mode == "event_space" and kind == "completed":
+                        name += " "
+                    separator = {"tight": "", "extra_space": "  ", "tab": "\t"}.get(mode, " ")
+                    self.wfile.write(f"event:{separator}response.{name}\n".encode())
                 if mode == "frame_details" and kind == "completed":
                     data["incomplete_details"] = dict(reason="max_output_tokens")
                 if mode == "ok" and kind in ("output_item.added", "output_item.done"):
@@ -146,6 +153,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if mode == "part_details":
                 part["incomplete_details"] = dict(reason="max_output_tokens")
             identity = dict(output_index=0, content_index=0, item_id=item["id"])
+            if mode == "bad_start_annotation":
+                part["annotations"] = [{"type": "unknown"}]
             send("content_part.added", part=part, **identity)
             if mode in identity:
                 identity[mode] = "foreign" if mode == "item_id" else 1
@@ -162,7 +171,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send("output_text.delta", delta="visible", **identity)
             else:
                 part["text"] = ""
-            if mode in ("failed_item_details", "failed_part_error", "failed_partial", "failed_text", "failed_id", "failed_status", "failed_type"):
+            if mode == "failed_score":
+                part["logprobs"] = [dict(token="visible", logprob=1)]
+            if mode in ("failed_score", "failed_item_details", "failed_part_error", "failed_partial", "failed_text", "failed_id", "failed_status", "failed_type"):
                 item.update(status="incomplete", content=[part])
                 if mode == "failed_item_details":
                     item["incomplete_details"] = dict(reason="max_output_tokens")
@@ -181,7 +192,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             send("output_text.done", text=part["text"], **identity)
             if mode == "part_done_error":
                 part["error"] = error
+            if mode in ("rounded_item", "rounded_terminal", "equivalent", "invalid_score", "tiny_top", "bad_bytes"):
+                part["logprobs"] = [dict(token="visible", logprob=1 if mode == "invalid_score" else -0.5)]
+                if mode == "tiny_top":
+                    part["logprobs"][0]["top_logprobs"] = [dict(token="x", logprob="tiny-score")]
+                if mode == "bad_bytes":
+                    part["logprobs"][0]["bytes"] = [256]
+            if mode in ("byte_item", "byte_terminal"):
+                part["logprobs"] = [dict(token="x", logprob=-1, bytes=[120])]
+            if mode == "invalid_annotation":
+                part["annotations"] = [dict(type="unknown")]
             send("content_part.done", part=part, **identity)
+            if mode == "byte_item":
+                part["logprobs"][0]["bytes"] = [120.0]
+            if mode == "rounded_item":
+                part["logprobs"][0]["logprob"] = "rounded-score"
+            if mode == "equivalent":
+                part["logprobs"][0] = dict(logprob="equal-score", token="visible")
             if mode == "changed_part":
                 part["annotations"] = [{"type": "foreign"}]
             status = "incomplete" if mode == "length" else "completed"
@@ -191,6 +218,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             send("output_item.done", output_index=0, item=item)
             if mode == "missing":
                 return
+            if mode == "byte_terminal":
+                part["logprobs"][0]["bytes"] = [120.0]
+            if mode == "rounded_terminal":
+                part["logprobs"][0]["logprob"] = "rounded-score"
             terminal = dict(id="resp_a", status=status, output=[] if mode == "wrong_output" else [item])
             if mode in ("length", "bad_details"):
                 terminal["incomplete_details"] = dict(reason="max_output_tokens")
@@ -421,7 +452,9 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
-    for server.media in ("blank_response_id", "control_item_id", "mixed_start", "nested_terminal",
+    for server.media in ("rounded_item", "rounded_terminal", "equivalent", "invalid_annotation", "bad_start_annotation",
+                         "invalid_score", "tiny_top", "bad_bytes", "failed_score", "event_space", "extra_space", "tab",
+                         "byte_item", "byte_terminal", "tight", "blank_response_id", "control_item_id", "mixed_start", "nested_terminal",
                          "frame_details", "conflicting_id", "failed_item_details", "failed_part_error",
                          "item_error", "part_details", "part_done_error", "item_done_details",
                          "wrong_mime", "missing_mime", "null_error", "chat_error", "failed_type", "failed_partial", "failed_text", "failed_id", "failed_status",
@@ -430,7 +463,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
                          "missing", "late", "item_id", "content_index", "output_index", "wrong_output", "length", "ok"):
         result = subprocess.run(cli + ["--image", str(fixture)], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=10)
-        assert (result.returncode == 0) == (server.media in ("ok", "length")), (server.media, result)
+        assert (result.returncode == 0) == (server.media in ("ok", "length", "tight", "equivalent")), (server.media, result)
         assert b"late" not in result.stdout and b"foreign" not in result.stdout, result
         if server.media.startswith("failed_") and server.media != "failed_start":
             assert result.stdout == b"visible", result

@@ -16,6 +16,7 @@
 #include "../output_parser.hpp"
 #include "image_grid.hpp"
 #include "server_limits.hpp"
+namespace engine::json { struct Value; }
 namespace engine::cli {
 int media_command(int, char**);
 int serve_worker(const char*, const char*);
@@ -32,6 +33,8 @@ using S = std::string;
 using P = fs::path;
 // Compare a validated JSON number with digit * 10^power (digit in 0..9).
 int decimal_order(std::string_view text, unsigned digit, int power = 0);
+bool same_json_value(const engine::json::Value& a, const engine::json::Value& b);
+void validate_output_part(const O& part, const engine::json::Value& raw);
 inline bool valid_media_id(std::string_view id) {
     static const std::regex pattern("[A-Za-z0-9_.:-]{1,96}");
     return std::regex_match(id.begin(), id.end(), pattern);

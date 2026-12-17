@@ -512,20 +512,21 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
 
     // Canonical decimal coefficient and scale, independent of the spelling on
     // the wire. Never allocate space proportional to an untrusted exponent.
-    struct ToolDecimal {
+    struct Decimal {
         bool negative;
         S digits;
         int64_t exponent = 0;
-        bool operator==(const ToolDecimal&) const = default;
+        bool operator==(const Decimal&) const = default;
     };
-    ToolDecimal tool_decimal(S text) {
-        ToolDecimal result{text.starts_with('-'), std::move(text)};
+    Decimal decimal_parts(S text, bool* overflow = nullptr) {
+        Decimal result{text.starts_with('-'), std::move(text)};
         auto& [negative, digits, exponent] = result;
         if (auto e = digits.find_first_of("eE"); e != S::npos) {
             auto first = digits.data() + e + 1;
             if (*first == '+') ++first;
             int power = 0;
             if (std::from_chars(first, digits.data() + digits.size(), power).ec != std::errc{}) {
+                if (overflow) *overflow = true;
                 power = *first == '-' ? INT_MIN : INT_MAX;
             }
             exponent = power;
@@ -546,7 +547,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
 
     bool restore_tool_number(V& value, const S& text, ToolNode node) {
         if (!std::isfinite(value.as_double())) return false;
-        auto decimal = tool_decimal(text);
+        auto decimal = decimal_parts(text);
         auto& [negative, digits, exponent] = decimal;
         if (digits.empty()) return true;
         const bool fractional = exponent < 0;
@@ -554,7 +555,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             // Distinct wire decimals must not compare equal after conversion.
             // Test the actual JSON representation used for replay and dispatch.
             if (std::trunc(value.as_double()) != value.as_double()) {
-                return decimal == tool_decimal(serialize(value));
+                return decimal == decimal_parts(serialize(value));
             }
             if (node != ToolNode::lower && node != ToolNode::upper) return false;
             digits.resize(std::max<int64_t>(0, static_cast<int64_t>(digits.size()) + exponent));
@@ -765,35 +766,28 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // Keep type and shape errors in the normal history validator. Check the
     // original decimal sign here before a tiny positive score rounds to zero.
-    void check_probability_signs(const engine::json::Value& request) {
-        using Json = engine::json::Value;
-        auto field = [](const Json& object, std::string_view key) {
-            return std::holds_alternative<Json::Object>(object.data) ? object.find(key) : nullptr;
-        };
-        auto each = [&](const Json& object, std::string_view key, auto visit) {
-            const auto* value = field(object, key);
-            if (!value || !std::holds_alternative<Json::Array>(value->data)) return;
-            size_t i = 0;
-            for (const auto& item : value->array()) visit(item, i++);
-        };
-        each(request, "input", [&](const Json& message, size_t i) {
-            each(message, "content", [&](const Json& part, size_t j) {
-                const auto* type = field(part, "type");
-                if (!type || !std::holds_alternative<S>(type->data) || type->string() != "output_text") return;
-                each(part, "logprobs", [&](const Json& token, size_t k) {
-                    auto validate = [&](const Json& item, size_t top = S::npos) {
-                        const auto* score = field(item, "logprob");
-                        const auto* number = score ? std::get_if<engine::json::Number>(&score->data) : nullptr;
-                        if (!number || decimal_order(number->text, 0) <= 0) return;
-                        S path = "input[" + std::to_string(i) + "].content[" + std::to_string(j) +
-                                 "].logprobs[" + std::to_string(k) + "]";
-                        if (top != S::npos) path += ".top_logprobs[" + std::to_string(top) + "]";
-                        throw Error(path + ".logprob");
-                    };
-                    validate(token);
-                    each(token, "top_logprobs", validate);
-                });
-            });
+    using Json = engine::json::Value;
+    const Json* raw_field(const Json& object, std::string_view key) {
+        return std::holds_alternative<Json::Object>(object.data) ? object.find(key) : nullptr;
+    }
+    void each_raw(const Json& object, std::string_view key, auto visit) {
+        const auto* value = raw_field(object, key);
+        if (!value || !std::holds_alternative<Json::Array>(value->data)) return;
+        size_t i = 0;
+        for (const auto& item : value->array()) visit(item, i++);
+    }
+    void check_probability_signs(const Json& part, const S& prefix) {
+        each_raw(part, "logprobs", [&](const Json& token, size_t k) {
+            auto validate = [&](const Json& item, size_t top = S::npos) {
+                const auto* score = raw_field(item, "logprob");
+                const auto* number = score ? std::get_if<engine::json::Number>(&score->data) : nullptr;
+                if (!number || decimal_order(number->text, 0) <= 0) return;
+                S path = prefix + ".logprobs[" + std::to_string(k) + "]";
+                if (top != S::npos) path += ".top_logprobs[" + std::to_string(top) + "]";
+                throw Error(path + ".logprob");
+            };
+            validate(token);
+            each_raw(token, "top_logprobs", validate);
         });
     }
     void token_probability(const O& item, const S& path, bool top) {
@@ -864,6 +858,37 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         return s;
     }
 } // namespace
+void validate_output_part(const O& part, const Json& raw) {
+    check_probability_signs(raw, "part");
+    S text;
+    append_text(text, part, "part", TextContext::assistant);
+}
+
+// Compare the original JSON trees. Object order is immaterial, but even a
+// decimal change smaller than a binary64 ulp must invalidate a completed item.
+bool same_json_value(const Json& a, const Json& b) {
+    if (a.data.index() != b.data.index()) return false;
+    if (auto number = std::get_if<engine::json::Number>(&a.data)) {
+        const auto& other = std::get<engine::json::Number>(b.data);
+        if (number->text == other.text) return true;
+        bool overflow = false;
+        auto x = decimal_parts(number->text, &overflow), y = decimal_parts(other.text, &overflow);
+        if (x.digits.empty() && y.digits.empty()) return true;
+        // The tool converter saturates enormous exponents. Do not equate
+        // different values on that basis.
+        return !overflow && x == y;
+    }
+    if (auto object = std::get_if<Json::Object>(&a.data)) {
+        return object->size() == b.object().size() && std::ranges::equal(*object, b.object(), [](auto& x, auto& y) {
+            return x.first == y.first && same_json_value(x.second, y.second);
+        });
+    }
+    if (auto array = std::get_if<Json::Array>(&a.data)) return std::ranges::equal(*array, b.array(), same_json_value);
+    if (auto text = std::get_if<S>(&a.data)) return *text == b.string();
+    if (auto flag = std::get_if<bool>(&a.data)) return *flag == std::get<bool>(b.data);
+    return true; // null
+}
+
 O Request::parse_body(std::string_view body, const char* error) {
     constexpr std::array fields{"max_output_tokens", "max_completion_tokens", "max_tokens"};
     std::array<bool, fields.size()> unsigned_literal{};
@@ -883,7 +908,14 @@ O Request::parse_body(std::string_view body, const char* error) {
             check((temp ? sign >= 0 : sign > 0) && decimal_order(number->text, temp ? 2 : 1) <= 0, S(key));
             if (temp) positive_temperature = sign > 0;
         }
-        check_probability_signs(*parsed);
+        each_raw(*parsed, "input", [&](const Json& message, size_t i) {
+            each_raw(message, "content", [&](const Json& part, size_t j) {
+                const auto* type = raw_field(part, "type");
+                if (type && std::holds_alternative<S>(type->data) && type->string() == "output_text") {
+                    check_probability_signs(part, "input[" + std::to_string(i) + "].content[" + std::to_string(j) + "]");
+                }
+            });
+        });
         if (auto it = object.find("tools"); it != object.end()) {
             tools = std::move(it->second);
         }

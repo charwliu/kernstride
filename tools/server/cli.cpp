@@ -671,7 +671,7 @@ stream_idle_timeout_ms = 600000
             item_done
         };
         Phase phase = Phase::empty;
-        V completed_part, completed_item;
+        engine::json::Value completed;
         bool done = false, role = false, finished = false;
         uint64_t sequence = 0;
         long status = 0;
@@ -738,7 +738,7 @@ stream_idle_timeout_ms = 600000
             }
             return field(delta, "content");
         }
-        bool matches_failed_output(const V& output) const {
+        bool matches_failed_output(const V& output, const engine::json::Value& raw) const {
             auto items = output.if_array();
             if (text.empty()) {
                 return items && items->empty() && phase == Phase::empty;
@@ -755,10 +755,17 @@ stream_idle_timeout_ms = 600000
             }
             auto part = content->as_array().front().if_object();
             auto value = part ? part->if_contains("text") : nullptr;
-            return value && no_response_errors(*part) && get(*part, "type") == "output_text" && *value == V(text);
+            if (!value || get(*part, "type") != "output_text" || *value != V(text)) return false;
+            try {
+                validate_output_part(*part, raw.array().front().at("content").array().front());
+                return true;
+            }
+            catch (const Error&) {
+                return false; // Preserve the original service error.
+            }
         }
 
-        S response(const O& frame) {
+        S response(const O& frame, const engine::json::Value& raw) {
             const auto type = field(frame, "type");
             check(type.starts_with("response.") && event == type, "unexpected response event");
             const bool envelope = type == "response.created" || type == "response.in_progress" ||
@@ -792,7 +799,7 @@ stream_idle_timeout_ms = 600000
                       "invalid failed response");
                 auto output = result.if_contains("output");
                 failed(result.at("error"), "stream failed");
-                if (!output || !matches_failed_output(*output)) {
+                if (!output || !matches_failed_output(*output, raw.at("response").at("output"))) {
                     error += " (inconsistent failed output)";
                 }
                 return {};
@@ -803,9 +810,14 @@ stream_idle_timeout_ms = 600000
                       "invalid response terminal");
                 const auto& output = result.at("output").as_array();
                 check((phase == Phase::empty && output.empty()) ||
-                          (phase == Phase::item_done && output.size() == 1 && output.front() == completed_item &&
+                          (phase == Phase::item_done && output.size() == 1 &&
+                           same_json_value(raw.at("response").at("output").array().front(), completed) &&
                            output.front().at("status") == result.at("status")),
                       "inconsistent response output");
+                if (!output.empty()) {
+                    validate_output_part(output.front().at("content").at(0).as_object(),
+                                         raw.at("response").at("output").array().front().at("content").array().front());
+                }
                 if (type == "response.incomplete") {
                     check(result.at("incomplete_details").at("reason") == "max_output_tokens", "incomplete reason");
                 } else {
@@ -838,9 +850,11 @@ stream_idle_timeout_ms = 600000
                 } else {
                     check((get(item, "status") == "completed" || get(item, "status") == "incomplete") &&
                               phase == Phase::part_done && field(item, "id") == item_id && parts.size() == 1 &&
-                              parts.front() == completed_part,
+                              same_json_value(raw.at("item").at("content").array().front(), completed),
                           "inconsistent output item");
-                    completed_item = item;
+                    // Equivalent decimals can still differ in integer-only fields such as bytes.
+                    validate_output_part(parts.front().as_object(), raw.at("item").at("content").array().front());
+                    completed = raw.at("item");
                     phase = Phase::item_done;
                 }
                 return {};
@@ -852,6 +866,7 @@ stream_idle_timeout_ms = 600000
                 check(phase == Phase::message && no_response_errors(part) && part.at("type") == "output_text" &&
                           part.at("text") == "",
                       "invalid content start");
+                validate_output_part(part, raw.at("part"));
                 phase = Phase::content;
             } else if (type == "response.output_text.delta") {
                 check(phase == Phase::content, "unexpected text delta");
@@ -865,7 +880,8 @@ stream_idle_timeout_ms = 600000
                 check(phase == Phase::text_done && no_response_errors(part) && part.at("type") == "output_text" &&
                           str(part.at("text")) == text,
                       "inconsistent content part");
-                completed_part = frame.at("part");
+                validate_output_part(part, raw.at("part"));
+                completed = raw.at("part");
                 phase = Phase::part_done;
             } else {
                 throw Error("unexpected response event");
@@ -880,7 +896,8 @@ stream_idle_timeout_ms = 600000
                 check(!done && data_line.empty(), "missing stream boundary or data after terminal");
                 if (data.starts_with("event:")) {
                     check(responses && event.empty(), "unexpected stream event");
-                    event = trim(data.substr(6));
+                    // SSE removes at most one ASCII space after the colon.
+                    event = data.substr(data.starts_with("event: ") ? 7 : 6);
                     check(!event.empty(), "empty stream event");
                 } else {
                     check(data.starts_with("data:"), "invalid stream field");
@@ -901,8 +918,9 @@ stream_idle_timeout_ms = 600000
                 done = true;
                 return;
             }
-            check(bool(engine::json::parse(payload)), "invalid stream JSON");
-            auto value = j::parse(payload);
+            auto raw = engine::json::parse(payload);
+            check(bool(raw), "invalid stream JSON");
+            auto value = j::parse(payload, {}, {.numbers = j::number_precision::precise});
             const auto& frame = value.as_object();
             if (auto e = frame.if_contains("error"); e && !e->is_null()) {
                 check(!responses && !frame.contains("choices") && !frame.contains("type") &&
@@ -911,7 +929,7 @@ stream_idle_timeout_ms = 600000
                 failed(*e, "stream failed");
                 return;
             }
-            auto delta = responses ? response(frame) : chat(frame);
+            auto delta = responses ? response(frame, *raw) : chat(frame);
             if (!delta.empty()) {
                 write_chat_output(delta);
                 text += delta;
