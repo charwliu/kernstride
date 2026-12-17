@@ -540,6 +540,24 @@ with tempfile.TemporaryDirectory() as directory:
                     runtime_status(dict(report, mode="mtp", sessions=[probe]), width in allowed)
                     runtime_status(dict(closed, mode="mtp", sessions=[diagnostic]), width in allowed)
 
+            # DFlash2 warmup can publish the request, a hardware-limited tree or a short linear fallback.
+            for capacity, allowed in ((3, (2,)), (6, (2, 3, 4, 5)), (8, (2, 3, 4, 7)),
+                                      (16, (2, 3, 4, 8, 15)), (4096, (2, 3, 4, 8, 16))):
+                for width in (1, 2, 3, 4, 5, 7, 8, 15, 16):
+                    probe = dict(running, phase="warming_verify", position=0, capacity=capacity,
+                                 command="verify_adaptive", batch_width=width)
+                    diagnostic = dict(failed, failure="warming_verify", capacity=capacity,
+                                      command="verify_adaptive", batch_width=width)
+                    runtime_status(dict(report, mode="dflash2", sessions=[probe]), width in allowed)
+                    runtime_status(dict(closed, mode="dflash2", sessions=[diagnostic]), width in allowed)
+            # At capacity 64 a 59-row prefix implies a four-row tree, excluding an eight-row warmup.
+            narrow = dict(warm, slot=1, capacity=64, batch_width=59)
+            for width in (4, 8):
+                retry = dict(running, phase="recovering", position=0, command="verify_adaptive", batch_width=width)
+                for order in ([retry, narrow], [narrow, retry]):
+                    runtime_status(dict(report, sessions=order, mode="dflash2", device_bytes=4, device_limit_bytes=6),
+                                   width == 4)
+
             # The smallest possible service-wide DFlash2 configuration is 4, 8 or 16 rows.
             for width, required_rows in ((4, 4), (5, 8), (8, 8), (9, 16), (16, 16)):
                 for rows in (4, 8, 16):
@@ -714,6 +732,20 @@ with tempfile.TemporaryDirectory() as directory:
                         runtime_status(dict(report, mode="mtp", sessions=[dict(base, **retry)]), ok)
                 initialization = dict(failed, failure=stage, failure_code="worker_initialization_failed")
                 runtime_status(dict(closed, mode="mtp", sessions=[initialization]), not spawning)
+                conflict = dict(initialization, denied_bytes=4096)
+                runtime_status(dict(closed, mode="mtp", sessions=[conflict]), False)
+                write = dict(failed, failure=stage, failure_code="worker_write")
+                runtime_status(dict(closed, mode="mtp", sessions=[write]), False)
+
+            # Writes occur only when submitting a request or continuing a worker handshake.
+            for stage, command, width, ok in (
+                ("ready", "", 0, True), ("pin", "cache.pin", 0, True), ("restore", "cache.resume", 0, False),
+                ("vision", "vision.encode", 1, True), ("prefill", "consume_prefix", 8, True),
+                ("prefill", "cache.save", 0, True), ("prefill", "select", 1, False),
+                ("decode", "select", 1, False), ("verify", "verify_adaptive", 3, False),
+            ):
+                write = dict(failed, failure=stage, failure_code="worker_write", command=command, batch_width=width)
+                runtime_status(dict(closed, mode="mtp", sessions=[write]), ok)
 
             for code in ("worker_initialization_failed", "worker_recovery_exhausted"):
                 decoded = dict(failed, failure="decode", failure_code=code, command="select", batch_width=1,

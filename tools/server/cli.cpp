@@ -354,6 +354,7 @@ namespace {
         const auto& phase = text("phase");
         const auto& failure = text("failure");
         const auto& code = text("failure_code");
+        const auto& command = text("command");
         const auto attempts = bounded("recovery_attempts", 2);
         const auto& stage = text("recovery_stage");
         const auto& reason = text("recovery_reason");
@@ -372,12 +373,16 @@ namespace {
             check(bounded("reserved_bytes") > 0, error);
             check(code.empty() && (busy ? active(phase) || phase == "unloading" : phase == "idle"), error);
         } else {
+            // The parent writes the payload, pin decisions and continuation
+            // acknowledgements. Startup and token generation only read replies.
+            const bool writes = failure == "ready" || failure == "pin" || failure == "vision" ||
+                                (failure == "prefill" && (command == "consume_prefix" || command == "cache.save"));
             check(!busy && phase == "failed" && active(failure) &&
                       (code == "execution_aborted" || code == "cancelled" || code == "service_timeout" ||
                        (code == "device_memory_limit" && bounded("denied_bytes") > 0) ||
-                       code == "worker_timeout" || code == "worker_write" ||
+                       code == "worker_timeout" || (code == "worker_write" && writes) ||
                        code == "worker_exit" || code == "invalid_worker_reply" || code == "worker_execution_failed" ||
-                       (code == "worker_initialization_failed" && initializing(failure)) ||
+                       (code == "worker_initialization_failed" && initializing(failure) && !bounded("denied_bytes")) ||
                        (code == "worker_recovery_exhausted" && attempts == 2 &&
                         (failure == "recovering" || initializing(failure)))),
                   error);
@@ -481,7 +486,6 @@ namespace {
         possible.q4 = possible.q4 && matches_layout(4);
         possible.q8 = possible.q8 && matches_layout(8);
         check(possible.q4 || possible.q8, error);
-        const auto& command = text("command");
         const auto width = bounded("batch_width", UINT32_MAX);
         const auto& current = failure.empty() ? phase : failure;
         check(mode != "native" || (current != "warming_verify" && stage != "warming_verify"), error);
@@ -534,20 +538,29 @@ namespace {
             const bool pair = matches(Command::pair);
             check(width && (!pair || (mode == "mtp" && width == 2)), error);
             std::erase_if(candidates, [&](unsigned tree_rows) {
-                const auto limit = warming && mode != "native" ? tree_rows :
-                                   verification_rows(mode.as_string(), tree_rows, pair);
-                // MTP warmup starts with reset draft history. Before dispatch we
-                // see the clipped request, then a pair or a three-row tree.
-                if (warming && mode == "mtp") {
+                // The worker first publishes the clipped request. The graph may
+                // replace it with a narrower dispatch after resetting draft history.
+                if (warming) {
                     const auto requested = std::min<uint64_t>(tree_rows, capacity - 1);
-                    return width < 2 || width > requested ||
-                           (width != requested && width > verification_rows("mtp", tree_rows, false));
+                    if (mode == "native" || width < 2 || width > requested) {
+                        return true;
+                    }
+                    if (width == requested) {
+                        return false;
+                    }
+                    if (mode == "mtp") {
+                        return width > verification_rows("mtp", tree_rows, false);
+                    }
+                    // DFlash2 starts with three linear proposals. The device tree
+                    // may instead be limited to a single block plus the anchor.
+                    constexpr auto block = engine::Qwen4GraphBackend::dflash2_proposal_count + 1;
+                    return width > 4 && width != block;
                 }
+                const auto limit = verification_rows(mode.as_string(), tree_rows, pair);
                 // Generation emits the first output before verification. Only
                 // DFlash2 with eight rows can pad a shorter tail to KV capacity.
                 const bool padded = mode == "dflash2" && tree_rows == 8 && width == 8;
-                const auto start = warming ? 1 : min_prompt;
-                const auto end = start + std::max<uint64_t>(2, width) + (!warming && !padded);
+                const auto end = min_prompt + std::max<uint64_t>(2, width) + !padded;
                 return width > limit || end > uint64_t(capacity);
             });
             check(!candidates.empty(), error);
