@@ -354,6 +354,32 @@ with tempfile.TemporaryDirectory() as directory:
             diagnostic = dict(failed, failure="prefill", command="consume_prefix", capacity=128, batch_width=512)
             runtime_status(dict(closed, sessions=[diagnostic]), False)
 
+            # Overlap can hand off two full chunks, but never doubles a clipped limit.
+            for rows, width, ok in ((16, 16, True), (16, 17, False), (16, 512, False), (0, 4096, True),
+                                    (2048, 4096, True), (2047, 2048, False), (0, 4097, False)):
+                block = dict(prefix, capacity=8192, prefill_row_limit=rows, batch_width=width)
+                runtime_status(dict(report, sessions=[block]), ok)
+            oversized = dict(warm, capacity=8192, batch_width=2049)
+            runtime_status(dict(report, sessions=[oversized]), False)
+
+            for mode, command, width in (("mtp", "verify_next", 2), ("mtp", "verify_adaptive", 1),
+                                         ("dflash2", "verify_adaptive", 16)):
+                window = max(2, width)
+                verify = dict(running, phase="verify", command=command, batch_width=width,
+                              position=0, pinned_source="cold")
+                for capacity in (1, window, window + 1):
+                    runtime_status(dict(report, mode=mode, sessions=[dict(verify, capacity=capacity)]),
+                                   capacity > window)
+                for at in (128 - window, 129 - window):
+                    hit = dict(verify, capacity=128, position=at, pinned_source="live", pinned_position=at)
+                    runtime_status(dict(report, mode=mode, sessions=[hit]), at + window <= 128)
+            for width in (2, 8):
+                warming = dict(running, phase="warming_verify", command="verify_adaptive", batch_width=width,
+                               capacity=3, position=0)
+                runtime_status(dict(report, mode="mtp", sessions=[warming]), width == 2)
+            tiny = dict(failed, failure="verify", command="verify_next", batch_width=2, capacity=1)
+            runtime_status(dict(closed, mode="mtp", sessions=[tiny]), False)
+
             # Validate pool geometry even before any language worker has been admitted.
             for pool, ok in ((0, True), (1, False), (13 << 20, False), (14 << 20, True),
                              ((14 << 20) + 1, False), (32640 << 20, True), (32641 << 20, False)):
@@ -385,6 +411,25 @@ with tempfile.TemporaryDirectory() as directory:
                     runtime_status(dict(pair, sessions=order), ok)
             mixed = dict(report, sessions=[dict(session, prefill_row_limit=32), dict(failed, slot=1)])
             runtime_status(mixed, True)
+
+            # Aliases may share an artifact. The digest, not the label, determines its layout.
+            q4 = dict(session, expert_slots=256)
+            q8 = dict(session, slot=1, model="other", expert_slots=135, prefill_row_limit=16)
+            pair = dict(expert_report(q4, 432), device_bytes=4, device_limit_bytes=(432 << 20) + 6)
+            for order in ([q4, q8], [q8, q4]):
+                runtime_status(dict(pair, sessions=order), False)
+            runtime_status(dict(pair, sessions=[q4, dict(q4, slot=1, model="other")]), True)
+            runtime_status(dict(pair, sessions=[q4, dict(q8, model="alpha", identity="b" * 64)]), True)
+            # At the slot cap, only retained read statistics distinguish Q4 from Q8.
+            capped = dict(expert_report(q4, 32640), device_bytes=4, device_limit_bytes=(32640 << 20) + 6)
+            for layer in (432, 816):
+                resident = dict(session, expert_slots=10240, expert_misses=1,
+                                expert_read_bytes=layer * MiB // 256, expert_staging_bound=layer * MiB // 256)
+                other = dict(resident, slot=1, expert_read_bytes=432 * MiB // 256, expert_staging_bound=432 * MiB // 256)
+                runtime_status(dict(capped, sessions=[resident, other]), layer == 432)
+                retained = dict(failed, slot=1, expert_misses=1, expert_read_bytes=432 * MiB // 256,
+                                expert_staging_bound=432 * MiB // 256)
+                runtime_status(dict(capped, sessions=[retained, resident], device_bytes=3), layer == 432)
 
             # A failed model still had to fit the working set before its worker could read experts.
             for mode, minimum in (("native", 8), ("mtp", 72), ("dflash2", 32)):

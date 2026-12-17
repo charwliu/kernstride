@@ -16,6 +16,7 @@
 #include "../generation_request.hpp"
 #include "control_socket.hpp"
 #include "kernstride/json.hpp"
+#include "kernstride/qwen4_model.hpp"
 #include "model.hpp"
 #include "registry.hpp"
 #include "tool_probe.hpp"
@@ -324,7 +325,12 @@ namespace {
         return mib >= 14 && mib <= 32640;
     }
 
-    void validate_worker(const O& entry, const O& report) {
+    struct ExpertLayouts {
+        bool q4 = true;
+        bool q8 = true;
+    };
+
+    void validate_worker(const O& entry, const O& report, std::map<S, ExpertLayouts>& layouts) {
         const S error = "invalid model status";
         auto bounded = [&](const char* key, uint64_t limit = UINT64_MAX) {
             const auto value = entry.if_contains(key);
@@ -460,8 +466,12 @@ namespace {
             };
             return fits(disk_unavailable, disk) && fits(gpu_unavailable, gpu);
         };
-        // The report omits bit width. Slot count and statistics must fit the same layout.
-        check(matches_layout(4) || matches_layout(8), error);
+        // Keep every layout still possible for this artifact, including failed slots
+        // and pools where both quantizations reach the slot cap.
+        auto& possible = layouts[S(identity)];
+        possible.q4 = possible.q4 && matches_layout(4);
+        possible.q8 = possible.q8 && matches_layout(8);
+        check(possible.q4 || possible.q8, error);
         const auto& command = text("command");
         const auto width = bounded("batch_width", UINT32_MAX);
         const auto& current = failure.empty() ? phase : failure;
@@ -487,12 +497,23 @@ namespace {
         // Warmup reserves at least one row. Generation also keeps the final input
         // token for selection, after any prefix restored from the pinned cursor.
         const auto prefix_end = at + width + (current == "prefill" ? 2 : 1);
+        // A visual handoff can contain two full graph chunks before dispatch
+        // publishes the individual widths. A smaller explicit limit disables this.
+        constexpr auto chunk = engine::Qwen4GraphBackend::prefill_chunk_width;
+        const bool overlap = !startup(current) && (!rows || rows >= chunk);
+        const auto prefix_limit = overlap ? 2 * chunk : (rows ? rows : chunk);
+        // Warmup has consumed a seed. Generation has consumed at least the prompt,
+        // which can coincide with the pinned cursor on a full live hit.
+        // An EOG draft can reduce the physical dispatch to one row, but starting
+        // verification still requires space for an anchor and a proposal.
+        const auto verify_end = std::max<uint64_t>(1, at) + std::max<uint64_t>(2, width);
         check((width == 0 && (matches(Command::none) || matches(Command::pin) || matches(Command::resume) ||
                               matches(Command::save))) ||
                   (width == 1 && (matches(Command::select) || matches(Command::decode))) ||
-                  (mode == "mtp" && width == 2 && matches(Command::pair)) ||
-                  (mode != "native" && width > 0 && width <= 16 && matches(Command::adaptive)) ||
-                  (width > 0 && width <= 2048 && prefix_end <= uint64_t(capacity) && matches(Command::prefix)) ||
+                  (verify_end <= uint64_t(capacity) &&
+                   ((mode == "mtp" && width == 2 && matches(Command::pair)) ||
+                    (mode != "native" && width > 0 && width <= 16 && matches(Command::adaptive)))) ||
+                  (width > 0 && width <= prefix_limit && prefix_end <= uint64_t(capacity) && matches(Command::prefix)) ||
                   (width > 0 && width <= MediaLimits::visualTokens && matches(Command::encode)),
               error);
     }
@@ -561,6 +582,7 @@ namespace {
         const auto& media_models = report.at("media_models").as_object();
         std::array<bool, max_language_sessions> seen{};
         const auto& sessions = report.at("sessions").as_array();
+        std::map<S, ExpertLayouts> layouts;
         uint32_t max_rows = 0;
         for (const auto& value : sessions) {
             check(value.is_object(), error);
@@ -573,7 +595,7 @@ namespace {
             validate_session(entry, "model");
             check(!media_models.contains(entry.at("model").as_string()), error);
             validate_resources(entry);
-            validate_worker(entry, report);
+            validate_worker(entry, report, layouts);
             max_rows = std::max(max_rows, entry.at("prefill_row_limit").to_number<uint32_t>());
         }
         // A nonzero service limit may be clipped by each model's expert pool.
