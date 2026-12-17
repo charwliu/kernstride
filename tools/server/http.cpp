@@ -33,6 +33,63 @@ namespace http = boost::beast::http;
 using Socket = net::ip::tcp::socket;
 using Local = net::local::stream_protocol;
 namespace {
+    // Validate persisted metadata before routing requests. Model::resolve checks the snapshot on load.
+    void validate_http_registration(const O& entry) {
+        try {
+            auto count = [](const V& v) {
+                check(v.is_uint64() || (v.is_int64() && v.as_int64() >= 0), "count");
+                return v.to_number<uint64_t>();
+            };
+            auto text = [](const V& v) {
+                const auto& value = v.as_string();
+                check(!value.empty() && value.find('\0') == j::string::npos, "text");
+                return S(value);
+            };
+            count(entry.at("created"));
+            text(entry.at("revision"));
+            check(P(text(entry.at("path"))).is_absolute(), "path");
+            const auto& desc = entry.at("descriptor").as_object();
+            for (auto key : {"context", "layers", "hidden", "vocabulary"}) {
+                check(count(desc.at(key)) > 0, key);
+            }
+            for (auto key : {"metal_graph", "mtp", "dflash2_backend"}) {
+                check(desc.at(key).is_bool(), key);
+            }
+            count(desc.at("group_size"));
+            const auto bits = count(desc.at("bits"));
+            const auto& format = desc.at("format");
+            check(desc.at("architecture") == "qwen4exp" &&
+                      (format == "gguf-v3" ? bits == 0 : format == "sharded-safetensors" && bits > 0) &&
+                      count(entry.at("context")) <= 131072 && matches_descriptor(entry, desc),
+                  "descriptor");
+            const auto& manifest = entry.at("manifest").as_object();
+            check(!manifest.at("files").as_array().empty(), "files");
+            const bool draft = !manifest.at("draft").as_array().empty();
+            const auto& root = manifest.at("draft_root");
+            check(draft ? P(text(root)).is_absolute() : root == "", "draft root");
+            for (auto key : {"files", "draft"}) {
+                S previous;
+                for (const auto& file : manifest.at(key).as_array()) {
+                    const auto& row = file.as_array();
+                    check(row.size() == 3, "artifact");
+                    const auto name = text(row[0]);
+                    const P path(name);
+                    check(previous < name && path.is_relative() && path.lexically_normal().string() == name &&
+                              path.begin()->string() != ".." && name != "." && path.has_filename() &&
+                              name.starts_with("dflash2/") == (std::string_view(key) == "draft"),
+                          "artifact name");
+                    previous = name;
+                    count(row[1]);
+                    const auto& hash = row[2].as_string();
+                    check(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == j::string::npos, "digest");
+                }
+            }
+        }
+        catch (const std::exception&) {
+            throw Error("invalid model registration", 503, "invalid_registration");
+        }
+    }
+
     static_assert(std::atomic<bool>::is_always_lock_free);
     std::atomic<bool> stopping = false;
     auto shutdown_deadline() {
@@ -547,7 +604,9 @@ namespace {
                     result.at(id) = std::move(stopped);
                 }
             } else if (op == "load" || op == "capabilities") {
-                auto model = Model::resolve(registered_model(str(a.at(1))));
+                auto entry = registered_model(str(a.at(1)));
+                validate_http_registration(entry);
+                auto model = Model::resolve(entry);
                 auto permit = runtime.admit(model);
                 permit.begin();
                 permit.healthy = true;
@@ -700,11 +759,8 @@ namespace {
                              {"endpoints", media.endpoints(name)}};
                 };
                 auto text_model = [](const S& name, const O& entry) {
-                    auto created = entry.if_contains("created");
-                    if (!created || !(created->is_uint64() || (created->is_int64() && created->as_int64() >= 0))) {
-                        throw Error("invalid model registration", 503, "invalid_registration");
-                    }
-                    return O{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", *created}};
+                    validate_http_registration(entry);
+                    return O{{"object", "model"}, {"id", name}, {"owned_by", "kernstride"}, {"created", entry.at("created")}};
                 };
                 if (!id.empty()) {
                     if (media.registry.contains(id)) {
@@ -801,6 +857,7 @@ namespace {
             O m;
             auto resolve = [&](const S& name, const S& first_media) {
                 m = registered_model(name);
+                validate_http_registration(m);
                 return request_profile(m, first_media);
             };
             auto connected = [&] {

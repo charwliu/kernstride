@@ -134,7 +134,9 @@ with tempfile.TemporaryDirectory() as directory:
                              device_peak_bytes=4, denied_bytes=0)
             media = dict(image=resources.copy(), speech=resources.copy())
             session = dict(resources, slot=0, model="alpha", capacity=4096, busy=False, failure="",
-                           idle_unload_seconds=300, execution_ms=1.5)
+                           idle_unload_seconds=300, execution_ms=1.5, position=4096, pinned_position=0,
+                           pinned_bytes=0, command="", phase="idle", failure_code="", batch_width=0,
+                           recovery_attempts=0, recovery_stage="", recovery_reason="")
             report = dict(sessions=[session], media=media, media_models={})
             admin.reply = dict(report, sessions=[
                 session, dict(session, slot=1, busy=True, idle_unload_seconds=None),
@@ -160,7 +162,28 @@ with tempfile.TemporaryDirectory() as directory:
                         assert result.returncode == (0 if ok else 1), (field, literal, result)
                         if not ok:
                             assert not result.stdout and result.stderr.strip() == b"invalid model status"
+            for command, width in (("cache.pin", 0), ("cache.resume", 0), ("cache.save", 0), ("select", 1),
+                                   ("verify_next", 2), ("verify_adaptive", 16), ("consume_prefix", 2048),
+                                   ("vision.encode", 17)):
+                active = dict(session, command=command, batch_width=width, busy=True, idle_unload_seconds=None,
+                              recovery_attempts=2, recovery_stage="warming", recovery_reason="worker_exit",
+                              reserved_bytes=1, device_peak_bytes=10)
+                admin.reply = dict(report, sessions=[active])
+                result = subprocess.run([exe, "ps", "--json"], env=env, capture_output=True, timeout=5)
+                assert result.returncode == 0 and json.loads(result.stdout) == admin.reply, result
             invalid_sessions = [
+                dict(session, reserved_bytes=0), dict(session, device_peak_bytes=0),
+                dict(session, position=-1), dict(session, position=4097), dict(session, pinned_position=4097),
+                dict(session, pinned_bytes=False), dict(session, recovery_attempts=-1),
+                dict(session, recovery_attempts=3), dict(session, recovery_attempts=1.5),
+                dict(session, recovery_stage=False), dict(session, recovery_reason=[]),
+                dict(session, batch_width="1"), dict(session, batch_width=-1), dict(session, batch_width=1),
+                dict(session, command="unknown"), dict(session, command="select", batch_width=2),
+                dict(session, command="verify_next", batch_width=1), dict(session, command="consume_prefix"),
+                dict(session, command="verify_adaptive", batch_width=17),
+                dict(session, command="vision.encode", batch_width=4097),
+                *({k: v for k, v in session.items() if k != key}
+                  for key in ("position", "batch_width", "command", "recovery_attempts")),
                 None, {}, dict(session, slot=8), dict(session, slot=-1), dict(session, slot=0.5),
                 dict(session, model=""), dict(session, capacity=0), dict(session, busy=1),
                 dict(session, busy=True), dict(session, failure="warming"), dict(session, failure=False),
@@ -172,6 +195,8 @@ with tempfile.TemporaryDirectory() as directory:
             for malformed in (None, {}, dict(report, sessions=[session, session]),
                               dict(report, sessions=[session] * 9),
                               *(dict(report, sessions=[item]) for item in invalid_sessions),
+                              *(dict(report, media=dict(media, **{key: dict(resources, **change)}))
+                                for key in media for change in (dict(reserved_bytes=0), dict(device_peak_bytes=0))),
                               dict(report, media=None), dict(report, media=dict(image=resources)),
                               dict(report, media=dict(media, image=dict(resources, queue_ms="0"))),
                               dict(report, media=dict(media, speech=dict(resources, denied_bytes=-1))),
@@ -191,6 +216,7 @@ with tempfile.TemporaryDirectory() as directory:
             for key in ("8", "01", "1\n"):
                 ps({"0": slot, key: slot})
             for bad in (dict(id="bad\tid"), dict(id=None), dict(device_bytes=False), dict(reserved_bytes=-1),
+                        dict(device_bytes=124),
                         dict(idle_unload_seconds=1.5), dict(idle_unload_seconds=-1), dict(idle_unload_seconds=301)):
                 ps({"0": slot, "1": dict(slot, **bad)})
             admin.reply = {}
@@ -223,7 +249,13 @@ with tempfile.TemporaryDirectory() as directory:
     model = "org/fixture"
     digest = hashlib.sha256(model.encode()).hexdigest()
     record = home / f"model-hf@{digest}.json"
-    record.write_text(json.dumps({"id": model, "created": 1}))
+    descriptor = dict(architecture="qwen4exp", format="sharded-safetensors", context=1048576, layers=40,
+                      hidden=2048, vocabulary=248320, bits=4, group_size=64, metal_graph=True, mtp=True,
+                      dflash2_backend=True)
+    manifest = dict(files=[["config.json", 2, "a" * 64]], draft=[], draft_root="")
+    registration = dict(id=model, created=1, revision="rev_test", context=4096, path=str(home / "model"),
+                        bits=4, descriptor=descriptor, manifest=manifest)
+    record.write_text(json.dumps(registration))
     copied = home / "model-copy.json"
     copied.write_text(record.read_text())
 
@@ -454,8 +486,27 @@ with tempfile.TemporaryDirectory() as directory:
             assert request("models/copy", 503)["error"]["code"] == "invalid_registration"
             copied.unlink()
             assert request("models", 200)["data"] == [item]
-            record.write_text('{"id":"org/fixture","created":false}')
-            assert request("models/" + model, 503)["error"]["code"] == "invalid_registration"
+            gguf = dict(descriptor, format="gguf-v3", bits=0, group_size=0, metal_graph=False,
+                        mtp=False, dflash2_backend=False)
+            record.write_text(json.dumps(dict(registration, bits="GGUF", descriptor=gguf)))
+            assert request("models/" + model, 200) == item
+            for damaged in (
+                *({k: v for k, v in registration.items() if k != key} for key in registration if key != "id"),
+                dict(registration, created=False), dict(registration, bits=False), dict(registration, bits=8),
+                dict(registration, context=-1), dict(registration, context=131073),
+                dict(registration, path=False), dict(registration, path="/tmp\0bad"), dict(registration, revision=""),
+                dict(registration, descriptor=[]), dict(registration, descriptor=dict(descriptor, context=1024)),
+                dict(registration, descriptor=dict(descriptor, mtp=1)), dict(registration, manifest=False),
+                dict(registration, manifest=dict(manifest, files=[])),
+                dict(registration, manifest=dict(manifest, files=[["../config.json", 2, "a" * 64]])),
+                dict(registration, manifest=dict(manifest, files=[["config.json", 2, "bad"]])),
+            ):
+                record.write_text(json.dumps(damaged))
+                for path, body in (("models", None), ("models/" + model, None),
+                                   ("responses", dict(model=model, input="hi")),
+                                   ("chat/completions", dict(model=model, messages=[dict(role="user", content="hi")]))):
+                    assert request(path, 503, body)["error"]["code"] == "invalid_registration", (path, damaged)
+            record.write_text(json.dumps(registration))
             # Both protocols must drain against the same deadline, even with partial input.
             with socket.create_connection(("127.0.0.1", port), timeout=8) as upload, \
                     socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as admin_client:

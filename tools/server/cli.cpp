@@ -271,12 +271,19 @@ namespace {
         return value && (value->is_uint64() || (value->is_int64() && value->as_int64() >= 0));
     }
 
+    void validate_allocation(const O& entry) {
+        const auto reserved = entry.if_contains("reserved_bytes");
+        const auto device = entry.if_contains("device_bytes");
+        check(valid_count(reserved) && valid_count(device) &&
+                  device->to_number<uint64_t>() <= reserved->to_number<uint64_t>(),
+              "invalid model status");
+    }
+
     void validate_session(const O& entry, const char* id_key) {
         const S error = "invalid model status";
         const auto id = entry.if_contains(id_key);
         check(id && id->is_string() && (valid_alias(str(*id)) || engine::is_hub_model_id(str(*id))), error);
-        check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")),
-              error);
+        validate_allocation(entry);
         const auto idle = entry.if_contains("idle_unload_seconds");
         constexpr auto max_idle = uint64_t(language_idle_timeout.count());
         check(idle && (idle->is_null() || (valid_count(idle) && idle->to_number<uint64_t>() <= max_idle)), error);
@@ -300,6 +307,8 @@ namespace {
         const S error = "invalid model status";
         auto validate_resources = [&](const O& entry) {
             check(valid_count(entry.if_contains("device_peak_bytes")) &&
+                      entry.at("device_bytes").to_number<uint64_t>() <=
+                          entry.at("device_peak_bytes").to_number<uint64_t>() &&
                       valid_count(entry.if_contains("denied_bytes")) && valid_duration(entry.if_contains("queue_ms")) &&
                       valid_duration(entry.if_contains("memory_wait_ms")),
                   error);
@@ -315,7 +324,29 @@ namespace {
             seen[index] = true;
             validate_session(entry, "model");
             validate_resources(entry);
-            checked_context(get(entry, "capacity"), error);
+            const auto capacity = checked_context(get(entry, "capacity"), error);
+            auto bounded = [&](const char* key, uint64_t limit) {
+                auto value = entry.if_contains(key);
+                check(valid_count(value) && value->to_number<uint64_t>() <= limit, error);
+                return value->to_number<uint64_t>();
+            };
+            bounded("position", capacity);
+            bounded("pinned_position", capacity);
+            check(valid_count(entry.if_contains("pinned_bytes")), error);
+            bounded("recovery_attempts", 2);
+            for (auto key : {"phase", "failure_code", "recovery_stage", "recovery_reason", "command"}) {
+                check(entry.if_contains(key) && entry.at(key).is_string(), error);
+            }
+            const auto& command = entry.at("command").as_string();
+            const auto width = bounded("batch_width", UINT32_MAX);
+            check(
+                ((command.empty() || command == "cache.pin" || command == "cache.resume" || command == "cache.save") &&
+                 width == 0) ||
+                    (command == "select" && width == 1) || (command == "verify_next" && width == 2) ||
+                    (command == "verify_adaptive" && width > 0 && width <= 16) ||
+                    (command == "consume_prefix" && width > 0 && width <= 2048) ||
+                    (command == "vision.encode" && width > 0 && width <= MediaLimits::visualTokens),
+                error);
             const auto busy = entry.if_contains("busy");
             const auto failure = entry.if_contains("failure");
             check(busy && busy->is_bool() && failure && failure->is_string() &&
@@ -329,8 +360,7 @@ namespace {
             const auto worker = media.if_contains(key);
             check(worker && worker->is_object(), error);
             const auto& entry = worker->as_object();
-            check(valid_count(entry.if_contains("reserved_bytes")) && valid_count(entry.if_contains("device_bytes")),
-                  error);
+            validate_allocation(entry);
             validate_resources(entry);
         }
     }
