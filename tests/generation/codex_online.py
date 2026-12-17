@@ -58,14 +58,21 @@ class Responses(http.server.BaseHTTPRequestHandler):
 
 exe = Path(sys.argv[1]).resolve() / "kernstride"
 digest = hashlib.sha256(exe.read_bytes()).hexdigest()
-identity = hashlib.sha256(json.dumps([{}, digest], separators=(",", ":")).encode()).hexdigest()
-entry = dict(id="test", context=4096, revision="r1", manifest={})
+revision = "rev_" + "a" * 32
+files = [[name, 2, "b" * 64] for name in ("config.json", "model-01.safetensors", "model.safetensors.index.json",
+                                         "tiktoken.model", "tokenizer_config.json")]
+manifest = dict(files=files, draft=[], draft_root="")
+descriptor = dict(architecture="qwen4exp", format="sharded-safetensors", context=1048576, layers=40, hidden=2048,
+                  vocabulary=248320, bits=4, group_size=64, metal_graph=True, mtp=True, dflash2_backend=True)
+entry = dict(id="test", context=4096, created=1, revision=revision, manifest=manifest,
+             descriptor=descriptor, bits=4, path="/fixture/model")
+identity = hashlib.sha256(json.dumps([manifest, digest], separators=(",", ":")).encode()).hexdigest()
 
 
 def capabilities(**changes):
     fields = dict(identity=identity, mode="native", kv_format="bf16", verify_rows=0, visual_verify_rows=0,
                   image=False, video=False, max_visual_tokens=4096, max_media_bytes=536870912,
-                  context=4096, revision="r1")
+                  context=4096, revision=revision)
     fields.update(changes)
     fields["profile"] = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
     return fields
@@ -98,16 +105,18 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             assert result.returncode and b"invalid server capabilities" in result.stderr, (profile, result)
             assert state == dict(checks=1, posts=0) and config.read_bytes() == original
             assert not list(root.glob("kernstride-models-*.json"))
-        # A matching identity digest does not make a malformed manifest valid.
-        for manifest in (None, [], "files", 1, False):
-            record.write_text(json.dumps(dict(entry, manifest=manifest)))
-            raw = json.dumps([manifest, digest], separators=(",", ":")).encode()
-            profile = capabilities(identity=hashlib.sha256(raw).hexdigest())
+        # Even a matching capability report must not trigger probes with a damaged local registration.
+        for patch in (dict(bits=False), dict(descriptor=[]), dict(path=False), dict(created=False),
+                      dict(revision=" "), *(dict(manifest=value) for value in (None, [], "files", 1, False, {}))):
+            damaged = dict(entry, **patch)
+            record.write_text(json.dumps(damaged))
+            raw = json.dumps([damaged["manifest"], digest], separators=(",", ":")).encode()
+            profile = capabilities(identity=hashlib.sha256(raw).hexdigest(), revision=damaged["revision"])
             state = dict(checks=0, posts=0)
             result = subprocess.run([exe, "launch", "codex", "--model", "test", "--config"],
                                     capture_output=True, env=env, timeout=10)
-            assert result.returncode and b"model changed" in result.stderr, (manifest, result)
-            assert state["posts"] == 0 and config.read_bytes() == original
+            assert result.returncode and b"invalid model registration" in result.stderr, (patch, result)
+            assert state == dict(checks=0, posts=0) and config.read_bytes() == original
             assert not list(root.glob("kernstride-models-*.json"))
         profile = capabilities()
         for mode, posts in [("bad_call", 1), ("bad_preamble", 1), ("tiny_score", 2), ("changed_profile", 8), ("symlink", 0),

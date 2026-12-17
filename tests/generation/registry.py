@@ -695,9 +695,13 @@ with tempfile.TemporaryDirectory() as directory:
             for name in required:
                 (snapshot / name).write_bytes(b"{}")
             assert request("models/" + model, 200) == item
-            # An intact text-only snapshot rejects media. A missing or truncated shard is a server error.
+            # All sizes match. Digest failure must take precedence over unsupported vision.
             visual = dict(model=model, input=[dict(role="user", content=[image])])
-            assert request("responses", 400, visual)["error"]["param"] == "input[0].content[0].type"
+            chat_image = dict(type="image_url", image_url=dict(url=image["image_url"]))
+            chat = dict(model=model, messages=[dict(role="user", content=[chat_image])])
+            for endpoint, body in (("responses", visual), ("chat/completions", chat)):
+                error = request(endpoint, 503, body)["error"]
+                assert error["code"] == "invalid_registration" and error["message"] == "artifact identity", error
             shard = snapshot / "model-01.safetensors"
             shard.unlink()
             assert request("responses", 503, visual)["error"]["code"] == "invalid_registration"

@@ -50,9 +50,10 @@ copy = home / 'model-zeta.json'
 try:
     for change in (dict(revision=" "), dict(manifest={}), dict(created=False)):
         copy.write_text(json.dumps(dict(original, id="zeta", **change)))
-        for args in (["list"], ["ls"], ["show", "zeta"]):
+        for args in (["list"], ["ls"], ["show", "zeta"], ["run", "zeta", "Hi", "--backend", "metal", "--max-tokens", "1"]):
             bad = subprocess.run([exe, *args], capture_output=True)
-            assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == b"invalid model registration", bad
+            message = b"invalid artifact identity" if args[0] == "run" and "manifest" in change else b"invalid model registration"
+            assert bad.returncode == 1 and not bad.stdout and bad.stderr.strip() == message, bad
 finally:
     copy.unlink(missing_ok=True)
 bad = subprocess.run([exe, 'create', 'apple-speech', '-f', home / 'Modelfile'], capture_output=True)

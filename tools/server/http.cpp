@@ -145,7 +145,7 @@ namespace {
     }
 
     // Check the snapshot before capability selection can misreport a missing model as bad media input.
-    O registration_for_load(const S& name, bool probe_vision = false) {
+    O registration_for_load(const S& name) {
         auto entry = registered_model(name);
         validate_http_registration(entry);
         const P path = field(entry, "path");
@@ -156,17 +156,6 @@ namespace {
                                        fs::is_regular_file(path / "model.safetensors.index.json", ec);
         if (!present) {
             throw Error("model snapshot unavailable", 503, "invalid_registration");
-        }
-        if (probe_vision && entry.at("bits") != "GGUF") {
-            // A missing shard also makes the vision probe fail. Distinguish it from a text-only model.
-            for (const auto& row : entry.at("manifest").at("files").as_array()) {
-                const auto file = path / str(row.at(0));
-                struct stat info{};
-                if (stat(file.c_str(), &info) || !S_ISREG(info.st_mode) ||
-                    uint64_t(info.st_size) != row.at(1).to_number<uint64_t>()) {
-                    throw Error("artifact identity", 503, "invalid_registration");
-                }
-            }
         }
         return entry;
     }
@@ -933,10 +922,11 @@ namespace {
                 return;
             }
             auto body = Request::parse_body(req.body(), "body");
-            O m;
+            std::shared_ptr<const Model> descriptor;
             auto resolve = [&](const S& name, const S& first_media) {
-                m = registration_for_load(name, !first_media.empty());
-                return request_profile(m, first_media);
+                // A failed vision probe cannot distinguish a damaged snapshot from a text-only model.
+                descriptor = Model::resolve(registration_for_load(name));
+                return request_profile(descriptor->entry, first_media);
             };
             auto connected = [&] {
                 check_drain();
@@ -953,7 +943,6 @@ namespace {
             };
             auto& r = request.emplace(body, chat, video, image_grid::VisionProfile{}, probe, resolve);
             const auto& model = r.model;
-            auto descriptor = Model::resolve(m);
             const auto prepared = descriptor->prepare(r);
             auto deadline = AdmissionClock::time_point::max();
             for (unsigned attempt = 0;; ++attempt) {

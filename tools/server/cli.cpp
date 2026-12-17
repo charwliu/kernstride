@@ -704,6 +704,7 @@ namespace {
                 validate_display_fields(m, m.contains("descriptor"), "invalid model registration");
             }
         } else {
+            check(valid_registration(m), "invalid model registration");
             auto send = [&](const O& request) { return probe_response(request, *socket); };
             auto profile = control("capabilities", name);
             socket->verify();
@@ -1446,8 +1447,6 @@ bool run_on_server(engine::cli::GenerationRequest& request) {
         const auto record = tag(name);
         if (fs::exists(fs::symlink_status(record))) {
             auto entry = registration(record);
-            request.model = field(entry, "path");
-            check(request.model.is_absolute() && fs::exists(request.model), "registered checkpoint unavailable");
             check(entry.contains("manifest") && entry.at("manifest").is_object(),
                   "missing artifact identity, re-register model");
             const auto& manifest = entry.at("manifest").as_object();
@@ -1455,6 +1454,9 @@ bool run_on_server(engine::cli::GenerationRequest& request) {
                       !manifest.at("files").as_array().empty() && manifest.contains("draft") &&
                       manifest.at("draft").is_array(),
                   "invalid artifact identity");
+            check(valid_registration(entry), "invalid model registration");
+            request.model = field(entry, "path");
+            check(request.model.is_absolute() && fs::exists(request.model), "registered checkpoint unavailable");
             check(checkpoint_path(request.model) == request.model, "registered checkpoint changed");
             auto files = inventory(request.model);
             check(seal(request.model, files, &manifest) == manifest, "artifact identity");
