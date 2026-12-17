@@ -1,0 +1,187 @@
+#pragma once
+#include "kernstride/container.hpp"
+#include "native.hpp"
+
+namespace embedded {
+using namespace ks;
+
+// Qwen3-TTS 12Hz 1.7B. Check the checkpoint layout before any Metal
+// allocation. Convolution dimensions follow the on-disk order.
+struct SpeechTensors {
+    const engine::Container& weights;
+
+    void expect(const S& name, std::initializer_list<uint64_t> shape) const {
+        const auto it = weights.tensors.find(name);
+        if (it == weights.tensors.end() || !std::ranges::equal(it->second.shape, shape)) {
+            throw Error("missing or invalid Qwen3-TTS tensor: " + name);
+        }
+    }
+
+    void conv(const S& name, uint64_t out, uint64_t in, uint64_t taps) const {
+        expect(name + ".weight", {out, in, taps});
+        expect(name + ".bias", {out});
+    }
+
+    void linear(const S& name, uint64_t out, uint64_t in) const {
+        expect(name + ".weight", {out, in});
+        expect(name + ".bias", {out});
+    }
+
+    void speaker() const {
+        conv("speaker_encoder.blocks.0.conv", 512, 128, 5);
+        for (unsigned i = 1; i <= 3; ++i) {
+            const auto p = "speaker_encoder.blocks." + std::to_string(i) + ".";
+            conv(p + "tdnn1.conv", 512, 512, 1);
+            conv(p + "tdnn2.conv", 512, 512, 1);
+            for (unsigned j = 0; j < 7; ++j) {
+                conv(p + "res2net_block.blocks." + std::to_string(j) + ".conv", 64, 64, 3);
+            }
+            conv(p + "se_block.conv1", 128, 512, 1);
+            conv(p + "se_block.conv2", 512, 128, 1);
+        }
+        conv("speaker_encoder.mfa.conv", 1536, 1536, 1);
+        conv("speaker_encoder.asp.tdnn.conv", 128, 4608, 1);
+        conv("speaker_encoder.asp.conv", 1536, 128, 1);
+        conv("speaker_encoder.fc", 2048, 3072, 1);
+    }
+
+    void codec_transformer(bool encoder) const {
+        const S prefix = encoder ? "encoder.encoder_transformer" : "decoder.pre_transformer";
+        const uint64_t width = encoder ? 512 : 1024;
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto layer = prefix + ".layers." + std::to_string(i) + ".";
+            for (auto norm : {"input_layernorm", "post_attention_layernorm"}) {
+                expect(layer + norm + ".weight", {512});
+                if (encoder) expect(layer + norm + ".bias", {512});
+            }
+            expect(layer + "self_attn_layer_scale.scale", {512});
+            expect(layer + "mlp_layer_scale.scale", {512});
+            for (auto proj : {"q", "k", "v"}) {
+                expect(layer + "self_attn." + proj + "_proj.weight", {width, 512});
+            }
+            expect(layer + "self_attn.o_proj.weight", {512, width});
+            if (encoder) {
+                expect(layer + "mlp.fc1.weight", {2048, 512});
+                expect(layer + "mlp.fc2.weight", {512, 2048});
+            } else {
+                expect(layer + "mlp.gate_proj.weight", {1024, 512});
+                expect(layer + "mlp.up_proj.weight", {1024, 512});
+                expect(layer + "mlp.down_proj.weight", {512, 1024});
+            }
+        }
+    }
+
+    void quantizer(const S& prefix, unsigned layers, bool encoder) const {
+        expect(prefix + ".input_proj.weight", {256, 512, 1});
+        expect(prefix + ".output_proj.weight", {512, 256, 1});
+        for (unsigned i = 0; i < layers; ++i) {
+            const auto codebook = prefix + (encoder ? ".layers." : ".vq.layers.") + std::to_string(i) +
+                                  (encoder ? ".codebook." : "._codebook.");
+            expect(codebook + "cluster_usage", {2048});
+            expect(codebook + (encoder ? "embed_sum" : "embedding_sum"), {2048, 256});
+            if (encoder) expect(codebook + "initialized", {1});
+        }
+    }
+
+    void encoder() const {
+        const S p = "encoder.encoder.layers.";
+        conv(p + "0.conv", 64, 1, 7);
+        unsigned i = 1;
+        uint64_t c = 64;
+        for (unsigned stride : {4, 5, 6, 8}) {
+            const auto block = p + std::to_string(i) + ".block.";
+            conv(block + "1.conv", c / 2, c, 3);
+            conv(block + "3.conv", c, c / 2, 1);
+            conv(p + std::to_string(i + 2) + ".conv", 2 * c, c, 2 * stride);
+            i += 3;
+            c *= 2;
+        }
+        conv(p + "14.conv", 512, 1024, 3);
+        codec_transformer(true);
+        expect("encoder.downsample.conv.weight", {512, 512, 4});
+        quantizer("encoder.quantizer.semantic_residual_vector_quantizer", 1, true);
+        quantizer("encoder.quantizer.acoustic_residual_vector_quantizer", 31, true);
+    }
+
+    void snake(const S& name, uint64_t width) const {
+        expect(name + ".alpha", {width});
+        expect(name + ".beta", {width});
+    }
+
+    void decoder() const {
+        quantizer("decoder.quantizer.rvq_first", 1, false);
+        quantizer("decoder.quantizer.rvq_rest", 15, false);
+        conv("decoder.pre_conv.conv", 1024, 512, 3);
+        linear("decoder.pre_transformer.input_proj", 512, 1024);
+        codec_transformer(false);
+        expect("decoder.pre_transformer.norm.weight", {512});
+        linear("decoder.pre_transformer.output_proj", 1024, 512);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto up = "decoder.upsample." + std::to_string(i) + ".";
+            conv(up + "0.conv", 1024, 1024, 2);
+            conv(up + "1.dwconv.conv", 1024, 1, 7);
+            expect(up + "1.norm.weight", {1024});
+            expect(up + "1.norm.bias", {1024});
+            expect(up + "1.gamma", {1024});
+            linear(up + "1.pwconv1", 4096, 1024);
+            linear(up + "1.pwconv2", 1024, 4096);
+        }
+        conv("decoder.decoder.0.conv", 1536, 1024, 7);
+        unsigned i = 1;
+        uint64_t c = 1536;
+        for (unsigned stride : {8, 5, 4, 3}) {
+            const auto block = "decoder.decoder." + std::to_string(i++) + ".block.";
+            snake(block + "0", c);
+            // Transposed convolution stores input channels first.
+            expect(block + "1.conv.weight", {c, c / 2, 2 * stride});
+            c /= 2;
+            expect(block + "1.conv.bias", {c});
+            for (unsigned j = 2; j <= 4; ++j) {
+                const auto residual = block + std::to_string(j) + ".";
+                snake(residual + "act1", c);
+                snake(residual + "act2", c);
+                conv(residual + "conv1.conv", c, c, 7);
+                conv(residual + "conv2.conv", c, c, 1);
+            }
+        }
+        snake("decoder.decoder.5", 96);
+        conv("decoder.decoder.6.conv", 1, 96, 7);
+    }
+
+    void talker() const {
+        auto transformer = [&](const S& prefix, unsigned layers, uint64_t width) {
+            expect(prefix + ".norm.weight", {width});
+            for (unsigned i = 0; i < layers; ++i) {
+                const auto layer = prefix + ".layers." + std::to_string(i) + ".";
+                expect(layer + "input_layernorm.weight", {width});
+                expect(layer + "post_attention_layernorm.weight", {width});
+                expect(layer + "self_attn.q_norm.weight", {128});
+                expect(layer + "self_attn.k_norm.weight", {128});
+                expect(layer + "self_attn.q_proj.weight", {2048, width});
+                expect(layer + "self_attn.k_proj.weight", {1024, width});
+                expect(layer + "self_attn.v_proj.weight", {1024, width});
+                expect(layer + "self_attn.o_proj.weight", {width, 2048});
+                expect(layer + "mlp.gate_proj.weight", {3 * width, width});
+                expect(layer + "mlp.up_proj.weight", {3 * width, width});
+                expect(layer + "mlp.down_proj.weight", {width, 3 * width});
+            }
+        };
+        transformer("talker.model", 28, 2048);
+        transformer("talker.code_predictor.model", 5, 1024);
+        expect("talker.model.text_embedding.weight", {151936, 2048});
+        expect("talker.model.codec_embedding.weight", {3072, 2048});
+        expect("talker.codec_head.weight", {3072, 2048});
+        for (const S prefix : {"talker.text_projection.linear_fc1", "talker.text_projection.linear_fc2"}) {
+            expect(prefix + ".weight", {2048, 2048});
+            expect(prefix + ".bias", {2048});
+        }
+        expect("talker.code_predictor.small_to_mtp_projection.weight", {1024, 2048});
+        expect("talker.code_predictor.small_to_mtp_projection.bias", {1024});
+        for (unsigned i = 0; i < 15; ++i) {
+            const auto suffix = std::to_string(i) + ".weight";
+            expect("talker.code_predictor.lm_head." + suffix, {2048, 1024});
+            expect("talker.code_predictor.model.codec_embedding." + suffix, {2048, 2048});
+        }
+    }
+};
+} // namespace embedded

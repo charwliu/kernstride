@@ -541,7 +541,15 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
     ensure(bool(tokenizer), "Invalid Qwen tokenizer");
     static TTS model(root);
     model.random.seed(42);
-    generate(model, *tokenizer, text, language, id, ref, transcript, emit);
+    try {
+        generate(model, *tokenizer, text, language, id, ref, transcript, emit);
+    } catch (...) {
+        // A failed batch skips sync(). The static model must not retain its
+        // inner pool past the request pool or submit a partially encoded buffer.
+        model.commands = nullptr;
+        model.pool.reset();
+        throw;
+    }
     model.talker = Cache(28);
     model.predictor = Cache(5);
     model.freeBuffers.clear();
