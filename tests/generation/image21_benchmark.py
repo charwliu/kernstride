@@ -3,37 +3,17 @@ import argparse
 import csv
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import statistics
 import subprocess
 import time
 
-from image21_checks import manifest
+from image21_checks import check_measurements, manifest, png_bytes
 
 
 def measurements(info, count):
-    stages = {key: info["seconds"][key] for key in ("load", "condition", "denoise", "vae", "png")}
-    steps = info["step_seconds"]
-    if not isinstance(steps, list) or len(steps) != count:
-        raise ValueError("Unexpected number of step timings")
-    preparation = [info[k] for k in ("mma_prepare_seconds", "vae_prepare_seconds") if k in info]
-    for x in [*stages.values(), *steps, *preparation]:
-        if type(x) not in (int, float) or not math.isfinite(x) or x < 0:
-            raise ValueError("Invalid duration")
-    if "estimated_peak_bytes" in info and (type(info["estimated_peak_bytes"]) is not int
-                                           or info["estimated_peak_bytes"] <= 0):
-        raise ValueError("Invalid estimated peak")
-    peak = info["metal_sampled_peak_bytes"]
-    if type(peak) is not int or peak <= 0:
-        raise ValueError("Invalid Metal peak")
-    for key in ("denoise_metal_sampled_peak_bytes", "vae_metal_sampled_peak_bytes"):
-        if key in info and (type(info[key]) is not int or not 0 < info[key] <= peak):
-            raise ValueError(f"Invalid {key}")
-    for key in ("process_footprint_peak_bytes", "process_resident_peak_bytes"):
-        if info[key] is not None and (type(info[key]) is not int or info[key] <= 0):
-            raise ValueError(f"Invalid {key}")
+    stages, steps, peak = check_measurements(info, count)
     return dict(**stages, first_step=steps[0], median_step=statistics.median(steps[1:]) if count > 1 else None,
                 process_footprint_peak_bytes=info["process_footprint_peak_bytes"],
                 process_resident_peak_bytes=info["process_resident_peak_bytes"],
@@ -77,7 +57,7 @@ def benchmark(args):
         if common != identity:
             raise ValueError(f"Unexpected run parameters for {name}")
         row = dict(model=name, steps=args.steps, wall_seconds=wall, **measurements(result, args.steps),
-                   sha256=hashlib.sha256((dest / "image.png").read_bytes()).hexdigest())
+                   sha256=hashlib.sha256(png_bytes(dest, 1024, 1024)).hexdigest())
         with (args.output / "results.csv").open("a", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=row)
             if stream.tell() == 0:

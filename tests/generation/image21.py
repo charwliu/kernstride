@@ -7,37 +7,29 @@ import struct
 import subprocess
 import tempfile
 import time
-import zlib
+
+from image21_checks import check_measurements, manifest, png_bytes
 
 
-def validate(directory, width, height, channels, steps):
+def validate(directory, width, height, channels, steps, *, q4, snapshot=None, **request):
     report = json.loads((directory / "manifest.json").read_text())
-    assert report["vae_backend"] == "Metal-ordered"
-    assert report["width"] == width and report["height"] == height
-    assert 0 < report["denoise_metal_sampled_peak_bytes"] <= report["metal_sampled_peak_bytes"]
-    for key in ("process_footprint_peak_bytes", "process_resident_peak_bytes"):
-        assert report[key] is None or report[key] > 0
+    identity, _ = manifest(report, q4=q4, size=width, height=height, steps=steps,
+                           rgba=channels == 4, **request)
+    if snapshot is not None and identity != snapshot:
+        raise ValueError("Snapshot changed during generation")
+    check_measurements(report, steps)
     tiles = ((width + 511) // 512) * ((height + 511) // 512) if width * height > 512**2 else 0
-    assert report["vae_tiles"] == tiles
-    assert 0 < report["vae_metal_sampled_peak_bytes"] <= report["metal_sampled_peak_bytes"]
-    assert report["alpha"] == ("straight" if channels == 4 else "none")
-    assert len(report["step_seconds"]) == steps
-    assert len(report["sigmas"]) == steps + 1 and report["sigmas"][-1] == 0
-    data = (directory / "image.png").read_bytes()
-    assert data[:8] == b"\x89PNG\r\n\x1a\n"
-    assert struct.unpack(">IIBB", data[16:26]) == (width, height, 8, 6 if channels == 4 else 2)
-    payload = bytearray()
-    i = 8
-    while i < len(data):
-        n, kind = struct.unpack_from(">I4s", data, i)
-        end = i + 8 + n
-        assert zlib.crc32(data[i + 4:end]) == struct.unpack_from(">I", data, end)[0]
-        if kind == b"IDAT":
-            payload += data[i + 8:end]
-        i = end + 4
-    assert kind == b"IEND" and i == len(data)
-    assert len(zlib.decompress(payload)) == height * (1 + width * channels)
+    if (type(report["vae_tiles"]) is not int or report["vae_tiles"] != tiles
+            or "denoise_metal_sampled_peak_bytes" not in report or "vae_metal_sampled_peak_bytes" not in report):
+        raise ValueError("Unexpected VAE tiles or missing Metal measurements")
+    png_bytes(directory, width, height, channels)
     return report
+
+
+def replay(original, folder, q4):
+    report = validate(folder, 128, 160, 3, 2, q4=q4, snapshot=original["snapshot_id"], seed=92, noise="f32")
+    if report["condition_tokens"] != original["condition_tokens"] or report["sigmas"] != original["sigmas"]:
+        raise ValueError("Replay condition or explicit schedule changed")
 
 
 def test_config(cli, model, root):
@@ -193,13 +185,11 @@ def test(cli, model, root):
     noise = root / "input.f32"
     noise.write_bytes(struct.pack("<f", 0.25) * (128 * 160 // 4))
     a = run([*generate, "--guidance", "0.10e1", "--noise-f32", noise], "a")
-    report = validate(a, 128, 160, 3, 2)
-    assert report["references"] == []
     config = json.loads((model / "transformer/config.json").read_text())
-    if config.get("mlx_format"):
-        assert report["weight_format"] == "mlx-affine"
-        assert report["bits"] == 4 and report["group_size"] == 64
-        assert report["precision"] == "bf16" and report["vae"] == "fp32"
+    q4 = bool(config.get("mlx_format"))
+    report = validate(a, 128, 160, 3, 2, q4=q4, noise="f32")
+    common_checks = dict(q4=q4, snapshot=report["snapshot_id"], noise="mt19937_64")
+    if q4:
         invalid = root / "wrong-bits"
         invalid.mkdir()
         for name in ("model_index.json", "processor", "scheduler", "text_encoder", "vae"):
@@ -211,24 +201,22 @@ def test(cli, model, root):
                               capture_output=True, timeout=30)
         assert proc.returncode == 1 and b"Unsupported image model field bits" in proc.stderr
         assert not (root / "bad").exists()
-    else:
-        assert "weight_format" not in report
     b = run([*generate, "--noise-f32", noise, "--seed", "92", "--sigmas", ",".join(map(str, report["sigmas"]))], "b")
+    replay(report, b, q4)
     assert (a / "image.png").read_bytes() == (b / "image.png").read_bytes()
     reject = subprocess.run([*generate, "--output", a], capture_output=True)
     assert reject.returncode == 1 and (a / "image.png").read_bytes() == (b / "image.png").read_bytes()
     c = run([cli, "image", "generate", model, "--prompt", "一枝梅花", "--steps", "2",
              "--width", "160", "--height", "128", "--negative-prompt", "blurry", "--guidance", "2"], "c")
-    exact = validate(c, 160, 128, 3, 2)
-    assert len(exact["condition_tokens"]) == 2 and exact["vae_backend"] == "Metal-ordered"
+    validate(c, 160, 128, 3, 2, guidance=2, **common_checks)
     for name, paths, expected in [("ac", [a, c], [[256, 320], [320, 256]]),
                                   ("ca", [c, a], [[320, 256], [256, 320]])]:
         output = run([*edit, "--image", paths[0] / "image.png", "--image", paths[1] / "image.png"], name)
-        assert validate(output, 128, 160, 4, 2)["references"] == expected
+        validate(output, 128, 160, 4, 2, references=expected, **common_checks)
     assert (root / "ac/image.png").read_bytes() != (root / "ca/image.png").read_bytes()
     tiled = run([cli, "image", "generate", model, *prompt, "--steps", "2",
                  "--width", "544", "--height", "544", "--rgba"], "tiled")
-    validate(tiled, 544, 544, 4, 2)
+    validate(tiled, 544, 544, 4, 2, **common_checks)
     with subprocess.Popen([cli, "image", "generate", model, *prompt, "--width", "256", "--height", "256",
                            "--output", root / "abort"], stderr=subprocess.PIPE) as process:
         assert process.stderr.readline().startswith(b"Denoising 1/")

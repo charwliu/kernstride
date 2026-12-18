@@ -5,39 +5,73 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
+from image21_checks import SYSTEM_TOKENS, manifest, png_bytes
+from image21_layers import checkpoints
 
-def check_rows(folder):
-    manifest = json.loads((folder / "manifest.json").read_text())
-    with (folder / "moments.tsv").open("rb") as f:
-        header = f.readline().decode().strip().split()
-        assert header[:3] == ["#", "kernstride-image-moments-v2", manifest["snapshot_id"]]
-        digest = hashlib.sha256()
-        rows = {}
-        for line in f:
-            digest.update(line)
-            key, count, _ = line.decode().split(" ", 2)
-            assert key not in rows, key
-            rows[key] = int(count)
-    assert header[3:] == [str(len(rows)), digest.hexdigest()]
-    target = manifest["width"] * manifest["height"] // 256 * len(manifest["step_seconds"])
-    prefix, = manifest["prefix_tokens"]
+
+def expected_moments(prefix, q4):
+    # orange cat, 128 x 128, two steps. The text encoder retains 14 system rows.
+    target = 2 * 64
+    text = "language_model.model" if q4 else "model.language_model"
+    time = "time_text_embed" if q4 else "time_text_embed.timestep_embedder"
+    rows = {"img_in": (target, 64), "proj_out": (target, 4096), "norm_out.linear": (2, 4096),
+            "txt_in.in_layer": (prefix, 4096), "txt_in.out_layer": (prefix, 4096),
+            f"{time}.linear_1": (3, 256), f"{time}.linear_2": (3, 4096),
+            "modulation.0" if q4 else "modulation.1": (3, 4096)}
+    for layer in range(36):
+        for part in ("self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "mlp.gate", "mlp.up", "mlp.down"):
+            rows[f"{text}.layers.{layer}.{part}_proj"] = (prefix + SYSTEM_TOKENS, 12288 if part == "mlp.down" else 4096)
     for layer in range(32):
-        # The last block only needs K/V for the prefix.
         for part in ("attn.to_k", "attn.to_v", "attn.to_q", "attn.to_out.0",
                      "img_mlp.gate_layer", "img_mlp.proj", "img_mlp.out"):
-            key = f"transformer_blocks.{layer}.{part}"
-            expected = target + (prefix if layer < 31 or part in ("attn.to_k", "attn.to_v") else 0)
-            assert rows[key] == expected, (folder.name, key, rows[key], expected)
-    return manifest
+            # The last block only needs K/V for the prefix.
+            n = target + (prefix if layer < 31 or part in ("attn.to_k", "attn.to_v") else 0)
+            rows[f"transformer_blocks.{layer}.{part}"] = (n, 12288 if part == "img_mlp.out" else 4096)
+    return rows
+
+
+def check_moments(path, snapshot, expected):
+    number = re.compile(rb"[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?")
+    # Halfway between the largest finite float32 and 2**128.
+    overflow = float.fromhex("0x1.ffffffp127")
+    pending = expected.copy()
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        header = f.readline()
+        for line in f:
+            digest.update(line)
+            key, count, *values = line.split()
+            key = key.decode("ascii")
+            if not line.endswith(b"\n") or key not in pending:
+                raise ValueError(f"Unexpected calibration record {key}")
+            rows, width = pending.pop(key)
+            if count != str(rows).encode() or len(values) != width:
+                raise ValueError(f"Invalid calibration shape for {key}")
+            for value in values:
+                if not number.fullmatch(value) or float(value) >= overflow:
+                    raise ValueError(f"Invalid calibration sum for {key}")
+    stamp = f"# kernstride-image-moments-v2 {snapshot} {len(expected)} {digest.hexdigest()}\n"
+    if pending or header != stamp.encode():
+        raise ValueError("Incomplete or corrupt calibration")
+
+
+def check_rows(folder, q4):
+    info = json.loads((folder / "manifest.json").read_text())
+    snapshot, prefix = manifest(info, q4=q4, noise="mt19937_64")
+    png_bytes(folder, 128, 128)
+    check_moments(folder / "moments.tsv", snapshot, expected_moments(prefix, q4))
+    return info
 
 
 def calibration(build, bf16, mlx, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
     env["KS_IMAGE_CALIBRATE"] = "1"
+    snapshots = {}
     for name, model, flags in [
         ("baseline", bf16, {}),
         ("reference", bf16, {"KS_IMAGE_LAYER_AUDIT": "reference"}),
@@ -49,8 +83,11 @@ def calibration(build, bf16, mlx, root):
         subprocess.run([build / "kernstride", "image", "generate", model, "--prompt", "orange cat",
                         "--width", "128", "--height", "128", "--steps", "2", "--output", folder],
                        env=env | flags, check=True, timeout=600)
-        info = check_rows(folder)
-        if name in ("q4", "mixed"):
+        q4 = name in ("q4", "mixed")
+        info = check_rows(folder, q4)
+        if snapshots.setdefault(q4, info["snapshot_id"]) != info["snapshot_id"]:
+            raise ValueError("Calibration snapshot changed")
+        if q4:
             assert info["dit_short_q4"] == (name == "q4")
         if name == "ordered":
             assert info["dit_ordered"]
@@ -157,15 +194,16 @@ def layer_audits(build, mlx, root):
     for direct in ("0", "1"):
         folder = run("cfg-" + direct, dict(KS_IMAGE_LAYER_AUDIT="1", KS_IMAGE_DIRECT=direct),
                      "--guidance", "4", "--negative-prompt", "dog")
-        lines = (folder / "layers.sha256").read_text().splitlines()
-        names = {line.split()[0] for line in lines}
-        assert len(names) == len(lines) == 464
-        for branch in ("positive", "negative"):
-            assert f"text.{branch}.condition" in names
-            assert f"prefix.{branch}.transformer_blocks.30.mlp" in names
-            for step in (1, 2):
-                assert f"step.{step}.{branch}.transformer_blocks.31.attention" in names
-                assert f"step.{step}.{branch}" in names
+        info = json.loads((folder / "manifest.json").read_text())
+        identity = manifest(info, q4=True, noise="mt19937_64", guidance=4)
+        if direct == "0":
+            cfg_snapshot = identity[0]
+        elif identity[0] != cfg_snapshot:
+            raise ValueError("CFG snapshot changed")
+        if type(info["dit_replays"]) is not int or info["dit_replays"] != int(direct == "0"):
+            raise ValueError("Unexpected CFG replay count")
+        checkpoints(folder, 128, info["prefix_tokens"])
+        png_bytes(folder, 128, 128)
         if direct == "1":
             for file in ("image.png", "layers.sha256"):
                 assert filecmp.cmp(root / "cfg-0" / file, folder / file, shallow=False)
@@ -173,10 +211,15 @@ def layer_audits(build, mlx, root):
     # 64 snapshots of 1024 x 4096 BF16 values fill the entire 512 MiB budget.
     full = run("limit", dict(KS_IMAGE_LAYER_AUDIT="1"), size=512)
     shard = run("sharded", dict(KS_IMAGE_LAYER_AUDIT="shard0"), size=512)
-    lines = (full / "layers.sha256").read_text().splitlines()
-    assert len(lines) == 234
-    assert sum(int(v.split()[1]) for v in lines if v.startswith("step.1.transformer")) == 512 << 20
-    assert set((shard / "layers.sha256").read_text().splitlines()) <= set(lines)
+    for folder, index in ((full, None), (shard, 0)):
+        info = json.loads((folder / "manifest.json").read_text())
+        identity = manifest(info, q4=True, size=512, noise="mt19937_64")
+        png_bytes(folder, 512, 512)
+        current = checkpoints(folder, 512, info["prefix_tokens"], index)
+        if index is None:
+            baseline, records = identity, current
+        elif identity != baseline or any(records[key] != line for key, line in current.items()):
+            raise ValueError("Sharded audit differs from full audit")
     assert filecmp.cmp(full / "image.png", shard / "image.png", shallow=False)
     run("over-limit", dict(KS_IMAGE_LAYER_AUDIT="1"), size=544, error=b"Image audit workspace exceeded")
 

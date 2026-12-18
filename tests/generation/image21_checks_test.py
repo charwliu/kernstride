@@ -3,14 +3,27 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zlib
 
+from image21 import replay
 from image21_benchmark import benchmark, measurements
-from image21_checks import manifest, paired_run, reference_keys, reference_records, schedule
-from image21_layers import keys, run
+from image21_calibration import check_moments, expected_moments
+from image21_checks import manifest, paired_run, png_bytes, reference_keys, reference_records, schedule
+from image21_layers import checkpoints, keys, run
+
+
+def png(width, height, pixels=None):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = pixels if pixels is not None else bytes(height * (1 + width * 3))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"sRGB", b"\0")
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
 def fixture():
@@ -41,11 +54,12 @@ class ImageChecks(unittest.TestCase):
             for value in invalid:
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     manifest(dict(fixture(), **{key: value}), q4=False)
-        for tokens in ([], [1, 1], [0], [True], [8193], [1.5]):
+        for tokens in ([], [1, 1], [0], [True], [8179], [8193], [1.5]):
             with self.subTest(tokens=tokens), self.assertRaises(ValueError):
                 manifest(dict(fixture(), condition_tokens=tokens, prefix_tokens=tokens), q4=False)
         with self.assertRaises(ValueError):
             manifest(dict(fixture(), prefix_tokens=[11]), q4=False)
+        manifest(dict(fixture(), condition_tokens=[8178], prefix_tokens=[8178]), q4=False)
         manifest(dict(fixture(), vae_backend="CPU-Accelerate-audit"), q4=False, cpu_vae=True)
 
     def test_paired_native_runs(self):
@@ -79,6 +93,116 @@ class ImageChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             measurements(dict(info, denoise_metal_sampled_peak_bytes=101), 3)
 
+    def test_nested_timers(self):
+        info = dict(seconds=dict(load=0, condition=1, denoise=3, vae=1, png=0), step_seconds=[1, 1],
+                    metal_sampled_peak_bytes=100, process_footprint_peak_bytes=None, process_resident_peak_bytes=50,
+                    mma_prepare_seconds=1, vae_prepare_seconds=.5)
+        measurements(info, 2)
+        measurements(dict(info, step_seconds=[1.00000001, 1]), 2)
+        packed = dict(info, dit_layout="dot32-mma-v1", mma_prepare_seconds=0)
+        measurements(packed, 2)
+        for bad in (dict(info, step_seconds=[3, 1]), dict(info, mma_prepare_seconds=1.1),
+                    dict(info, vae_prepare_seconds=1.2), dict(packed, vae_prepare_seconds=1.2),
+                    dict(packed, mma_prepare_seconds=.1)):
+            with self.assertRaises(ValueError):
+                measurements(bad, 2)
+
+    def test_png_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "image.png"
+            data = png(3, 2)
+            path.write_bytes(data)
+            self.assertEqual(png_bytes(folder, 3, 2), data)
+            for invalid in (b"", data[:-1], data + b"x", data[:30] + b"x" + data[31:], png(2, 3),
+                            png(3, 2, bytes(19)), png(3, 2, b"\x05" + bytes(19))):
+                path.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    png_bytes(folder, 3, 2)
+
+    def test_calibration(self):
+        for q4 in (True, False):
+            rows = expected_moments(10, q4)
+            self.assertEqual(len(rows), 484)
+            self.assertEqual(rows["transformer_blocks.31.img_mlp.out"], (128, 12288))
+            self.assertEqual(rows["transformer_blocks.31.attn.to_k"], (138, 4096))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "moments.tsv"
+            def check(body):
+                digest = hashlib.sha256(body).hexdigest()
+                header = f"# kernstride-image-moments-v2 {'a'*64} {len(body.splitlines())} {digest}\n"
+                path.write_bytes(header.encode() + body)
+                check_moments(path, "a" * 64, {"x": (2, 2), "y": (1, 1)})
+            good = b"x 2 0 1e-4\ny 1 0\n"
+            check(good)
+            for bad in (good[:-1], good.splitlines(True)[0], good + b"y 1 0\n", good.replace(b"x", b"z"),
+                        good.replace(b"2 ", b"3 "), good.replace(b"0 ", b""),
+                        *(good.replace(b"1e-4", x) for x in (b"-1", b"nan", b"inf", b"1e39", b"1_2"))):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    check(bad)
+
+    def test_cfg_and_shard_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "layers.sha256"
+            for cfg, shard in [(True, None), *((False, i) for i in range(5))]:
+                tokens = [10, 9] if cfg else [10]
+                lines = []
+                for name in keys(shard, cfg):
+                    n = 9 if ".negative." in name else 10
+                    if name.startswith(("text.", "prefix.")):
+                        n += 14 if name.startswith("text.") and not name.endswith(".condition") else 0
+                        size = n * 8192
+                    elif name == "vae.pixels":
+                        size = 262144
+                    else:
+                        size = 524288 if "transformer_blocks" in name else 8192
+                    lines.append(f"{name} {size} {'a'*64}")
+                self.assertEqual(len(lines), 464 if cfg else (134 if shard < 2 else 130))
+                path.write_text("\n".join(lines))
+                checkpoints(folder, 128, tokens, shard)
+                if not cfg:
+                    for name in keys(shard):
+                        if name.startswith("step.") and "transformer_blocks" in name:
+                            self.assertEqual(int(name.split(".")[3]) % 5, shard)
+                for bad in ([], lines[1:], lines[::-1], lines + lines[:1], [lines[1]] + lines[1:],
+                            ["other 1 x"] + lines[1:], [lines[0][:-1] + "z"] + lines[1:],
+                            [lines[0].replace("196608", "1")] + lines[1:]):
+                    path.write_text("\n".join(bad))
+                    with self.assertRaises(ValueError):
+                        checkpoints(folder, 128, tokens, shard)
+
+    def test_replay_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "image.png").write_bytes(png(128, 160))
+            original = dict(fixture(), height=160, sigmas=schedule(128, 2, 160), vae_tiles=0,
+                            step_seconds=[1, 1], seconds=dict(load=1, condition=1, denoise=2, vae=1, png=0),
+                            metal_sampled_peak_bytes=50, process_footprint_peak_bytes=None,
+                            process_resident_peak_bytes=None, denoise_metal_sampled_peak_bytes=50,
+                            vae_metal_sampled_peak_bytes=20)
+            def check(**changes):
+                info = dict(original, seed=92)
+                info.update(changes)
+                (folder / "manifest.json").write_text(json.dumps(info))
+                replay(original, folder, False)
+            check()
+            for change in (dict(seed=0), dict(noise="mt19937_64"), dict(sigmas=[1, .5, 0]),
+                           dict(snapshot_id="b"*64), dict(condition_tokens=[11], prefix_tokens=[11]),
+                           dict(step_seconds=[-1, 1]), dict(vae_tiles=True)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    check(**change)
+
+    def test_edit_and_cfg(self):
+        refs = [[256, 320], [320, 256]]
+        info = dict(fixture(), references=refs, condition_tokens=[170], prefix_tokens=[650], alpha="straight")
+        manifest(info, q4=False, references=refs, rgba=True)
+        for change in (dict(references=refs[::-1]), dict(prefix_tokens=[170]), dict(condition_tokens=[0])):
+            with self.assertRaises(ValueError):
+                manifest(dict(info, **change), q4=False, references=refs, rgba=True)
+        with self.assertRaises(ValueError):
+            manifest(dict(fixture(), guidance=2), q4=False, guidance=2)
+
     def test_benchmark_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -96,7 +220,7 @@ class ImageChecks(unittest.TestCase):
                 if dest.name != "bf16":
                     info.update(weight_format="mlx-affine", bits=4, group_size=64)
                 (dest / "manifest.json").write_text(json.dumps(info))
-                (dest / "image.png").write_bytes(b"fixture")
+                (dest / "image.png").write_bytes(png(1024, 1024))
 
             with patch("image21_benchmark.subprocess.run", generate), patch("builtins.print"):
                 with self.assertRaisesRegex(ValueError, "after"):

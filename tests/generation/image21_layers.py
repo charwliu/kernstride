@@ -4,28 +4,55 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
-from image21_checks import manifest
+from image21_checks import SYSTEM_TOKENS, manifest, png_bytes
 
 
-def keys(shard):
-    yield "text.embedding"
-    for block in range(36):
-        yield f"text.layer.{block}"
-    yield "text.condition"
-    for block in range(31):
-        for op in ("attention", "mlp"):
-            yield f"prefix.transformer_blocks.{block}.{op}"
+def keys(shard, cfg=False):
+    branches = ("positive.", "negative.") if cfg else ("",)
+    for branch in branches:
+        yield f"text.{branch}embedding"
+        for block in range(36):
+            yield f"text.{branch}layer.{block}"
+        yield f"text.{branch}condition"
+    for branch in branches:
+        for block in range(31):
+            for op in ("attention", "mlp"):
+                yield f"prefix.{branch}transformer_blocks.{block}.{op}"
     yield "noise"
     for step in (1, 2):
-        for block in range(32):
-            if shard is None or block % 5 == shard:
-                for op in ("attention", "mlp"):
-                    yield f"step.{step}.transformer_blocks.{block}.{op}"
-        yield f"step.{step}.positive"
+        for branch in branches:
+            for block in range(32):
+                if shard is None or block % 5 == shard:
+                    for op in ("attention", "mlp"):
+                        yield f"step.{step}.{branch}transformer_blocks.{block}.{op}"
+            yield f"step.{step}." + (branch.rstrip(".") or "positive")
         yield f"step.{step}.latent"
     yield "vae.pixels"
+
+
+def checkpoints(path, size, tokens, shard=None):
+    lines = (path / "layers.sha256").read_text().splitlines()
+    records = {}
+    for expected, line in zip(keys(shard, len(tokens) == 2), lines, strict=True):
+        name, count, digest = line.split()
+        prefix = tokens[1] if ".negative." in expected else tokens[0]
+        if expected.startswith("text.") and not expected.endswith(".condition"):
+            expected_bytes = (prefix + SYSTEM_TOKENS) * 4096 * 2  # fixed system prompt
+        elif expected.startswith(("prefix.", "text.")):
+            expected_bytes = prefix * 4096 * 2
+        elif expected == "vae.pixels":
+            expected_bytes = size * size * 4 * 4
+        elif "transformer_blocks" in expected:
+            expected_bytes = (size // 16) ** 2 * 4096 * 2
+        else:
+            expected_bytes = (size // 16) ** 2 * 64 * 2
+        if name != expected or count != str(expected_bytes) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"{path}: malformed checkpoint at {expected}")
+        records[name] = line
+    return records
 
 
 def compare(root, size, snapshots=None):
@@ -55,26 +82,10 @@ def compare(root, size, snapshots=None):
                     or type(report["dit_replays"]) is not int or report["dit_replays"] != int(mode != "direct")
                     or report.get("mlp_layout") != ("panel32-v1" if mode == "packed" else None)):
                 raise ValueError(f"Unexpected execution path in {path}")
-            lines = (path / "layers.sha256").read_text().splitlines()
-            for expected, line in zip(keys(shard), lines, strict=True):
-                name, count, digest = line.split()
-                if name != expected or int(count) <= 0 or len(bytes.fromhex(digest)) != 32:
-                    raise ValueError(f"{path}: malformed checkpoint at {expected}")
-                if name.startswith("text.") and name != "text.condition":
-                    expected_bytes = (prefix + 14) * 4096 * 2  # fixed system prompt
-                elif name.startswith("prefix.") or name == "text.condition":
-                    expected_bytes = prefix * 4096 * 2
-                elif name == "vae.pixels":
-                    expected_bytes = size * size * 4 * 4
-                elif "transformer_blocks" in name:
-                    expected_bytes = (size // 16) ** 2 * 4096 * 2
-                else:
-                    expected_bytes = (size // 16) ** 2 * 64 * 2
-                if int(count) != expected_bytes:
-                    raise ValueError(f"{path}: unexpected activation size at {name}")
+            for name, line in checkpoints(path, size, [prefix], shard).items():
                 if merged.setdefault(name, line) != line:
                     raise ValueError(f"{path}: {merged[name]} != {line}")
-            image = hashlib.sha256((path / "image.png").read_bytes()).hexdigest()
+            image = hashlib.sha256(png_bytes(path, size, size)).hexdigest()
             if png is not None and png != image:
                 raise ValueError(f"{path}: PNG mismatch")
             png = image

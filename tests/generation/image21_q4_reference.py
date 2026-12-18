@@ -14,7 +14,7 @@ from safetensors import safe_open
 import torch
 import transformers
 
-from image21_checks import paired_run, reference_records
+from image21_checks import paired_run, png_bytes, read_raw, reference_records
 from image21_layers import keys
 from image21_mlp import replay_block, trace_attention_mlp
 from image21_reference import capture, metrics, PROMPT
@@ -128,7 +128,7 @@ def native_values(folder, reference):
     values = {}
     structural = ("ids", "causal_ends", "prefix_ends", "target_ends")
     for key in structural:
-        x = np.fromfile(folder / (key + ".raw"), "<u4")
+        x = read_raw(folder / (key + ".raw"), "<u4")
         np.testing.assert_array_equal(x, reference[key], err_msg=key)
     for key, raw in reference_records(folder, q4=True):
         if key not in reference:
@@ -181,7 +181,7 @@ def replay(pipe, native, folder):
         # Reuse all three native operands after rotary embedding. The text
         # fixture has no padding, so the SDPA mask is strictly causal.
         def heads(op):
-            x = torch.from_numpy(np.fromfile(folder / f"{base}.{op}.raw", "<u2")).view(torch.bfloat16)
+            x = torch.from_numpy(read_raw(folder / f"{base}.{op}.raw", "<u2")).view(torch.bfloat16)
             return x.reshape(1, len(native[base + ".attention"]), -1, 128).transpose(1, 2)
 
         q, k, v = map(heads, ("q_rope", "k_rope", "v_proj"))
@@ -209,7 +209,7 @@ def replay(pipe, native, folder):
     # the output projection must not inherit differences from the reference SDPA.
     for step in (1, 2):
         def target(name):
-            raw = np.fromfile(folder / f"step.{step}.{name}.raw", "<u2")
+            raw = read_raw(folder / f"step.{step}.{name}.raw", "<u2")
             return torch.from_numpy(raw).view(torch.bfloat16).reshape(1, 64, 4096)
 
         x = target("modulated")
@@ -255,6 +255,8 @@ def run(args, tmp):
                         "--output", plain], check=True, env=env | plain_flags, timeout=600)
         production = json.loads((plain / "manifest.json").read_text())
         identity = paired_run(info, production, q4=True)
+        png_bytes(out, 128, 128)
+        png_bytes(plain, 128, 128)
         if mode == "default":
             baseline = identity
         elif identity != baseline:

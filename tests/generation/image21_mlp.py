@@ -2,9 +2,11 @@
 import numpy as np
 import torch
 
+from image21_checks import read_raw
+
 
 def operand(folder, key, rows=64, width=4096):
-    raw = np.fromfile(folder / (key + ".raw"), "<u2")
+    raw = read_raw(folder / (key + ".raw"), "<u2")
     return torch.from_numpy(raw).view(torch.bfloat16).reshape(1, rows, width)
 
 

@@ -1,17 +1,21 @@
-"""Independent checks for fixed, text-only Qwen-Image-2.1 test runs."""
+"""Independent checks for fixed Qwen-Image-2.1 generation and editing runs."""
 import hashlib
 import math
 import re
 import struct
+import zlib
+
+
+SYSTEM_TOKENS = 14  # Counted by the encoder, dropped before conditioning.
 
 
 def f32(x):
     return struct.unpack("f", struct.pack("f", x))[0]
 
 
-def schedule(size, steps):
+def schedule(size, steps, height=None):
     # FlowMatch rounds the grid, shift and terminal stretch in float32.
-    shift = f32(math.exp(0.5 + 0.4 * (size * size // 256 - 256) / 7936))
+    shift = f32(math.exp(0.5 + 0.4 * (size * (height or size) // 256 - 256) / 7936))
     values = []
     for i in range(steps):
         t = f32((steps - i) / steps)
@@ -23,11 +27,14 @@ def schedule(size, steps):
     return values + [0.0]
 
 
-def manifest(info, *, q4, size=128, steps=2, seed=0, noise="f32", cpu_vae=False):
+def manifest(info, *, q4, size=128, steps=2, seed=0, noise="f32", cpu_vae=False,
+             height=None, guidance=1, rgba=False, references=None):
+    height = height or size
+    references = references or []
     expected = dict(model="Qwen-Image-2.1", backend="Metal", precision="bf16", vae="fp32",
                     vae_backend="CPU-Accelerate-audit" if cpu_vae else "Metal-ordered",
-                    width=size, height=size, seed=seed, noise=noise, condition_kv="per-branch",
-                    color="sRGB", alpha="none", references=[])
+                    width=size, height=height, seed=seed, noise=noise, condition_kv="per-branch",
+                    color="sRGB", alpha="straight" if rgba else "none", references=references)
     if q4:
         expected.update(weight_format="mlx-affine", bits=4, group_size=64)
     elif any(k in info for k in ("weight_format", "bits", "group_size")):
@@ -35,23 +42,29 @@ def manifest(info, *, q4, size=128, steps=2, seed=0, noise="f32", cpu_vae=False)
     for key, value in expected.items():
         if type(info.get(key)) is not type(value) or info[key] != value:
             raise ValueError(f"Unexpected {key}")
-    if type(info["guidance"]) not in (int, float) or info["guidance"] != 1:
-        raise ValueError("Expected guidance 1")
+    if any(type(x) is not int for pair in info["references"] for x in pair):
+        raise ValueError("Invalid reference dimensions")
+    if type(info["guidance"]) not in (int, float) or info["guidance"] != guidance:
+        raise ValueError("Unexpected guidance")
     snapshot = info["snapshot_id"]
     if not isinstance(snapshot, str) or not re.fullmatch("[0-9a-f]{64}", snapshot):
         raise ValueError("Invalid snapshot_id")
+    slots = sum(w * h // 1024 for w, h in references)
     for key in ("condition_tokens", "prefix_tokens"):
         tokens = info[key]
-        if (not isinstance(tokens, list) or len(tokens) != 1 or type(tokens[0]) is not int
-                or not 0 < tokens[0] <= 8192 or tokens != info["condition_tokens"]):
+        if (not isinstance(tokens, list) or len(tokens) != (2 if guidance > 1 else 1)
+                or any(type(n) is not int or n <= slots for n in tokens)):
             raise ValueError(f"Unexpected {key}")
+    if (max(info["condition_tokens"]) + SYSTEM_TOKENS > 8192
+            or info["prefix_tokens"] != [n + 3 * slots for n in info["condition_tokens"]]):
+        raise ValueError("Inconsistent condition and prefix lengths")
     sigmas = info["sigmas"]
     if (not isinstance(sigmas, list) or len(sigmas) != steps + 1
             or any(type(x) not in (int, float) or not 0 <= x <= 1 for x in sigmas)
             or sigmas[0] != 1 or sigmas[-1] != 0
-            or list(map(f32, sigmas)) != schedule(size, steps)):
+            or list(map(f32, sigmas)) != schedule(size, steps, height)):
         raise ValueError("Unexpected FlowMatch schedule")
-    return snapshot, tokens[0]
+    return snapshot, info["condition_tokens"][0]
 
 
 def paired_run(audit, production, *, q4):
@@ -117,3 +130,83 @@ def reference_records(folder, **mode):
         if not raw or str(len(raw)) != count or hashlib.sha256(raw).hexdigest() != digest:
             raise ValueError(f"Invalid native checkpoint {key}")
         yield key, raw
+
+
+def check_measurements(info, count):
+    stages = {key: info["seconds"][key] for key in ("load", "condition", "denoise", "vae", "png")}
+    steps = info["step_seconds"]
+    if not isinstance(steps, list) or len(steps) != count:
+        raise ValueError("Unexpected number of step timings")
+    preparation = [info[k] for k in ("mma_prepare_seconds", "vae_prepare_seconds") if k in info]
+    for x in [*stages.values(), *steps, *preparation]:
+        if type(x) not in (int, float) or not math.isfinite(x) or x < 0:
+            raise ValueError("Invalid duration")
+    if "estimated_peak_bytes" in info and (type(info["estimated_peak_bytes"]) is not int
+                                           or info["estimated_peak_bytes"] <= 0):
+        raise ValueError("Invalid estimated peak")
+    peak = info["metal_sampled_peak_bytes"]
+    if type(peak) is not int or peak <= 0:
+        raise ValueError("Invalid Metal peak")
+    for key in ("denoise_metal_sampled_peak_bytes", "vae_metal_sampled_peak_bytes"):
+        if key in info and (type(info[key]) is not int or not 0 < info[key] <= peak):
+            raise ValueError(f"Invalid {key}")
+    for key in ("process_footprint_peak_bytes", "process_resident_peak_bytes"):
+        if info[key] is not None and (type(info[key]) is not int or info[key] <= 0):
+            raise ValueError(f"Invalid {key}")
+
+    # Timers are printed with nine significant digits. VAE prefetch is
+    # nested in MMA preparation, or in conditioning with prepacked weights.
+    mma = info.get("mma_prepare_seconds", 0)
+    vae = info.get("vae_prepare_seconds", 0)
+    packed = info.get("dit_layout") == "dot32-mma-v1"
+    if (math.fsum(steps) + mma > stages["denoise"] * (1 + 1e-8)
+            or vae > (stages["condition"] if packed else mma) * (1 + 1e-8)
+            or (packed and mma != 0)):
+        raise ValueError("Inconsistent stage timings")
+    return stages, steps, peak
+
+
+def png_bytes(folder, width, height, channels=3):
+    """Validate the native encoder's 8-bit, non-interlaced sRGB output."""
+    data = (folder / "image.png").read_bytes()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Invalid PNG signature")
+    offset = 8
+
+    def chunk(expected):
+        nonlocal offset
+        if offset + 12 > len(data):
+            raise ValueError("Truncated PNG")
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 8 + size
+        if (kind != expected or end + 4 > len(data)
+                or zlib.crc32(data[offset + 4:end]) != struct.unpack_from(">I", data, end)[0]):
+            raise ValueError(f"Invalid PNG chunk {expected}")
+        payload = data[offset + 8:end]
+        offset = end + 4
+        return payload
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6 if channels == 4 else 2, 0, 0, 0)
+    if chunk(b"IHDR") != header or chunk(b"sRGB") != b"\0":
+        raise ValueError("Unexpected PNG header or color space")
+    compressed = bytearray(chunk(b"IDAT"))
+    while data[offset + 4:offset + 8] == b"IDAT":
+        compressed.extend(chunk(b"IDAT"))
+    if chunk(b"IEND") or offset != len(data):
+        raise ValueError("Unexpected PNG trailer")
+    stride = 1 + width * channels
+    decoder = zlib.decompressobj()
+    try:
+        pixels = decoder.decompress(compressed, height * stride + 1)
+    except zlib.error as error:
+        raise ValueError("Invalid PNG compression") from error
+    if (not decoder.eof or decoder.unused_data or len(pixels) != height * stride
+            or any(x > 4 for x in pixels[::stride])):
+        raise ValueError("Invalid PNG scanlines")
+    return data
+
+
+def read_raw(path, dtype):
+    import numpy as np
+    # fromfile silently discards partial elements. Keep writable storage for torch.
+    return np.frombuffer(bytearray(path.read_bytes()), dtype)

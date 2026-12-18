@@ -16,7 +16,7 @@ from PIL import Image
 import torch
 import transformers
 
-from image21_checks import manifest, paired_run, reference_records
+from image21_checks import manifest, paired_run, png_bytes, read_raw, reference_records
 from image21_layers import keys
 
 
@@ -203,7 +203,7 @@ def capture(pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks
                 if name in vae_checks or tensor.dtype != torch.float32:
                     raise ValueError(f"Invalid VAE checkpoint {name}")
                 target = tensor[0].reshape(tensor.size(1), -1).contiguous().numpy()
-                actual = np.fromfile(out / f"vae.{name}.raw", "<f4").reshape(target.shape)
+                actual = read_raw(out / f"vae.{name}.raw", "<f4").reshape(target.shape)
                 if not np.isfinite(actual).all() or not np.isfinite(target).all():
                     raise ValueError(f"Non-finite VAE checkpoint {name}")
                 value = metrics(actual, target)
@@ -246,7 +246,7 @@ def capture(pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks
             return values, prediction
 
         def native(name):
-            raw = np.fromfile(out / ("text." + name + ".raw"), "<u2")
+            raw = read_raw(out / ("text." + name + ".raw"), "<u2")
             return torch.from_numpy(raw).view(torch.bfloat16).reshape(1, len(values["ids"]), -1)
 
         x = native("embedding")
@@ -297,7 +297,7 @@ def capture(pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks
         for name, tensor in zip(("q_rope", "k_rope"), rotary(source("q_norm"), source("k_norm"))):
             replay(name, tensor)
         # Hold the normalized activations fixed while varying the phase and product rounding.
-        angles = torch.from_numpy(np.fromfile(out / "phase.raw", "<f4").reshape(1, 1, -1, 64, 2))
+        angles = torch.from_numpy(read_raw(out / "phase.raw", "<f4").reshape(1, 1, -1, 64, 2))
         cos, sin = (v.repeat(1, 1, 1, 2) for v in angles.unbind(-1))
         for label, coeff, expected in zip(("cos", "sin"), (cos, sin), phase, strict=True):
             isolated["phase_" + label] = metrics(coeff.bfloat16().float().squeeze(1).numpy(),
@@ -381,7 +381,7 @@ def audit_prefix(transformer, out, values, phase, rotate):
     txt, block = transformer.txt_in, transformer.transformer_blocks[0]
     attn = block.attn
     def read(key):
-        bits = np.fromfile(out / (key + ".raw"), "<u2")
+        bits = read_raw(out / (key + ".raw"), "<u2")
         return torch.from_numpy(bits).view(torch.bfloat16).reshape(values[key].shape)[None]
 
     x = {name: read("prefix." + name) for name in PREFIX_STAGES + MLP5}
@@ -410,11 +410,11 @@ def audit_prefix(transformer, out, values, phase, rotate):
         if key != "v":
             norm = getattr(attn, "norm_" + key)(heads(x[key + "_proj"])).bfloat16()
             if (out / "prefix.phase.raw").exists():
-                native = np.fromfile(out / f"prefix.{key}_norm.raw", "<u2")
+                native = read_raw(out / f"prefix.{key}_norm.raw", "<u2")
                 native = torch.from_numpy(native).view(torch.bfloat16).reshape_as(norm)
                 result[key + "_norm"] = metrics(native[0].float().numpy(), norm[0].float().numpy())
                 norm = native
-                raw = np.fromfile(out / "prefix.phase.raw", "<f4").reshape(len(phase), 64, 2)
+                raw = read_raw(out / "prefix.phase.raw", "<f4").reshape(len(phase), 64, 2)
                 result["phase"] = metrics(raw, torch.view_as_real(phase).float().numpy())
                 candidate = rotate(norm, torch.view_as_complex(torch.from_numpy(raw)), use_real=False)
                 result[key + "_native_phase"] = metrics(x[key + "_rope"][0].float().numpy(),
@@ -593,6 +593,8 @@ def analyze_layer(layer, data, previous, output, mask, bf16_exp):
 
 
 def metrics(actual, ref):
+    if actual.shape != ref.shape:
+        raise ValueError(f"Metric shape mismatch: {actual.shape} vs {ref.shape}")
     err = np.abs(actual.astype(np.float64) - ref)
     first = np.flatnonzero(err)
     diff = None
@@ -620,6 +622,7 @@ def default_image(cli, model, directory, output, packed_model, size):
                    check=True, timeout=600, env=env)
     info = json.loads((out / "manifest.json").read_text())
     manifest(info, q4=False, size=size)
+    png_bytes(out, size, size)
     if info["dit_ordered_mma"] is not True or bool(packed_model) != (info.get("dit_layout") == "dot32-mma-v1"):
         raise ValueError("Expected automatic BF16 MMA selection")
     pipe = diffusers.QwenImage21Pipeline.from_pretrained(
@@ -681,8 +684,10 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
         raise ValueError("Unexpected audit MMA selection")
     if metal_vae:
         paired_run(report, plain_info, q4=False)
+        png_bytes(production, 128, 128)
     else:
         manifest(report, q4=False, cpu_vae=ordered_vae)
+    png_bytes(out, 128, 128)
     checkpoints = {key for key, _ in reference_records(out, q4=False, dot32=dot32)}
     pipe = diffusers.QwenImage21Pipeline.from_pretrained(
         model, dtype={"default": torch.bfloat16, "vae": torch.float32}, local_files_only=True)
