@@ -56,11 +56,30 @@ with tempfile.TemporaryDirectory() as tmp:
     run(*source[:-1], "testsrc2=size=64x64:rate=1:duration=3", "-c:v", "libx264", sparse)
     # Five overlapping groups exceed the 4K display budget. Four fit.
     large = base / "large.mp4"
-    run(*source[:-1], "color=size=3840x2160:rate=1:duration=5", "-c:v", "libx264", "-preset", "ultrafast", large)
+    run(*source[:-1], "color=size=3840x2160:rate=1:duration=9", "-c:v", "libx264", "-preset", "ultrafast", large)
     for end, expected in ((5000000, [0, 1, 2, 3, 4]), (4000000, [0, 1, 1, 2, 2, 3, 3])):
         slots, times = probe(large, False, end=end)
         plan = json.loads(run(exe, "--media-worker", "probe", large, "video", "0", str(end), "auto").stdout)
         assert slots == plan[4] == expected and times == plan[2], plan
+    for clip, raster, rate, reason in (
+            (large, None, None, "media_limit"),
+            (base / "long.mp4", "64x64", "1/310", "media_limit"),
+            (base / "wide.mp4", "8194x256", "1", "media_limit"),
+            (base / "area.mp4", "4098x4098", "1", "media_limit"),
+            (base / "aspect.mp4", "4096x32", "1", "media_invalid")):
+        if raster:
+            run(*source[:-1], f"color=size={raster}:rate={rate}", "-frames:v", "2",
+                "-c:v", "libx264", "-preset", "ultrafast", clip)
+        for mode in ("auto", "paired"):
+            try:
+                probe(clip, mode == "paired")
+            except ValueError as error:
+                assert str(error).startswith(reason), error
+            else:
+                raise AssertionError(f"unexpected reference admission: {clip}")
+            result = subprocess.run([exe, "--media-worker", "probe", clip, "video", "0", "-1", mode],
+                                    capture_output=True, text=True, timeout=10)
+            assert (result.returncode, result.stdout) == (2, reason+"\n"), result
     variable = base / "vfr.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=10:duration=1", "-vf", "setpts=N+floor(N/4)*2",
         "-fps_mode", "vfr", "-c:v", "libx264", variable)

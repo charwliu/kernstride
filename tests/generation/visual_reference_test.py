@@ -187,6 +187,8 @@ class VisualReferenceTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name) / "image"
         root.mkdir()
+        for i in range(1, 4):
+            audit.render_code(f"KS{i}").save(root.parent / f"{i}.png")
         ids = audit.HEADER + [248053, 248056, 248054] + audit.QUESTION
         info = dict(case="image", input=len(ids), tokens=[42, 248046], stop="stop", output="KS1",
                     frames=0, videos=[], grid=[[17, 1, 1]], delta=0, visual_tokens=1,
@@ -426,9 +428,106 @@ class VisualReferenceTests(unittest.TestCase):
         self.assertEqual(audit.score("KS1 KS2 KS3", target)["missing"], target[::2])
         self.assertEqual(audit.score(" ".join(target)+" KS2", target)["extra"], ["KS2"])
 
+    def test_fixture_binding(self):
+        from PIL import Image
+        codes = ["KS1", "KS1", "KS2", "KS2", "KS3", "KS3"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for index, code in enumerate(codes, 1):
+                audit.render_code(code).save(root / f"{index}.png")
+            audit.verify_codes(root, codes)
+            for wrong in (Image.new("RGB", (448, 192), "white"), audit.render_code("KS1"),
+                          audit.render_code("Ks2"), audit.render_code("KS3")):
+                wrong.save(root / "4.png")
+                audit.verify_codes(root, codes, "frames")
+                with self.assertRaisesRegex(ValueError, "frame 4"):
+                    audit.verify_codes(root, codes)
+
+    def test_case_errors(self):
+        expected = ["KS1", "KS1", "KS2"]
+        for text, count, only in (("KS1 Ks1 ks2", 2, True), ("ks1 ks1 KS2", 2, True),
+                                  ("KS1 KS1 KS2", 0, False), ("KS1 KS1 KS2 ks1", 0, False),
+                                  ("KS1 KS1 Kx2", 0, False), ("KS1 KS1 ks3", 0, False),
+                                  ("ks2 KS1 KS1", 1, False), ("KS1 ks2", 1, False)):
+            with self.subTest(text=text):
+                result = audit.score(text, expected)
+                self.assertEqual(len(result["case_errors"]), count)
+                self.assertEqual(result["case_only"], only)
+                self.assertEqual(result["passed"], text == "KS1 KS1 KS2")
+
+    def test_byte_round_trip(self):
+        values = audit.normalized_bytes()
+        np.testing.assert_array_equal(np.rint((values+1)*127.5), np.arange(256))
+        np.testing.assert_array_equal(values.view(np.uint32) & 65535, 0)
+
+    def test_native_patch_bytes(self):
+        from PIL import Image
+        patches = np.ones((8, 2, 16, 16, 3), dtype=np.float32)
+        actual = dict(grid=[[0, 1, 1], [0, 1, 1]], patches=patches, slots=[0, 1, 1])
+        with patch("PIL.Image.open", side_effect=lambda p: Image.new("RGB", (32, 32), "white")):
+            def verify():
+                audit.verify_pixels(actual, Path("."), iter([0, 1, 1, 1]))
+
+            verify()
+            for value in (1.0078125, -1.0078125, np.nan, np.inf, -np.inf, .99609375):
+                patches[0, 0, 0, 0, 0] = value
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    verify()
+            patches[0, 0, 0, 0, 0] = audit.normalized_bytes()[254]
+            verify()  # one channel difference is permitted for video
+            actual["slots"] = []
+            with self.assertRaisesRegex(ValueError, "image pixels"):
+                verify()
+            actual["slots"] = [0, 1, 1]
+            for plane in (0, 1):  # shared slot and padded tail
+                patches.fill(1)
+                patches[4, plane, 0, 0, 0] = audit.normalized_bytes()[254]
+                with self.subTest(plane=plane), self.assertRaisesRegex(ValueError, "repeated frame"):
+                    verify()
+
+    def test_admission_bounds(self):
+        from visual_sampling import check_dimensions, probe, sample
+        for size in ((8192, 128), (4096, 4096)):
+            check_dimensions(*size)
+        for size in ((8193, 256), (256, 8193), (4097, 4096)):
+            with self.assertRaisesRegex(ValueError, "media_limit"):
+                check_dimensions(*size)
+        with self.assertRaisesRegex(ValueError, "media_invalid"):
+            check_dimensions(8192, 127)
+        # Pure sampling can describe nine slots even when the padded raster
+        # would be rejected. The file probe must enforce the resource limit.
+        pts = list(range(0, 9000000, 1000000))
+        self.assertEqual(sample(pts, 9000000, False, 4)[0], list(range(9)))
+        frames = [dict(pts_time=str(i)) for i in range(9)]
+        stream = dict(width=3840, height=2160, duration="9")
+        with patch("subprocess.check_output", return_value=json.dumps(dict(frames=frames, streams=[stream]))):
+            for paired in (False, True):
+                with self.assertRaisesRegex(ValueError, "padded frame budget"):
+                    probe("test", paired)
+                self.assertEqual(probe("test", paired, end=8000000)[0], list(range(8)))
+        for duration in ("600", "600.000001"):
+            stream["duration"] = duration
+            with patch("subprocess.check_output", return_value=json.dumps(dict(frames=frames, streams=[stream]))):
+                if duration == "600":
+                    self.assertEqual(probe("test", True, end=1000000)[0], [0])
+                else:
+                    with self.assertRaisesRegex(ValueError, "media_limit"):
+                        probe("test", True, end=1000000)
+
+    def test_frame_count_limit_before_interval(self):
+        from visual_sampling import probe
+        stream = dict(width=64, height=64, duration="600")
+        frames = [dict(pts_time=str(i/120)) for i in range(72000)]
+        with patch("subprocess.check_output"), patch("visual_sampling.json.loads",
+                                                     return_value=dict(frames=frames, streams=[stream])):
+            self.assertEqual(probe("test", True, end=1000)[0], [0])
+            frames.append(dict(pts_time="599.999"))
+            with self.assertRaisesRegex(ValueError, "frame count"):
+                probe("test", True, end=1000)
+
     def test_slot_and_tail(self):
         from PIL import Image
-        a = dict(grid=[[0, 1, 1]], patches=np.zeros((4, 2, 16, 16, 3)))
+        a = dict(grid=[[0, 1, 1]], slots=[0, 1], patches=np.zeros((4, 2, 16, 16, 3)))
         a["patches"][:, 0] = -1
         a["patches"][:, 1] = 1
         def source(path):

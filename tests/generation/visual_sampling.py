@@ -25,7 +25,15 @@ def interval(pts, duration, paired, start=0, end=None, max_groups=8):
     return [selected[i] for i in slots], times
 
 
+def check_dimensions(width, height):
+    if width > 8192 or height > 8192 or width*height > 16777216:
+        raise ValueError("media_limit: raster dimensions")
+    if min(width, height) <= 0 or max(width, height) > 64*min(width, height):
+        raise ValueError("media_invalid: raster aspect ratio")
+
+
 def probe(path, paired, start=0, end=None):
+    """Apply the worker's admission bounds around the independent slot calculation."""
     raw = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
                                    "-show_entries", "frame=pts_time,duration_time:stream=duration,width,height,sample_aspect_ratio",
                                    "-of", "json", path])
@@ -36,13 +44,21 @@ def probe(path, paired, start=0, end=None):
     duration = int(Decimal(data["streams"][0]["duration"])*1000000)
     # Reordered VFR tracks can report a stream duration shorter than the last PTS.
     duration = max(duration, pts[-1] + int(Decimal(data["frames"][-1].get("duration_time", "0"))*1000000))
+    if duration > 600000000 or len(pts) > 72000:
+        raise ValueError("media_limit: duration or frame count")
     # The native budget uses display pixels, including sample aspect ratio.
     # Quarter turns swap the axes without changing their product.
     stream = data["streams"][0]
     sar = stream.get("sample_aspect_ratio", "N/A")
     ratio = Fraction(1) if sar in ("N/A", "0:1") else Fraction(sar.replace(":", "/"))
-    width = int(stream["width"] * ratio + Fraction(1, 2))
-    pixels = width * stream["height"]
-    if pixels <= 0:
-        raise ValueError("invalid presentation dimensions")
-    return interval(pts, duration, paired, start, end, 33554432 // pixels)
+    width, height = stream["width"], stream["height"]
+    check_dimensions(width, height)
+    check_dimensions(width * ratio, height)
+    pixels = int(width * ratio + Fraction(1, 2)) * height
+    if not pixels:
+        raise ValueError("media_invalid: empty raster")
+    max_groups = 33554432 // pixels
+    slots, times = interval(pts, duration, paired, start, end, max_groups)
+    if (len(slots)+1)//2 > max_groups:
+        raise ValueError("media_limit: padded frame budget")
+    return slots, times

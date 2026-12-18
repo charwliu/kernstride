@@ -13,7 +13,7 @@ import transformers as hf
 from transformers.video_utils import VideoMetadata
 
 from visual_reference import CASES, expected_codes, manifest as read_manifest, require, score, teacher_tokens
-from visual_reference import completion, verify_clip, visual_tensors, vocabulary
+from visual_reference import completion, verify_clip, verify_codes, visual_tensors, vocabulary
 from visual_sampling import probe
 
 VERSION = "5.27.1"
@@ -110,6 +110,7 @@ def extract(model, tower, batch, slots, times):
 def capture(args):
     root = args.model
     codes = expected_codes(args.fixture / "expected.json", "video")
+    verify_codes(args.fixture, codes, args.ocr_case)
     if args.ocr_case not in ("image", "frames"):
         verify_clip(args.fixture, len(codes))
     proc = load_processor(root)

@@ -36,15 +36,35 @@ def manifest(path):
     return json.loads(path.read_text(), object_pairs_hook=unique_fields)
 
 
-def generate(root):
+def render_code(code):
     from PIL import Image, ImageDraw, ImageFont
+    image = Image.new("RGB", (448, 192), "white")
+    ImageDraw.Draw(image).text((224, 96), code, anchor="mm", font=ImageFont.load_default(size=92), fill="black")
+    return image
+
+
+def verify_codes(directory, codes, case=None):
+    """Regenerate the labeled source independently of all files under audit."""
+    from PIL import Image
+    indexes = range(len(codes))
+    if case == "image":
+        indexes = (0,)
+    elif case == "frames":
+        indexes = indexes[::len(codes)//3]
+    for i in indexes:
+        code = codes[i]
+        with Image.open(directory / f"{i+1}.png") as frame:
+            source = render_code(code)
+            require(frame.mode == "RGB" and frame.size == source.size and
+                    np.max(np.abs(np.asarray(frame, dtype=int)-np.asarray(source))) <= 4,
+                    f"frame {i+1} does not show {code}")
+
+
+def generate(root):
     root.mkdir(parents=True, exist_ok=False)
     codes = ["KS1", "KS2", "KS3"]
-    font = ImageFont.load_default(size=92)
     for i, code in enumerate(codes):
-        image = Image.new("RGB", (448, 192), "white")
-        ImageDraw.Draw(image).text((224, 96), code, anchor="mm", font=font, fill="black")
-        image.save(root / f"source{i}.png")
+        render_code(code).save(root / f"source{i}.png")
     for label, copies in (("ABC", 1), ("AABBCC", 2)):
         out = root / label
         out.mkdir()
@@ -56,10 +76,7 @@ def generate(root):
                         out / "%d.png"], check=True)
         expected = [c for c in codes for _ in range(copies)]
         require(len(list(out.glob("*.png"))) == len(expected), "wrong decoded frame count")
-        for i, code in enumerate(expected):
-            with Image.open(out / f"{i+1}.png") as decoded, Image.open(root / f"source{codes.index(code)}.png") as src:
-                require(np.max(np.abs(np.asarray(decoded, dtype=int)-np.asarray(src, dtype=int))) <= 4,
-                        "video and image pixels differ")
+        verify_codes(out, expected)
         (out / "expected.json").write_text(json.dumps(expected))
 
 
@@ -103,6 +120,14 @@ def score(text, expected):
     actual = re.findall(r"[A-Za-z]+[0-9]+", text)
     missing = list((Counter(expected)-Counter(actual)).elements())
     extra = list((Counter(actual)-Counter(expected)).elements())
+    # Reserve exact matches first, so an extra duplicate is not a case error.
+    unmatched = Counter(missing)
+    case_errors = []
+    for code in extra:
+        target = code.upper()
+        if unmatched[target]:
+            case_errors.append(dict(expected=target, actual=code))
+            unmatched[target] -= 1
     # Match a longest common subsequence so duplicates can be skipped on
     # either side. Every shared occurrence outside it implies a reversal.
     lengths = [0] * (len(expected) + 1)
@@ -114,6 +139,7 @@ def score(text, expected):
     remainder = re.sub(r"[A-Za-z]+[0-9]+", "", text)
     codes_only = bool(actual) and not re.search(r"[^\s,;，、；]", remainder)
     return dict(actual=actual, missing=missing, extra=extra, codes_only=codes_only,
+                case_errors=case_errors, case_only=bool(case_errors) and [c.upper() for c in actual] == expected,
                 reordered=lengths[-1] < len(expected)-len(missing), passed=actual == expected)
 
 
@@ -263,20 +289,39 @@ def arrays(root, info=None):
                 logits=logits)
 
 
+def normalized_bytes():
+    # tensor_vision.metal clamps to bytes, normalizes in FP32, then rounds to BF16.
+    bits = (np.arange(256, dtype=np.float32)/127.5 - 1).view(np.uint32)
+    return ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
+
+
 def verify_pixels(actual, directory, indexes):
     """Compare both temporal planes, including the implicit tail, to decoded PNGs."""
     from PIL import Image
     start = 0
+    seen = {}
+    values = normalized_bytes()
     for _, h, w in actual["grid"]:
         n = h*w*4
         group = actual["patches"][start:start+n].reshape(h, w, 2, 2, 2, 16, 16, 3)
         planes = group.transpose(4, 0, 2, 5, 1, 3, 6, 7).reshape(2, h*32, w*32, 3)
         for plane in planes:
-            frame = next(indexes)
+            frame = next(indexes, None)
+            require(frame is not None, "missing frame index")
+            require(np.all((plane >= -1) & (plane <= 1)), "patch outside normalized range")
+            pixels = np.rint((plane+1)*127.5).astype(np.uint8)
+            require(np.array_equal(plane, values[pixels]), "invalid normalized byte")
+            if frame in seen:
+                require(plane.tobytes() == seen[frame], f"repeated frame {frame} differs")
+            else:
+                seen[frame] = plane.tobytes()
             with Image.open(directory / f"{frame+1}.png") as source:
                 require(source.size == (w*32, h*32), "expected original-size frame")
-                error = np.abs(np.rint((plane+1)*127.5) - np.asarray(source.convert("RGB")))
-                require(error.max() <= 16 and error.mean() < .25, f"wrong decoded frame {frame}")
+                error = np.abs(pixels.astype(np.int16) - np.asarray(source.convert("RGB")))
+                if actual["slots"]:
+                    require(error.max() <= 16 and error.mean() < .25, f"wrong decoded frame {frame}")
+                else:
+                    require(not error.any(), f"wrong image pixels {frame}")
         start += n
     require(next(indexes, None) is None, "unused frame")
 
@@ -356,6 +401,7 @@ def check_archive(ref, fields=None):
 def audit(root, expected, reference=None, pins=None, measure_vision=False, tokenizer=None):
     pieces = vocabulary(tokenizer or root / "tiktoken.model")
     codes = expected_codes(expected, "video")
+    verify_codes(expected.parent, codes)
     passed = True
     require(not measure_vision or reference, "missing vision capture")
     if reference:
