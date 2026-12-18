@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <unistd.h>
+#include "../runtime/verification_trace.hpp"
 #include "tensor_dispatch_plan.hpp"
 #if defined(KS_TEST_GRAPH_STAGE_OBSERVER)
 #include "../../tests/metal/graph_stage_observer.hpp"
@@ -324,6 +325,14 @@ struct MetalGraphTicket::Impl {
 #endif
         for (const auto& command : commands) {
             require_completed_command(command.get(), "Metal complete graph ticket");
+            if (auto* trace = runtime::VerificationTrace::active) {
+                const double start = command->GPUStartTime(), end = command->GPUEndTime();
+                if (start > 0 && end > start) {
+                    trace->gpu_ns += uint64_t((end - start) * 1e9);
+                } else {
+                    trace->unavailable = true;
+                }
+            }
         }
         if (!windows.empty()) {
             uint64_t gpu = 0, overlap = 0, unavailable = 0;

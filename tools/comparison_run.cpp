@@ -190,7 +190,7 @@ V compare_bundles(const Fixture& reference, const Fixture& actual) {
             } else if (auto observed = take(load_reference(a))) {
                 std::vector<std::string_view> axes(p.axes.begin(), p.axes.end());
                 Policy policy = p.policy;
-                policy.infinity = Infinity::reject;
+                if (p.kind != CheckKind::logits) policy.infinity = Infinity::reject;
                 const auto report = take(compare({*observed, a.shape, axes}, {*ref, p.shape, axes}, policy));
                 status = report.status;
                 row.emplace("metrics", metrics(report));
@@ -198,6 +198,9 @@ V compare_bundles(const Fixture& reference, const Fixture& actual) {
                     auto diagnostic = vocabulary(*observed, *ref, policy);
                     if (diagnostic) {
                         row.emplace("vocabulary", std::move(*diagnostic));
+                    } else {
+                        row.emplace("vocabulary_error", V(diagnostic.error().message));
+                        if (status == Status::passed) status = Status::unverified;
                     }
                 }
             } else {

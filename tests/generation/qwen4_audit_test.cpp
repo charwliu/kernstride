@@ -1,5 +1,7 @@
+#include "../../src/runtime/verification_trace.hpp"
 #include "../../tools/server/native.hpp"
 #include "qwen4_audit_checks.hpp"
+#include "visual_rounds.hpp"
 
 using namespace engine::validation;
 using namespace std::string_literals;
@@ -15,7 +17,69 @@ void reject(F test) {
     throw std::runtime_error("Invalid Qwen4 audit input accepted");
 }
 
+void verification_checks() {
+    engine::runtime::VerificationTrace trace;
+    reject([&] { trace.validate(7, 2, {}); });
+    trace.tokens = {7, 8};
+    trace.parents = {0, 0};
+    trace.accepted = {0};
+    trace.logits.resize(2 * audit::vocabulary);
+    trace.logits[8] = 1;
+    const uint32_t stop[] = {8};
+    trace.validate(7, 1, {});
+    trace.validate(7, 2, stop);
+    reject([&] { trace.validate(7, 2, {}); });
+    trace.accepted.push_back(1);
+    trace.validate(7, 2, {});
+    reject([&] { trace.validate(7, 2, stop); });
+    reject([&] { trace.validate(7, 1, {}); });
+    trace.tokens.push_back(8);
+    trace.parents.push_back(0);
+    trace.logits.resize(3 * audit::vocabulary);
+    reject([&] { trace.validate(7, 2, {}); });
+
+    const std::string pair = R"(worker_first_token_ms 2.000
+audit round=1 valid=2 parents=0,0, accepted=0, physical=2 depth=1
+worker_decode_ms 1.000 tokens=1
+audit verification_gpu_ns=0 unavailable=1 peak_bytes=300 matched_pair_end=1
+proposed=1 accepted=1 tree_rows=2
+verification max_physical_rows=2 max_valid_rows=2 max_depth=1
+decode=mtp verified=1 rounds=1
+)";
+    auto end = audit::visual_rounds(pair, "mtp", 2, 2, true);
+    ks::check(end.contains("hit_rate=1.000000") && end.contains("verification_gpu_ns=N/A"), "terminal pair");
+    reject([&] { audit::visual_rounds(pair, "mtp", 2, 2, false); });
+
+    const std::string log = R"(worker_first_token_ms 2.000
+audit round=1 valid=3 parents=0,0,0, accepted=0,2, physical=4 depth=1
+worker_decode_ms 1.000 tokens=2
+audit verification_gpu_ns=200 unavailable=0 peak_bytes=300 matched_pair_end=0
+proposed=2 accepted=1 tree_rows=4
+verification max_physical_rows=4 max_valid_rows=3 max_depth=1
+decode=dflash2 verified=2 rounds=1
+)";
+    auto summary = audit::visual_rounds(log, "dflash2", 4, 3, false);
+    ks::check(summary.contains("acceptance=0.500000") && summary.contains("hit_rate=1.000000"), "visual ratios");
+    for (auto [key, replacement] :
+         std::initializer_list<std::pair<std::string, std::string>>{{"0,0,0,", "0,1,0,"},
+                                                                    {"0,2,", "0,1,2,"},
+                                                                    {"depth=1", "depth=2"},
+                                                                    {"valid=3", "valid=2"},
+                                                                    {"accepted=1", "accepted=0"},
+                                                                    {"proposed=2", "proposed=3"},
+                                                                    {"rounds=1", "rounds=2"},
+                                                                    {"verified=2", "verified=3"},
+                                                                    {"max_valid_rows=3", "max_valid_rows=4"},
+                                                                    {"round=1", "round=0"},
+                                                                    {"matched_pair_end=0", "matched_pair_end=1"},
+                                                                    {"tokens=2", "tokens=3"}}) {
+        auto copy = log;
+        copy.replace(copy.find(key), key.size(), replacement);
+        reject([&] { audit::visual_rounds(copy, "dflash2", 4, 3, false); });
+    }
+}
 int main() try {
+    verification_checks();
     for (auto value : {"0", "", "1"}) {
         for (bool verification : {false, true}) {
             setenv("KS_VISION_AUDIT_BY_SLOT", value, 1);

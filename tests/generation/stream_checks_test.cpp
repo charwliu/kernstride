@@ -1,5 +1,5 @@
-#include "visual_stream.hpp"
 #include <iostream>
+#include "visual_stream.hpp"
 
 using namespace audit;
 using namespace std::string_literals;
@@ -8,15 +8,23 @@ template <class F>
 void reject(F test) {
     try {
         test();
-    } catch (const std::exception&) {
+    }
+    catch (const std::exception&) {
         return;
     }
     throw std::runtime_error("Invalid stream accepted");
 }
 
 int main() try {
-    j::object response{{"id","r"}, {"model","m"}, {"created_at",1}, {"status","in_progress"},
-                       {"output", j::array{}}, {"error", nullptr}, {"incomplete_details", nullptr}};
+    j::object response{{"id", "r"},
+                       {"model", "m"},
+                       {"object", "response"},
+                       {"created_at", 1},
+                       {"status", "in_progress"},
+                       {"usage", nullptr},
+                       {"output", j::array{}},
+                       {"error", nullptr},
+                       {"incomplete_details", nullptr}};
     auto frame = [](std::string name, int sequence, j::object obj) {
         obj["type"] = name;
         obj["sequence_number"] = sequence;
@@ -24,50 +32,169 @@ int main() try {
     };
     auto start = frame("response.created", 0, {{"response", response}}) +
                  frame("response.in_progress", 1, {{"response", response}});
-    auto delta = frame("response.output_text.delta", 2, {{"delta", "response.completed"}});
+    j::object msg{
+        {"type", "message"}, {"id", "msg"}, {"role", "assistant"}, {"status", "in_progress"}, {"content", j::array{}}};
+    j::object piece{{"type", "output_text"}, {"annotations", j::array{}}, {"text", ""}};
+    auto added = frame("response.output_item.added", 2, {{"output_index", 0}, {"item", msg}}) +
+                 frame("response.content_part.added",
+                       3,
+                       {{"output_index", 0}, {"content_index", 0}, {"item_id", "msg"}, {"part", piece}});
+    piece["text"] = "response.completed";
+    msg["status"] = "completed";
+    msg["content"] = j::array{piece};
+    auto content = [&](std::string type, int seq, j::object fields) {
+        fields["item_id"] = "msg";
+        fields["output_index"] = 0;
+        fields["content_index"] = 0;
+        return frame("response.output_text." + type, seq, fields);
+    };
+    auto delta = content("delta", 4, {{"delta", piece.at("text")}});
+    auto closed = content("done", 5, {{"text", piece.at("text")}});
+    auto body = start + added + delta + closed +
+                frame("response.content_part.done",
+                      6,
+                      {{"output_index", 0}, {"content_index", 0}, {"item_id", "msg"}, {"part", piece}}) +
+                frame("response.output_item.done", 7, {{"output_index", 0}, {"item", msg}});
     response["status"] = "completed";
-    response["usage"] = j::object{{"input_tokens",12}};
-    response["output"] = j::array{j::object{{"type","message"}, {"status","completed"},
-        {"content", j::array{j::object{{"text", "response.completed"}}}}}};
-    auto finish = [&] { return frame("response.completed", 3, {{"response", response}}); };
-    auto check = [](const std::string& data, bool chat = false) {
+    response["usage"] = j::object{{"input_tokens", 12},
+                                  {"output_tokens", 2},
+                                  {"total_tokens", 14},
+                                  {"input_tokens_details", j::object{{"cached_tokens", 1}}},
+                                  {"output_tokens_details", j::object{{"reasoning_tokens", 0}}}};
+    response["output"] = j::array{msg};
+    auto finish = [&](int seq = 8) { return frame("response.completed", seq, {{"response", response}}); };
+    auto check = [](const std::string& data, bool chat = false, bool tools = false) {
         VisualStream stream(chat);
         stream.response.expected_tokens = 12;
+        stream.response.allow_tools = tools;
         stream.feed(data);
         require(stream.done);
     };
-    check(start + delta + finish());
+    check(body + finish());
+    require(visual_result(response, false).text == "response.completed");
     VisualStream partial(false);
-    partial.feed(start);
-    for (char c : delta.substr(0, delta.size()-1)) {
+    partial.feed(start + added);
+    for (char c : delta.substr(0, delta.size() - 1)) {
         partial.feed({&c, 1}, true);
         require(partial.response.text.empty());
     }
     partial.feed("\n", true);
     require(partial.response.text == "response.completed" && !partial.done);
-    reject([&] { check(start + delta); });
-    reject([&] { check(start + delta + finish() + finish()); });
-    reject([&] { check(start + frame("note", 2, {{"text","response.completed"}}) + finish()); });
-    reject([&] { check(start + frame("response.output_text.delta", 1, {{"delta","x"}}) + finish()); });
-    reject([&] { check(start + "event: incorrect" + delta.substr(delta.find('\n')) + finish()); });
-    response.at("usage").at("input_tokens") = 120;
-    reject([&] { check(start + delta + finish()); });
-    auto chunk = [](j::object delta, j::value reason) {
-        j::object choice{{"index",0},{"delta",delta},{"finish_reason",reason}};
-        return "data: " + j::serialize(j::object{{"object","chat.completion.chunk"}, {"id","x"},
-            {"created",1},{"model","m"},{"choices",j::array{choice}}}) + "\n\n";
+    reject([&] { check(body); });
+    reject([&] { check(body + finish() + finish()); });
+    reject([&] { check(start + finish(2)); });
+    auto invalid_event = [&](std::string data) {
+        reject([&] {
+            VisualStream stream(false);
+            stream.feed(data);
+        });
     };
-    auto role = chunk({{"role","assistant"}}, nullptr);
-    auto text = chunk({{"content","ok"}}, nullptr);
+    invalid_event(start + frame("note", 2, {}));
+    invalid_event(start + added +
+                  frame("response.output_text.delta",
+                        4,
+                        {{"delta", "x"}, {"item_id", "msg"}, {"output_index", 3}, {"content_index", 0}}));
+    invalid_event(start + added + content("delta", 5, {{"delta", "x"}}));
+    invalid_event(start + added + "event: incorrect" + delta.substr(delta.find('\n')));
+    invalid_event(start + added + delta + closed + content("done", 6, {{"text", piece.at("text")}}));
+    invalid_event(start + added + delta + closed + content("delta", 6, {{"delta", "x"}}));
+    invalid_event(start + frame("response.function_call_arguments.delta", 2, {}));
+    const auto valid = response;
+    auto invalid_end = [&] {
+        reject([&] { check(body + finish()); });
+        reject([&] { visual_result(response, false); });
+        response = valid;
+    };
+    response.at("output").as_array().push_back(msg);
+    invalid_end();
+    response.at("output").at(0).at("role") = "user";
+    invalid_end();
+    response.at("output").at(0).at("content").at(0).at("type") = "input_text";
+    invalid_end();
+    response.at("status") = "unknown";
+    invalid_end();
+    for (auto field : {"input_tokens", "output_tokens", "total_tokens"}) {
+        response.at("usage").at(field) = -1;
+        invalid_end();
+    }
+    response.at("usage").at("input_tokens") = 120;
+    invalid_end();
+    j::object tool{{"type", "function_call"},
+                   {"name", "read"},
+                   {"call_id", "c"},
+                   {"id", "fc"},
+                   {"status", "in_progress"},
+                   {"arguments", ""}};
+    auto tool_start = start + frame("response.output_item.added", 2, {{"output_index", 0}, {"item", tool}});
+    auto tool_args =
+        frame("response.function_call_arguments.delta", 3, {{"item_id", "fc"}, {"output_index", 0}, {"delta", "{}"}});
+    tool["status"] = "completed";
+    tool["arguments"] = "{}";
+    response["output"] = j::array{tool};
+    auto tool_end = frame("response.function_call_arguments.done",
+                          4,
+                          {{"item_id", "fc"}, {"output_index", 0}, {"arguments", "{}"}, {"name", "read"}}) +
+                    frame("response.output_item.done", 5, {{"output_index", 0}, {"item", tool}}) + finish(6);
+    check(tool_start + tool_args + tool_end, false, true);
+    reject([&] { check(tool_start + tool_args + tool_end); });
+    reject([&] {
+        check(tool_start + frame("response.function_call_arguments.delta", 3, {{"output_index", 0}}) + tool_end,
+              false,
+              true);
+    });
+    auto chunk = [](j::object delta, j::value reason) {
+        j::object choice{{"index", 0}, {"delta", delta}, {"finish_reason", reason}};
+        return "data: " +
+               j::serialize(j::object{{"object", "chat.completion.chunk"},
+                                      {"id", "x"},
+                                      {"created", 1},
+                                      {"model", "m"},
+                                      {"choices", j::array{choice}}}) +
+               "\n\n";
+    };
+    auto role = chunk({{"role", "assistant"}}, nullptr);
+    auto text = chunk({{"content", "ok"}}, nullptr);
     auto stop = chunk({}, "stop");
     auto done = "data: [DONE]\n\n"s;
     check(role + text + stop + done, true);
-    for (const auto& bad : {text+stop+done, role+stop, role+done, role+stop+stop+done,
-                            role+stop+text+done, role+stop+done+done, role+stop+done+"x"}) {
+    for (const auto& bad : {text + stop + done,
+                            role + stop,
+                            role + done,
+                            role + stop + stop + done,
+                            role + stop + text + done,
+                            role + stop + done + done,
+                            role + stop + done + "x"}) {
         reject([&] { check(bad, true); });
     }
+    for (auto field : {"id", "model", "created"}) {
+        auto bad = j::parse(role.substr(6));
+        bad.at(field) = nullptr;
+        reject([&] {
+            VisualStream stream(true);
+            stream.feed("data: " + j::serialize(bad) + "\n\n");
+        });
+    }
+    response["output"] = j::array{};
+    check(start + finish(2));
+    require(visual_result(response, false).text.empty());
+    auto chat = j::parse(R"({"object":"chat.completion","created":1,"id":"x","model":"m",
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,
+        "prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},
+        "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]})");
+    require(visual_result(chat.as_object(), true).text.empty());
+    for (auto key : {"role", "content", "finish_reason"}) {
+        auto bad = chat;
+        auto& choice = bad.at("choices").at(0);
+        if (key == "finish_reason"s) {
+            choice.at(key) = "tool_calls";
+        } else {
+            choice.at("message").at(key) = nullptr;
+        }
+        reject([&] { visual_result(bad.as_object(), true); });
+    }
     return 0;
-} catch (const std::exception& e) {
+}
+catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
 }

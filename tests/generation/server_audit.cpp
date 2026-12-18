@@ -8,6 +8,7 @@
 #include <thread>
 #include "../../tools/server/native.hpp"
 #include "visual_stream.hpp"
+#include "visual_rounds.hpp"
 #include "qwen4_audit_checks.hpp"
 using namespace ks;
 namespace {

@@ -53,8 +53,55 @@ class Verification(unittest.TestCase):
         self.assertEqual(proc.returncode, expected, proc.stderr or proc.stdout[:200])
         if expected == 1:
             report = json.loads(proc.stdout)
-            self.assertEqual(report["status"], "unverified")
-            self.assertEqual(report["checks"][-1]["reason"], "missing_reference")
+            if reference is not None:
+                self.assertEqual(report["status"], "unverified")
+                self.assertEqual(report["checks"][-1]["reason"], "missing_reference")
+            else:
+                self.assertNotEqual(report["status"], "passed")
+
+    def test_parity_arguments(self):
+        audit = EXE.with_name("ks_qwen4_prefix_audit")
+        if not audit.exists():
+            self.skipTest("ks_qwen4_prefix_audit not built")
+        for args in [("--reference", "prompt", ""), ("--reference", "prompt", "ref", "3"),
+                     ("--dflash-parity", "prompt", "08"), ("--dflash-parity", "prompt", "4", "extra")]:
+            proc = subprocess.run([audit, self.root, *args], capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertRegex(proc.stderr, "Expected --reference|Invalid verification width")
+
+    def test_stop_without_budget_metadata(self):
+        # The next teacher-forced position is outside the verification call.
+        self.add("tree", "verification", 1, [2, VOCABULARY], ["candidate", "vocabulary"],
+                 dict(anchor=7, tokens=[7, 8], parents=[None, 0], valid_rows=2, accepted=[0]), (8, 6))
+        self.add("end", "logits", 1, [VOCABULARY], ["vocabulary"], peaks=(8,))
+        self.add("ring", "ple", 1, [9, 8192], ["ring_slot", "residual"],
+                 dict(cursor=1, previous_ids=[7]), layer=1)
+        self.add("tail", "logits", 2, [VOCABULARY], ["vocabulary"], peaks=(6,))
+        self.add("final", "ple", 2, [9, 8192], ["ring_slot", "residual"],
+                 dict(cursor=2, previous_ids=[7, 8]), layer=1)
+        self.compare(0)
+
+    def test_duplicate_sibling(self):
+        self.sample()
+        self.doc["checkpoints"][0]["metadata"]["tokens"][1] = 8
+        self.compare(2)
+
+    def test_masks(self):
+        self.add("end", "logits", 2, [VOCABULARY], ["vocabulary"], peaks=(3,))
+        point = self.doc["checkpoints"][0]
+        for mask, expected in [(-math.inf, 0), (math.inf, 1)]:
+            raw = bytearray((self.root / "end").read_bytes())
+            struct.pack_into("<f", raw, 0, mask)
+            (self.root / "end").write_bytes(raw)
+            point["source"]["sha256"] = hashlib.sha256(raw).hexdigest()
+            point["infinity"] = "reject"
+            self.compare(1)
+            point["infinity"] = "matching_masks"
+            self.compare(expected)
+        raw = struct.pack("<f", -math.inf) * VOCABULARY
+        (self.root / "end").write_bytes(raw)
+        point["source"]["sha256"] = hashlib.sha256(raw).hexdigest()
+        self.compare(1)
 
     def test_second_sibling(self):
         self.sample()

@@ -227,7 +227,7 @@ void checkpoint_audit(const std::filesystem::path& model, std::string_view mode,
 // Teacher-force Splash's greedy choices for cross-engine comparison. Restart
 // on the native trajectory to check accepted speculative rows against native FP32.
 void reference_audit(const std::filesystem::path& model, const std::filesystem::path& prompt_file,
-                     const std::filesystem::path& reference_file, bool mtp = false, std::string_view coverage = {}) {
+                     const std::filesystem::path& reference_file, bool mtp = false, std::string_view coverage = {}, uint32_t width = 8) {
     constexpr size_t positions = 128, row_bytes = vocabulary * sizeof(float);
     std::ifstream input(prompt_file);
     auto prompt = audit::token_ids(input, capacity - positions);
@@ -236,7 +236,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
     const auto window = prompt.size() + positions <= 4096 ? 4096u : capacity;
     const auto open = [&](bool draft) {
         return take(Qwen4Session::create(model, window, {}, mtp && draft,
-            gpu::detail::create_qwen4_graph(mtp ? std::filesystem::path{} : model / "dflash2", Qwen4KvFormat::bf16)));
+            gpu::detail::create_qwen4_graph(!draft || mtp ? std::filesystem::path{} : model / "dflash2", Qwen4KvFormat::bf16)));
     };
     std::optional session{open(false)};
     const auto top = [](std::span<const float> row) {
@@ -244,7 +244,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
                 ErrorCode::numerical, "Invalid logits row");
         return uint32_t(std::ranges::max_element(row) - row.begin());
     };
-    if (!mtp) {
+    if (!reference_file.empty()) {
         std::ifstream reference(reference_file, std::ios::binary | std::ios::ate);
         require(reference && reference.tellg() == std::streamoff(positions * row_bytes),
                 ErrorCode::io, "Expected 128 complete FP32 reference rows");
@@ -282,13 +282,10 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
     rows.push_back(take(session->consume_prefill_tail(prompt, true)).logits);
     while (rows.size() < positions)
         rows.push_back(take(session->consume(top(rows.back()), true)).logits);
-    if (mtp) {
-        // Release the Native weights before opening the model with its draft head.
-        session.reset();
-        session.emplace(open(true));
-    } else {
-        take(session->reset());
-    }
+    session.reset();
+    session.emplace(open(true));
+    if (mtp) width = 3;
+    bool exercised = false;
     size_t index = 0;
     const auto check = [&](const Qwen4GraphStep& step) {
         require(index < positions && step.selected == top(rows[index]) && step.logits.size() == vocabulary &&
@@ -308,12 +305,20 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
             break;
         }
         runtime::VerificationTrace trace;
-        runtime::VerificationTrace::Scope capture(mtp ? &trace : nullptr);
+        trace.tokens.push_back(token);
+        runtime::VerificationTrace::Scope capture(&trace);
+        const auto budget = std::min<size_t>(width, positions - index);
         const auto before = session->mtp_stats();
-        const auto batch = take(session->verify_adaptive(token, {}, std::min<size_t>(8, positions - index), false, 8));
+        const auto batch = take(session->verify_adaptive(token, {}, budget, false, width));
         require(!batch.steps.empty(), ErrorCode::numerical, "Empty verification batch");
-        if (!trace.parents.empty()) {
-            require(batch.valid_rows == trace.parents.size() && batch.physical_rows >= batch.valid_rows,
+        const auto counted = session->mtp_stats().verification_batches - before.verification_batches;
+        require(counted == 1 || (!counted && !mtp && batch.valid_rows == 1 && batch.steps.size() == 1),
+                ErrorCode::numerical, "Invalid verification batch count");
+        if (counted) {
+            trace.validate(token, budget, {});
+            exercised |= mtp || batch.physical_rows == width;
+            require(batch.valid_rows == trace.parents.size() && batch.physical_rows >= batch.valid_rows &&
+                        batch.physical_rows <= width,
                     ErrorCode::numerical, "Reported verification width differs from captured tree");
             require(trace.accepted.size() == batch.steps.size() && trace.accepted.front() == 0,
                     ErrorCode::numerical, "Invalid accepted path");
@@ -323,7 +328,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
                             trace.tokens.at(row) == batch.steps[i - 1].selected,
                         ErrorCode::numerical, "Accepted token outside its branch");
             }
-            if (trace.parents.size() == 3 && trace.parents[2] == 0) {
+            if (mtp && trace.parents.size() == 3 && trace.parents[2] == 0) {
                 require(batch.draft_depth == 1, ErrorCode::numerical, "Sibling depth mismatch");
                 ++siblings;
                 rejected += trace.accepted.size() == 1 && index + 2 < positions;
@@ -336,6 +341,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         }
         for (const auto& step : batch.steps) check(step);
     }
+    require(exercised, ErrorCode::numerical, "Requested verification path not exercised");
     std::println("native vs {} tokens and FP32 logits {}/{} bitwise OK", mtp ? "MTP" : "DFlash2", index, positions);
     if (mtp) {
         std::println("MTP max depth={} sibling rounds={} second sibling accepted={}",
@@ -352,11 +358,20 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
         check(take(session->consume_prefill_tail(prompt, true)));
         std::vector<uint32_t> stop(vocabulary);
         for (uint32_t i = 0; i < vocabulary; ++i) stop[i] = i;
-        const auto stopped = take(session->verify_adaptive(top(rows[0]), stop, 3));
+        auto verify = [&](uint32_t token, std::span<const uint32_t> ends, uint32_t budget) {
+            runtime::VerificationTrace trace;
+            trace.tokens.push_back(token);
+            runtime::VerificationTrace::Scope capture(&trace);
+            auto batch = take(session->verify_adaptive(token, ends, budget));
+            trace.validate(token, budget, ends);
+            require(trace.accepted.size() == batch.steps.size(), ErrorCode::numerical, "MTP trace length mismatch");
+            return batch;
+        };
+        const auto stopped = verify(top(rows[0]), stop, 3);
         require(stopped.steps.size() == 1 && session->mtp_stats().accepted == 0,
                 ErrorCode::numerical, "MTP accepted an end-of-generation candidate");
         check(stopped.steps.front());
-        const auto resumed = take(session->verify_adaptive(top(rows[1]), {}, 2));
+        const auto resumed = verify(top(rows[1]), {}, 2);
         require(!resumed.steps.empty(), ErrorCode::numerical, "Empty MTP window after stop");
         for (const auto& step : resumed.steps) check(step);
         std::println("MTP stop and resume bitwise OK");
@@ -405,7 +420,7 @@ void trace_lifetime(const std::filesystem::path& model, const std::string& promp
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --trace-lifetime PROMPT | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
+        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --trace-lifetime PROMPT | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --reference PROMPT_IDS LOGITS_F32 [4|8|16] | MODEL --dflash-parity PROMPT_IDS 4|8|16 | MODEL --mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
         return 2;
     }
     try {
@@ -421,9 +436,13 @@ int main(int argc, char** argv) {
             reference_audit(argv[1], argv[3], {}, true, coverage);
             return 0;
         }
-        if (std::string_view(argv[2]) == "--reference") {
-            require(argc == 5, ErrorCode::invalid_argument, "Expected --reference PROMPT_IDS LOGITS_F32");
-            reference_audit(argv[1], argv[3], argv[4]);
+        if (std::string_view(argv[2]) == "--reference" || std::string_view(argv[2]) == "--dflash-parity") {
+            const bool external = std::string_view(argv[2]) == "--reference";
+            require((argc == 5 || (external && argc == 6)) && (!external || *argv[4]), ErrorCode::invalid_argument,
+                    "Expected --reference PROMPT_IDS LOGITS_F32 [4|8|16] or --dflash-parity PROMPT_IDS 4|8|16");
+            std::string_view w = external && argc == 5 ? "8" : argv[argc - 1];
+            require(w == "4" || w == "8" || w == "16", ErrorCode::invalid_argument, "Invalid verification width");
+            reference_audit(argv[1], argv[3], external ? argv[4] : "", false, {}, w == "4" ? 4 : w == "8" ? 8 : 16);
             return 0;
         }
         if (std::string_view(argv[2]) == "--checkpoint") {

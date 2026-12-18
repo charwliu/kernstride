@@ -517,6 +517,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         bool tool_body = false;
         uint64_t proposed = 0, accepted = 0, rounds = 0, verified = 0;
         bool matched_pair_end = false;
+        uint64_t verification_gpu_ns = 0;
+        bool gpu_unavailable = false;
         uint32_t physical = 0, valid = 0, depth = 0;
         const auto emit_token = [&](uint32_t token) {
             if (audit_root) {
@@ -614,7 +616,11 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     valid = std::max(valid, batch.valid_rows);
                     depth = std::max(depth, batch.draft_depth);
                 }
-                if (audit_root && !trace.accepted.empty()) {
+                if ((audit_root || capturing) && after.verification_batches > before.verification_batches) {
+                    trace.validate(next, std::min<uint64_t>(left, ks::verification_rows(mode, tree_rows, !media.empty())),
+                                   decoder.model_end_tokens());
+                    verification_gpu_ns += trace.gpu_ns;
+                    gpu_unavailable |= trace.unavailable || !trace.gpu_ns;
                     require(trace.tokens.size() == batch.valid_rows && trace.tokens.size() == trace.parents.size() &&
                                 trace.accepted.size() == batch.steps.size(),
                             ErrorCode::numerical,
@@ -682,6 +688,15 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                      static_cast<unsigned long long>(count - 1),
                      request_id.c_str());
         if (audit_root) {
+            auto& m = runtime::memory;
+            uint64_t peak = 0;
+            if (m.data) {
+                runtime::WorkerMemory::Lease lock(m, 0);
+                peak = m.data->workers[m.slot].peak;
+            }
+            std::fprintf(stderr, "audit verification_gpu_ns=%llu unavailable=%d peak_bytes=%llu matched_pair_end=%d\n",
+                         static_cast<unsigned long long>(verification_gpu_ns), int(gpu_unavailable),
+                         static_cast<unsigned long long>(peak), int(matched_pair_end));
             require(std::fclose(audit_rows.release()) == 0, ErrorCode::io, "Close visual audit");
         }
         std::fprintf(stderr,

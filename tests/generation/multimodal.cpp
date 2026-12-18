@@ -116,12 +116,16 @@ int main(int argc, char** argv) try {
     if (text) {
         check(!text->prepare(q), "language capabilities");
         // This audit takes a raw Responses fixture from disk, exercising the C ABI.
-        PreparedRequest language(ks_prepare(text->handle.get(), KS_CHAT, read(argv[5]).c_str(), nullptr));
+        const auto body = read(argv[5]);
+        const auto fixture = boost::json::parse(body);
+        const auto* tools = fixture.as_object().if_contains("tools");
+        const bool allow_tools = tools && !tools->as_array().empty();
+        PreparedRequest language(ks_prepare(text->handle.get(), KS_CHAT, body.c_str(), nullptr));
         check(bool(language.handle), "Responses fixture");
         auto ticket = take(Runtime::admit(language, "mixed"));
         auto mixed = std::async(std::launch::async, [&] {
             auto stream = take(Runtime::begin(language, std::move(ticket)));
-            audit::read_response(stream, language.countInputTokens());
+            audit::read_response(stream, language.countInputTokens(), allow_tools);
         });
         generate(first, q);
         mixed.get();

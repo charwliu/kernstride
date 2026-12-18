@@ -227,6 +227,11 @@ namespace {
                 require(ids[i].u64() < vocab && (i ? parents[i].u64() < i : null(parents[i])),
                         ErrorCode::invalid_format,
                         "Verification ancestor");
+                for (size_t j = 1; j < i; ++j) {
+                    require(parents[j].u64() != parents[i].u64() || ids[j].u64() != ids[i].u64(),
+                            ErrorCode::invalid_format,
+                            "Duplicate verification sibling");
+                }
             }
             for (size_t i = 0; i < path.size(); ++i) {
                 auto row = path[i].u64();

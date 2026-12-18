@@ -2,6 +2,37 @@
 #include "response_audit.hpp"
 
 namespace audit {
+inline Responses visual_result(const j::object& obj, bool chat) {
+    identity(obj, chat);
+    Responses result;
+    result.id = obj.at("id");
+    result.model = obj.at("model");
+    if (chat) {
+        require(obj.at("object") == "chat.completion" && obj.at("choices").as_array().size() == 1);
+        const auto& choice = obj.at("choices").at(0);
+        const auto& msg = choice.at("message").as_object();
+        require(count(choice.at("index")) == 0 && msg.at("role") == "assistant" && !msg.contains("tool_calls"));
+        result.status = choice.at("finish_reason").as_string();
+        require(result.status == "stop" || result.status == "length");
+        result.text = msg.at("content").as_string();
+        usage(obj.at("usage").as_object(), true);
+    } else {
+        result.status = obj.at("status").as_string();
+        terminal(obj, result.status);
+        const auto& items = obj.at("output").as_array();
+        require(items.size() <= 1);
+        if (!items.empty()) {
+            message(items.front(), result.status);
+            const auto& content = items.front().at("content").as_array();
+            require(content.size() == 1);
+            result.text = content.front().at("text").as_string();
+            part(content.front(), result.text);
+            require(!result.text.empty());
+        }
+    }
+    return result;
+}
+
 // Local server emits one JSON data line per event. Keep incomplete curl
 // fragments buffered so cancellation only observes fully published events.
 struct VisualStream {
@@ -26,6 +57,7 @@ struct VisualStream {
             auto& obj = frame.as_object();
             require(!obj.contains("error") && !obj.contains("type") && !obj.contains("sequence_number") &&
                     obj.at("object") == "chat.completion.chunk" && obj.at("choices").as_array().size() == 1);
+            identity(obj, true);
             if (!chunks) {
                 response.id = obj.at("id");
                 response.model = obj.at("model");
@@ -36,7 +68,7 @@ struct VisualStream {
             auto& choice = obj.at("choices").at(0);
             auto& delta = choice.at("delta").as_object();
             const auto& reason = choice.at("finish_reason");
-            require(choice.at("index") == 0 && !delta.contains("tool_calls"));
+            require(count(choice.at("index")) == 0 && !delta.contains("tool_calls"));
             if (!chunks++) {
                 require(delta.at("role") == "assistant" && reason.is_null());
             } else {

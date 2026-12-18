@@ -83,21 +83,17 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     auto response = post("http://" + host + endpoint, serialize(body), 200, stream);
     auto log = read(logfile).substr(offset);
     VisualRun r;
-    S response_id = stream ? S{} : str(response.at("id"));
+    audit::VisualStream events(chat);
     if (stream) {
-        audit::VisualStream events(chat);
         events.feed(str(response));
         check(events.done, "missing stream terminator");
-        response_id = str(events.response.id);
-        r.output = events.response.text;
-        r.stop = events.response.status;
-    } else if (chat) {
-        r.output = str(response.at("choices").at(0).at("message").at("content"));
-        r.stop = str(response.at("choices").at(0).at("finish_reason"));
     } else {
-        r.output = str(response.at("output").at(0).at("content").at(0).at("text"));
-        r.stop = str(response.at("status"));
+        events.response = audit::visual_result(response.as_object(), chat);
     }
+    const auto response_id = str(events.response.id);
+    check(events.response.model == "audit", "wrong response model");
+    r.output = events.response.text;
+    r.stop = events.response.status;
     if (r.stop == "completed") {
         r.stop = "stop";
     }
@@ -175,25 +171,25 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
         last = cursor;
     }
     check(last == r.input + int(pos) - 1, "final commit");
-    check(std::regex_search(log, match, std::regex("proposed=([0-9]+) accepted=([0-9]+) tree_rows=([0-9]+)")), "stats");
-    check(log.contains("decode=" + mode + " verified=") && std::stoi(match[2]) <= std::stoi(match[1]),
-          "wrong decoder or impossible acceptance count");
-    if (mode != "native" && r.ids.size() >= 3) {
-        check(std::stoi(match[1]) > 0 && log.contains("audit round=") &&
-                  std::regex_search(log, std::regex("verified=[1-9][0-9]* rounds=[1-9]")),
-              "empty verification");
+    auto summary = audit::visual_rounds(log, mode, width, r.ids.size(), r.stop == "stop");
+    if (log.contains("vision encoded rows=")) summary += " feature=encoded";
+    if (log.contains("vision hit rows=")) summary += " feature=ram";
+    if (log.contains("vision ssd rows=")) summary += " feature=ssd";
+    if (label.ends_with("-feature")) {
+        check(log.contains("vision ssd rows=") && !log.contains("vision encoded") && !log.contains("vision hit"),
+              "expected isolated SSD feature hit");
     }
     r.logits = root / (label + "-" + item.name + ".f32");
     fs::rename(root / "output.f32", r.logits);
     check(fs::file_size(r.logits) == r.ids.size() * audit::vocabulary * sizeof(float), "logit extent");
-    if (width >= 4) {
-        check(std::stoi(match[3]) == width && log.contains("audit tree physical=" + std::to_string(width) + " "),
+    if (r.ids.size() >= 3 && width >= 4) {
+        check(log.contains("audit tree physical=" + std::to_string(width) + " "),
               "requested DFlash2 width was not exercised");
-    } else if (width == 2) {
+    } else if (r.ids.size() >= 3 && width == 2) {
         check(log.contains(" valid=2 parents=0,0, "), "missing MTP pair");
     }
     std::cout << label << " " << item.name << " " << source << " input=" << r.input << " restored=" << cached
-              << " tokens=" << r.ids.size() << " " << match[0]
+              << " tokens=" << r.ids.size() << " " << summary
               << std::endl;
     return r;
 }
@@ -303,6 +299,19 @@ void visual_matrix(const char* const* argv, bool full) {
                 auto replay = run_visual(item, label + "-ssd", false, !item.video, "ssd", width);
                 compare_visual(cold.at(item.name), replay, label + "/ssd/" + item.name, true);
                 fs::remove(replay.logits);
+            }
+            if (!long_matrix) {
+                // This server has no RAM cache. Remove only private prefix snapshots
+                // so the same input must prefill again from persisted visual features.
+                for (const auto& file : fs::directory_iterator(root / "prefix-v1")) {
+                    if (file.path().extension() == ".ksp") fs::remove(file.path());
+                }
+                for (const auto& item : samples) {
+                    if (item.name != "image" && item.name != "video") continue;
+                    auto replay = run_visual(item, label + "-feature", false, false, "cold", width);
+                    compare_visual(cold.at(item.name), replay, label + "/feature/" + item.name, true);
+                    fs::remove(replay.logits);
+                }
             }
         }
     }

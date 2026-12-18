@@ -34,7 +34,16 @@ build-release/ks_qwen4_prefix_audit MODEL --reference tests/assets/emerson/1024.
 128 行原始 FP32 logits，每行 248320 个值，无文件头。保留模型快照、提示摘要和 Splash 版本以便复核。
 
 工具逐行输入参考 argmax，报告固定前缀的 top-1 差异、逐位相等元素数、最大绝对误差和 RMSE。
-随后重置会话，分别执行本机逐词生成与八行 DFlash2，检查全部 128 个词元和 logits，末尾只剩一词时逐词收尾。
+随后用独立会话分别执行本机逐词生成与 DFlash2，检查全部 128 个词元和 logits，末尾只剩一词时逐词收尾。
+可在参考文件后指定 4、8 或 16 行，默认 8 行。没有 Splash 文件时可单独核对本机路径。
+
+```sh
+for width in 4 8 16; do
+  build-release/ks_qwen4_prefix_audit "$MODEL" --dflash-parity tests/assets/emerson/1024.ids "$width" || exit 1
+done
+```
+
+已计数的验证轮必须有完整轨迹。同一父行不能重复提议同一词元。实时审计只在剩余步数足够且未选中结束词元时要求继续接受匹配的子行。离线 v1 样本没有这两项信息，只核对已接受路径。
 跨引擎误差作为诊断输出。本机两条路径不一致时命令失败。
 
 ## Qwen4 oQ4e 与 oMLX
@@ -53,3 +62,21 @@ cmake --build build-release --target ks_qwen4_prefix_audit
 可离线运行 `ctest --test-dir build-release -R 'qwen4-audit-unit|comparison-fixture-unit|comparison-run-unit'` 和 `python3 tests/generation/qwen4_comparison_test.py`。Python 用例需要 NumPy。测试覆盖词元输入、完整词表行、原生 trace 配置和词元计数、MTP 批次、视觉审计环境隔离及服务检查点覆盖。
 
 运行 `python3 tests/generation/trace_state_test.py` 和 `python3 tests/generation/verification_test.py build-release` 可离线验证状态与日志校验、验证树接受路径及提交后 logits。后者需要先构建 `ks_compare`。真实短上下文对照使用 `python3 tests/generation/trace_state.py build-release "$MODEL"`。该用例固定容量为 256，核对每个选择点的完整词表和全部主干状态。两种模式分别检查物理 bank 与 MTP 专用数据的格式和取值，只对共同的逻辑状态做逐位比较。
+
+## 视觉验收指标
+
+`ks_server_audit EXE MODEL_DIR --matrix A.png B.png C.png abc.mp4` 分列候选接受率、验证轮命中率、worker 首词毫秒数、验证 GPU 纳秒数、首词后吞吐和 worker 设备内存峰值。GPU 时间累计验证调用内完成的 Metal 命令耗时，可能包含重叠和预取，不代表端到端耗时。峰值是 worker 启动后的分配高水位。分母为零或计时不可用时输出 `N/A`。开启审计会增加读回开销。`--matrix-full` 还用禁用 RAM 缓存的服务检查 SSD 前缀回放，再移除测试目录中的前缀快照，单独检查图像与视频的 SSD 特征命中。
+
+## 第 69 步样本的三处数值分叉
+
+用本地 oQ4e 快照 `4fa350607f3bea79553540af93b0dae05d09a00d`、BF16 KV 和 [step69 固定历史](fixtures/qwen4_oq4e_step69.json) 做教师强制回放。位置从 1 起算，分差为原生首选与样本词元的原始 logit 之差。两种预填充方式下样本词元都排第二。
+
+| 步 | 样本 ID | 原生 ID | 整段预填充分差 | 逐词预填充分差 | MLX 整段 / 逐词首选 |
+|---|---:|---:|---:|---:|---:|
+| 62 | 16 | 17 | 0.440882 | 0.366858 | 16 / 17 |
+| 92 | 318 | 9609 | 0.492196 | 0.317267 | 9609 / 9609 |
+| 93 | 2896 | 4211 | 0.225487 | 0.094402 | 2896（与 4211 同分） / 2896 |
+
+本次临时插桩记录了输入嵌入、40 层残差输出和词表头输入。将原生词表头输入转换为 BF16，单独交给 MLX 的 `lm_head`，六组首选均保持原生结果。整条路径对照时，嵌入一致，第 0 层输出相对 L2 差为 0.46% 至 0.65%。整段预填充时三个位置的相对差增幅最大处分别在第 17、17、16 层，逐词时在第 17、17、9 层，层号从 0 开始。仍需定位层内首个产生偏差的算子。
+
+这里直接调用 oMLX 随附的 MLX-VLM Qwen4 实现，加载时将模型类型别名从 `qwen4_moe` 映射到 `qwen4_exp`。兼容补丁注册返回 false，加载器提示 RMSNorm 权重中心不明确并保留原值。此对照无法复现历史 oMLX 服务的完整执行环境，不能用来替换参考 ID 或放宽逐位验收。
