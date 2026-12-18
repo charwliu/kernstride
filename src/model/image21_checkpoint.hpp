@@ -5,8 +5,11 @@
 namespace engine::image21 {
 inline constexpr unsigned condition_limit = 8192;
 
-// Component -> source matrix -> use uniform importance instead of calibration.
-using QuantizationPlan = std::map<std::string, std::map<std::string, bool>>;
+struct QuantizationPlan {
+    // Component -> source matrix -> use uniform importance instead of calibration.
+    std::map<std::string, std::map<std::string, bool>> matrices;
+    std::map<std::string, std::string> vae;
+};
 
 // Shared by the offline packer and the Metal runtime. Validation reads only
 // tensor descriptors, never the mapped matrix contents.

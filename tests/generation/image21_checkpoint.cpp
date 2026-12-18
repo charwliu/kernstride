@@ -29,16 +29,23 @@ void audit(const std::filesystem::path& root) {
                 c->tensors.try_emplace(key, sample);
             }
         }
+        w.vae.tensors.try_emplace("extension.gamma", w.vae.tensors.at("encoder.norm_out.gamma"));
+        w.vae.tensors.try_emplace("extension.weight", w.vae.tensors.at("encoder.conv_in.weight"));
         image21::QuantizationPlan plan;
         w.validate_tensors(&plan);
-        for (const auto& component : plan) {
+        for (const auto& component : plan.matrices) {
             for (const auto& matrix : component.second) {
                 if (matrix.first.starts_with("extension.")) {
                     throw std::runtime_error("Unexpected quantization of " + matrix.first);
                 }
             }
         }
-        if (plan.at("transformer").at("img_in.weight") || !plan.at("text_encoder").at("model.visual.pos_embed.weight")) {
+        if (plan.vae.contains("extension.gamma") || plan.vae.contains("extension.weight") ||
+            plan.vae.at("encoder.norm_out.gamma") != "flatten" || plan.vae.at("encoder.conv_in.weight") != "ohwi") {
+            throw std::runtime_error("Incorrect VAE conversion policy");
+        }
+        if (plan.matrices.at("transformer").at("img_in.weight") ||
+            !plan.matrices.at("text_encoder").at("model.visual.pos_embed.weight")) {
             throw std::runtime_error("Incorrect calibration policy");
         }
     }

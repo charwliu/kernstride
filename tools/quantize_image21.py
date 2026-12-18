@@ -150,7 +150,7 @@ def component(source, dest, name, stats, plan):
                 shape = view.get_shape()
                 # The native checkpoint schema identifies executed projections.
                 # Do not infer membership from shape, suffix or supplied moments.
-                if key not in plan or len(shape) != 2 or shape[1] % 64:
+                if vae or key not in plan or len(shape) != 2 or shape[1] % 64:
                     continue
                 sizes[key] = shape[0] * shape[1]
                 if plan[key]:
@@ -193,9 +193,9 @@ def component(source, dest, name, stats, plan):
                 if not torch.isfinite(x).all():
                     raise ValueError(f"Non-finite source tensor: {key}")
                 if vae:
-                    if key.endswith(".gamma"):
+                    if plan.get(key) == "flatten":
                         x = x.flatten()
-                    elif x.ndim == 4:
+                    elif plan.get(key) == "ohwi":
                         x = x.permute(0, 2, 3, 1).contiguous()
                 if key not in sizes or key in keep:
                     tensors[out] = x
@@ -250,7 +250,7 @@ def main():
         shutil.copyfile(args.source / "model_index.json", dest / "model_index.json")
         if (args.source / "LICENSE").exists():
             shutil.copyfile(args.source / "LICENSE", dest / "LICENSE")
-        report = {name: component(args.source, dest, name, stats, plan[name] if name != "vae" else {})
+        report = {name: component(args.source, dest, name, stats, plan[name])
                   for name in ("text_encoder", "transformer", "vae")}
         (dest / "quantization_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
         subprocess.run([args.validator, "--publish-mlx", dest, args.output, args.source, snapshot_id, stamp],

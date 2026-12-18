@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include "image_grid.hpp"
 #include "video_plan.hpp"
 #include "vision.hpp"
@@ -45,7 +46,8 @@ namespace {
         CVMetalTextureCacheRef cache = nullptr;
         size_t uploaded = 0;
         Converter() {
-            if (!std::getenv("KS_VISION_FORCE_UPLOAD"))
+            const auto force = std::getenv("KS_VISION_FORCE_UPLOAD");
+            if (!force || std::string_view(force) != "1")
                 CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &cache);
         }
         ~Converter() {

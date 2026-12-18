@@ -91,6 +91,14 @@ int main(int argc, char** argv) {
         check_vit();
         return 0;
     }
+    for (auto invalid : {"", "10", "1bad", "0bad"}) {
+        setenv("KS_VISION_MPP", invalid, 1);
+        setenv("KS_VISION_TILE", invalid, 1);
+        ensure(!vision_mpp(false) && vision_mpp(true) && vision_tile().empty(), "Invalid vision override");
+        ensure(ImageTensor::use_q4_tiles(1024, 4096, 4096), "Invalid override disabled Q4 tiles");
+    }
+    unsetenv("KS_VISION_MPP");
+    unsetenv("KS_VISION_TILE");
     VisionTensor t;
     {
         // Partial SIMD group, clamped borders and an exact two-column step response.
@@ -166,6 +174,7 @@ int main(int argc, char** argv) {
             for (const char* tile : {"64x64", "32x64", "64x32", "64x128", "128x64"}) {
                 setenv("KS_VISION_MPP", "1", 1);
                 setenv("KS_VISION_TILE", tile, 1);
+                ensure(vision_tile() == tile && !ImageTensor::use_q4_tiles(1024, 4096, 4096), "Vision tile override");
                 auto candidate = t.buffer(m * n * 2);
                 std::vector<double> samples;
                 for (int i = 0; i < 6; ++i) {

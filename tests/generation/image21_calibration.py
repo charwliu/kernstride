@@ -68,6 +68,8 @@ def calibration(build, bf16, mlx, root):
                 expected.add("lm_head.weight")
             assert uniform == expected
             assert not any(plan["transformer"].values())
+            assert plan["vae"]["encoder.norm_out.gamma"] == "flatten"
+            assert plan["vae"]["decoder.conv_out.weight"] == "ohwi"
             assert len(plan["transformer"]) == 232 and len(plan["text_encoder"]) == 341 + len(expected)
     for filename in ("image.png", "moments.tsv"):
         assert filecmp.cmp(root / "baseline" / filename, root / "reference" / filename, shallow=False), filename
@@ -86,10 +88,22 @@ def switches(build, mlx, root):
         assert info["dit_replays"] == (0 if value == "1" else 1), (value, info)
 
 
+def invalid_selectors(build, mlx, root):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
+    for key, value in (("KS_IMAGE_DOT32", "junk"), ("KS_IMAGE_BF16_EXP", "10"), ("KS_IMAGE_ORDERED_MMA", "10")):
+        folder = root / key
+        result = subprocess.run([build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat",
+                                 "--width", "128", "--height", "128", "--steps", "1", "--output", folder],
+                                env=env | {key: value}, capture_output=True, timeout=600)
+        assert result.returncode == 1 and key.encode() in result.stderr, (key, result.stderr)
+        assert not folder.exists()
+
+
 def dispatch(build, mlx, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
     env["KS_IMAGE_ORDERED_MMA"] = "1"
-    for name, flags in (("auto", {}), ("copy", {"KS_IMAGE_COPY_WEIGHTS": "0"}),
+    for name, flags in (("auto", {}), ("vae-only", {"KS_IMAGE_VAE_AUDIT": "ordered"}),
+                        ("copy", {"KS_IMAGE_COPY_WEIGHTS": "0"}),
                         ("fast", {"KS_IMAGE_FAST_MPP": "0"}), ("mma", {"KS_IMAGE_MMA": "10"})):
         size = "256" if name == "mma" else "128"
         folder = root / name
@@ -238,6 +252,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         publication(args.build / "ks_pack_image21", args.mlx.resolve(), Path(tmp))
         switches(args.build, args.mlx, Path(tmp))
+        invalid_selectors(args.build, args.mlx, Path(tmp))
         dispatch(args.build, args.mlx, Path(tmp))
         calibration(args.build, args.bf16, args.mlx, Path(tmp))
         if args.race_moments:

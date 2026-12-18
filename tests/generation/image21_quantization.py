@@ -208,6 +208,23 @@ class Checkpoint(unittest.TestCase):
             self.assertEqual(actual[key + ".weight"].dtype, torch.bfloat16)
             self.assertTrue(torch.equal(actual[key + ".weight"], self.w))
 
+    def test_vae_layout_is_schema_driven(self):
+        gamma = torch.arange(3.).reshape(3, 1, 1, 1)
+        kernel = torch.arange(120.).reshape(2, 3, 4, 5)
+        tensors = {"encoder.norm_out.gamma": gamma, "encoder.conv_in.weight": kernel,
+                   "extension.gamma": torch.arange(12.).reshape(3, 4), "extension.weight": kernel.clone(),
+                   "extension.encoder.conv_in.weight": kernel.clone(), "extension.tensor": kernel.clone()}
+        self.fixture([tensors], "vae")
+        plan = {"encoder.norm_out.gamma": "flatten", "encoder.conv_in.weight": "ohwi"}
+        report = component(self.src, self.dst, "vae", {}, plan)
+        self.assertEqual(report["packed"], 0)
+        actual = load_file(next((self.dst / "vae").glob("*.safetensors")))
+        tensors["encoder.norm_out.gamma"] = gamma.flatten()
+        tensors["encoder.conv_in.weight"] = kernel.permute(0, 2, 3, 1)
+        self.assertEqual(actual.keys(), tensors.keys())
+        for key in tensors:
+            self.assertTrue(torch.equal(actual[key], tensors[key]), key)
+
     def test_no_publication_after_failed_validation(self):
         for folder in ("processor", "scheduler"):
             (self.src / folder).mkdir(parents=True)
@@ -216,7 +233,7 @@ class Checkpoint(unittest.TestCase):
         moments.write_text(document("a 1 1"))
         output = self.root / "new"
         failure = subprocess.CalledProcessError(1, "validator")
-        success = subprocess.CompletedProcess([], 0, stdout=SNAPSHOT + ' stamp\n{"text_encoder":{},"transformer":{}}\n')
+        success = subprocess.CompletedProcess([], 0, stdout=SNAPSHOT + ' stamp\n{"text_encoder":{},"transformer":{},"vae":{}}\n')
         for results in ([failure], [success, failure]):
             with patch.object(sys, "argv", ["quantize", str(self.src), str(output), str(moments),
                                             "--validator", "validator"]), \

@@ -6,6 +6,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include "device_budget.hpp"
 #include "library_identity_internal.hpp"
 #include "tensor_dispatch_plan.hpp"
@@ -16,6 +17,24 @@ inline void ensure(bool ok, const char* msg) {
     if (!ok) {
         throw std::runtime_error(msg);
     }
+}
+
+// Unrecognized overrides leave the workload-specific default intact.
+inline bool vision_mpp(bool automatic) {
+    const auto value = std::getenv("KS_VISION_MPP");
+    const std::string_view mode = value ? value : "";
+    return mode == "1" || (mode != "0" && automatic);
+}
+
+inline std::string_view vision_tile() {
+    const auto value = std::getenv("KS_VISION_TILE");
+    const std::string_view tile = value ? value : "";
+    for (auto supported : {"64x64", "128x64", "64x128", "32x64", "64x32"}) {
+        if (tile == supported) {
+            return tile;
+        }
+    }
+    return {};
 }
 
 struct VisionTensor {
@@ -155,31 +174,30 @@ struct VisionTensor {
         ensure(weightOffset % 4 == 0 && weightOffset <= weights->length() &&
                    size_t(n) * k * 2 <= weights->length() - weightOffset,
                "Projection weight extent");
-        const auto mode = std::getenv("KS_VISION_MPP");
         const bool vision =
             rows >= 32 && n >= 32 && (k == 1152 || k == 1536 || k == 4304 || k == 4608) &&
-            (mode ? *mode == '1' : (rows >= 128 && (k == 1152 || k == 4304 || (k == 4608 && n == 4608))));
+            vision_mpp(rows >= 128 && (k == 1152 || k == 4304 || (k == 4608 && n == 4608)));
         // A 64x64 tile needs enough independent groups. Keep narrow outputs
         // (including the 64-channel noise prediction) on the SIMD path.
         const bool wide =
-            (k == 4096 || k == 12288) && rows >= 64 && n >= 64 && (mode ? *mode == '1' : (rows >= 128 && n >= 4096));
+            (k == 4096 || k == 12288) && rows >= 64 && n >= 64 && vision_mpp(rows >= 128 && n >= 4096);
         const bool mpp = vision || wide;
         const unsigned block = wide ? 64 : mpp ? 32 : 16;
         const unsigned threads = mpp ? 128 : 32;
         auto name = mpp ? "dense_mpp_" + std::to_string(k) : std::string("dense_bf16");
         unsigned bm = block, bn = block;
         if (wide) {
-            const auto tile = std::getenv("KS_VISION_TILE");
-            if (tile && std::string_view(tile) == "128x64") {
+            const auto tile = vision_tile();
+            if (tile == "128x64") {
                 bm = 128;
             }
-            if (tile && std::string_view(tile) == "64x128") {
+            if (tile == "64x128") {
                 bn = 128;
             }
-            if (tile && std::string_view(tile) == "32x64") {
+            if (tile == "32x64") {
                 bm = 32;
             }
-            if (tile ? std::string_view(tile) == "64x32" : k == 12288 && n == 4096) {
+            if (tile == "64x32" || (tile.empty() && k == 12288 && n == 4096)) {
                 bn = 32;
             }
             if (bm != bn) {

@@ -372,9 +372,8 @@ struct ImageTensor : VisionTensor {
     // Only plain projections support a single 64-row MPP tile. Fused
     // epilogues and offline panels still require full stripes of 128-row tiles.
     static bool use_q4_tiles(unsigned m, unsigned k, unsigned n, bool allow_single = false) {
-        const auto mode = std::getenv("KS_VISION_MPP");
         return ((allow_single && m == 64) || (m >= 1024 && m % 512 == 0)) && (k == 4096 || k == 12288) &&
-               (n == 4096 || n == 12288) && (!mode || *mode == '1') && !std::getenv("KS_VISION_TILE");
+               (n == 4096 || n == 12288) && vision_mpp(true) && vision_tile().empty();
     }
     void q4_tile(const char* kernel, View x, const ProjectionWeight& w, View y, unsigned m, unsigned k, unsigned n,
                  View gate = {}, unsigned offset = 0) {
@@ -498,8 +497,7 @@ struct ImageTensor : VisionTensor {
                    gate->length() / 2 >= size_t(offset) + n && w.offset % 4 == 0 && w.offset <= w.view->length() &&
                    size_t(n) * k <= (w.view->length() - w.offset) / 2,
                "Gated projection extent");
-        const auto mode = std::getenv("KS_VISION_MPP");
-        if (m % 256 == 0 && (!mode || *mode == '1') && !std::getenv("KS_VISION_TILE") && x.storage != input.storage &&
+        if (m % 256 == 0 && vision_mpp(true) && vision_tile().empty() && x.storage != input.storage &&
             x.storage != gate.storage && x.storage != w.view.storage) {
             const unsigned cols = k == 4096 ? 64 : 32;
             run(k == 4096 ? "tensor_gated_mpp4096" : "tensor_gated_mpp12288",
@@ -551,9 +549,8 @@ struct ImageTensor : VisionTensor {
         };
         ensure(m && k && n && x && size_t(m) * k <= x->length() / 2 && valid(gate) && valid(up),
                "SwiGLU projection extent");
-        const auto mode = std::getenv("KS_VISION_MPP");
-        if (k == 4096 && m % 256 == 0 && n % 32 == 0 && n >= 4096 && (!mode || *mode == '1') &&
-            !std::getenv("KS_VISION_TILE") && size_t(m) * n <= UINT32_MAX &&
+        if (k == 4096 && m % 256 == 0 && n % 32 == 0 && n >= 4096 && vision_mpp(true) &&
+            vision_tile().empty() && size_t(m) * n <= UINT32_MAX &&
             up.offset / 2 + size_t(n) * k <= UINT32_MAX) {
             auto y = temp(size_t(m) * n * 2);
             run("tensor_swiglu_mpp4096",

@@ -308,10 +308,13 @@ namespace {
         });
     }
 
-    void autoencoder(const Container& c, bool mlx) {
+    void autoencoder(const Container& c, bool mlx, QuantizationPlan* plan) {
         auto conv = [&](const string& name, U out, U in, U k = 3) {
             tensor(c, name + ".weight", mlx ? Shape{out, k, k, in} : Shape{out, in, k, k}, DType::f32);
             tensor(c, name + ".bias", {out}, DType::f32);
+            if (plan) {
+                plan->vae[name + ".weight"] = "ohwi";
+            }
         };
         auto norm = [&](const string& name, U channels, bool attention = false) {
             tensor(c,
@@ -320,6 +323,9 @@ namespace {
                    : attention ? Shape{channels, 1, 1}
                                : Shape{channels, 1, 1, 1},
                    DType::f32);
+            if (plan) {
+                plan->vae[name + ".gamma"] = "flatten";
+            }
         };
         auto residual = [&](const string& b, U in, U out) {
             norm(b + "norm1", in);
@@ -353,7 +359,14 @@ namespace {
                 }
                 // Still images only use spatial resampling.
                 if (i < 4) {
-                    conv(block + (up ? "upsampler." : "downsampler.") + "resample.1", channels, channels);
+                    const auto sampler = block + (up ? "upsampler." : "downsampler.");
+                    conv(sampler + "resample.1", channels, channels);
+                    // Preserve the optional video weights in official snapshots.
+                    const auto time = sampler + "time_conv.weight";
+                    if (plan && (up ? i < 3 : i > 0) && c.tensors.contains(time) &&
+                        c.tensors.at(time).shape.size() == 4) {
+                        plan->vae[time] = "ohwi";
+                    }
                 }
             }
             norm(prefix + "norm_out", channels);
@@ -365,20 +378,20 @@ namespace {
 void Weights::validate_tensors(QuantizationPlan* plan) const {
     if (plan) {
         check(!mlx && !panels && !direct_mma, "Quantization requires unpacked BF16");
-        plan->clear();
+        *plan = {};
     }
     auto projection = [&](const Container& c, const string& base, U n, U k, bool quantized, bool embedding = false) {
         validate_projection(c, base, n, k, quantized, embedding);
         if (plan && k % 64 == 0) {
-            (*plan)[&c == &text ? "text_encoder" : "transformer"][base + ".weight"] = embedding;
+            plan->matrices[&c == &text ? "text_encoder" : "transformer"][base + ".weight"] = embedding;
         }
     };
     encoder(text, mlx, projection);
     denoiser(dit, mlx, panels, direct_mma, projection);
     if (plan && text.tensors.contains("lm_head.weight")) {
-        (*plan)["text_encoder"]["lm_head.weight"] = true;
+        plan->matrices["text_encoder"]["lm_head.weight"] = true;
     }
-    autoencoder(vae, mlx);
+    autoencoder(vae, mlx, plan);
     // Optional MLX matrices (e.g. lm_head) may be omitted. If present as
     // packed weights, they still need a complete affine representation.
     if (mlx) {

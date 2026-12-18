@@ -34,6 +34,23 @@ def verify(path, dimensions, profile):
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     source = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=4"]
+    raster = base / "frame.png"
+    run(*source, "-frames:v", "1", raster)
+    env = dict(os.environ, KS_VISION_AUDIT="1")
+    env.pop("KS_VISION_FORCE_UPLOAD", None)
+    for flag in (None, "0", "10", "1"):
+        image = base / f"frame-{flag}.png"
+        image.write_bytes(raster.read_bytes())
+        flags = {} if flag is None else {"KS_VISION_FORCE_UPLOAD": flag}
+        result = subprocess.run([exe, "--media-worker", "decode", image, "image", "0", "-1", "auto", "4", "4"],
+                                env=env | flags, capture_output=True, text=True, timeout=45, check=True)
+        patches = Path(f"{image}.patches").read_bytes()
+        uploaded = next(int(line.split("=")[1]) for line in result.stderr.splitlines()
+                        if line.startswith("vision uploaded_bytes="))
+        if flag is None:
+            baseline = patches
+        assert patches == baseline and patches
+        assert (uploaded > 0 if flag == "1" else uploaded == 0), (flag, uploaded)
     sparse = base / "sparse.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=1:duration=3", "-c:v", "libx264", sparse)
     for mode, slots in [("auto", [0, 1, 1, 2, 2]), ("paired", [0, 1, 2])]:

@@ -22,8 +22,14 @@ for mode in ${KS_TEST_PREFIX_MODES:-live cold ram ssd}; do
         ram) ram=512 ;;
         ssd) disk=512 ;;
     esac
-    unset KS_VISION_AUDIT KS_VISION_AUDIT_DIR
+    unset KS_VISION_AUDIT KS_VISION_AUDIT_DIR KS_VISION_AUDIT_BY_SLOT
+    audit_file="$work/output.f32"
     if [ "$mode" != live ]; then export KS_VISION_AUDIT=1 KS_VISION_AUDIT_DIR="$work"; fi
+    # These legacy audit flags are presence-based, including a literal zero.
+    if [ "$mode" = ram ]; then
+        export KS_VISION_AUDIT=0 KS_VISION_AUDIT_BY_SLOT=0
+        audit_file="$work/output.0.f32"
+    fi
     "$exe" serve --video --sessions 1 --cache-ram-mib "$ram" --cache-ssd-mib "$disk" >"$work/log" 2>&1 &
     pid=$!
     until grep -q 'KernStride http' "$work/log"; do kill -0 "$pid"; sleep .2; done
@@ -99,9 +105,9 @@ PYTHON
         echo "$mode $run cached=$cached inputs=$inputs"
         test "$cached" -eq "$expected"
         if [ "$mode" != live ]; then
-            test "$(wc -c <"$work/output.f32")" -eq $((248320 * 4))
-            if [ -f "$work/reference" ]; then cmp "$work/reference" "$work/output.f32"; fi
-            mv "$work/output.f32" "$work/reference"
+            test "$(wc -c <"$audit_file")" -eq $((248320 * 4))
+            if [ -f "$work/reference" ]; then cmp "$work/reference" "$audit_file"; fi
+            mv "$audit_file" "$work/reference"
         fi
         if [ "$mode" = ssd ] && [ "$expected" = 0 ]; then
             publications=1

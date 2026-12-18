@@ -267,7 +267,9 @@ int main(int argc, char** argv) {
                     std::cout << ' ' << inventory_id(files);
                 }
                 if (planning) {
-                    std::cout << '\n' << serialize(ks::j::value_from(plan));
+                    auto description = ks::j::value_from(plan.matrices);
+                    description.as_object()["vae"] = ks::j::value_from(plan.vae);
+                    std::cout << '\n' << serialize(description);
                 }
                 std::cout << '\n';
             } else if (publish) {

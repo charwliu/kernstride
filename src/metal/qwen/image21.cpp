@@ -687,7 +687,7 @@ namespace {
             if (auto mode = std::getenv("KS_IMAGE_VAE_PREFETCH"); mode && string_view(mode) == "0") {
                 return;
             }
-            if (auto audit = std::getenv("KS_IMAGE_VAE_AUDIT"); audit && string_view(audit) == "ordered") {
+            if (auto audit = std::getenv("KS_IMAGE_VAE_AUDIT"); !reference.empty() && audit && string_view(audit) == "ordered") {
                 return;
             }
             auto start = Clock::now();
@@ -1489,6 +1489,16 @@ namespace {
     };
     image::Plan prepare_image(shared_ptr<Checkpoint> checkpoint, const QwenTokenizer& tok,
                               kernstride::ImageEditingRequest request, bool editing) {
+        auto selector = [](const char* name, initializer_list<string_view> allowed) {
+            if (const auto value = std::getenv(name)) {
+                check(find(allowed.begin(), allowed.end(), string_view(value)) != allowed.end(),
+                      string("Invalid ") + name);
+            }
+        };
+        selector("KS_IMAGE_DOT32", {"off", "k", "kq", "qkv", "qkvo", "mlp0", "down0", "mlp", "all", "dit",
+                                    "dit_input", "dit_proj", "dit_mlp", "dit_reduce"});
+        selector("KS_IMAGE_BF16_EXP", {"0", "1"});
+        selector("KS_IMAGE_ORDERED_MMA", {"0", "1"});
         ImageGenerationRequest q{std::move(request), {}};
         auto edit = editing ? &q : nullptr;
         auto& model = *checkpoint;
