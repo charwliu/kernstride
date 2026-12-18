@@ -199,9 +199,18 @@ namespace {
         ensure(optional || result.data(), "Missing movie box");
         return result;
     }
+    struct PixelAspect {
+        uint64_t horizontal = 0, vertical = 0;
+
+        bool operator==(PixelAspect other) const {
+            return bool(horizontal) == bool(other.horizontal) &&
+                   horizontal * other.vertical == other.horizontal * vertical;
+        }
+    };
     // AVFoundation may silently discard an invalid clap and report the full
     // coded frame. Validate the selected track before trusting that fallback.
-    void validate_apertures(Bytes table) {
+    PixelAspect sample_geometry(Bytes table) {
+        PixelAspect aspect;
         auto descriptions = child(table, "stsd");
         const auto count = field(descriptions, 4);
         size_t seen = 0;
@@ -216,6 +225,17 @@ namespace {
                 ensure(length <= extensions.size(), "Short video colour table");
                 extensions.remove_prefix(length);
             }
+            // pasp fields are unsigned. AVFoundation can silently substitute
+            // the bitstream aspect if either spacing exceeds INT32_MAX.
+            PixelAspect spacing;
+            if (auto pasp = child(extensions, "pasp", true); pasp.data()) {
+                ensure(pasp.size() == 8, "Invalid pixel aspect size");
+                const auto h = field(pasp, 0), v = field(pasp, 4);
+                if (h && v)
+                    spacing = {h, v};
+            }
+            ensure(seen == 1 || spacing == aspect, "Variable pixel aspect");
+            aspect = spacing;
             auto clap = child(extensions, "clap", true);
             if (!clap.data())
                 return;
@@ -231,7 +251,8 @@ namespace {
                        "Invalid clean aperture");
             }
         });
-        ensure(seen == count, "Invalid video sample description count");
+        ensure(seen && seen == count, "Invalid video sample description count");
+        return aspect;
     }
     struct EditClock {
         int64_t start = 0, length = 0, source = 0;
@@ -310,6 +331,8 @@ namespace {
         return anchors;
     }
     struct VideoClock {
+        PixelAspect aspect;
+        CGSize trackSize{};
         std::vector<FragmentAnchor> anchors;
         bool hybrid = false, hasDependencies = false;
 
@@ -351,7 +374,9 @@ namespace {
             ensure(!found, "Duplicate video track");
             found = true;
             auto table = child(child(child(trak, "mdia"), "minf"), "stbl");
-            validate_apertures(table);
+            clocks.aspect = sample_geometry(table);
+            const size_t pos = version ? 88 : 76;
+            clocks.trackSize = CGSizeMake(field(header, pos) / 65536., field(header, pos + 4) / 65536.);
             clocks.hasDependencies = child(table, "sdtp", true).data();
             if (fragmented)
                 clocks.anchors = fragment_anchors(data, trak, track, clocks.hybrid);
@@ -601,6 +626,7 @@ namespace {
         const auto mediaScale = track.naturalTimeScale;
         // Match the generator's clean aperture and pixel aspect correction before rotation.
         ensure(track.formatDescriptions.count > 0, "Missing video format");
+        bool aspectOverride = false;
         CGSize display = CGSizeZero, unscaled = CGSizeZero;
         CGRect aperture = CGRectZero, frame = CGRectZero;
         for (id item in track.formatDescriptions) {
@@ -608,11 +634,16 @@ namespace {
             auto coded = CMVideoFormatDescriptionGetDimensions(format);
             bounds(coded.width, coded.height);
             auto dimensions = CMVideoFormatDescriptionGetPresentationDimensions(format, true, true);
+            auto clean = CMVideoFormatDescriptionGetPresentationDimensions(format, false, true);
+            bounds(clean.width, clean.height);
+            if (auto aspect = clocks.aspect; aspect.horizontal) {
+                const auto width = clean.width * aspect.horizontal / aspect.vertical;
+                aspectOverride |= dimensions.width != width;
+                dimensions.width = width;
+            }
             bounds(dimensions.width, dimensions.height);
             ensure(CGSizeEqualToSize(display, CGSizeZero) || CGSizeEqualToSize(display, dimensions),
                    "Variable presentation dimensions");
-            auto clean = CMVideoFormatDescriptionGetPresentationDimensions(format, false, true);
-            bounds(clean.width, clean.height);
             ensure(CGSizeEqualToSize(unscaled, CGSizeZero) || CGSizeEqualToSize(unscaled, clean),
                    "Variable video aperture");
             const auto rect = CMVideoFormatDescriptionGetCleanAperture(format, true);
@@ -641,7 +672,8 @@ namespace {
         const bool hdr = [track hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
         // Decode the same coded raster for MOV and MP4. Apply clean aperture
         // and pixel aspect once, independent of the container's track size.
-        const bool encoded = !CGRectEqualToRect(frame, aperture) || !CGSizeEqualToSize(display, unscaled);
+        const bool encoded = aspectOverride || !CGSizeEqualToSize(clocks.trackSize, frame.size) ||
+                             !CGRectEqualToRect(frame, aperture) || !CGSizeEqualToSize(display, unscaled);
         const bool applyTransform = orthogonal && !encoded;
         if (applyTransform)
             unscaled = extent(unscaled);

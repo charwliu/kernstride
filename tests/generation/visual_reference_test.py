@@ -119,7 +119,8 @@ class VisualReferenceTests(unittest.TestCase):
             with patch("subprocess.run", return_value=partial), self.assertRaisesRegex(ValueError, "media_invalid"):
                 probe_data("broken.mp4")
 
-    def test_probe_counts_before_edits(self):
+    @patch("visual_sampling.sample_geometry", return_value=(None, None))
+    def test_probe_counts_before_edits(self, geometry):
         from visual_sampling import probe_data
         packets = dict(streams=[dict(nb_frames="6", nb_read_packets="6")])
         stream = dict(id="0x2", time_base="1/10")
@@ -129,6 +130,7 @@ class VisualReferenceTests(unittest.TestCase):
               patch("visual_sampling.read_edits", return_value=(Fraction(1, 5), [(Fraction(1, 5), 2, 1)])) as edits):
             self.assertEqual(probe_data("edited.mov"), (stream, ([2, 3], [0, 100000], 200000)))
             edits.assert_called_once_with("edited.mov", 2)
+            geometry.assert_called_once_with("edited.mov", 2)
             for call in read.call_args_list:
                 self.assertIn("-ignore_editlist", call.args)
         packets["streams"][0]["nb_read_packets"] = "5"
@@ -660,6 +662,40 @@ class VisualReferenceTests(unittest.TestCase):
         self.assertEqual(timeline(range(72000), Fraction(1, 120), Fraction(1), [])[0], list(range(120)))
         with self.assertRaisesRegex(ValueError, "frame count"):
             timeline(range(72001), Fraction(1, 120), Fraction(1), [])
+
+    def test_video_sample_descriptions(self):
+        from visual_edits import sample_geometry
+
+        def box(kind, payload):
+            return struct.pack(">I4s", len(payload)+8, kind) + payload
+
+        def track(number, count, entries):
+            tkhd = box(b"tkhd", bytes(12) + struct.pack(">I", number))
+            stsd = box(b"stsd", struct.pack(">II", 0, count) + entries)
+            return box(b"trak", tkhd + box(b"mdia", box(b"minf", box(b"stbl", stsd))))
+
+        header = bytes(24) + struct.pack(">HH", 160, 128) + bytes(46)
+        rgb = header + struct.pack(">HH", 24, 65535)
+        indexed = header + struct.pack(">HH", 8, 0) + bytes(16)
+        crop = box(b"clap", struct.pack(">4IiIiI", 40, 1, 96, 1, -1, 2, 0, 1))
+        wide = box(b"pasp", struct.pack(">II", 2**32-2, 2**31-1))
+        short = box(b"pasp", struct.pack(">II", 2, 1))
+        first = box(b"apcn", rgb + crop + wide)
+        second = box(b"png ", indexed + crop + short)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sample.mov"
+
+            def read(count, entries):
+                path.write_bytes(box(b"moov", track(1, 0, b"") + track(2, count, entries)))
+                return sample_geometry(path, 2)
+
+            self.assertEqual(read(2, first+second), ((40, 96, Fraction(-1, 2), 0), 2))
+            with self.assertRaisesRegex(ValueError, "description count"):
+                read(1, first+second)
+            for payload in (rgb+short, rgb+crop+short+wide, rgb+crop+box(b"pasp", bytes(7)),
+                            rgb+crop+box(b"pasp", struct.pack(">II", 1, 2)), indexed[:-1], rgb[:-1]):
+                with self.assertRaisesRegex(ValueError, "media_invalid"):
+                    read(2, first+box(b"jpeg", payload))
 
     def test_edit_boxes(self):
         from visual_edits import read_edits

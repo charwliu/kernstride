@@ -21,7 +21,7 @@ def boxes(data, start, end, kind):
             size = end-start
         if not header <= size <= end-start:
             raise ValueError("media_invalid: invalid box size")
-        if name == kind:
+        if kind is None or name == kind:
             yield start+header, start+size
         start += size
 
@@ -56,29 +56,67 @@ def video_track(data, movie, track_id):
     return tracks[0]
 
 
-def clean_aperture(path, track_id, tag):
-    """Read exact clap dimensions. FFprobe rounds crop margins to whole pixels."""
+def entry_geometry(data, start, end):
+    """Read VisualSampleEntry extensions, skipping a private QuickTime palette."""
+    if end-start < 78:
+        raise ValueError("media_invalid: short video sample entry")
+    width, height = struct.unpack_from(">HH", data, start+24)
+    depth, palette = struct.unpack_from(">HH", data, start+74)
+    start += 78
+    if depth <= 8 and not palette:
+        if end-start < 8:
+            raise ValueError("media_invalid: short colour table")
+        last, = struct.unpack_from(">H", data, start+6)
+        start += 8 + 8*(last+1)
+        if start > end:
+            raise ValueError("media_invalid: incomplete colour table")
+
+    # FFprobe can normalize unsigned spacing through a signed rational.
+    aspect = None
+    pasp = child(data, (start, end), b"pasp", optional=True)
+    if pasp:
+        if pasp[1]-pasp[0] != 8:
+            raise ValueError("media_invalid: pixel aspect size")
+        h, v = struct.unpack_from(">II", data, pasp[0])
+        if h and v:
+            aspect = Fraction(h, v)
+
+    clap = child(data, (start, end), b"clap", optional=True)
+    if not clap:
+        return None, aspect
+    if clap[1]-clap[0] != 32:
+        raise ValueError("media_invalid: clean aperture size")
+    fields = struct.unpack_from(">4IiIiI", data, clap[0])
+    if not all(fields[1::2]):
+        raise ValueError("media_invalid: clean aperture denominator")
+    aperture = tuple(Fraction(n, d) for n, d in zip(fields[::2], fields[1::2]))
+    w, h, dx, dy = aperture
+    if not w or not h or w + 2*abs(dx) > width or h + 2*abs(dy) > height:
+        raise ValueError("media_invalid: invalid clean aperture")
+    return aperture, aspect
+
+
+def sample_geometry(path, track_id):
+    """Read all descriptions of the selected video track regardless of codec tag."""
     with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
         movie = child(data, (0, len(data)), b"moov")
         track = video_track(data, movie, track_id)
         table = child(data, child(data, child(data, track, b"mdia"), b"minf"), b"stbl")
         start, end = child(data, table, b"stsd")
-        apertures = set()
-        for a, z in boxes(data, start+8, end, tag.encode("ascii")):
-            # VisualSampleEntry has a 78-byte fixed prefix before its boxes.
-            clap = child(data, (a+78, z), b"clap", optional=True)
-            if not clap:
-                apertures.add(None)
-                continue
-            if clap[1]-clap[0] != 32:
-                raise ValueError("media_invalid: clean aperture size")
-            fields = struct.unpack_from(">4IiIiI", data, clap[0])
-            if not all(fields[1::2]):
-                raise ValueError("media_invalid: clean aperture denominator")
-            apertures.add(tuple(Fraction(n, d) for n, d in zip(fields[::2], fields[1::2])))
-        if len(apertures) > 1:
-            raise ValueError("media_invalid: variable clean aperture")
-        return next(iter(apertures), None)
+        if end-start < 8:
+            raise ValueError("media_invalid: short sample description table")
+        count, = struct.unpack_from(">I", data, start+4)
+        geometry = None
+        seen = 0
+        for a, z in boxes(data, start+8, end, None):
+            current = entry_geometry(data, a, z)
+            if geometry is not None and current != geometry:
+                raise ValueError("media_invalid: variable sample geometry")
+            geometry = current
+            seen += 1
+        if not seen or seen != count:
+            raise ValueError("media_invalid: sample description count")
+        return geometry
 
 
 def read_edits(path, track_id):

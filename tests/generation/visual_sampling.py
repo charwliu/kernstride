@@ -3,7 +3,7 @@ from fractions import Fraction
 import json
 import subprocess
 
-from visual_edits import clean_aperture, fragment_clock, read_edits, timeline
+from visual_edits import fragment_clock, read_edits, sample_geometry, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -111,16 +111,16 @@ def probe_data(path):
         raise ValueError("media_limit: frame count")
     # FFmpeg's edited clock may discard preroll, renumber frames and snap
     # the first visible PTS to zero. Map raw presentation ticks independently.
-    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,width,height,sample_aspect_ratio,codec_tag_string"
+    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,width,height,sample_aspect_ratio"
                          ":stream_side_data=displaymatrix,crop_left,crop_right,crop_top,crop_bottom", "-ignore_editlist", "1")
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
     duration, edits = read_edits(path, track_id)
-    tag = stream.get("codec_tag_string")
-    if tag in ("avc1", "avc3", "hvc1", "hev1", "av01", "vp09", "mp4v"):
-        aperture = clean_aperture(path, track_id, tag)
-        if aperture:
-            stream["clean_aperture"] = aperture
+    aperture, aspect = sample_geometry(path, track_id)
+    if aperture:
+        stream["clean_aperture"] = aperture
+    if aspect:
+        stream["sample_aspect_ratio"] = f"{aspect.numerator}:{aspect.denominator}"
     frames = data.get("frames", [])
     if not frames or any("pts" not in frame for frame in frames):
         raise ValueError("media_invalid: missing presentation clock")

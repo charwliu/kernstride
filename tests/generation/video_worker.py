@@ -1,4 +1,5 @@
 """Run with a Metal build directory and ffmpeg with libx264 and libx265, NumPy and Pillow."""
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 from visual_edits import boxes, child, read_edits
-from visual_reference import fixture_plan, verify_clip
+from visual_reference import clip_frames, fixture_plan, verify_clip
 from visual_sampling import probe
 
 exe = Path(sys.argv[1]).resolve() / "kernstride"
@@ -49,7 +50,7 @@ def decoded_planes(clip, slots):
 def check_clean_aperture(base):
     from visual_sampling import display_size, probe_data
 
-    def aperture(source, path, width, height, x, y, fit=False):
+    def aperture(source, path, width, height, x, y, fit=False, tag=b"avc1"):
         data = bytearray(source.read_bytes())
         parents = []
         box = (0, len(data))
@@ -61,8 +62,9 @@ def check_clean_aperture(base):
             header, _ = child(data, parents[1], b"tkhd")
             assert data[header] == 0
             struct.pack_into(">II", data, header+76, width << 16, height << 16)
-        parents.append(child(data, (box[0]+8, box[1]), b"avc1"))
-        extra = struct.pack(">I4s4IiIiI", 40, b"clap", width, 1, height, 1, x, 1, y, 1)
+        parents.append(child(data, (box[0]+8, box[1]), tag))
+        extra = struct.pack(">I4s4IiIiI", 40, b"clap", width.numerator, width.denominator, height, 1,
+                            x.numerator, x.denominator, y, 1)
         for start, stop in parents:
             struct.pack_into(">I", data, start-8, stop-start+8+len(extra))
         data[stop:stop] = extra
@@ -77,10 +79,23 @@ def check_clean_aperture(base):
         assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
         return decoded_planes(path, plan[4])
 
+    def reject(path):
+        for stage, grid in (("probe", []), ("decode", ["4", "4"])):
+            failed = subprocess.run([exe, "--media-worker", stage, path, "video", "0", "-1", "paired", *grid],
+                                    capture_output=True, text=True, timeout=10)
+            assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), (path, failed)
+        try:
+            probe(path, True)
+        except ValueError as error:
+            assert "media_invalid" in str(error)
+        else:
+            raise AssertionError(f"invalid clean aperture accepted: {path}")
+
     # Match a physical, lossless crop. Use luma only so chroma interpolation
     # at the border cannot vary between the two independent encodes.
-    source = ("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x128:rate=7",
-              "-frames:v", "12", "-c:v", "libx264", "-qp", "0", "-g", "1")
+    pattern = ("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x128:rate=7",
+               "-frames:v", "12")
+    source = (*pattern, "-c:v", "libx264", "-qp", "0", "-g", "1")
     for sar, size in (("1/1", (128, 96)), ("3/2", (192, 96))):
         full = base / f"coded-{size[0]}.mp4"
         run(*source, "-vf", f"hue=s=0,setsar={sar}", full)
@@ -129,16 +144,68 @@ def check_clean_aperture(base):
         fields[index] = value
         struct.pack_into(">4IiIiI", raw, payload, *fields)
         invalid.write_bytes(raw)
-        for stage, grid in (("probe", []), ("decode", ["4", "4"])):
-            failed = subprocess.run([exe, "--media-worker", stage, invalid, "video", "0", "-1", "paired", *grid],
-                                    capture_output=True, text=True, timeout=10)
-            assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), (fields, failed)
+        reject(invalid)
+
+    # QuickTime video descriptions share the same geometry even for tags
+    # outside the usual MP4 codec set (including the space in "png ").
+    for codec, tag in (("prores_ks", b"apcn"), ("mjpeg", b"jpeg"), ("png", b"png ")):
+        movie = base / f"{codec}.mov"
+        run(*pattern, "-c:v", codec, *(["-profile:v", "2"] if tag == b"apcn" else []), movie)
+        folder = base / codec
+        folder.mkdir()
+        path = folder / "clip.mp4"
+        for width in (0, 161):
+            aperture(movie, path, width, 96, 0, 0, tag=tag)
+            reject(path)
+        for width, x, expected in ((Fraction(509, 4), Fraction(1, 2), 127), (Fraction(511, 4), 0, 128)):
+            aperture(movie, path, width, 96, x, 0, tag=tag)
+            assert display_size(probe_data(path)[0]) == (expected, 96)
+            plan = json.loads(run(exe, "--media-worker", "probe", path, "video", "0", "-1", "paired").stdout)
+            assert plan[:2] == [expected, 96]
+        if codec == "png":
+            continue  # No platform PNG video decoder required for metadata checks.
+        aperture(movie, path, 128, 96, 0, 0, tag=tag)
+        centered_path = folder / "centered.mov"
+        centered_path.write_bytes(path.read_bytes())
+        centered = decode(centered_path, (128, 96))
+        with tempfile.TemporaryDirectory() as tmp:
+            for frame in clip_frames(folder, 12, Path(tmp)):
+                (folder / frame.name).write_bytes(frame.read_bytes())
+        verify_clip(folder, 12)
+        aperture(movie, path, 128, 96, Fraction(1, 2), 0, tag=tag)
+        assert decode(path, (128, 96)) != centered
         try:
-            probe(invalid, True)
+            verify_clip(folder, 12)
         except ValueError as error:
-            assert "media_invalid" in str(error)
+            assert "clip frame" in str(error)
         else:
-            raise AssertionError(f"invalid clean aperture accepted: {fields}")
+            raise AssertionError(f"accepted a half-pixel shift for {codec}")
+
+    # Leave the AVC bitstream at 3:2. Equivalent unsigned container ratios
+    # must produce the same pixels, even when the platform falls back to 3:2.
+    data = bytearray((base / "coded-192.mp4").read_bytes())
+    box = (0, len(data))
+    for kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"):
+        box = child(data, box, kind)
+    a, z = child(data, (box[0]+8, box[1]), b"avc1")
+    pos, _ = child(data, (a+78, z), b"pasp")
+    for ratio, variants in (
+        ((3, 2), [(0, 1), (1, 0), (0, 0), None]),
+        ((1, 1), [(2**31, 2**31), (2**32-1, 2**32-1)]),
+        ((2, 1), [(2**31, 2**30)]),
+        ((1, 2), [(2**30, 2**31)]),
+    ):
+        size = (160*ratio[0]//ratio[1], 128)
+        for spacing in [ratio, *variants]:
+            path = base / f"aspect-{ratio}-{spacing}.mp4"
+            data[pos-4:pos] = b"pasp" if spacing else b"free"
+            struct.pack_into(">II", data, pos, *(spacing or ratio))
+            path.write_bytes(data)
+            planes = decode(path, size)
+            if spacing == ratio:
+                baseline = planes
+            else:
+                assert planes == baseline, spacing
 
     large = base / "large-coded.mp4"
     run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",
