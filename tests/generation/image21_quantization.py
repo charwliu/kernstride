@@ -1,13 +1,17 @@
 """CPU regression for the offline Qwen-Image-2.1 quantizer."""
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
+from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from quantize_image21 import fit, statistics
+from quantize_image21 import component, fit, main, statistics
 
 
 class ImageQuantization(unittest.TestCase):
@@ -43,6 +47,118 @@ class ImageQuantization(unittest.TestCase):
             path.write_text("proj 3 nan 0\n")
             with self.assertRaises(ValueError):
                 statistics([path])
+
+
+    def test_invalid_calibration(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "moments.tsv"
+            for line in ("", "a 1 ", "a 1_0 1", "a +2 1", "a 1 1oops", "a 1 -1",
+                         "a 0 1", "a 18446744073709551616 1", "a 1 1 2\na 1 3",
+                         "a 1 3\na 1 1 2", "a 1 3e38\na 1 3e38"):
+                with self.subTest(line=line), self.assertRaises(ValueError):
+                    p.write_text(line)
+                    statistics([p])
+
+    def test_nonfinite_fit(self):
+        for x in (float("nan"), float("inf"), 3e38):
+            with self.subTest(x=x), self.assertRaises(ValueError):
+                fit(torch.tensor([[x, -x] * 32]), torch.ones(64))
+
+
+class Checkpoint(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.src = self.root / "source"
+        self.dst = self.root / "output"
+        self.dst.mkdir()
+        self.w = torch.randn(4, 64, generator=torch.Generator().manual_seed(7)).bfloat16()
+
+    def destination(self, i):
+        dest = self.root / str(i)
+        dest.mkdir()
+        return dest
+
+    def fixture(self, shards, name="transformer", config=None):
+        folder = self.src / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "config.json").write_text(json.dumps(config or {}))
+        index = folder / "diffusion_pytorch_model.safetensors.index.json"
+        mapping = {}
+        for i, tensors in enumerate(shards):
+            filename = "diffusion_pytorch_model.safetensors" if name == "vae" else f"s{i}.safetensors"
+            save_file(tensors, folder / filename)
+            mapping.update(dict.fromkeys(tensors, filename))
+        index.write_text(json.dumps({"weight_map": mapping}))
+        return index
+
+    def test_index(self):
+        index = self.fixture([{"a.weight": self.w}, {"b.weight": self.w}])
+        for i, mapping in enumerate(({}, {"a.weight": "../s0.safetensors"}, {"missing": "s0.safetensors"},
+                                     {"a.weight": "s1.safetensors", "b.weight": "s0.safetensors"})):
+            index.write_text(json.dumps({"weight_map": mapping}))
+            with self.subTest(mapping=mapping), self.assertRaisesRegex(ValueError, "shard|Shard"):
+                component(self.src, self.destination(i), "transformer", {})
+
+    def test_duplicate_shards(self):
+        self.fixture([{"a": self.w, "dup": self.w.clone()}, {"dup": self.w}])
+        with self.assertRaisesRegex(ValueError, "disagreement"):
+            component(self.src, self.dst, "transformer", {})
+
+    def test_renamed_and_generated_keys(self):
+        for i, key in enumerate(("modulation.0.weight", "modulation.0.scales", "modulation.0.biases")):
+            self.fixture([{"modulation.1.weight": self.w}, {key: self.w}])
+            stats = {k: torch.ones(64) for k in ("modulation.0", "modulation.1")}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Duplicate output"):
+                component(self.src, self.destination(i), "transformer", stats)
+
+    def test_layout(self):
+        for i, key in enumerate(("kernstride_dit_layout", "kernstride_mlp_layout", "quantization", "mlx_format")):
+            self.fixture([{"a": self.w}], config={key: True})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "unquantized"):
+                component(self.src, self.destination(i), "transformer", {})
+
+    def test_source_values(self):
+        for i, (name, key, x) in enumerate((
+            ("vae", "conv.weight", self.w),
+            ("vae", "conv.weight", self.w.float() * float("inf")),
+            ("transformer", "norm.weight", self.w[0].float()),
+            ("transformer", "proj.weight", self.w.float()),
+            ("transformer", "proj.weight", self.w * float("nan")),
+            ("transformer", "norm.weight", self.w[0] * float("nan")),
+        )):
+            self.fixture([{key: x}], name)
+            with self.subTest(key=key, i=i), self.assertRaisesRegex(ValueError, "dtype|Non-finite"):
+                component(self.src, self.destination(i), name, {"proj": torch.ones(64)})
+
+    def test_uniform_embeddings(self):
+        keys = ("model.language_model.embed_tokens", "model.visual.pos_embed", "lm_head")
+        self.fixture([{k + ".weight": self.w.clone() for k in keys}])
+        component(self.src, self.dst, "transformer", {k: torch.arange(64).float() for k in keys})
+        actual = load_file(next((self.dst / "transformer").glob("*.safetensors")))
+        expected = fit(self.w, torch.ones(64))
+        for key, value in actual.items():
+            self.assertTrue(torch.equal(value, expected[("weight", "scales", "biases").index(key.split(".")[-1])]))
+
+    def test_no_publication_after_failed_validation(self):
+        for folder in ("processor", "scheduler"):
+            (self.src / folder).mkdir(parents=True)
+        (self.src / "model_index.json").write_text("{}")
+        moments = self.root / "m"
+        moments.write_text("a 1 1")
+        output = self.root / "new"
+        failure = subprocess.CalledProcessError(1, "validator")
+        for results in ([failure], [None, failure]):
+            with patch.object(sys, "argv", ["quantize", str(self.src), str(output), str(moments),
+                                            "--validator", "validator"]), \
+                    patch("quantize_image21.component", return_value={}) as convert, \
+                    patch("quantize_image21.subprocess.run", side_effect=results) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    main()
+                self.assertEqual([c.args[0][1] for c in run.call_args_list], ["--check-bf16", "--check-mlx"][:len(results)])
+                self.assertEqual(convert.call_count, 3 if len(results) == 2 else 0)
+                self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

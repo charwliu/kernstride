@@ -509,7 +509,9 @@ DiT 去噪的默认密集注意力内核 `dense4` 每组处理 4 条查询，按
 
 仅在显式设置 `KS_IMAGE_MMA=1` 且密集查询行数为 32 的倍数时，实验路径使用 Metal Performance Primitives（MPP）矩阵乘。每个线程组内的 4 个 SIMD 组各处理 8 行查询，按 32 行一块先计算条件 KV，再计算图像 KV。完整块直接按行跨度读取设备缓冲区，只有不足 32 行的条件尾块才暂存到线程组内存并掩掉无效行。QK 用 BF16 输入和 FP32 累加，PV 直接使用 FP32 概率和 BF16 的 V，以 FP32 累加，最终写回 BF16。QK 累加和分块 softmax 的归约顺序与 `dense4` 不同，不能用这条路径替代默认路径做逐位回归。
 
-[离线量化工具](../tools/quantize_image21.py) 从官方 BF16 分片生成混合精度快照。先用真实文生图和编辑请求采集输入通道平方和。至少包含一次编辑以覆盖视觉编码器。下例假设 `MODEL` 是官方模型目录，输出目录均不存在。量化工具依赖 Python、PyTorch、NumPy 和 safetensors，推理本身不需要这些依赖。
+[离线量化工具](../tools/quantize_image21.py) 从官方 BF16 分片生成混合精度快照。先用真实文生图和编辑请求采集输入通道平方和。至少包含一次编辑以覆盖视觉编码器。下例假设 `MODEL` 是官方模型目录，输出目录均不存在。量化工具依赖 Python、PyTorch、NumPy、safetensors 和同版本的 `ks_pack_image21`。省略 `--validator` 时依次查找仓库的 `build`、`cmake-build-release` 和 PATH。推理本身不需要这些依赖。
+
+量化前用 `--check-bf16` 检查未打包的官方快照，在临时目录中完成写入后再用 `--check-mlx` 复核目标快照，两次均检查配置、权重和处理器词表。分片必须与指定索引逐键一致，重命名及生成量化系数时不得覆盖其他张量。文本、视觉和 DiT 源张量要求 BF16，VAE 要求 FP32。校准文件每行依次为矩阵名、正十进制行数和非空的逐通道平方和。同名记录必须等宽，各项及累计值均须有限。词嵌入、视觉位置表及语言输出头固定使用均匀权重。
 
 ```sh
 KS_IMAGE_CALIBRATE=1 kernstride image generate "$MODEL" --prompt "窗台上的橘猫" \
@@ -520,7 +522,8 @@ KS_IMAGE_CALIBRATE=1 kernstride image edit "$MODEL" --image cal-gen/image.png \
 repo="$HF_HOME/hub/models--Synomancer--Qwen-Image-2.1-KS-Q4"
 revision=$(uuidgen | shasum | cut -d ' ' -f 1)
 snapshot="$repo/snapshots/$revision"
-python3 tools/quantize_image21.py "$MODEL" "$snapshot" cal-gen/moments.tsv cal-edit/moments.tsv &&
+cmake --build build --target ks_pack_image21 &&
+  python3 tools/quantize_image21.py --validator build/ks_pack_image21 "$MODEL" "$snapshot" cal-gen/moments.tsv cal-edit/moments.tsv &&
   mkdir -p "$repo/refs" &&
   printf '%s' "$revision" > "$repo/refs/main" &&
   hf cache list --revisions

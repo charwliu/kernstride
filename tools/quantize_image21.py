@@ -1,7 +1,10 @@
 """Build a calibrated mixed BF16 / affine Q4 image checkpoint from official BF16 shards."""
 import argparse
 import json
+import math
+import re
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -13,20 +16,33 @@ from safetensors.torch import save_file
 
 def statistics(files):
     sums, counts = {}, {}
+    number = re.compile(r"[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?")
     for filename in files:
-        for line in filename.read_text().splitlines():
-            key, count, values = line.split(" ", 2)
-            v = torch.from_numpy(np.fromstring(values, sep=" ", dtype=np.float32))
-            if not torch.isfinite(v).all() or (v < 0).any() or int(count) <= 0:
-                raise ValueError(f"Invalid calibration for {key}")
-            sums[key] = sums.get(key, 0) + v
-            counts[key] = counts.get(key, 0) + int(count)
+        with filename.open() as f:
+            for line in f:
+                key, count, *values = line.split()
+                if (not re.fullmatch(r"[1-9][0-9]*", count) or not values
+                        or not all(map(number.fullmatch, values))):
+                    raise ValueError(f"Invalid calibration for {key}")
+                v = torch.from_numpy(np.asarray(values, dtype=np.float32))
+                if key in sums:
+                    if v.shape != sums[key].shape:
+                        raise ValueError(f"Inconsistent calibration width for {key}")
+                    v += sums[key]
+                rows = counts.get(key, 0) + int(count)
+                if rows >= 2**64 or not torch.isfinite(v).all():
+                    raise ValueError(f"Calibration overflow for {key}")
+                sums[key], counts[key] = v, rows
+    if not sums:
+        raise ValueError("Empty calibration")
     # Regularize channels underrepresented in a short calibration run.
     return {key: (v / counts[key]).sqrt().clamp_min(1e-6) for key, v in sums.items()}
 
 
 def fit(x, importance):
     """Refine each group's affine coefficients by weighted least squares."""
+    if importance.shape != (x.shape[1],) or not torch.isfinite(importance).all() or (importance <= 0).any():
+        raise ValueError("Invalid channel weights")
     x = x.float().reshape(len(x), -1, 64)
     w = importance.reshape(1, -1, 64)
     w = w / w.sum(-1, keepdim=True)
@@ -51,9 +67,12 @@ def fit(x, importance):
         var = (q.square() * w).sum(-1, keepdim=True)
         scale = (q * (x - mean) * w).sum(-1, keepdim=True) / var.clamp_min(1e-12)
         bias = mean - center * scale
+    before, after = initial.sum().item(), best.sum().item()
+    if not math.isfinite(before) or not math.isfinite(after):
+        raise ValueError("Non-finite quantization error")
     codes = ((x - b) / s).round_().clamp_(0, 15).to(torch.uint8).flatten(1)
     packed = (codes[:, ::2] | (codes[:, 1::2] << 4)).contiguous().view(torch.uint32)
-    return packed, s.squeeze(-1).bfloat16(), b.squeeze(-1).bfloat16(), initial.sum().item(), best.sum().item()
+    return packed, s.squeeze(-1).bfloat16(), b.squeeze(-1).bfloat16(), before, after
 
 
 def rename(key):
@@ -62,42 +81,73 @@ def rename(key):
             .replace("modulation.1.", "modulation.0.").replace("lm_head.weight", "language_model.lm_head.weight"))
 
 
+def source_shards(src, name):
+    if name == "vae":
+        return [src / "diffusion_pytorch_model.safetensors"]
+    prefix = "model" if name == "text_encoder" else "diffusion_pytorch_model"
+    index = json.loads((src / f"{prefix}.safetensors.index.json").read_text())
+    expected = {}
+    for key, shard in index["weight_map"].items():
+        if Path(shard).name != shard or not shard.endswith(".safetensors"):
+            raise ValueError(f"Invalid shard name: {shard}")
+        expected.setdefault(shard, set()).add(key)
+    if not expected:
+        raise ValueError("Empty shard index")
+    for shard, keys in expected.items():
+        with safe_open(src / shard, framework="pt") as f:
+            if set(f.keys()) != keys:
+                raise ValueError(f"Shard/index disagreement: {shard}")
+    return [src / shard for shard in sorted(expected)]
+
+
+def uniform(key):
+    return key.endswith(("embed_tokens.weight", "pos_embed.weight", "lm_head.weight"))
+
+
 def component(source, dest, name, stats):
     src, dst = source / name, dest / name
     dst.mkdir()
     config = json.loads((src / "config.json").read_text())
-    if config.get("mlx_format") or "quantization" in config:
+    if config.get("mlx_format", False) is not False or any(
+            k in config for k in ("quantization", "kernstride_dit_layout", "kernstride_mlp_layout")):
         raise ValueError("Expected unquantized Diffusers weights")
     config["mlx_format"] = True
     vae = name == "vae"
-    if vae:
-        shards = [src / "diffusion_pytorch_model.safetensors"]
-    else:
-        index = json.loads(next(src.glob("*.safetensors.index.json")).read_text())
-        shards = [src / f for f in sorted(set(index["weight_map"].values()))]
+    shards = source_shards(src, name)
+    if not vae:
         config["quantization"] = {"bits": 4, "group_size": 64, "mode": "affine"}
 
     # Rank linear layers by sampled, activation-weighted relative error.
-    ranked, sizes = [], {}
+    ranked, sizes, outputs = [], {}, set()
     for shard in shards:
         with safe_open(shard, framework="pt") as f:
             for key in f.keys():
-                shape = f.get_slice(key).get_shape()
+                view = f.get_slice(key)
+                if view.get_dtype() != ("F32" if vae else "BF16"):
+                    raise ValueError(f"Unexpected source dtype: {key}")
+                out = rename(key)
+                if out in outputs:
+                    raise ValueError(f"Duplicate output tensor: {out}")
+                outputs.add(out)
+                shape = view.get_shape()
                 if vae or len(shape) != 2 or shape[1] % 64 or not key.endswith(".weight"):
                     continue
                 sizes[key] = shape[0] * shape[1]
-                if key.endswith(("embed_tokens.weight", "pos_embed.weight", "lm_head.weight")):
+                if uniform(key):
                     continue
-                imp = stats[key[:-7]]
-                if imp.numel() != shape[1]:
+                imp = stats.get(key[:-7])
+                if imp is None or imp.shape != (shape[1],):
                     raise ValueError(f"Wrong calibration width for {key}")
                 x = f.get_tensor(key)[::max(1, shape[0] // 64)].float().reshape(-1, shape[1] // 64, 64)
                 lo = x.amin(-1, keepdim=True)
                 step = ((x.amax(-1, keepdim=True) - lo) / 15).clamp_min(1e-30)
                 delta = ((x - lo) / step).round() * step + lo - x
                 w = imp.reshape(1, -1, 64)
-                score = (delta.square() * w).sum() / (x.square() * w).sum().clamp_min(1e-30)
-                ranked.append((score.item(), key))
+                energy = (x.square() * w).sum().item()
+                score = (delta.square() * w).sum().item() / max(energy, 1e-30)
+                if not math.isfinite(energy) or not math.isfinite(score):
+                    raise ValueError(f"Non-finite calibration score: {key}")
+                ranked.append((score, key))
     budget = sum(sizes.values()) // 100
     keep = []
     for _, key in sorted(ranked, reverse=True):
@@ -106,6 +156,13 @@ def component(source, dest, name, stats):
             keep.append(key)
             config["quantization"][rename(key)[:-7]] = False
 
+    for key in sizes.keys() - set(keep):
+        for suffix in ("scales", "biases"):
+            out = rename(key)[:-6] + suffix
+            if out in outputs:
+                raise ValueError(f"Duplicate output tensor: {out}")
+            outputs.add(out)
+
     mapping, total, initial, refined = {}, 0, 0., 0.
     for i, shard in enumerate(shards):
         tensors = {}
@@ -113,6 +170,8 @@ def component(source, dest, name, stats):
             for key in f.keys():
                 x = f.get_tensor(key)
                 out = rename(key)
+                if not torch.isfinite(x).all():
+                    raise ValueError(f"Non-finite source tensor: {key}")
                 if vae:
                     if key.endswith(".gamma"):
                         x = x.flatten()
@@ -121,9 +180,7 @@ def component(source, dest, name, stats):
                 if key not in sizes or key in keep:
                     tensors[out] = x
                     continue
-                if x.dtype != torch.bfloat16:
-                    raise ValueError(f"Expected BF16: {key}")
-                imp = stats.get(key[:-7], torch.ones(x.shape[1]))
+                imp = torch.ones(x.shape[1]) if uniform(key) else stats[key[:-7]]
                 blocks = [fit(block, imp) for block in x.split(max(1, 2097152 // x.shape[1]))]
                 for j, suffix in enumerate(("weight", "scales", "biases")):
                     tensors[out[:-6] + suffix] = torch.cat([b[j] for b in blocks])
@@ -134,7 +191,7 @@ def component(source, dest, name, stats):
             total += sum(t.nbytes for t in tensors.values())
             mapping.update(dict.fromkeys(tensors, filename))
             print(name, filename, total, flush=True)
-    (dst / "config.json").write_text(json.dumps(config, indent=2))
+    (dst / "config.json").write_text(json.dumps(config, indent=2, allow_nan=False))
     (dst / "model.safetensors.index.json").write_text(json.dumps(
         {"metadata": {"total_size": total}, "weight_map": mapping}, indent=2))
     return dict(bytes=total, retained_bf16=keep, packed=len(sizes) - len(keep),
@@ -146,9 +203,18 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("moments", type=Path, nargs="+")
+    parser.add_argument("--validator", type=Path, help="Path to the native ks_pack_image21 executable")
     args = parser.parse_args()
-    if args.output.exists():
+    if not args.validator:
+        repo = Path(__file__).resolve().parents[1]
+        args.validator = next((repo / build / "ks_pack_image21" for build in ("build", "cmake-build-release")
+                               if (repo / build / "ks_pack_image21").is_file()), shutil.which("ks_pack_image21"))
+    if not args.validator:
+        parser.error("Build ks_pack_image21 and specify --validator PATH")
+    args.validator = Path(args.validator).resolve()
+    if args.output.exists() or args.output.is_symlink():
         parser.error("Output must be a new directory")
+    subprocess.run([args.validator, "--check-bf16", args.source], check=True)
     torch.set_num_threads(8)
     stats = statistics(args.moments)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -157,11 +223,12 @@ def main():
         dest.mkdir()
         for name in ("processor", "scheduler"):
             shutil.copytree(args.source / name, dest / name)
-        for name in ("model_index.json", "LICENSE"):
-            if (args.source / name).exists():
-                shutil.copyfile(args.source / name, dest / name)
+        shutil.copyfile(args.source / "model_index.json", dest / "model_index.json")
+        if (args.source / "LICENSE").exists():
+            shutil.copyfile(args.source / "LICENSE", dest / "LICENSE")
         report = {name: component(args.source, dest, name, stats) for name in ("text_encoder", "transformer", "vae")}
-        (dest / "quantization_report.json").write_text(json.dumps(report, indent=2))
+        (dest / "quantization_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+        subprocess.run([args.validator, "--check-mlx", dest], check=True)
         dest.rename(args.output)
 
 

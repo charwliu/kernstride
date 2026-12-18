@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include "../src/model/image21_checkpoint.hpp"
+#include "kernstride/qwen_tokenizer.hpp"
 
 namespace {
 using namespace engine;
@@ -179,12 +180,25 @@ void convert(const fs::path& root, const fs::path& dest, bool mma) {
 }
 } // namespace
 int main(int argc, char** argv) {
+    const std::string_view mode = argc == 3 ? argv[1] : "";
     bool mma = argc == 4 && std::string_view(argv[3]) == "--ordered-mma";
     if (argc != 3 && !mma) {
-        std::cerr << "Usage: ks_pack_image21 SOURCE NEW_DIRECTORY [--ordered-mma]\n";
+        std::cerr << "Usage: ks_pack_image21 SOURCE NEW_DIRECTORY [--ordered-mma]\n"
+                     "       ks_pack_image21 --check-bf16|--check-mlx DIRECTORY\n";
         return 2;
     }
     try {
+        if (mode == "--check-bf16" || mode == "--check-mlx") {
+            const fs::path root = argv[2];
+            const image21::Weights weights(root);
+            check(!weights.panels && !weights.direct_mma && weights.mlx == (mode == "--check-mlx"),
+                  "expected unpacked " + std::string(mode == "--check-bf16" ? "BF16" : "MLX") + " snapshot");
+            auto tokenizer = QwenTokenizer::load_qwen3_vl(root / "processor");
+            if (!tokenizer) {
+                fail_owned(std::move(tokenizer).error());
+            }
+            return 0;
+        }
         convert(fs::canonical(argv[1]), argv[2], mma);
     }
     catch (const std::exception& e) {

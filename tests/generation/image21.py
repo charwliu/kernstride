@@ -54,20 +54,32 @@ def test_config(cli, model, root):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((model / name).read_bytes())
 
+    packer = cli.with_name("ks_pack_image21")
+    mlx = json.loads((snapshot / dit).read_bytes()).get("mlx_format")
+    mode = "--check-mlx" if mlx else "--check-bf16"
+
     def check(expected, field):
         output = root / "unexpected"
         result = subprocess.run([cli, "image", "generate", snapshot, "--prompt", "x", "--output", output],
                                 capture_output=True, timeout=30)
         assert result.returncode == 1 and expected in result.stderr, (field, result.stderr)
         assert not output.exists()
+        if packer.exists():
+            result = subprocess.run([packer, mode, snapshot], capture_output=True, timeout=30)
+            assert result.returncode == 1 and expected in result.stderr, (field, result.stderr)
 
     index = b"model.safetensors.index.json"
     check(index, "control")
+    if packer.exists():
+        manifest = snapshot / "model_index.json"
+        manifest.unlink()
+        result = subprocess.run([packer, mode, snapshot], capture_output=True, timeout=30)
+        assert result.returncode == 1 and b"model_index.json" in result.stderr, result.stderr
+        manifest.write_bytes((model / "model_index.json").read_bytes())
 
     # Both front ends must reject contradictory precision declarations before
     # choosing an index, even in a metadata-only snapshot.
     quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
-    mlx = json.loads((snapshot / dit).read_bytes()).get("mlx_format")
     for name in (encoder, dit, vae):
         path = snapshot / name
         original = path.read_bytes()
@@ -83,7 +95,6 @@ def test_config(cli, model, root):
             expected = b"Unexpected BF16 quantization"
         path.write_text(json.dumps(obj))
         check(expected, name)
-        packer = cli.with_name("ks_pack_image21")
         if packer.exists():
             dest = root / "unexpected-packed"
             result = subprocess.run([packer, snapshot, dest], capture_output=True, timeout=30)
