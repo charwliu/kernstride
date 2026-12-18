@@ -8,6 +8,7 @@ import re
 import subprocess
 
 import numpy as np
+from visual_sampling import probe
 
 CASES = ("image", "video", "paired", "frames")
 STAGES = ("patches", "features", "logits")
@@ -51,8 +52,15 @@ def score(text, expected):
     actual = re.findall(r"[A-Za-z]+[0-9]+", text)
     missing = list((Counter(expected)-Counter(actual)).elements())
     extra = list((Counter(actual)-Counter(expected)).elements())
+    # Match a longest common subsequence so duplicates can be skipped on
+    # either side. Every shared occurrence outside it implies a reversal.
+    lengths = [0] * (len(expected) + 1)
+    for code in actual:
+        previous = lengths.copy()
+        for j, target in enumerate(expected, 1):
+            lengths[j] = previous[j-1]+1 if code == target else max(previous[j], lengths[j-1])
     return dict(actual=actual, missing=missing, extra=extra,
-                reordered=not missing and not extra and actual != expected, passed=actual == expected)
+                reordered=lengths[-1] < len(expected)-len(missing), passed=actual == expected)
 
 
 def arrays(root):
@@ -156,11 +164,9 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False):
         print(case, result)
         passed &= result["passed"]
         if case in ("video", "paired"):
-            slots = list(range(len(codes)))
-            if case == "video":
-                slots = [0] + [i for i in slots[1:] for _ in range(2)]
-            require(info["frames"] == len(codes) and len(info["videos"]) == 1, "frame count")
-            require(actual["slots"] == slots and actual["times_us"] == [s*1000000 for s in slots],
+            slots, times = probe(expected.parent / "clip.mp4", case == "paired")
+            require(info["frames"] == len(set(slots)) and len(info["videos"]) == 1, "frame count")
+            require(actual["slots"] == slots and actual["times_us"] == times,
                     "wrong video time slots")
             require(len(actual["grid"]) == (len(slots)+1)//2, "temporal group count")
             require(all((h,w)==(6,14) for _,h,w in actual["grid"]), "unexpected video resizing")

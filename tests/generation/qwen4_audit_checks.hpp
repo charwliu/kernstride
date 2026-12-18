@@ -14,13 +14,13 @@
 namespace audit {
 inline constexpr uint32_t vocabulary = 248320;
 
-// For this short, non-wrapping fixture K is [head, slot, dim], V is
+// K is [head, slot, dim], V is
 // [head, dim, slot]. No rejected row may overwrite even an unused slot.
 struct DraftRings {
     std::map<std::string, std::vector<std::byte>> data;
     void observe(const std::string& name, std::span<const std::byte> bytes, size_t start, size_t end) {
         constexpr size_t window = 2048, dim = 128;
-        engine::require(start <= end && end <= window && bytes.size() == 2 * window * dim * 2,
+        engine::require(start <= end && end - start <= window && bytes.size() == 2 * window * dim * 2,
                         engine::ErrorCode::numerical,
                         "Draft ring extent");
         auto& prior = data[name];
@@ -28,7 +28,7 @@ struct DraftRings {
             for (size_t i = 0; i < bytes.size(); ++i) {
                 if (bytes[i] != prior[i]) {
                     const auto slot = name.starts_with("DFlash2 BF16 key") ? (i / 2 / dim) % window : (i / 2) % window;
-                    engine::require(start <= slot && slot < end,
+                    engine::require((slot + window - start % window) % window < end - start,
                                     engine::ErrorCode::numerical,
                                     "Uncommitted draft write: " + name + " slot=" + std::to_string(slot));
                 }

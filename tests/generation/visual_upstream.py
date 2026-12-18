@@ -13,6 +13,7 @@ import transformers as hf
 from transformers.video_utils import VideoMetadata
 
 from visual_reference import CASES, require
+from visual_sampling import probe
 
 VERSION = "5.27.1"
 SNAPSHOT = "849378c8db0d4537b7c6731738147378729d8920"
@@ -53,13 +54,13 @@ def load_processor(root):
 def inputs(proc, case, fixture):
     n = len(json.loads((fixture / "expected.json").read_text()))
     video = case in ("paired", "video")
-    slots = list(range(n))
-    if case == "video":
-        slots = [0] + [i for i in slots[1:] for _ in range(2)]
+    slots, times = probe(fixture / "clip.mp4", case == "paired") if video else ([], [])
     indexes = slots if video else [0] if case == "image" else range(0, n, n//3)
     pixels = [np.array(Image.open(fixture / f"{i+1}.png").convert("RGB")) for i in indexes]
     if video:
-        meta = VideoMetadata(total_num_frames=n, fps=1, frames_indices=slots.copy())
+        # The pinned processor divides indices by fps to obtain presentation
+        # seconds. Use microsecond ticks so VFR gaps survive the conversion.
+        meta = VideoMetadata(total_num_frames=n, fps=1000000, frames_indices=times.copy())
         kw = dict(videos=[np.stack(pixels)], video_metadata=[meta], do_sample_frames=False)
         content = [dict(type="video", video="clip.mp4")]
     else:
@@ -71,7 +72,7 @@ def inputs(proc, case, fixture):
                                    add_generation_prompt=True, enable_thinking=False)
     batch = proc(input_ids=ids, return_tensors="pt", **kw)
     batch.pop("video_metadata", None)
-    return batch, slots
+    return batch, slots, times
 
 
 def vision_model(root, config):
@@ -90,7 +91,7 @@ def vision_model(root, config):
     return tower.eval()
 
 
-def extract(model, tower, batch, slots):
+def extract(model, tower, batch, slots, times):
     video = bool(slots)
     pixel = batch["pixel_values_videos" if video else "pixel_values"]
     grid = batch["video_grid_thw" if video else "image_grid_thw"]
@@ -101,7 +102,7 @@ def extract(model, tower, batch, slots):
     spans = [[i, *hw] for i, hw in zip(starts.tolist(), merged, strict=True)]
     features = tower(pixel.to(torch.bfloat16), grid_thw=grid).pooler_output
     return dict(ids=ids.numpy(), positions=pos[:, 0].T.numpy(), delta=delta.item(), grid=spans,
-                slots=slots, times_us=[s*1000000 for s in slots],
+                slots=slots, times_us=times,
                 patches=pixel.reshape(-1, 3, 2, 16, 16).permute(0, 2, 3, 4, 1).float().numpy(),
                 features=features.float().numpy())
 
@@ -122,8 +123,8 @@ def capture(args):
         model = language.model
         tower = model.visual
     for case in CASES:
-        batch, slots = inputs(proc, case, args.fixture)
-        data = extract(model, tower, batch, slots)
+        batch, slots, times = inputs(proc, case, args.fixture)
+        data = extract(model, tower, batch, slots, times)
         if not args.vision_only:
             # Keep the selected history fixed even if greedy generation diverges.
             frozen = json.loads((args.native / case / "manifest.json").read_text())["tokens"]

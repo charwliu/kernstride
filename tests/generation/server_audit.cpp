@@ -18,7 +18,9 @@ int port;
 bool images;
 bool verification;
 bool long_matrix = false;
+bool tail_matrix = false;
 bool export_matrix = false;
+S matrix_kv = "bf16";
 pid_t start(std::vector<S> args) {
     args.insert(args.begin(), exe);
     std::vector<char*> av;
@@ -48,7 +50,7 @@ void cli(std::vector<S> args) {
 }
 struct Server {
     pid_t pid;
-    Server(int ram, int rows, int memory = 0) {
+    Server(int ram, int rows, int memory = 0, bool isolated = false) {
         std::vector<S> args{"serve",
                             "--video",
                             "--sessions",
@@ -56,12 +58,18 @@ struct Server {
                             "--cache-ram-mib",
                             std::to_string(ram),
                             "--cache-ssd-mib",
-                            verification || export_matrix ? "0"
-                            : long_matrix                 ? "24576"
-                                                          : "4096"};
+                            verification || export_matrix || isolated ? "0"
+                            : long_matrix                             ? "24576"
+                                                                      : "4096"};
+        if (isolated || export_matrix) {
+            args.insert(args.end(), {"--feature-ssd-mib", "0"});
+        }
+        if (matrix_kv == "int8") {
+            args.insert(args.end(), {"--kv-format", matrix_kv});
+        }
         if (long_matrix) {
             // All seven periodic images and P-1 must fit the per-request
-            // write budget. Keep the earlier 16K test snapshots on disk too.
+            // write budget. The 16K fallback fixtures run separately.
             args.insert(args.end(), {"--cache-write-mib", "20480"});
         }
         if (memory) {
@@ -175,14 +183,15 @@ Record ask(S sample, S origin, S feature = {}) {
 #include "visual_matrix.hpp"
 } // namespace
 int main(int argc, char** argv) {
-    long_matrix = argc == 8 && S(argv[3]) == "--matrix-long";
+    long_matrix = argc == 8 && (S(argv[3]) == "--matrix-long" || S(argv[3]) == "--matrix-16k" ||
+                                      S(argv[3]) == "--matrix-128k");
     export_matrix = argc == 8 && S(argv[3]) == "--matrix-export";
     const bool matrix =
         argc == 8 && (S(argv[3]) == "--matrix" || S(argv[3]) == "--matrix-full" || long_matrix || export_matrix);
     verification = argc == 5 && S(argv[4]) == "--verification" && (S(argv[3]) == "mtp" || S(argv[3]) == "dflash2");
     if (!verification && argc != 4 && argc != 7 && argc != 8) {
         std::cerr << "ks_server_audit EXE MODEL_DIR native|mtp|dflash2 [a.png b.png clip.mp4 [ROWS] | --verification]\n"
-                  << "ks_server_audit EXE MODEL_DIR --matrix|--matrix-full|--matrix-long|--matrix-export a.png b.png "
+                  << "ks_server_audit EXE MODEL_DIR --matrix|--matrix-full|--matrix-long|--matrix-16k|--matrix-128k|--matrix-export a.png b.png "
                      "c.png clip.mp4\n";
         return 2;
     }
@@ -210,7 +219,15 @@ int main(int argc, char** argv) {
                    (verification || (matrix && !long_matrix) ? "\nPARAMETER num_ctx 8192\n" : "\nPARAMETER num_ctx 131072\n"));
         cli({"create", "audit", "-f", spec.string()});
         if (matrix) {
-            visual_matrix(argv, S(argv[3]) == "--matrix-full" || long_matrix);
+            // Keep periodic fallback fixtures independent of eviction by
+            // the much larger 128K snapshots.
+            if (S(argv[3]) != "--matrix-128k") {
+                visual_matrix(argv, S(argv[3]) == "--matrix-full" || long_matrix);
+            }
+            if (long_matrix && S(argv[3]) != "--matrix-16k") {
+                tail_matrix = true;
+                visual_matrix(argv, true);
+            }
             return 0;
         }
         S a =

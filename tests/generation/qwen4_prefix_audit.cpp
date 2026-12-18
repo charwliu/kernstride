@@ -245,6 +245,113 @@ void compare_round(const runtime::VerificationTrace& a, const runtime::Verificat
             "Restored draft tree or verification logits changed");
 }
 
+// Replay the native export even past a greedy fork. Each anchor starts from
+// the teacher's prefix, so a different accepted path cannot change later rows.
+void visual_fixed(const std::filesystem::path& model, const std::filesystem::path& dir, uint32_t width) {
+    require(::setenv("KS_VISION_AUDIT", "1", 1) == 0 && ::setenv("KS_WORKER_CAPTURE", "1", 1) == 0,
+            ErrorCode::io,
+            "Enable verification trace");
+    auto meta = take(read_json_file(dir / "manifest.json"));
+    auto length = meta.at("input").u64();
+    const auto& ids = meta.at("tokens").array();
+    require(length > 1 && length <= 8160 && !ids.empty() && ids.size() <= 32 && meta.at("run").string() == "export",
+            ErrorCode::invalid_argument,
+            "Invalid visual capture");
+    auto read = [&](std::string file, auto& values) {
+        std::ifstream in(dir / file, std::ios::binary);
+        require(bool(in.read(reinterpret_cast<char*>(values.data()), values.size() * sizeof(values.front()))) &&
+                    in.peek() == EOF,
+                ErrorCode::io,
+                "Visual capture extent");
+    };
+    std::vector<uint32_t> history(length);
+    read("prompt.u32", history);
+    std::vector<Qwen4VisualSpan> spans;
+    for (const auto& row : meta.at("grid").array()) {
+        const auto& grid = row.array();
+        require(grid.size() == 3, ErrorCode::invalid_argument, "Visual grid");
+        auto start = grid[0].u64(), h = grid[1].u64(), w = grid[2].u64();
+        require(start < length && h && w && h <= 1024 && w <= 1024 && h * w <= 1024 && start + h * w < length,
+                ErrorCode::invalid_argument,
+                "Visual extent");
+        std::vector<float> features(h * w * 2048);
+        read(std::to_string(spans.size()) + ".f32", features);
+        spans.push_back({uint32_t(start), uint32_t(h), uint32_t(w), std::move(features)});
+    }
+    require(!spans.empty(), ErrorCode::invalid_argument, "No visual inputs");
+    const auto& config = meta.at("config").string();
+    const bool int8 = config.starts_with("mode=native kv=int8 ");
+    require(int8 || config.starts_with("mode=native kv=bf16 "), ErrorCode::invalid_argument, "Wrong KV format");
+    auto open = [&](bool verify) {
+        return take(Qwen4Session::create(
+            model,
+            8192,
+            {},
+            verify && width == 2,
+            gpu::detail::create_qwen4_graph(verify && width != 2 ? model / "dflash2" : std::filesystem::path{},
+                                            int8 ? Qwen4KvFormat::int8 : Qwen4KvFormat::bf16)));
+    };
+    std::vector<float> rows(ids.size() * vocabulary);
+    read("output.f32", rows);
+    for (size_t i = 0; i + 1 < ids.size(); ++i) {
+        require(ids[i].u64() < vocabulary, ErrorCode::invalid_argument, "Teacher ID");
+        history.push_back(uint32_t(ids[i].u64()));
+    }
+    auto prepare = [&](Qwen4Session& session) {
+        take(session.set_visual_inputs(spans));
+        take(session.consume_prefix(std::span(history).first(length - 1)));
+    };
+    // Reject stale features, weights or execution settings before comparing widths.
+    {
+        auto native = open(false);
+        prepare(native);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            auto row = take(native.consume(history[length - 1 + i], true)).logits;
+            require(row.size() == vocabulary && std::ranges::all_of(row, [](float x) { return std::isfinite(x); }) &&
+                        size_t(std::ranges::max_element(row) - row.begin()) == ids[i].u64() &&
+                        !std::memcmp(row.data(), rows.data() + i * vocabulary, vocabulary * sizeof(float)),
+                    ErrorCode::numerical,
+                    "Native teacher mismatch");
+        }
+    }
+    auto session = open(true);
+    prepare(session);
+    auto initial = take(session.checkpoint());
+    double peak = 0, squared = 0;
+    size_t matches = 0, bits = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i) {
+            take(session.reset());
+            take(session.restore(std::span(history).first(length - 1), initial));
+            for (size_t j = 0; j < i; ++j) {
+                take(session.consume(history[length - 1 + j], false));
+            }
+        }
+        auto anchor = history[length - 1 + i];
+        auto row =
+            i ? verified_round(session, anchor, width, width).logits : take(session.consume(anchor, true)).logits;
+        require(row.size() >= vocabulary, ErrorCode::numerical, "Missing anchor");
+        matches += size_t(std::max_element(row.begin(), row.begin() + vocabulary) - row.begin()) == ids[i].u64();
+        for (size_t j = 0; j < vocabulary; ++j) {
+            float ref = rows[i * vocabulary + j];
+            require(std::isfinite(row[j]), ErrorCode::numerical, "Nonfinite fixed logits");
+            bits += !std::memcmp(&row[j], &ref, sizeof(float));
+            const double diff = double(row[j]) - ref;
+            peak = std::max(peak, std::abs(diff));
+            squared += diff * diff;
+        }
+    }
+    std::println("width={} fixed rows={} bits={}/{} top1={} max_abs={} rmse={}",
+                 width,
+                 ids.size(),
+                 bits,
+                 rows.size(),
+                 matches,
+                 peak,
+                 std::sqrt(squared / rows.size()));
+    require(matches == ids.size(), ErrorCode::numerical, "Fixed visual top1 fork");
+}
+
 void visual_state(const std::filesystem::path& model, uint32_t width) {
     require(::setenv("KS_VISION_AUDIT", "1", 1) == 0 && ::setenv("KS_WORKER_CAPTURE", "1", 1) == 0,
             ErrorCode::io,
@@ -293,7 +400,8 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
     }
     take(session.reset());
     take(session.set_visual_inputs({span}));
-    std::vector<uint32_t> history(32);
+    const bool wrap = !mtp && std::getenv("KS_VISUAL_WRAP");
+    std::vector<uint32_t> history(wrap ? 2046 : 32);
     for (uint32_t i = 0; i < history.size(); ++i) {
         history[i] = 100 + i % 7;
     }
@@ -307,6 +415,19 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
     take(session.reset());
     auto& data = state.back().data;
     std::string_view plan(reinterpret_cast<const char*>(data.data()), data.size());
+    const auto original = data;
+    auto mutate = [&](size_t at, size_t length, std::string replacement) {
+        auto text = std::string(plan).replace(at, length, replacement);
+        data.resize(text.size());
+        std::memcpy(data.data(), text.data(), text.size());
+        reject_restore();
+        data = original;
+        plan = {reinterpret_cast<const char*>(data.data()), data.size()};
+    };
+    auto digest = plan.find('"');
+    require(digest != plan.npos && plan.contains("-3"), ErrorCode::numerical, "visual plan");
+    mutate(digest + 1, 1, "z");
+    mutate(plan.find("-3"), 2, "-3.00000000000000001");
     for (auto marker : {"-3", "2,3,"}) {
         auto at = plan.find(marker);
         require(at != plan.npos, ErrorCode::numerical, "missing visual manifest field");
@@ -347,6 +468,26 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
                     (mtp ? expected.contains("MTP previous residual") : rings.data.size() == 10),
                 ErrorCode::numerical,
                 "Missing logical state");
+        if (wrap && round == 3) {
+            // Raw recurrent banks still have a pending tree tape. Compare
+            // physical state here and the materialized result on the next round.
+            auto physical = committed_state(session, {});
+            auto checkpoint = take(session.checkpoint());
+            auto prefix = history;
+            auto append = [&](const auto& step) {
+                for (auto index : step.accepted) {
+                    prefix.push_back(step.tokens[index]);
+                }
+            };
+            for (auto& prior : rounds) {
+                append(prior.tree);
+            }
+            append(tree);
+            require(prefix.size() > 2048, ErrorCode::numerical, "Draft ring did not wrap");
+            take(session.reset());
+            take(session.restore(prefix, checkpoint));
+            require(committed_state(session, {}) == physical, ErrorCode::numerical, "Wrapped draft restore");
+        }
         rejected += tree.accepted.size() < tree.tokens.size();
         auto last = tree.logits.data() + tree.accepted.back() * vocabulary;
         token = uint32_t(std::max_element(last, last + vocabulary) - last);
@@ -675,7 +816,8 @@ int main(int argc, char** argv) {
     if (argc < 4) {
         std::println(stderr,
                      "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --trace-lifetime PROMPT | "
-                     "MODEL --visual-state 2|4|8|16 | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL "
+                     "MODEL --visual-fixed WIDTH CASE | MODEL --visual-state 2|4|8|16 | MODEL --checkpoint "
+                     "native|mtp|dflash2 [--short] | MODEL "
                      "--reference PROMPT_IDS LOGITS_F32 [4|8|16] | MODEL --dflash-parity PROMPT_IDS 4|8|16 | MODEL "
                      "--mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
         return 2;
@@ -702,12 +844,17 @@ int main(int argc, char** argv) {
             reference_audit(argv[1], argv[3], external ? argv[4] : "", false, {}, w == "4" ? 4 : w == "8" ? 8 : 16);
             return 0;
         }
-        if (std::string_view(argv[2]) == "--visual-state") {
+        if (std::string_view(argv[2]) == "--visual-state" || std::string_view(argv[2]) == "--visual-fixed") {
+            const bool fixed = std::string_view(argv[2]) == "--visual-fixed";
             auto width = audit::decimal(argv[3]);
-            require(argc == 4 && (width == 2 || width == 4 || width == 8 || width == 16),
+            require(argc == (fixed ? 5 : 4) && (width == 2 || width == 4 || width == 8 || width == 16),
                     ErrorCode::invalid_argument,
                     "Visual width");
-            visual_state(argv[1], width);
+            if (fixed) {
+                visual_fixed(argv[1], argv[4], width);
+            } else {
+                visual_state(argv[1], width);
+            }
             return 0;
         }
         if (std::string_view(argv[2]) == "--checkpoint") {

@@ -171,7 +171,7 @@ private:
                 }
                 delta += int64_t(std::max(s.height, s.width)) - int64_t(s.end - s.start);
             }
-            return index == spans.size() && a[1].real() == delta;
+            return index == spans.size() && json::dump(a[1]) == std::to_string(delta);
         }
         catch (const Failure& error) {
             if (error.error.code != ErrorCode::invalid_format) {

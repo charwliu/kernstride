@@ -227,6 +227,8 @@ build/kernstride serve --video --dflash2 --cache-ssd-mib 4096
 # 在另一终端调用
 build/kernstride run qwen4:oq4e --image a.png --text "和" --image b.jpg --text "有什么不同？"
 build/kernstride run qwen4:oq4e --video clip.mp4 --text "按时间描述画面"
+# 紧随视频指定微秒区间，含起点、不含终点。
+build/kernstride run qwen4:oq4e --video clip.mp4 --video-range-us 1000000 3000000 --text "这两秒发生了什么？"
 build/kernstride launch codex --model qwen4:oq4e -- exec --image a.png "读出图中文字"
 ```
 

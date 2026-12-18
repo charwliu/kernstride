@@ -13,6 +13,23 @@ class VisualReferenceTests(unittest.TestCase):
         self.base.update({key: np.array([1., 2.]) for key in audit.STAGES})
         self.limits = {key: dict(max_abs=0., rmse=0.) for key in audit.STAGES}
 
+    def test_compound_order_errors(self):
+        for answer, reversed_order in (("KS2 KS1", True), ("KS2 KS1 KS3 KS3", True),
+                                       ("KS1 KS2 KS1 KS3", False), ("KS1 KS3", False)):
+            result = audit.score(answer, ["KS1", "KS2", "KS3"])
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["reordered"], reversed_order)
+        self.assertTrue(audit.score("KS1 KS2 KS1", ["KS1", "KS1", "KS2"])["reordered"])
+
+    def test_presentation_sampling(self):
+        from visual_sampling import sample
+        self.assertEqual(sample([0, 600000, 1500000], 2000000, False),
+                         ([0, 1, 1, 2, 2], [0, 600000, 600000, 1500000, 1500000]))
+        self.assertEqual(sample([0, 500000, 1500000], 2000000, False)[0], [0, 1, 2])
+        self.assertEqual(sample(list(range(8)), 2500000, True)[0], [0, 2, 4, 5, 7])
+        with self.assertRaises(ValueError):
+            sample([0, 0, 10], 100, True)
+
     def test_discrete(self):
         audit.compare(self.base, self.base, self.limits)
         for key in audit.DISCRETE:

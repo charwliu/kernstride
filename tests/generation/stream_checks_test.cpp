@@ -27,6 +27,12 @@ void visual_mutations() {
                             "audit media_ms=1.000\n"s}) {
         reject([&] { stage_timings(bad); });
     }
+    const auto feature = hit + "vision hit rows=4\n";
+    require(visual_source("cold", miss, true) == "cold" && visual_source("cold", feature, false) == "feature-hit" &&
+            visual_source("cold", miss + feature, false) == "mixed-features" &&
+            visual_source("ram", hit, false) == "ram");
+    reject([&] { visual_source("cold", feature, true); });
+    reject([&] { visual_source("cold", hit, false); });
     require(visual_equivalent(true, false, false) && !visual_equivalent(false, true, false));
     reject([] { visual_equivalent(true, false, true); });
     reject([] { visual_equivalent(false, true, true); });

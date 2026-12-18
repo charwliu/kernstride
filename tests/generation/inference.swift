@@ -285,6 +285,24 @@ struct LocalInferenceAudit {
                   info["max_video_duration_us"] as? Int == 600000000,
                   (info["input_combinations"] as? [[String]])?.contains(["text","image","video"]) == true
             else { throw InferenceError("Incomplete vision limits") }
+            if let path = ProcessInfo.processInfo.environment["KS_TEST_MOTION_VIDEO"] {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let url = "data:video/mp4;base64," + data.base64EncodedString()
+                let direction = "Which side does the red square move toward? Answer only left or right."
+                let location = "Which side of the frame contains the red square? Answer only left or right."
+                let cases: [(Range<Int64>?, String, String)] = [
+                    (nil, direction, "right"), (0..<1000000, location, "left"), (2000000..<3000000, location, "right")
+                ]
+                for (interval, question, expected) in cases {
+                    let clip = ContentPart.video(dataURL: url, intervalUs: interval)
+                    var request = ChatRequest(input: [.message(.user, [clip, .text(question)])])
+                    request.maxOutputTokens = 24
+                    let result = try await ChatEvents.read(runtime.events(.chat(request)))
+                    let sides = result.answer.lowercased().split { !$0.isLetter }.filter { $0 == "left" || $0 == "right" }
+                    guard sides == [Substring(expected)] else { throw InferenceError("Motion answer: " + result.answer) }
+                }
+                print("Motion and both interval answers passed")
+            }
             let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAJ0lEQVR4nO3NQQkAAAgEMA/sn9kUPg62Ass8W4FAIBAIBAKBQNASHAgtAH50KtfgAAAAAElFTkSuQmCC"
             var parts: [ContentPart] = [.text("Inspect"), .image(dataURL:png, detail:.original)]
             // Optional fixture: three 64x64 frames at one frame per second.

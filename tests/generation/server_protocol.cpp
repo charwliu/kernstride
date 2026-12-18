@@ -80,6 +80,12 @@ static void vision_preflight_test(O cfg, const O& image, const O& video, bool of
     };
     const S map = serialize(weights), text = serialize(header);
     check(probe(map, text), "valid vision shard with language weights");
+    auto unquantized = cfg;
+    unquantized.erase("quantization");
+    unquantized.erase("quantization_config");
+    atomic(root.path / "config.json", serialize(unquantized));
+    check(!vision_artifacts_supported(model), "BF16 projection backend cannot execute visual inputs");
+    atomic(root.path / "config.json", serialize(cfg));
     check(!visual(model), "standalone vision capability without a tokenizer");
     if (official) {
         return;
@@ -2105,6 +2111,9 @@ int main(int argc, char** argv) {
                   usage.at("total_tokens") == 7, "Responses draft diagnostics");
         chat["reasoning_effort"] = "none";
         Request chatRequest(chat, true, false);
+        auto implicit = chat;
+        implicit.erase("reasoning_effort");
+        check(Request(implicit, true, false).segments == chatRequest.segments, "default reasoning must be none");
         Output chatProbe{chatRequest, [](O){}, 3, 0};
         chatProbe.start();
         chatProbe.push("done");

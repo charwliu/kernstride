@@ -59,6 +59,17 @@ struct VisualPlan {
     }
 };
 
+inline std::string visual_source(std::string prefix, const std::string& log, bool isolated) {
+    const bool encoded = log.contains("vision encoded rows=");
+    const bool hit = log.contains("vision hit rows=") || log.contains("vision ssd rows=");
+    require(!isolated || (prefix == "cold" && encoded && !hit));
+    if (prefix != "cold") {
+        return prefix;
+    }
+    require(encoded || hit);
+    return hit ? (encoded ? "mixed-features" : "feature-hit") : "cold";
+}
+
 inline std::string stage_timings(const std::string& log) {
     const bool encoded = log.contains("vision encoded rows=");
     std::string report;

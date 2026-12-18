@@ -1740,14 +1740,15 @@ Result<void> Qwen4Session::restore(std::span<const uint32_t> history, const Qwen
                 require(entry.size() == 4, ErrorCode::invalid_format, "Visual plan fields");
                 auto start = entry[0].u64(), h = entry[1].u64(), w = entry[2].u64();
                 require(start >= end && start < history.size() && h && w && h <= history.size() &&
-                            w <= history.size() && h * w <= history.size() - start && entry[3].string().size() == 64,
+                            w <= history.size() && h * w <= history.size() - start && entry[3].string().size() == 64 &&
+                            entry[3].string().find_first_not_of("0123456789abcdef") == std::string::npos,
                         ErrorCode::invalid_format,
                         "Invalid visual plan");
                 spans.push_back({uint32_t(start), uint32_t(h), uint32_t(w), {}, entry[3].string()});
                 end = start + h * w;
                 delta += int64_t(std::max(h, w)) - int64_t(h * w);
             }
-            require(a[1].real() == delta, ErrorCode::invalid_format, "Invalid RoPE delta");
+            require(json::dump(a[1]) == std::to_string(delta), ErrorCode::invalid_format, "Invalid RoPE delta");
             take(impl_->graph->restore(static_cast<uint32_t>(history.size()),
                                        std::span(blocks).first(blocks.size() - 1)));
             impl_->failed = true;

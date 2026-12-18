@@ -137,6 +137,11 @@ void state_mutations() {
         size_t stride = std::string_view(key).contains("key") ? 256 : 2;
         ring[32 * stride] = std::byte{1};
         rings.observe(key, ring, 32, 33);
+        ring[2047 * stride] = ring[0] = std::byte{3};
+        rings.observe(key, ring, 2047, 2049);
+        ring[stride] = std::byte{4};
+        reject([&] { rings.observe(key, ring, 2047, 2049); });
+        ring[stride] = std::byte{};
         ring[34 * stride] = std::byte{2};
         reject([&] { rings.observe(key, ring, 33, 34); });
     }

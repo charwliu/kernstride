@@ -122,6 +122,17 @@ int main() {
         reject({"run", "model", "--local"});
         reject({"run", "model", "--text", "hi", "there"});
         reject({"run", "model", "--video", "a.mp4", "--mtp"});
+        reject({"run", "model", "--video-range-us", "0", "2"});
+        reject({"run", "model", "--video", "a.mp4", "--video-range-us", "2", "2"});
+        reject({"run", "model", "--video", "a.mp4", "--video-range-us", "-1", "2"});
+        reject({"run", "model", "--video", "a.mp4", "--video-range-us", "1", "600000001"});
+        reject({"run", "model", "--video", "a.mp4", "--video-range-us", "0", "2", "--video-range-us", "1", "2"});
+        reject({"run", "model", "--video", "a.mp4", "--video-range-us", "", "2"});
+        reject({"run", "model", "--video", "a.mp4", "--video-range-us", "1.5", "2"});
+        reject({"run", "model", "--image", "a.png", "--video-range-us", "0", "2"});
+        auto sliced = parse_generation_request(std::array<std::string_view, 9>{
+            "run", "model", "--text", "a", "--video", "a.mp4", "--video-range-us", "0", "2000000"});
+        check(sliced && sliced->video_ranges.at(1).second == 2000000 && !sliced->local_options, "Video range");
         auto words = parse_generation_request(std::array<std::string_view, 6>{"run","model","one","two","--","--three"});
         check(words && words->single_turn && words->prompt == "one two --three" && !words->local_options,
               "Prompt words or option terminator changed");

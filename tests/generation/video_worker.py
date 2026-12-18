@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from visual_sampling import probe
 
 exe = Path(sys.argv[1]).resolve() / "kernstride"
 
@@ -53,6 +54,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (uploaded > 0 if flag == "1" else uploaded == 0), (flag, uploaded)
     sparse = base / "sparse.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=1:duration=3", "-c:v", "libx264", sparse)
+    variable = base / "vfr.mp4"
+    run(*source[:-1], "testsrc2=size=64x64:rate=10:duration=1", "-vf", "setpts=N+floor(N/4)*2",
+        "-fps_mode", "vfr", "-c:v", "libx264", variable)
+    for mode in ("auto", "paired"):
+        slots, times = probe(variable, mode == "paired")
+        plan = json.loads(run(exe, "--media-worker", "probe", variable, "video", "0", "-1", mode).stdout)
+        assert len(set(b-a for a, b in zip(times, times[1:]))) > 1, times
+        assert plan[2] == times and plan[4] == slots, plan
     planes = {}
     for mode, slots in [("auto", [0, 1, 1, 2, 2]), ("paired", [0, 1, 2])]:
         # Each decode owns its patch paths and creates them exclusively.

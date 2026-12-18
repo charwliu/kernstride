@@ -4,7 +4,7 @@ struct VisualRun {
     std::vector<S> hashes;
     std::vector<int> ids;
     P logits;
-    int input = 0;
+    int input = 0, periodic = 0;
     std::vector<audit::VisualPlan::Span> spans;
     std::vector<S> positions;
 };
@@ -14,7 +14,7 @@ struct VisualInput {
     bool video = false;
     int target = 0;
     S follow, assistant;
-    int prefix = 0;
+    int prefix = 0, budget = 32;
 };
 // Disconnect after the first published text delta. The server must retire the
 // interrupted worker before the next request can consume a snapshot.
@@ -81,7 +81,7 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
         history.emplace_back(O{{"role", "assistant"}, {"content", item.assistant}});
         history.emplace_back(O{{"role", "user"}, {"content", item.follow}});
     }
-    const int budget = sample ? 6 : 32;
+    const int budget = sample ? 6 : item.budget;
     O body{{"model", "audit"},
            {"temperature", sample ? 0.7 : 0.0},
            {"stream", stream},
@@ -122,7 +122,8 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     check(std::regex_search(log, match, std::regex("prefix ([a-z]+) ([0-9]+) ")), "missing cache source");
     auto source = match[1].str();
     auto cached = std::stoi(match[2]);
-    check(expected.empty() || source == expected, "unexpected " + source + " cache: " + item.name);
+    check(expected.empty() || expected == "periodic" || source == expected,
+          "unexpected " + source + " cache: " + item.name);
     const audit::VisualPlan plan(log);
     r.input = plan.input;
     const int delta = plan.delta;
@@ -132,6 +133,9 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     }
     if (expected == "cold") {
         check(cached == 0, "cold cursor");
+    }
+    if (expected == "periodic") {
+        check(cached == item.prefix && source == "ssd", "wrong periodic fallback");
     }
     if (!item.follow.empty() && expected.empty()) {
         check(cached == item.prefix && item.prefix > 0, "wrong longest reusable image prefix");
@@ -149,6 +153,7 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
         }
         if (expected == "cold") {
             const auto target = plan.safe(16384);
+            r.periodic = target;
             check(log.contains("prefix published tokens=" + std::to_string(target) + " ") &&
                       (target == 16384 || !log.contains("prefix published tokens=16384 ")),
                   "unsafe periodic snapshot");
@@ -186,12 +191,15 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     check(last == r.input + int(pos) - 1, "final commit");
     auto& usage = events.response.accounting;
     auto details = usage.is_null() ? nullptr : &usage.at(chat ? "completion_tokens_details" : "output_tokens_details");
+    // The anchor was already emitted. At the 128K edge there is
+    // insufficient KV space even for a padded full-width tree.
+    const int physical = item.name == "end128k" ? std::min(width, budget - 1) : width;
     auto summary = audit::visual_rounds(
-        log, sample ? "sample" : mode, sample ? 0 : width, r.ids.size(), r.stop == "stop", details);
+        log, sample ? "sample" : mode, sample ? 0 : physical, r.ids.size(), r.stop == "stop", details);
     summary += audit::stage_timings(log);
     const std::regex config("audit config (mode=([a-z0-9]+) kv=(bf16|int8) rows=([0-9]+) prefill=[0-9]+ overlap=[01] "
                             "ram=[0-9]+ disk=[0-9]+ feature_ram=[0-9]+ feature_disk=[0-9]+)\n");
-    check(std::regex_search(log, match, config) && match[2] == mode && match[3] == "bf16" &&
+    check(std::regex_search(log, match, config) && match[2] == mode && match[3] == matrix_kv &&
               (mode != "dflash2" || std::stoi(match[4]) == width),
           "wrong visual configuration");
     summary += " " + match[1].str();
@@ -213,6 +221,7 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     }
     check((frames > 0) == item.video, "missing video sampling plan");
     summary += " sampled_frames=" + std::to_string(frames) + " visual_tokens=" + std::to_string(visual);
+    source = audit::visual_source(source, log, label.ends_with("-isolated") || export_matrix);
     if (!stream && !chat && !sample) {
         A grids;
         for (const auto& span : plan.spans) {
@@ -220,6 +229,7 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
         }
         O manifest{{"run", label},
                    {"case", item.name},
+                   {"source", source},
                    {"output", r.output},
                    {"stop", r.stop},
                    {"input", r.input},
@@ -266,8 +276,11 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     r.logits = root / (label + "-" + item.name + ".f32");
     fs::rename(root / "output.f32", r.logits);
     check(fs::file_size(r.logits) == r.ids.size() * audit::vocabulary * sizeof(float), "logit extent");
+    if (item.name == "end128k" && width && budget == 2) {
+        check(!log.contains("audit round=") && !log.contains("audit tree "), "tail must use scalar decode");
+    }
     if (!sample && r.ids.size() >= 3 && width >= 4) {
-        check(log.contains("audit tree physical=" + std::to_string(width) + " "),
+        check(log.contains("audit tree physical=" + std::to_string(physical) + " "),
               "requested DFlash2 width was not exercised");
     } else if (!sample && r.ids.size() >= 3 && width == 2) {
         check(log.contains(" valid=2 parents=0,0, "), "missing MTP pair");
@@ -323,6 +336,10 @@ bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool 
     return audit::visual_equivalent(tokens, bits, exact);
 }
 void visual_matrix(const char* const* argv, bool full) {
+    if (const char* kv = std::getenv("KS_MATRIX_KV")) {
+        matrix_kv = kv;
+        check(matrix_kv == "bf16" || matrix_kv == "int8", "invalid KS_MATRIX_KV");
+    }
     auto image = [](const S& file) {
         return O{{"type", "input_image"}, {"image_url", "data:image/png;base64," + base64(read(file), false)}};
     };
@@ -352,6 +369,7 @@ void visual_matrix(const char* const* argv, bool full) {
         clip["temporal_mode"] = "paired";
         samples.push_back({"paired", {clip, question}, true});
         samples.push_back({"frames", {a, b, c, question}});
+        samples.push_back({"duplicate", {a, a, question}});
         for (const auto& item : samples) {
             auto run = run_visual(item, "export", false, false, "cold", 0);
             std::ifstream file(run.logits, std::ios::binary);
@@ -360,6 +378,10 @@ void visual_matrix(const char* const* argv, bool full) {
                 read_visual_row(file, row, run, i);
             }
             fs::remove(run.logits);
+        }
+        const auto duplicate = P(output) / "duplicate";
+        for (S ext : {".f32", ".bf16"}) {
+            check(read(duplicate / ("0" + ext)) == read(duplicate / ("1" + ext)), "duplicate export mismatch");
         }
         return;
     }
@@ -381,6 +403,15 @@ void visual_matrix(const char* const* argv, bool full) {
         }
         mode = width == 0 ? "native" : width == 2 ? "mtp" : "dflash2";
         const S label = mode + "-" + (configured < 0 ? "default" : std::to_string(width));
+        // Do not let another width's snapshots evict this run's periodic
+        // boundaries or collide with the fault injection by token count.
+        if (fs::is_directory(root / "prefix-v1")) {
+            for (const auto& file : fs::directory_iterator(root / "prefix-v1")) {
+                if (file.path().extension() == ".ksp" || file.path().extension() == ".ksv") {
+                    fs::remove(file.path());
+                }
+            }
+        }
         std::map<S, VisualRun> cold;
         {
             Server server(long_matrix ? 4096 : full ? 2048 : 512, configured);
@@ -392,7 +423,8 @@ void visual_matrix(const char* const* argv, bool full) {
                      std::vector<std::pair<S, int>>{{"start16k", 16384 + calibration.input - span.start},
                                                     {"cut16k", 16384 + calibration.input - (span.start + span.end) / 2},
                                                     {"end16k", 16384 + calibration.input - span.end},
-                                                    {"end128k", 131072 - 32}}) {
+                                                    {"end128k", 131072 - 3}}) {
+                    if ((name == "end128k") != tail_matrix) continue;
                     S padding;
                     for (int j = 0; j < target - calibration.input; ++j) {
                         padding += name == "start16k" ? " z" : name == "end16k" ? " a" : target < 20000 ? " x" : " y";
@@ -408,6 +440,9 @@ void visual_matrix(const char* const* argv, bool full) {
                         target += 2048;
                     }
                     samples.push_back({name, parts, false, target});
+                    if (name == "end128k") {
+                        samples.back().budget = 3;
+                    }
                 }
             }
             for (auto& item : samples) {
@@ -423,6 +458,15 @@ void visual_matrix(const char* const* argv, bool full) {
                     equal &= compare_visual(baseline.at(item.name), run, label + "/" + item.name, false);
                 }
                 cold[item.name] = run;
+                if (item.name == "end128k") {
+                    check(run.ids.size() == 3, "need three tokens to exercise tail budget");
+                    auto limited = item;
+                    limited.budget = 2;
+                    auto scalar = run_visual(limited, label + "-tail", false, false, "ram", width);
+                    check(scalar.ids.size() == 2 &&
+                              std::equal(scalar.hashes.begin(), scalar.hashes.end(), run.hashes.begin()),
+                          "single-step tail differs");
+                }
                 auto replay = run_visual(item, label + "-ram", true, !item.video, "ram", width);
                 compare_visual(run, replay, label + "/ram/" + item.name, true);
                 fs::remove(replay.logits);
@@ -444,12 +488,56 @@ void visual_matrix(const char* const* argv, bool full) {
                 compare_visual(cold.at(image.name), recovered, label + "/cancel", true);
             }
         }
+        if (full && !long_matrix) {
+            Server isolated(0, configured, 0, true);
+            for (auto& item : samples) {
+                if (item.name == "image" || item.name == "video") {
+                    continue;
+                }
+                auto fresh = run_visual(item, label + "-isolated", false, false, "cold", width);
+                compare_visual(cold.at(item.name), fresh, label + "/isolated/" + item.name, true);
+                fs::remove(fresh.logits);
+            }
+        }
         if (full) {
             Server server(0, configured);
             for (auto& item : samples) {
                 auto replay = run_visual(item, label + "-ssd", false, !item.video, "ssd", width);
                 compare_visual(cold.at(item.name), replay, label + "/ssd/" + item.name, true);
                 fs::remove(replay.logits);
+            }
+            if (long_matrix) {
+                // Truncate only the private final snapshots. Keep the periodic
+                // entries and check the exact safe cursor on the next lookup.
+                std::set<P> injected;
+                for (auto item : samples) {
+                    if (!item.name.ends_with("16k")) {
+                        continue;
+                    }
+                    const auto& first = cold.at(item.name);
+                    size_t damaged = 0;
+                    for (const auto& file : fs::directory_iterator(root / "prefix-v1")) {
+                        if (file.path().extension() != ".ksp" || injected.contains(file.path())) {
+                            continue;
+                        }
+                        std::ifstream in(file.path(), std::ios::binary);
+                        uint64_t size = 0;
+                        check(bool(in.read(reinterpret_cast<char*>(&size), 8)) && size <= 1048576, "snapshot header");
+                        in.seekg(72);
+                        S header(size, ' ');
+                        check(bool(in.read(header.data(), size)), "truncated header");
+                        if (j::parse(header).as_array()[2].to_number<int>() == first.input - 1) {
+                            injected.insert(file.path());
+                            fs::resize_file(file.path(), 0);
+                            ++damaged;
+                        }
+                    }
+                    check(damaged == 1 && first.periodic, "missing unique final snapshot");
+                    item.prefix = first.periodic;
+                    auto replay = run_visual(item, label + "-fallback", false, false, "periodic", width);
+                    compare_visual(first, replay, label + "/fallback/" + item.name, true);
+                    fs::remove(replay.logits);
+                }
             }
             if (!long_matrix) {
                 // This server has no RAM cache. Remove only private prefix snapshots

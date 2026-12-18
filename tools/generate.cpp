@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
     constexpr std::string_view run_usage =
         "kernstride run MODEL [PROMPT ...] [--backend cpu|metal] [--capacity 1..131072] [--max-tokens N]\n"
         "                [--kv-format bf16|int8] [--mtp | --draft-model DIR [--verify-rows 4|8|16] [--learn-lookup]]\n"
-        "kernstride run MODEL [--text TEXT | --image FILE | --video FILE] ...\n"
+        "kernstride run MODEL [--text TEXT | --image FILE | --video FILE [--video-range-us START END]] ...\n"
         "  Names use the running server when available. Paths and execution options run in-process.\n"
         "  Omit PROMPT in a terminal for multiple turns. Piped input forms one turn. Media needs a server.\n"
         "  Local defaults: Metal, capacity 4096, 256 tokens per turn. Use /reset, /exit or EOF.\n";

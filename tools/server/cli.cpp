@@ -1501,6 +1501,11 @@ stream_idle_timeout_ms = 600000
             parts.emplace_back(
                 O{{"type", vid ? "input_video" : "input_image"},
                   {vid ? "video_data" : "image_url", "data:" + mime + ";base64," + base64(std::move(raw), false)}});
+            if (auto it = request.video_ranges.find(parts.size() - 1); it != request.video_ranges.end()) {
+                auto& video_part = parts.back().as_object();
+                video_part["start_us"] = it->second.first;
+                video_part["end_us"] = it->second.second;
+            }
         }
         A input{O{{"role", "user"}, {"content", std::move(parts)}}};
         auto body = serialize(O{{"model", name}, {"input", std::move(input)}, {"stream", true}});

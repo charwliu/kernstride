@@ -377,7 +377,12 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                         ErrorCode::invalid_format,
                         "Visual patch digest");
                 if (export_visual) {
-                    dump_visual(std::to_string(i) + ".bf16", patches);
+                    // A single decoded feature can serve multiple ordered spans.
+                    for (size_t k = i; k < media.size(); ++k) {
+                        if (media[k].key == v.key) {
+                            dump_visual(std::to_string(k) + ".bf16", patches);
+                        }
+                    }
                 }
             }
             if (!encoder) {
@@ -396,9 +401,6 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 const auto& v = media[i];
                 require(PrefixCache::finite_features(encoded[j]), ErrorCode::numerical, "Non-finite visual features");
                 spans[i].features = std::move(encoded[j]);
-                if (export_visual) {
-                    dump_visual(std::to_string(i) + ".f32", std::as_bytes(std::span(spans[i].features)));
-                }
                 cache.save_feature(v.key, spans[i].features, writes);
                 std::fprintf(stderr, "vision encoded rows=%u video=%d padded=%d\n", v.h * v.w, v.video, v.padded);
             }
@@ -412,6 +414,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             auto sourceIndex = first.at(v.key);
             if (i != sourceIndex) {
                 spans[i].features = spans[sourceIndex].features;
+            }
+            if (export_visual) {
+                dump_visual(std::to_string(i) + ".f32", std::as_bytes(std::span(spans[i].features)));
             }
             auto cached = std::ranges::find_if(features, [&](const auto& f) { return f.first == v.key; });
             if (cached != features.end()) {
@@ -483,12 +488,29 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             auto prefix = std::span(ids).subspan(committed.size());
             prefix = prefix.first(prefix.size() - 1);
             if (!prefix.empty()) {
+                // A prior visual request saved P-1 just before the closing
+                // reasoning delimiter. Recreate this cut during cold prefill
+                // too, so extending a conversation cannot change batch math.
+                std::vector<size_t> turn_ends;
+                if (!media.empty()) {
+                    for (size_t i = std::max<size_t>(media.front().start, committed.size() + 1); i + 1 < ids.size();
+                         ++i) {
+                        if (unwrap(decoder.piece(ids[i])) == "</think>" &&
+                            unwrap(decoder.piece(ids[i - 1])) == "<think>") {
+                            turn_ends.push_back(i);
+                        }
+                    }
+                }
                 const auto width = prefix_width;
                 while (!prefix.empty()) {
                     size_t target = (committed.size() / 16384 + 1) * 16384;
                     size_t safe = cache.safe_boundary(std::min(target, ids.size() - 1));
-                    const auto boundary = safe > committed.size() ? safe - committed.size()
-                                                                  : std::min(target, ids.size() - 1) - committed.size();
+                    auto boundary = safe > committed.size() ? safe - committed.size()
+                                                            : std::min(target, ids.size() - 1) - committed.size();
+                    const auto cut = std::ranges::upper_bound(turn_ends, committed.size());
+                    if (cut != turn_ends.end()) {
+                        boundary = std::min(boundary, *cut - committed.size());
+                    }
                     const bool overlap = width && width == session.prefix_span_limit() && !media.empty() &&
                                          std::getenv("KS_WORKER_OVERLAP");
                     const auto part = prefix.first(

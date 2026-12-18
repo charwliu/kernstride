@@ -4,6 +4,7 @@
  */
 #pragma once
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,6 +48,7 @@ struct GenerationRequest {
     bool conversation = false;                              ///< run 使用聊天模板，bench 写入输出目录。
     bool single_turn = false;                               ///< 位置提示或管道输入只提交一次。
     bool local_options = false;                             ///< 指定了进程内执行参数，包括显式默认值。
+    std::map<size_t, std::pair<uint64_t, uint64_t>> video_ranges; ///< 按 parts 下标关联半开微秒区间。
     std::vector<std::pair<std::string, std::string>> parts; ///< 有序的文本和媒体参数。
     bool mtp = false;                                       ///< Qwen4 官方快照的单词元 MTP 草稿验证。
     std::optional<Qwen4KvFormat> kv_format;

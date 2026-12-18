@@ -4,6 +4,7 @@
  */
 #include "generation_request.hpp"
 #include <algorithm>
+#include <charconv>
 #include <set>
 #include "kernstride/generation.hpp"
 #include "kernstride/json.hpp"
@@ -45,6 +46,29 @@ Result<GenerationRequest> parse_generation_request(std::span<const std::string_v
                     }
                     request.prompt += flag;
                     request.single_turn = true;
+                    continue;
+                }
+                if (flag == "--video-range-us") {
+                    require(i + 2 < arguments.size() && !request.parts.empty() &&
+                                request.parts.back().first == "--video" &&
+                                !request.video_ranges.contains(request.parts.size() - 1),
+                            ErrorCode::invalid_argument,
+                            "Expected --video FILE --video-range-us START END");
+                    auto timestamp = [&] {
+                        auto value = arguments[++i];
+                        uint64_t us = 0;
+                        require(!value.empty(), ErrorCode::invalid_argument, "Missing video timestamp");
+                        auto end = value.data() + value.size();
+                        auto parsed = std::from_chars(value.data(), end, us);
+                        require(parsed.ec == std::errc{} && parsed.ptr == end && us <= 600000000,
+                                ErrorCode::invalid_argument,
+                                "Invalid video timestamp");
+                        return us;
+                    };
+                    auto start = timestamp();
+                    auto end = timestamp();
+                    require(start < end, ErrorCode::invalid_argument, "Empty video range");
+                    request.video_ranges.emplace(request.parts.size() - 1, std::pair{start, end});
                     continue;
                 }
                 if (flag == "--text" || flag == "--image" || flag == "--video") {
