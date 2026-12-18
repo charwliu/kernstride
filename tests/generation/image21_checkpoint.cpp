@@ -20,6 +20,28 @@ void audit(const std::filesystem::path& root) {
         }
         throw std::runtime_error("Accepted invalid " + key);
     };
+    if (!w.mlx && !w.panels && !w.direct_mma) {
+        // Shape and suffix lookalikes must not acquire the real matrix's policy.
+        const auto& sample = w.dit.tensors.at("img_in.weight");
+        for (auto c : {&w.text, &w.dit}) {
+            for (auto key : {"extension.proj.weight", "extension.not_lm_head.weight",
+                             "extension.other_pos_embed.weight", "extension.nonembed_tokens.weight"}) {
+                c->tensors.try_emplace(key, sample);
+            }
+        }
+        image21::QuantizationPlan plan;
+        w.validate_tensors(&plan);
+        for (const auto& component : plan) {
+            for (const auto& matrix : component.second) {
+                if (matrix.first.starts_with("extension.")) {
+                    throw std::runtime_error("Unexpected quantization of " + matrix.first);
+                }
+            }
+        }
+        if (plan.at("transformer").at("img_in.weight") || !plan.at("text_encoder").at("model.visual.pos_embed.weight")) {
+            throw std::runtime_error("Incorrect calibration policy");
+        }
+    }
     if (w.mlx) {
         const std::string key = "language_model.lm_head.scales";
         if (auto scale = w.text.tensors.extract(key); !scale.empty()) {
@@ -32,6 +54,11 @@ void audit(const std::filesystem::path& root) {
         for (auto it = ts.begin(); it != ts.end();) {
             const auto key = it->first;
             auto node = ts.extract(it++);
+            if (key.starts_with("extension.")) {
+                // Removing an unrelated fixture must leave a valid checkpoint.
+                w.validate_tensors();
+                continue;
+            }
             if (key.contains("lm_head.") || key.ends_with("model.norm.weight") || key.contains(".time_conv.")) {
                 // Neither the language output head nor video convolutions run on still images.
                 continue;

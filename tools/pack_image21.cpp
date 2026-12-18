@@ -85,27 +85,51 @@ void dot32(std::ofstream& out, const Tensor& w) {
         out.write(reinterpret_cast<const char*>(tile.data()), tile.size() * 2);
     }
 }
-// A rename preserves relative links within the staged tree and absolute
-// links to external blobs. Other links may break or select a different file.
-void check_relocation(const fs::path& root, const fs::path& dest) {
+// Follow each hop before normalizing "..". A final target outside the
+// tree can still depend on an intermediate link under the old root name.
+void check_relocation(const fs::path& root, const fs::path& dest, const ks::Files& files) {
     check(!fs::is_symlink(root), "staging directory is a symlink");
     const auto base = fs::canonical(root);
-    for (const auto& entry : fs::recursive_directory_iterator(base)) {
-        if (!entry.is_symlink()) {
-            continue;
-        }
-        const auto link = fs::read_symlink(entry.path());
-        const auto target = (entry.path().parent_path() / link).lexically_normal();
-        const auto relative = target.lexically_relative(base);
-        const bool internal = !relative.empty() && *relative.begin() != "..";
-        if (!internal && link.is_relative()) {
-            const auto moved = (fs::absolute(dest) / relative).lexically_normal();
-            std::error_code ec;
-            if (fs::equivalent(target, moved, ec)) {
-                continue;
+    const bool same_parent = fs::equivalent(base.parent_path(), fs::absolute(dest).parent_path());
+    auto verify = [&](const fs::path& path) {
+        const auto error = "non-relocatable link " + path.string();
+        unsigned hops = 0;
+        auto follow = [&](auto& self, fs::path dir, const fs::path& link) -> fs::path {
+            if (link.is_absolute()) {
+                dir = link.root_path();
             }
+            for (const auto& part : link.relative_path()) {
+                if (part == "." || part.empty()) {
+                    continue;
+                }
+                if (part == "..") {
+                    check(dir != base || same_parent, error);
+                    dir = dir.parent_path();
+                    continue;
+                }
+                const auto next = dir / part;
+                if (fs::is_symlink(next)) {
+                    check(++hops <= 40, error);
+                    dir = self(self, dir, fs::read_symlink(next));
+                } else {
+                    // Relative paths starting inside the tree need never
+                    // look up the staging directory by its old name.
+                    check(!fs::equivalent(next, base), error);
+                    dir = next;
+                }
+            }
+            return dir;
+        };
+        follow(follow, base, path);
+    };
+    for (const auto& entry : fs::recursive_directory_iterator(base)) {
+        if (entry.is_symlink()) {
+            verify(entry.path().lexically_relative(base));
         }
-        check(internal == link.is_relative(), "non-relocatable link " + entry.path().string());
+    }
+    // recursive_directory_iterator does not descend into linked directories.
+    for (const auto& file : files) {
+        verify(file.first);
     }
 }
 std::string inventory_id(const ks::Files& files) {
@@ -219,9 +243,10 @@ int main(int argc, char** argv) {
     const bool validate = mode == "--check-bf16" || mode == "--check-mlx";
     const bool mma = argc == 4 && std::string_view(argv[3]) == "--ordered-mma";
     const bool stamped = argc == 4 && mode == "--check-bf16" && std::string_view(argv[3]) == "--with-stamp";
-    if (publish ? (argc != 4 && argc != 7) : argc != 3 && !stamped && (validate || !mma)) {
+    const bool planning = argc == 4 && mode == "--check-bf16" && std::string_view(argv[3]) == "--quantization-plan";
+    if (publish ? (argc != 4 && argc != 7) : argc != 3 && !stamped && !planning && (validate || !mma)) {
         std::cerr << "Usage: ks_pack_image21 SOURCE NEW_DIRECTORY [--ordered-mma]\n"
-                     "       ks_pack_image21 --check-bf16 DIRECTORY [--with-stamp]\n"
+                     "       ks_pack_image21 --check-bf16 DIRECTORY [--with-stamp|--quantization-plan]\n"
                      "       ks_pack_image21 --check-mlx DIRECTORY\n"
                      "       ks_pack_image21 --publish-mlx TEMP_DIRECTORY NEW_DIRECTORY [SOURCE SNAPSHOT_ID STAMP]\n";
         return 2;
@@ -231,18 +256,21 @@ int main(int argc, char** argv) {
             const fs::path root = argv[2];
             check(fs::is_regular_file(root / "model_index.json"), "missing model_index.json");
             const auto files = ks::inventory(root);
-            const image21::Weights weights(root);
+            image21::QuantizationPlan plan;
+            const image21::Weights weights(root, planning ? &plan : nullptr);
             check(!weights.panels && !weights.direct_mma && weights.mlx == (mode != "--check-bf16"),
                   "expected unpacked " + std::string(mode == "--check-bf16" ? "BF16" : "MLX") + " snapshot");
             check_tokenizer(root);
             if (mode == "--check-bf16") {
                 std::cout << ks::sha(serialize(ks::seal(root, files)));
-                if (stamped) {
+                if (stamped || planning) {
                     std::cout << ' ' << inventory_id(files);
+                }
+                if (planning) {
+                    std::cout << '\n' << serialize(ks::j::value_from(plan));
                 }
                 std::cout << '\n';
             } else if (publish) {
-                check_relocation(root, argv[3]);
                 if (argc == 7) {
                     // Seal again after the long Python conversion. seal also
                     // checks that the source inventory stayed stable while hashing.
@@ -252,6 +280,7 @@ int main(int argc, char** argv) {
                     check(inventory_id(current) == argv[6] && ks::sha(serialize(ks::seal(source, current))) == argv[5],
                           "source snapshot changed during quantization");
                 }
+                check_relocation(root, argv[3], files);
                 check(ks::inventory(root) == files, "changed during validation");
                 if (renamex_np(root.c_str(), argv[3], RENAME_EXCL)) {
                     throw std::system_error(errno, std::generic_category(), "Cannot publish new snapshot");

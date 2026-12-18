@@ -1,8 +1,12 @@
 #pragma once
 #include "image21_layout.hpp"
+#include <map>
 
 namespace engine::image21 {
 inline constexpr unsigned condition_limit = 8192;
+
+// Component -> source matrix -> use uniform importance instead of calibration.
+using QuantizationPlan = std::map<std::string, std::map<std::string, bool>>;
 
 // Shared by the offline packer and the Metal runtime. Validation reads only
 // tensor descriptors, never the mapped matrix contents.
@@ -11,7 +15,7 @@ struct Weights {
     std::vector<float> stats;
     json::Value transformer;
     bool mlx = false, panels = false, direct_mma = false;
-    explicit Weights(const std::filesystem::path& root);
-    void validate_tensors() const;
+    explicit Weights(const std::filesystem::path& root, QuantizationPlan* plan = nullptr);
+    void validate_tensors(QuantizationPlan* plan = nullptr) const;
 };
 } // namespace engine::image21

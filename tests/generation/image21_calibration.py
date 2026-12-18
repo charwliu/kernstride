@@ -57,6 +57,18 @@ def calibration(build, bf16, mlx, root):
         if name == "baseline":
             identity = subprocess.check_output([build / "ks_pack_image21", "--check-bf16", bf16], text=True)
             assert identity.strip() == info["snapshot_id"]
+            result = subprocess.check_output([build / "ks_pack_image21", "--check-bf16", bf16,
+                                              "--quantization-plan"], text=True)
+            stamp, matrices = result.splitlines()
+            assert stamp.split()[0] == info["snapshot_id"]
+            plan = json.loads(matrices)
+            uniform = {key for key, flag in plan["text_encoder"].items() if flag}
+            expected = {"model.language_model.embed_tokens.weight", "model.visual.pos_embed.weight"}
+            if "lm_head.weight" in plan["text_encoder"]:
+                expected.add("lm_head.weight")
+            assert uniform == expected
+            assert not any(plan["transformer"].values())
+            assert len(plan["transformer"]) == 232 and len(plan["text_encoder"]) == 341 + len(expected)
     for filename in ("image.png", "moments.tsv"):
         assert filecmp.cmp(root / "baseline" / filename, root / "reference" / filename, shallow=False), filename
 
@@ -72,6 +84,32 @@ def switches(build, mlx, root):
         assert not (folder / "moments.tsv").exists()
         info = json.loads((folder / "manifest.json").read_text())
         assert info["dit_replays"] == (0 if value == "1" else 1), (value, info)
+
+
+def dispatch(build, mlx, root):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
+    env["KS_IMAGE_ORDERED_MMA"] = "1"
+    for name, flags in (("auto", {}), ("copy", {"KS_IMAGE_COPY_WEIGHTS": "0"}),
+                        ("fast", {"KS_IMAGE_FAST_MPP": "0"}), ("mma", {"KS_IMAGE_MMA": "10"})):
+        size = "256" if name == "mma" else "128"
+        folder = root / name
+        subprocess.run([build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat",
+                        "--width", size, "--height", size, "--steps", "2", "--output", folder],
+                       env=env | flags, check=True, timeout=600)
+        info = json.loads((folder / "manifest.json").read_text())
+        if name == "auto":
+            baseline = info
+        elif name == "mma":
+            # 256 rows use dense attention, where the experimental kernel
+            # changes reduction order. Compare to the default at the same size.
+            reference = root / "dense"
+            subprocess.run([build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat",
+                            "--width", size, "--height", size, "--steps", "2", "--output", reference],
+                           env=env, check=True, timeout=600)
+            assert filecmp.cmp(reference / "image.png", folder / "image.png", shallow=False)
+        else:
+            for key in ("dit_ordered_mma", "dit_short_q4", "vae_prefetched_weights"):
+                assert info[key] == baseline[key], (name, key, info[key], baseline[key])
 
 
 def conversion_race(build, bf16, moments, root, restore=False):
@@ -146,6 +184,36 @@ def publication(packer, mlx, root):
     assert result.returncode == 1 and b"non-relocatable link" in result.stderr, result.stderr
     assert candidate.exists() and not (nested / "broken").exists()
 
+    # A path can leave the tree and come back via the old directory name.
+    # Even a canonical target outside the tree can depend on that name.
+    for kind in ("reentry", "alias", "nested-alias"):
+        folder = stage(kind)
+        (folder / "processor").unlink()
+        (folder / "real").symlink_to(mlx / "processor")
+        if kind == "reentry":
+            (folder / "processor").symlink_to("../reentry/real")
+        elif kind == "alias":
+            alias = root / "indirect"
+            alias.symlink_to(folder / "real")
+            (folder / "processor").symlink_to(alias)
+        else:
+            external_dir = root / "linked-processor"
+            external_dir.mkdir()
+            for path in (mlx / "processor").iterdir():
+                (external_dir / path.name).symlink_to(folder / "real" / path.name)
+            (folder / "processor").symlink_to(external_dir)
+        moved = root / (kind + "-published")
+        subprocess.run([packer, "--check-mlx", folder], check=True)
+        result = subprocess.run([packer, "--publish-mlx", folder, moved], capture_output=True)
+        assert result.returncode == 1 and b"non-relocatable link" in result.stderr, (kind, result)
+        assert folder.exists() and not moved.exists()
+
+    internal = stage("internal")
+    (internal / "processor").rename(internal / "original")
+    (internal / "processor").symlink_to("original")
+    subprocess.run([packer, "--publish-mlx", internal, nested / "internal"], check=True)
+    subprocess.run([packer, "--check-mlx", nested / "internal"], check=True)
+
     # Renaming within the same parent preserves that link.
     subprocess.run([packer, "--publish-mlx", candidate, root / "sibling"], check=True)
     subprocess.run([packer, "--check-mlx", root / "sibling"], check=True)
@@ -170,6 +238,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         publication(args.build / "ks_pack_image21", args.mlx.resolve(), Path(tmp))
         switches(args.build, args.mlx, Path(tmp))
+        dispatch(args.build, args.mlx, Path(tmp))
         calibration(args.build, args.bf16, args.mlx, Path(tmp))
         if args.race_moments:
             for restore in (False, True):

@@ -2,8 +2,10 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -12,6 +14,11 @@
 #include "tensor_vision.hpp"
 
 namespace engine::gpu {
+inline bool image_flag(const char* name) {
+    const auto value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+}
+
 // A lease is returned to the arena after its final encoded read. Reuse is
 // GPU-only and ordered by tracked hazards on this serial queue. Host uploads
 // always get distinct storage, including while a step is still being encoded.
@@ -132,7 +139,7 @@ struct ImageTensor : VisionTensor {
         ensure(t.owner && t.bytes, "Invalid mapped weight");
         (void)t.data(); // Validate the logical range before extending the mapping to page boundaries.
         if (device->hasUnifiedMemory() && t.bytes >= (1u << 20) && t.offset % 4 == 0 &&
-            !std::getenv("KS_IMAGE_COPY_WEIGHTS")) {
+            !image_flag("KS_IMAGE_COPY_WEIGHTS")) {
             const auto page = uint64_t(getpagesize());
             const auto offset = t.offset % page;
             const auto length = align_up(checked_add(t.bytes, offset), page);
@@ -512,8 +519,7 @@ struct ImageTensor : VisionTensor {
                         unsigned n) {
         if (gate.scales || up.scales) {
             // Opt in per workload. The fused tile trades intermediate traffic for local storage.
-            const auto fused = std::getenv("KS_IMAGE_Q4_SWIGLU");
-            if (gate.scales && up.scales && fused && *fused == '1' && use_q4_tiles(m, k, n)) {
+            if (gate.scales && up.scales && image_flag("KS_IMAGE_Q4_SWIGLU") && use_q4_tiles(m, k, n)) {
                 check_q4(gate, k, n);
                 check_q4(up, k, n);
                 ensure(x && size_t(m) * k <= UINT32_MAX && size_t(m) * n <= UINT32_MAX &&
@@ -709,8 +715,7 @@ struct ImageTensor : VisionTensor {
             return y;
         }
         // Opt-in only. QK and block softmax reduce in a different order than dense4.
-        const auto mma = std::getenv("KS_IMAGE_MMA");
-        if (dense && m % 32 == 0 && mma && *mma == '1') {
+        if (dense && m % 32 == 0 && image_flag("KS_IMAGE_MMA")) {
             run("tensor_prefix_sdpa128_mma",
                 {q, kv.k, kv.v, cached ? prefix.k : kv.k, cached ? prefix.v : kv.v, y},
                 {heads, kvheads, cached, m},

@@ -88,11 +88,16 @@ def fit(x, importance):
     return packed, s.squeeze(-1).bfloat16(), b.squeeze(-1).bfloat16(), before, after
 
 
-def rename(key):
-    for src, dst in (("model.language_model.", "language_model.model."),
-                     ("model.visual.", "vision_tower."), ("lm_head.", "language_model.lm_head."),
-                     ("time_text_embed.timestep_embedder.", "time_text_embed."),
-                     ("modulation.1.", "modulation.0.")):
+PREFIXES = {
+    "text_encoder": (("model.language_model.", "language_model.model."),
+                     ("model.visual.", "vision_tower."), ("lm_head.", "language_model.lm_head.")),
+    "transformer": (("time_text_embed.timestep_embedder.", "time_text_embed."),
+                    ("modulation.1.", "modulation.0.")),
+}
+
+
+def rename(name, key):
+    for src, dst in PREFIXES.get(name, ()):
         if key.startswith(src):
             return dst + key[len(src):]
     return key
@@ -117,11 +122,7 @@ def source_shards(src, name):
     return [src / shard for shard in sorted(expected)]
 
 
-def uniform(key):
-    return key.endswith(("embed_tokens.weight", "pos_embed.weight", "lm_head.weight"))
-
-
-def component(source, dest, name, stats):
+def component(source, dest, name, stats, plan):
     src, dst = source / name, dest / name
     dst.mkdir()
     config = json.loads((src / "config.json").read_text())
@@ -142,15 +143,17 @@ def component(source, dest, name, stats):
                 view = f.get_slice(key)
                 if view.get_dtype() != ("F32" if vae else "BF16"):
                     raise ValueError(f"Unexpected source dtype: {key}")
-                out = rename(key)
+                out = rename(name, key)
                 if out in outputs:
                     raise ValueError(f"Duplicate output tensor: {out}")
                 outputs.add(out)
                 shape = view.get_shape()
-                if vae or len(shape) != 2 or shape[1] % 64 or not key.endswith(".weight"):
+                # The native checkpoint schema identifies executed projections.
+                # Do not infer membership from shape, suffix or supplied moments.
+                if key not in plan or len(shape) != 2 or shape[1] % 64:
                     continue
                 sizes[key] = shape[0] * shape[1]
-                if uniform(key):
+                if plan[key]:
                     continue
                 imp = stats.get(key[:-7])
                 if imp is None or imp.shape != (shape[1],):
@@ -171,11 +174,11 @@ def component(source, dest, name, stats):
         if sizes[key] <= budget:
             budget -= sizes[key]
             keep.append(key)
-            config["quantization"][rename(key)[:-7]] = False
+            config["quantization"][rename(name, key)[:-7]] = False
 
     for key in sizes.keys() - set(keep):
         for suffix in ("scales", "biases"):
-            out = rename(key)[:-6] + suffix
+            out = rename(name, key)[:-6] + suffix
             if out in outputs:
                 raise ValueError(f"Duplicate output tensor: {out}")
             outputs.add(out)
@@ -186,7 +189,7 @@ def component(source, dest, name, stats):
         with safe_open(shard, framework="pt") as f:
             for key in f.keys():
                 x = f.get_tensor(key)
-                out = rename(key)
+                out = rename(name, key)
                 if not torch.isfinite(x).all():
                     raise ValueError(f"Non-finite source tensor: {key}")
                 if vae:
@@ -197,7 +200,7 @@ def component(source, dest, name, stats):
                 if key not in sizes or key in keep:
                     tensors[out] = x
                     continue
-                imp = torch.ones(x.shape[1]) if uniform(key) else stats[key[:-7]]
+                imp = torch.ones(x.shape[1]) if plan[key] else stats[key[:-7]]
                 blocks = [fit(block, imp) for block in x.split(max(1, 2097152 // x.shape[1]))]
                 for j, suffix in enumerate(("weight", "scales", "biases")):
                     tensors[out[:-6] + suffix] = torch.cat([b[j] for b in blocks])
@@ -231,10 +234,12 @@ def main():
     args.validator = Path(args.validator).resolve()
     if args.output.exists() or args.output.is_symlink():
         parser.error("Output must be a new directory")
-    source = subprocess.run([args.validator, "--check-bf16", args.source, "--with-stamp"], check=True, stdout=subprocess.PIPE,
+    source = subprocess.run([args.validator, "--check-bf16", args.source, "--quantization-plan"], check=True, stdout=subprocess.PIPE,
                             text=True)
     torch.set_num_threads(8)
-    snapshot_id, stamp = source.stdout.split()
+    identity, matrices = source.stdout.splitlines()
+    snapshot_id, stamp = identity.split()
+    plan = json.loads(matrices)
     stats = statistics(args.moments, snapshot_id)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
@@ -245,7 +250,8 @@ def main():
         shutil.copyfile(args.source / "model_index.json", dest / "model_index.json")
         if (args.source / "LICENSE").exists():
             shutil.copyfile(args.source / "LICENSE", dest / "LICENSE")
-        report = {name: component(args.source, dest, name, stats) for name in ("text_encoder", "transformer", "vae")}
+        report = {name: component(args.source, dest, name, stats, plan[name] if name != "vae" else {})
+                  for name in ("text_encoder", "transformer", "vae")}
         (dest / "quantization_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
         subprocess.run([args.validator, "--publish-mlx", dest, args.output, args.source, snapshot_id, stamp],
                        check=True)

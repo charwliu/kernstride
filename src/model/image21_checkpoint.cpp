@@ -20,7 +20,7 @@ namespace {
     }
 } // namespace
 
-Weights::Weights(const filesystem::path& root) {
+Weights::Weights(const filesystem::path& root, QuantizationPlan* plan) {
     auto read = [&](string name) { return take(read_json_file(root / name)); };
     auto index = read("model_index.json");
     check(index.at("_class_name").string() == "QwenImage21Pipeline", "Expected QwenImage21Pipeline");
@@ -193,7 +193,7 @@ Weights::Weights(const filesystem::path& root) {
         check(!mlx && !panels && layout->string() == mma_name, "Invalid ordered MMA layout");
         direct_mma = true;
     }
-    validate_tensors();
+    validate_tensors(plan);
 }
 
 namespace {
@@ -203,7 +203,7 @@ namespace {
               "Missing or incompatible tensor " + name);
     }
 
-    void projection(const Container& c, const string& base, U n, U k, bool mlx, bool embedding = false) {
+    void validate_projection(const Container& c, const string& base, U n, U k, bool mlx, bool embedding = false) {
         auto it = c.tensors.find(base + ".weight");
         // Both embedding gathers require Q4 on MLX. Ordinary projections may
         // retain BF16, but a stray scale would switch their dispatch to Q4.
@@ -217,7 +217,7 @@ namespace {
         }
     }
 
-    void encoder(const Container& c, bool mlx) {
+    void encoder(const Container& c, bool mlx, const auto& projection) {
         const string language = mlx ? "language_model.model." : "model.language_model.";
         projection(c, language + "embed_tokens", 151936, 4096, mlx, true);
         // Image conditioning takes the hidden state before final norm and lm_head.
@@ -268,7 +268,7 @@ namespace {
         }
     }
 
-    void denoiser(const Container& c, bool mlx, bool panels, bool mma) {
+    void denoiser(const Container& c, bool mlx, bool panels, bool mma, const auto& projection) {
         auto linear = [&](const string& key, U n, U k) { projection(c, key, n, k, mlx); };
         linear("img_in", 4096, 64);
         linear("proj_out", 64, 4096);
@@ -362,9 +362,22 @@ namespace {
     }
 } // namespace
 
-void Weights::validate_tensors() const {
-    encoder(text, mlx);
-    denoiser(dit, mlx, panels, direct_mma);
+void Weights::validate_tensors(QuantizationPlan* plan) const {
+    if (plan) {
+        check(!mlx && !panels && !direct_mma, "Quantization requires unpacked BF16");
+        plan->clear();
+    }
+    auto projection = [&](const Container& c, const string& base, U n, U k, bool quantized, bool embedding = false) {
+        validate_projection(c, base, n, k, quantized, embedding);
+        if (plan && k % 64 == 0) {
+            (*plan)[&c == &text ? "text_encoder" : "transformer"][base + ".weight"] = embedding;
+        }
+    };
+    encoder(text, mlx, projection);
+    denoiser(dit, mlx, panels, direct_mma, projection);
+    if (plan && text.tensors.contains("lm_head.weight")) {
+        (*plan)["text_encoder"]["lm_head.weight"] = true;
+    }
     autoencoder(vae, mlx);
     // Optional MLX matrices (e.g. lm_head) may be omitted. If present as
     // packed weights, they still need a complete affine representation.

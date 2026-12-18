@@ -38,6 +38,14 @@ static int q4_hashes(const std::filesystem::path& root) {
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--q4-hashes") return q4_hashes(argv[2]);
+    for (auto flag : {"KS_IMAGE_MMA", "KS_IMAGE_Q4_SWIGLU", "KS_IMAGE_COPY_WEIGHTS", "KS_IMAGE_FAST_MPP"}) {
+        for (auto value : {"", "0", "1", "10", "1bad"}) {
+            setenv(flag, value, 1);
+            if (engine::gpu::image_flag(flag) != (std::string_view(value) == "1")) return 1;
+        }
+        unsetenv(flag);
+        if (engine::gpu::image_flag(flag)) return 1;
+    }
     ImageTensor gpu;
     std::mt19937 gen(31);
     auto init = [&](size_t n, bool fp32 = false) {
@@ -717,6 +725,13 @@ int main(int argc, char** argv) {
         std::printf("sdpa %u ", m);
         unsetenv("KS_IMAGE_MMA");
         compare([&](bool fast) { return gpu.attention(q, kv, ends, m, heads, heads, history, prefix, fast); });
+        if (m == 256) {
+            std::printf("Invalid MMA switch %u ", m);
+            compare([&](bool fast) {
+                setenv("KS_IMAGE_MMA", fast ? "10" : "0", 1);
+                return gpu.attention(q, kv, ends, m, heads, heads, history, prefix, true);
+            });
+        }
         std::printf("mma %u ", m);
         compare(
             [&](bool fast) {

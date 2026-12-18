@@ -47,10 +47,6 @@ namespace {
     void check(bool ok, string msg) {
         require(ok, ErrorCode::invalid_argument, msg);
     }
-    bool enabled(const char* name) {
-        const auto value = std::getenv(name);
-        return value && string_view(value) == "1";
-    }
     struct ImageGenerationRequest : kernstride::ImageEditingRequest, image::Callbacks {};
     using ImageResult = image::Result;
     void cancel(const ImageGenerationRequest& q) {
@@ -292,7 +288,7 @@ namespace {
         const Container* component = nullptr;
         map<string, View> weights;
         map<string, ProjectionWeight> projections;
-        bool calibrate = enabled("KS_IMAGE_CALIBRATE");
+        bool calibrate = gpu::image_flag("KS_IMAGE_CALIBRATE");
         struct Moments {
             View sum;
             uint64_t rows = 0;
@@ -685,7 +681,7 @@ namespace {
         }
         void prepare_decoder() {
             // Only use spare headroom in the existing plan. Never stage upload copies.
-            if (!device->hasUnifiedMemory() || std::getenv("KS_IMAGE_COPY_WEIGHTS")) {
+            if (!device->hasUnifiedMemory() || gpu::image_flag("KS_IMAGE_COPY_WEIGHTS")) {
                 return;
             }
             if (auto mode = std::getenv("KS_IMAGE_VAE_PREFETCH"); mode && string_view(mode) == "0") {
@@ -1105,8 +1101,7 @@ namespace {
                 branches.size() == 1 && prefix_order(max(branches[0].count, branches[0].target.rows)) == "dit_reduce";
             // Short targets use the vectorized ordered projection. Keep the
             // original MPP path available for throughput comparisons.
-            const auto mpp = std::getenv("KS_IMAGE_FAST_MPP");
-            short_q4_target = calibrated_q4() && !(mpp && string_view(mpp) == "1") &&
+            short_q4_target = calibrated_q4() && !gpu::image_flag("KS_IMAGE_FAST_MPP") &&
                               all_of(branches.begin(), branches.end(), [](const Condition& c) {
                                   return c.count <= 64 && c.target.rows <= 64;
                               });
@@ -1116,7 +1111,7 @@ namespace {
                 prepare_mma();
             }
             const bool ordered_edges = reduce || calibrated_q4();
-            const bool planned = !calibrate && !enabled("KS_IMAGE_DIRECT");
+            const bool planned = !calibrate && !gpu::image_flag("KS_IMAGE_DIRECT");
             gpu::detail::TensorDispatchPlan::Invocation invocation(model.dit_plan, device.get());
             digest("noise", noise);
             for (U i = 1; i < steps.size(); i++) {
@@ -1572,11 +1567,11 @@ namespace {
         const auto mma_mode = std::getenv("KS_IMAGE_ORDERED_MMA");
         const auto dot = std::getenv("KS_IMAGE_DOT32");
         const bool native_ordered = !model.mlx && dot && string_view(dot) == "dit_reduce" && prompts.size() == 1;
-        const bool short_q4 = model.mlx && !dot && !std::getenv("KS_IMAGE_FAST_MPP");
+        const bool short_q4 = model.mlx && !dot && !gpu::image_flag("KS_IMAGE_FAST_MPP");
         const bool medium =
             !model.mlx && q.width == 256 && q.height == 256 && prompts.size() == 1 &&
             prompts.front().ids.size() <= 64 &&
-            (native_ordered || (!dot && !std::getenv("KS_IMAGE_FAST_MPP") && !std::getenv("KS_IMAGE_BF16_EXP")));
+            (native_ordered || (!dot && !gpu::image_flag("KS_IMAGE_FAST_MPP") && !std::getenv("KS_IMAGE_BF16_EXP")));
         bool mma = !model.panels && !editing && (medium || ((native_ordered || short_q4) && pixels == 64 * 256)) &&
                    (mma_mode ? string_view(mma_mode) == "1" : steps.size() > (short_q4 ? 10u : 2u)) &&
                    all_of(prompts.begin(), prompts.end(), [](const Prompt& p) { return p.rows() <= 64; });

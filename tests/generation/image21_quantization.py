@@ -99,10 +99,13 @@ class ImageQuantization(unittest.TestCase):
                          ("model.visual.", "vision_tower."), ("lm_head.", "language_model.lm_head."),
                          ("time_text_embed.timestep_embedder.", "time_text_embed."),
                          ("modulation.1.", "modulation.0.")):
+            name = "text_encoder" if src.startswith(("model.", "lm_head.")) else "transformer"
             key = src + "weight"
-            self.assertEqual(rename(key), dst + "weight")
-            self.assertEqual(rename("extension." + key), "extension." + key)
-            self.assertEqual(rename(src + key), dst + key)
+            for other in {"text_encoder", "transformer", "vae"} - {name}:
+                self.assertEqual(rename(other, key), key)
+            self.assertEqual(rename(name, key), dst + "weight")
+            self.assertEqual(rename(name, "extension." + key), "extension." + key)
+            self.assertEqual(rename(name, src + key), dst + key)
 
     def test_nonfinite_fit(self):
         for x in (float("nan"), float("inf"), 3e38):
@@ -129,7 +132,7 @@ class Checkpoint(unittest.TestCase):
         folder = self.src / name
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "config.json").write_text(json.dumps(config or {}))
-        index = folder / "diffusion_pytorch_model.safetensors.index.json"
+        index = folder / ("model.safetensors.index.json" if name == "text_encoder" else "diffusion_pytorch_model.safetensors.index.json")
         mapping = {}
         for i, tensors in enumerate(shards):
             filename = "diffusion_pytorch_model.safetensors" if name == "vae" else f"s{i}.safetensors"
@@ -144,25 +147,25 @@ class Checkpoint(unittest.TestCase):
                                      {"a.weight": "s1.safetensors", "b.weight": "s0.safetensors"})):
             index.write_text(json.dumps({"weight_map": mapping}))
             with self.subTest(mapping=mapping), self.assertRaisesRegex(ValueError, "shard|Shard"):
-                component(self.src, self.destination(i), "transformer", {})
+                component(self.src, self.destination(i), "transformer", {}, {})
 
     def test_duplicate_shards(self):
         self.fixture([{"a": self.w, "dup": self.w.clone()}, {"dup": self.w}])
         with self.assertRaisesRegex(ValueError, "disagreement"):
-            component(self.src, self.dst, "transformer", {})
+            component(self.src, self.dst, "transformer", {}, {})
 
     def test_renamed_and_generated_keys(self):
         for i, key in enumerate(("modulation.0.weight", "modulation.0.scales", "modulation.0.biases")):
             self.fixture([{"modulation.1.weight": self.w}, {key: self.w}])
             stats = {k: torch.ones(64) for k in ("modulation.0", "modulation.1")}
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Duplicate output"):
-                component(self.src, self.destination(i), "transformer", stats)
+                component(self.src, self.destination(i), "transformer", stats, {"modulation.1.weight": False})
 
     def test_layout(self):
         for i, key in enumerate(("kernstride_dit_layout", "kernstride_mlp_layout", "quantization", "mlx_format")):
             self.fixture([{"a": self.w}], config={key: True})
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "unquantized"):
-                component(self.src, self.destination(i), "transformer", {})
+                component(self.src, self.destination(i), "transformer", {}, {})
 
     def test_source_values(self):
         for i, (name, key, x) in enumerate((
@@ -175,16 +178,35 @@ class Checkpoint(unittest.TestCase):
         )):
             self.fixture([{key: x}], name)
             with self.subTest(key=key, i=i), self.assertRaisesRegex(ValueError, "dtype|Non-finite"):
-                component(self.src, self.destination(i), name, {"proj": torch.ones(64)})
+                component(self.src, self.destination(i), name, {"proj": torch.ones(64)}, {"proj.weight": False})
 
     def test_uniform_embeddings(self):
         keys = ("model.language_model.embed_tokens", "model.visual.pos_embed", "lm_head")
-        self.fixture([{k + ".weight": self.w.clone() for k in keys}])
-        component(self.src, self.dst, "transformer", {k: torch.arange(64).float() for k in keys})
-        actual = load_file(next((self.dst / "transformer").glob("*.safetensors")))
+        self.fixture([{k + ".weight": self.w.clone() for k in keys}], "text_encoder")
+        component(self.src, self.dst, "text_encoder", {k: torch.arange(64).float() for k in keys},
+                  {k + ".weight": True for k in keys})
+        actual = load_file(next((self.dst / "text_encoder").glob("*.safetensors")))
         expected = fit(self.w, torch.ones(64))
         for key, value in actual.items():
             self.assertTrue(torch.equal(value, expected[("weight", "scales", "biases").index(key.split(".")[-1])]))
+
+    def test_extensions_do_not_enter_ranking_or_uniform_quantization(self):
+        keys = ("extension.proj", "extension.not_lm_head", "extension.nonembed_tokens",
+                "extension.other_pos_embed", "extension.model.visual.pos_embed", "lm_head")
+        tensors = {k + ".weight": self.w.clone() for k in keys}
+        tensors["img_in.weight"] = self.w.clone()
+        self.fixture([tensors])
+        plan = {"img_in.weight": False}
+        with self.assertRaisesRegex(ValueError, "calibration width for img_in"):
+            component(self.src, self.destination(0), "transformer", {}, plan)
+        stats = {"img_in": torch.ones(64), "extension.proj": torch.ones(64)}
+        report = component(self.src, self.dst, "transformer", stats, plan)
+        self.assertEqual(report["packed"], 1)
+        actual = load_file(next((self.dst / "transformer").glob("*.safetensors")))
+        self.assertEqual(set(actual), set(tensors) | {"img_in.scales", "img_in.biases"})
+        for key in keys:
+            self.assertEqual(actual[key + ".weight"].dtype, torch.bfloat16)
+            self.assertTrue(torch.equal(actual[key + ".weight"], self.w))
 
     def test_no_publication_after_failed_validation(self):
         for folder in ("processor", "scheduler"):
@@ -194,7 +216,7 @@ class Checkpoint(unittest.TestCase):
         moments.write_text(document("a 1 1"))
         output = self.root / "new"
         failure = subprocess.CalledProcessError(1, "validator")
-        success = subprocess.CompletedProcess([], 0, stdout=SNAPSHOT + " stamp\n")
+        success = subprocess.CompletedProcess([], 0, stdout=SNAPSHOT + ' stamp\n{"text_encoder":{},"transformer":{}}\n')
         for results in ([failure], [success, failure]):
             with patch.object(sys, "argv", ["quantize", str(self.src), str(output), str(moments),
                                             "--validator", "validator"]), \
