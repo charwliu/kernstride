@@ -2,7 +2,10 @@
  * @brief Qwen CPU 投影的临时 Q8 激活量化与整数点积。 */
 #pragma once
 #include <array>
-#include "kernstride/quant.hpp"
+#include <vector>
+#include <span>
+
+#include "kernstride/container.hpp"
 
 namespace engine::cpu {
 /** @brief 临时 Q8 投影的整数积归约方式；不改变激活量化或权重存储。 */

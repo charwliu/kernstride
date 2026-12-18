@@ -1,11 +1,11 @@
 /** @file
  * @brief 独立实现临时 Q8 激活与带显式舍入边界的整数投影。 */
-#include "kernstride/activation_quant.hpp"
 #include <algorithm>
 #include <bit>
 #include <cfenv>
 #include <cmath>
-
+#include "kernstride/activation_quant.hpp"
+#include "kernstride/quant.hpp"
 namespace engine::cpu {
 namespace {
     /** @brief 校验量化输入和舍入环境。 @param x 输入。 @param block 块宽。 */
