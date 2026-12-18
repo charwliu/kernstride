@@ -29,33 +29,51 @@ struct SpeechAudit {
             }
         }
         let clock = ContinuousClock()
+        print("system", ProcessInfo.processInfo.operatingSystemVersionString)
+        func report(_ stage: String, _ item: SpeechRecord, _ start: ContinuousClock.Instant) throws {
+            print(stage, "elapsed", start.duration(to: clock.now))
+            if item["worker_peak_rss_bytes"] != nil {
+                print(stage, "worker peak RSS bytes", try speechInt(item, "worker_peak_rss_bytes"))
+            }
+        }
         let start = clock.now
         var pcm = SynthesisCheck()
         for try await event in runtime.events(.synthesize(text: text)) {
             let first = pcm.samples.isEmpty
-            try pcm.accept(speechRecord(event))
+            let item = try speechRecord(event)
+            try pcm.accept(item)
+            if pcm.done {
+                try report("stream", item, start)
+                print("voice", item["voice"] as! String)
+            }
             if first {
                 print("first PCM", start.duration(to: clock.now))
                 try await Task.sleep(for: .milliseconds(150))
             }
         }
         precondition(pcm.done)
+        let writing = clock.now
         var file = SynthesisCheck(output: output)
         for try await event in runtime.events(.synthesize(text: text, output: output)) {
-            try file.accept(speechRecord(event))
+            let item = try speechRecord(event)
+            try file.accept(item)
+            try report("file", item, writing)
         }
         precondition(file.done && file.rate == pcm.rate && file.samples == pcm.samples)
         let wav = try Data(contentsOf: output)
         let input = InferenceRequest.recognize(audio: output)
         let info = try runtime.audioFormat(input)
         precondition(info.audio_frames == pcm.samples.count/2 && info.sample_rate == pcm.rate && info.channels == 1)
+        print("audio seconds", Double(info.audio_frames) / Double(info.sample_rate), "sample rate", info.sample_rate)
         var transcript = TranscriptCheck(duration: (pcm.samples.count / 2 * 1000000 + pcm.rate / 2) / pcm.rate)
         let asr = clock.now
         for try await event in runtime.events(input) {
             if transcript.text.isEmpty { print("first segment", asr.duration(to: clock.now)) }
-            try transcript.accept(speechRecord(event))
+            let item = try speechRecord(event)
+            try transcript.accept(item)
+            if transcript.done { try report("recognition", item, asr) }
         }
-        print(transcript.text, "recognition", asr.duration(to: clock.now))
+        print(transcript.text, "round trip", start.duration(to: clock.now))
         precondition(transcript.done && transcript.text.filter(\.isLetter) == text.filter(\.isLetter))
         do {
             for try await _ in runtime.events(.synthesize(text: text, output: output)) {}
