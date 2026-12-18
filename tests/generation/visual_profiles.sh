@@ -27,6 +27,23 @@ for profile in oq4e eight_bit; do
         eight_bit) model=$3 ;;
     esac
     for kv in bf16 int8; do
+        name=$profile-$kv
+        cases=$5/$name-fixed
+        if KS_MATRIX_EXPORT="$cases" KS_MATRIX_KV=$kv "$build/ks_server_audit" "$build/kernstride" "$model" --matrix-export \
+            "$fixture/1.png" "$fixture/2.png" "$fixture/3.png" "$fixture/clip.mp4" >"$5/$name-export.log" 2>&1; then
+            for width in 2 4 8 16; do
+                for sample in image frames video paired duplicate; do
+                    "$build/ks_qwen4_prefix_audit" "$model" --visual-fixed "$width" "$cases/$sample" \
+                        >"$5/$name-$sample-$width.log" 2>&1 || {
+                        echo "failed: $name $sample width $width" >&2
+                        failed=1
+                    }
+                done
+            done
+        else
+            echo "failed: $name export" >&2
+            failed=1
+        fi
         for suite in matrix-full matrix-long; do
             name=$profile-$kv-$suite
             echo "$name"

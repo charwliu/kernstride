@@ -62,6 +62,29 @@ with tempfile.TemporaryDirectory() as tmp:
         plan = json.loads(run(exe, "--media-worker", "probe", variable, "video", "0", "-1", mode).stdout)
         assert len(set(b-a for a, b in zip(times, times[1:]))) > 1, times
         assert plan[2] == times and plan[4] == slots, plan
+        for start, end in ((100000, 1100000), (200000, 800000), (400001, 1100001)):
+            slots, times = probe(variable, mode == "paired", start, end)
+            plan = json.loads(run(exe, "--media-worker", "probe", variable, "video", str(start), str(end), mode).stdout)
+            assert (plan[4], plan[2]) == (slots, times) and plan[7:9] == [start, end], plan
+    # Move the first P frame onto a B frame. FFmpeg's best-effort
+    # timestamps hide the collision, while the raw presentation clock does not.
+    duplicate = base / "duplicate.mp4"
+    run(*source[:-1], "testsrc2=size=64x64:rate=10:duration=1", "-bf", "2", "-x264-params", "b-adapt=0",
+        "-video_track_timescale", "10000", "-c:v", "libx264", duplicate)
+    movie = bytearray(duplicate.read_bytes())
+    offset = movie.index(b"ctts") + 20
+    assert movie[offset:offset+8] == bytes.fromhex("00000001 00000fa0")
+    movie[offset+4:offset+8] = (2000).to_bytes(4, "big")
+    duplicate.write_bytes(movie)
+    try:
+        probe(duplicate, False)
+    except ValueError as error:
+        assert "invalid presentation clock" in str(error)
+    else:
+        raise AssertionError("ambiguous PTS used as a reference")
+    # AVFoundation coalesces the coincident samples into one presentation.
+    plan = json.loads(run(exe, "--media-worker", "probe", duplicate, "video", "0", "-1", "auto").stdout)
+    assert plan[10] == 9 and plan[2] == [0, 400000, 600000, 900000] and plan[4] == [0, 3, 5, 8], plan
     planes = {}
     for mode, slots in [("auto", [0, 1, 1, 2, 2]), ("paired", [0, 1, 2])]:
         # Each decode owns its patch paths and creates them exclusively.

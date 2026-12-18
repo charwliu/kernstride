@@ -153,13 +153,14 @@ build-release/ks_metal_tensor_tests build-release/matvec.metallib
 
 ### 视觉状态、分派与数值诊断
 
-使用 `sh tests/generation/visual_profiles.sh BUILD OQ4E_MODEL EIGHT_BIT_MODEL ABC_DIR OUTPUT` 分别运行两种语言权重和两种 KV 格式的完整短、长矩阵。输出目录须不存在。脚本检查基础量化位宽，分开保存各组合的日志，任何组合失败均返回非零。单次运行可设 `KS_MATRIX_KV=int8`，默认 BF16。各宽度重新建立同权重、同 KV 的 Native 对照。请在整个测试期间保持可执行文件不变，其哈希参与缓存身份。
+使用 `sh tests/generation/visual_profiles.sh BUILD OQ4E_MODEL EIGHT_BIT_MODEL ABC_DIR OUTPUT` 分别运行两种语言权重和两种 KV 格式的完整短、长矩阵。每个组合还会导出单图、多图、两种视频和重复图像，串行执行宽度 2、4、8、16 的固定历史测试。输出目录须不存在。脚本检查基础量化位宽，分开保存各组合的日志，任何组合失败均返回非零。单次运行可设 `KS_MATRIX_KV=int8`，默认 BF16。各宽度重新建立同权重、同 KV 的 Native 对照。请在整个测试期间保持可执行文件不变，其哈希参与缓存身份。
 
-- `--matrix-full` 区分无缓存、部分特征命中、全部特征命中和语言状态命中。多图、重复、混合、追加及分叉另起关闭两级缓存的服务独立重算。默认视觉对话以历史助手头的 `</think>` 之前为分块边界，与当时的 P−1 对齐。INT8 追加样本修复前与冷算的最大绝对误差为 5.16576，分块对齐后为 0。
-- `--matrix-long` 按顺序独立运行 `--matrix-16k` 和 `--matrix-128k`，避免两组快照互相影响。后者在 131069 个输入词元后请求 3 个输出，再对照预算为 2 的单步路径。16K 各样本完成 SSD 命中后截断最终快照，要求精确回退至对应周期边界。故障注入仅操作测试私有目录。
-- `KS_VISUAL_WRAP=1` 将 DFlash2 的 `--visual-state` 初始历史改为 2046，跨越 2048 槽后保存、恢复并继续推进。环外写入检查同时覆盖 K 和 V 的不同布局。
-- `ks_qwen4_prefix_audit MODEL --visual-fixed WIDTH CASE_DIR` 读取下文导出的一组输入，例如 `ABC/native/video`。先用 Native 逐位复验导出的全部 FP32 行，再分别以宽度 2、4、8、16 运行。每个验证锚点前恢复同一快照并强制消费给定历史，分叉后继续比较。跨宽度分别报告逐位元素计数、top‑1、最大绝对误差及 RMSE。固定历史不替代自然生成。
-- `visual_cli.py` 生成红方块从左向右移动的三帧视频，核对运动方向及首末两个半开区间中的位置。Swift 实机测试可将 `KS_TEST_MOTION_VIDEO` 设为相同视频的路径。用 `PYTHONPATH=tests/generation python3 -c 'from visual_cli import motion_clip, Path; motion_clip(Path("motion.mp4"))'` 生成该文件。
+- `--matrix-full` 区分无缓存、部分特征命中、全部特征命中和语言状态命中。多图、重复、混合、追加及分叉另起关闭两级缓存的服务独立重算。历史助手头无法区分当时使用了哪种推理设置。视觉预填充在 `<think>` 和 `</think>` 之前都保留分块边界，以便分别复现 medium 和 none 的 P−1。INT8 追加样本修复前与冷算的最大绝对误差为 5.16576，分块对齐后为 0。
+- `--matrix-long` 在同一目录混合写入两组快照，重启前检查各位置的文件数。也可单独使用 `--matrix-16k` 和 `--matrix-128k`。后者在 131069 个输入词元后请求 3 个输出，再对照预算为 2 的单步路径。16K 各样本完成 SSD 命中后截断最终快照，要求精确回退至对应周期边界。128K 样本同时截短 131068 和 114688 两个快照的负载，要求从 98304 恢复且所有生成行逐位相同。故障注入仅操作测试私有目录。
+- `KS_VISUAL_WRAP=1` 将 DFlash2 的 `--visual-state` 初始历史改为 2046，跨越 2048 槽后保存、恢复并继续推进。环外写入检查同时覆盖 K 和 V 的不同布局。该测试也会在 4096 容量的会话中预填充到 4094，检查 MTP 或 DFlash2 只用两行验证、提交结果与逐词计算逐位一致、剩余位置不足时拒绝再次验证。
+- `ks_qwen4_prefix_audit MODEL --visual-fixed WIDTH CASE_DIR` 读取下文导出的一组输入，例如 `ABC/native/video`。按导出的 `prefill_ends` 重建分块，旧清单仍使用单段 P−1。先用 Native 逐位复验导出的全部 FP32 行，再分别以宽度 2、4、8、16 运行。每个验证锚点前恢复同一快照并强制消费给定历史，分叉后继续比较。跨宽度分别报告逐位元素计数、top‑1、最大绝对误差及 RMSE。固定历史不替代自然生成。
+- `visual_cli.py` 在媒体解析、视觉编码和长预填充阶段断开连接，检查许可释放及后续执行。另用 medium 追加、分叉请求对比 RAM 命中和关闭缓存时的完整行摘要。
+- CLI 和 Swift 检查运动方向、首末半开区间及两段视频交换顺序后的答案。用 `PYTHONPATH=tests/generation python3 -c 'from visual_cli import motion_clip, Path; motion_clip(Path("motion.mp4")); motion_clip(Path("reverse.mp4"), reverse=True)'` 生成夹具。Swift 实机测试的 `KS_TEST_MOTION_VIDEO` 和 `KS_TEST_REVERSE_VIDEO` 分别指定这两个文件。
 
 ### 视觉分层对照记录
 
@@ -167,7 +168,13 @@ build-release/ks_metal_tensor_tests build-release/matvec.metallib
 
 以相同 BF16 patch 输入两个视觉塔，在投影后、位置相加后以及 27 层的 norm1 与残差输出处读回。第三张图片的 patch 投影有 5 个 BF16 元素不同，最大绝对误差 0.001953125。三张图合并后的位置相加输出有 160 个不同元素。第 0、6、12、18、24、26 层残差输出 RMSE 分别为 0.000987、0.003084、0.016425、0.021817、0.028806、3.517795。不同层尺度不同，不能直接用这些值设置验收阈值。
 
-在独立诊断构建中，替换整套视觉特征为上游结果，保留原有模板、输入 ID、语言权重和贪心解码。ABC、AABBCC 各四个用例仍全部未通过 OCR，单图和多图回答出现大小写变化。该对照排除了仅替换视觉特征即可恢复这组 OCR 的假设。尚未验证官方 BF16 语言模型的同输入结果。
+单独输入 ABC 第一张图片，插桩版与常规构建的最终视觉特征逐位一致。逐算子向上游重放相同的原生 BF16 输入，patch 投影有 2 个元素不同，最大绝对误差为 2.38419×10⁻⁷。以 FP64 点积加偏置再转 BF16 为参照，上游有 2 个元素不同，原生有 4 个。第 26 层输入相同的整块对照最大绝对误差为 64。分别固定子算子输入后，norm1、QKV、旋转位置编码、注意力、输出投影含残差、norm2、第一层含激活、第二层含残差的最大绝对误差依次为 0.015625、0.03125、0.015625、0.0625、0.015625、0.0625、0.5、0.5。将末次投影与残差改用 FP32 相加后再舍入的模拟对照反而相差 64。这些测量值不作为验收阈值。
+
+ABC 的 YUV420p 两个色度平面均为 128。按有限范围解码亮度后，对比原生 paired 两个时间组的前三个有效平面，最大灰阶差为 11。再按 1.96 次幂近似线性化并编码成 sRGB 后降至 3。该实验只估计颜色转换的影响。
+
+在独立诊断构建中，替换整套视觉特征为上游结果，保留原有模板、输入 ID、语言权重和贪心解码。ABC、AABBCC 各四个用例仍全部未通过 OCR，单图和多图回答出现大小写变化。该对照排除了仅替换视觉特征即可恢复这组 OCR 的假设。
+
+使用固定版本的官方 BF16 语言模型和视觉塔，ABC 单图贪心输出为 `Kx1`，未读出 `KS1`。说明这一样本在没有原生算子及语言量化时也会失败。此单图结论不能外推到其余样本。统一推理分块前后，oQ4e 同一单图回答从 `kx1` 变为 `Kc1`，其余四个导出样本的生成序列也有变化。分块对齐保证同一配置下缓存与冷算一致，跨版本不保证逐位相同。
 
 ### 离线与实机步骤
 
@@ -200,5 +207,7 @@ for f in "$WORK/ocr/ABC" "$WORK/ocr/AABBCC"; do
     --reference "$f/vision" --measure-vision --pins "$T/fixtures/qwen4_visual_versions.json"
 done
 ```
+
+用 `visual_upstream.py BF16 FIXTURE OUT --ocr-case image` 可单独检查官方模型的贪心回答，其他可选项为 `frames`、`video`、`paired`。只生成 `ocr.json`。识别结果与仅输出代码的要求分开计分，两者都满足才通过。这项诊断不生成数值验收清单。
 
 完整参考使用 `visual_upstream.py BF16 FIXTURE OUT --native NATIVE --limits LIMITS.json`，再运行上述比较器并去掉 `--measure-vision`。先单独贪心生成，再用固定的原生续写历史计算提示末行及后续完整 logits。要求基座权重文件 SHA-256 一致。量化语言模型导出不可代替同权重 BF16 对照。阈值文件按 `image`、`video`、`paired`、`frames` 分组，每组为 `patches`、`features`、`logits` 分别给出 `max_abs` 和 `rmse` 的有限非负数值上限。缺失阈值、非有限值、离散项不一致均拒绝。不得据被测结果反推阈值。

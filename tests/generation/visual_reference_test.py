@@ -30,6 +30,15 @@ class VisualReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sample([0, 0, 10], 100, True)
 
+    def test_interval_clock(self):
+        from visual_sampling import interval
+        pts = [100000, 800000, 1700000, 3000000]
+        self.assertEqual(interval(pts, 4000000, False, 800000, 3000000),
+                         ([1, 2, 2], [800000, 1700000, 1700000]))
+        for start, end in ((0, 100000), (5, 5), (0, 5000000)):
+            with self.assertRaises(ValueError):
+                interval(pts, 4000000, True, start, end)
+
     def test_discrete(self):
         audit.compare(self.base, self.base, self.limits)
         for key in audit.DISCRETE:
@@ -61,12 +70,55 @@ class VisualReferenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     audit.compare(self.base | {stage: data}, self.base, self.limits)
 
+    def test_teacher_history(self):
+        self.assertEqual(audit.teacher_tokens({"tokens": [0, 248319]}), [0, 248319])
+        for tokens in ([], [1]*33, [True], [-1], [1.0], [248320], "1", None):
+            with self.subTest(tokens=tokens), self.assertRaises(ValueError):
+                audit.teacher_tokens({"tokens": tokens})
+
+    def test_ocr_targets(self):
+        from unittest.mock import Mock
+        fixture = Mock()
+        fixture.read_text.return_value = '["KS1", "KS1", "KS2", "KS2", "KS3", "KS3"]'
+        self.assertEqual(audit.expected_codes(fixture, "image"), ["KS1"])
+        self.assertEqual(audit.expected_codes(fixture, "frames"), ["KS1", "KS2", "KS3"])
+        for case in ("video", "paired"):
+            self.assertEqual(audit.expected_codes(fixture, case), ["KS1", "KS1", "KS2", "KS2", "KS3", "KS3"])
+
+    def test_presentation_duration(self):
+        from visual_sampling import probe
+        import json
+        frames = [dict(pts_time=str(t), duration_time="0.1") for t in (0, 0.1, 0.2, 0.5)]
+        data = dict(frames=frames, streams=[dict(duration="0.4")])
+        with patch("subprocess.check_output", return_value=json.dumps(data)):
+            self.assertEqual(probe("test", True, 100000), ([1, 2, 3], [100000, 200000, 500000]))
+            self.assertEqual(probe("test", True, 100000, 500000), ([1, 2], [100000, 200000]))
+
     def test_checkpoint(self):
         rows = [["base.safetensors", 123, "a"*64], ["dflash2/draft.safetensors", 10, "b"*64]]
         audit.check_weights(rows, {"base.safetensors": "a"*64})
         for wrong in ({}, {"base.safetensors": "b"*64}, {"draft.safetensors": "a"*64}):
             with self.assertRaises(ValueError):
                 audit.check_weights(rows, wrong)
+
+    def test_duplicate_manifest(self):
+        import json
+        with self.assertRaises(ValueError):
+            json.loads('{"weights":{"x":1,"x":2}}', object_pairs_hook=audit.unique_fields)
+        valid = ["m.safetensors", 100, "a"*64]
+        ref = {valid[0]: valid[2]}
+        for bad in (valid, [valid[0], 99, "b"*64], ["./m.safetensors", 100, valid[2]],
+                    ["other.safetensors", True, valid[2]]):
+            with self.assertRaises(ValueError):
+                audit.check_weights([bad, valid], ref)
+
+    def test_codes_only(self):
+        for answer in ("KS1, KS2", "KS1\nKS2", "KS1、KS2"):
+            self.assertTrue(audit.score(answer, ["KS1", "KS2"])["codes_only"])
+        for answer in ("KS1 KS2 plus text", "KS1 KS2 12", "答案 KS1 KS2"):
+            result = audit.score(answer, ["KS1", "KS2"])
+            self.assertTrue(result["passed"])
+            self.assertFalse(result["codes_only"])
 
     def test_ocr(self):
         target = ["KS1", "KS1", "KS2", "KS2", "KS3", "KS3"]

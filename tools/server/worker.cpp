@@ -388,6 +388,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             if (!encoder) {
                 encoder = std::make_unique<gpu::VisionEncoder>(path);
             }
+            if (audit_root) {
+                std::fprintf(stderr, "audit vit_begin\n");
+            }
             const auto vit_start = Clock::now();
             auto encoded = [&] {
                 runtime::DeviceTurn turn;
@@ -488,15 +491,17 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             auto prefix = std::span(ids).subspan(committed.size());
             prefix = prefix.first(prefix.size() - 1);
             if (!prefix.empty()) {
-                // A prior visual request saved P-1 just before the closing
-                // reasoning delimiter. Recreate this cut during cold prefill
-                // too, so extending a conversation cannot change batch math.
+                // Medium saves P-1 before <think>, none before </think>.
+                // A historical assistant header has both delimiters and no
+                // record of the original effort. Reproduce both cuts, including
+                // the opening delimiter of a final non-reasoning request.
                 std::vector<size_t> turn_ends;
                 if (!media.empty()) {
-                    for (size_t i = std::max<size_t>(media.front().start, committed.size() + 1); i + 1 < ids.size();
+                    for (size_t i = std::max<size_t>(media.front().start, committed.size() + 1); i < ids.size();
                          ++i) {
                         if (unwrap(decoder.piece(ids[i])) == "</think>" &&
                             unwrap(decoder.piece(ids[i - 1])) == "<think>") {
+                            turn_ends.push_back(i - 1);
                             turn_ends.push_back(i);
                         }
                     }

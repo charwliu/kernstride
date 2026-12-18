@@ -298,9 +298,27 @@ void visual_fixed(const std::filesystem::path& model, const std::filesystem::pat
         require(ids[i].u64() < vocabulary, ErrorCode::invalid_argument, "Teacher ID");
         history.push_back(uint32_t(ids[i].u64()));
     }
+    // Older single-turn exports used one contiguous P-1 prefix.
+    std::vector<size_t> ends;
+    if (meta.object().contains("prefill_ends")) {
+        for (const auto& value : meta.at("prefill_ends").array()) {
+            auto end = value.u64();
+            require(end > (ends.empty() ? 0 : ends.back()) && end < length,
+                    ErrorCode::invalid_argument, "Invalid prefill boundary");
+            ends.push_back(end);
+        }
+        require(!ends.empty() && ends.back() == length - 1, ErrorCode::invalid_argument, "Incomplete prefill");
+    } else {
+        ends.push_back(length - 1);
+    }
     auto prepare = [&](Qwen4Session& session) {
         take(session.set_visual_inputs(spans));
-        take(session.consume_prefix(std::span(history).first(length - 1)));
+        size_t start = 0;
+        for (auto end : ends) {
+            require(take(session.consume_prefix(std::span(history).subspan(start, end - start))) == end,
+                    ErrorCode::numerical, "Visual prefill cursor");
+            start = end;
+        }
     };
     // Reject stale features, weights or execution settings before comparing widths.
     {
@@ -542,6 +560,29 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
         token = uint32_t(std::ranges::max_element(logits) - logits.begin());
     }
     require(rejected, ErrorCode::numerical, "Missing visual rejection");
+
+    // Reproduce the last two physical KV slots independently of a 128K
+    // prefill. Even a full-width DFlash request cannot pad past capacity.
+    take(session.reset());
+    take(session.set_visual_inputs({span}));
+    std::vector<uint32_t> edge(4094, 123);
+    take(session.consume_prefix(edge));
+    auto checkpoint = take(session.checkpoint());
+    auto batch = take(session.verify_adaptive(token, {}, 2, false, width));
+    require(batch.physical_rows == 2 && batch.valid_rows == 2 && !batch.steps.empty() &&
+                batch.next_position == edge.size() + batch.steps.size() && batch.next_position <= 4096,
+            ErrorCode::numerical, "Visual tail verification extent");
+    take(session.reset());
+    take(session.restore(edge, checkpoint));
+    for (const auto& step : batch.steps) {
+        auto scalar = take(session.consume(token, true));
+        require(step.logits.size() == vocabulary && scalar.logits.size() == vocabulary &&
+                    !std::memcmp(step.logits.data(), scalar.logits.data(), vocabulary * sizeof(float)),
+                ErrorCode::numerical, "Visual tail logits");
+        token = step.selected;
+    }
+    require(!session.verify_adaptive(token, {}, 2, false, width) && session.prefill_position() == batch.next_position,
+            ErrorCode::numerical, "Visual tail allowed an extra verification");
     std::println("visual width={} fixed history={} rejected rounds={} backbone, draft and restore bitwise OK",
                  width,
                  history.size(),

@@ -12,7 +12,7 @@ import torch
 import transformers as hf
 from transformers.video_utils import VideoMetadata
 
-from visual_reference import CASES, require
+from visual_reference import CASES, expected_codes, manifest as read_manifest, require, score, teacher_tokens
 from visual_sampling import probe
 
 VERSION = "5.27.1"
@@ -78,7 +78,7 @@ def inputs(proc, case, fixture):
 def vision_model(root, config):
     from safetensors import safe_open
     from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
-    weights = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    weights = read_manifest(root / "model.safetensors.index.json")["weight_map"]
     prefix = "model.visual."
     tensors = {}
     for file in {file for key, file in weights.items() if key.startswith(prefix)}:
@@ -122,13 +122,26 @@ def capture(args):
             root, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa").eval()
         model = language.model
         tower = model.visual
+    if args.ocr_case:
+        # A semantic control for the upstream language model. Never write
+        # an acceptance manifest without the fixed history and error limits.
+        case = args.ocr_case
+        target = expected_codes(args.fixture / "expected.json", case)
+        batch, _, _ = inputs(proc, case, args.fixture)
+        generated = language.generate(**batch, do_sample=False, max_new_tokens=32)[0, batch.input_ids.size(1):]
+        text = proc.tokenizer.decode(generated.tolist(), skip_special_tokens=True)
+        result = score(text, target)
+        report = dict(case=case, snapshot=SNAPSHOT, tokens=generated.tolist(), output=text, **result)
+        (args.output / "ocr.json").write_text(json.dumps(report, indent=2))
+        print(report, flush=True)
+        require(result["passed"] and result["codes_only"], "upstream OCR failed")
+        return
     for case in CASES:
         batch, slots, times = inputs(proc, case, args.fixture)
         data = extract(model, tower, batch, slots, times)
         if not args.vision_only:
             # Keep the selected history fixed even if greedy generation diverges.
-            frozen = json.loads((args.native / case / "manifest.json").read_text())["tokens"]
-            require(1 <= len(frozen) <= 32, "invalid teacher history")
+            frozen = teacher_tokens(read_manifest(args.native / case / "manifest.json"))
             generated = language.generate(**batch, do_sample=False, max_new_tokens=32)[0, batch.input_ids.size(1):]
             stop = generated[-1].item() in np.atleast_1d(language.generation_config.eos_token_id)
             data.update(tokens=generated.numpy(), stop="stop" if stop else "length", forced=frozen[:-1])
@@ -142,7 +155,7 @@ def capture(args):
                                   processor=SOURCES["processing_qwen4"], dtype="bfloat16"),
                     vision_only=args.vision_only)
     if not args.vision_only:
-        manifest["limits"] = json.loads(args.limits.read_text())
+        manifest["limits"] = read_manifest(args.limits)
         manifest["weights"] = {p.name: digest(p) for p in sorted(root.glob("*.safetensors"))}
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
@@ -151,11 +164,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "fixture", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--vision-only", action="store_true")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--vision-only", action="store_true")
+    scope.add_argument("--ocr-case", choices=CASES)
     parser.add_argument("--native", type=Path)
     parser.add_argument("--limits", type=Path)
     args = parser.parse_args()
-    if not args.vision_only and not (args.native and args.limits):
+    if not (args.vision_only or args.ocr_case) and not (args.native and args.limits):
         parser.error("full capture requires --native and --limits")
     from model_lock import hold_for_process
     hold_for_process()

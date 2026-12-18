@@ -21,6 +21,18 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON field {key}")
+        result[key] = value
+    return result
+
+
+def manifest(path):
+    return json.loads(path.read_text(), object_pairs_hook=unique_fields)
+
+
 def generate(root):
     from PIL import Image, ImageDraw, ImageFont
     root.mkdir(parents=True, exist_ok=False)
@@ -59,17 +71,35 @@ def score(text, expected):
         previous = lengths.copy()
         for j, target in enumerate(expected, 1):
             lengths[j] = previous[j-1]+1 if code == target else max(previous[j], lengths[j-1])
-    return dict(actual=actual, missing=missing, extra=extra,
+    # Score recognition separately from the explicit codes-only instruction.
+    remainder = re.sub(r"[A-Za-z]+[0-9]+", "", text)
+    codes_only = bool(actual) and not re.search(r"[^\s,;，、；]", remainder)
+    return dict(actual=actual, missing=missing, extra=extra, codes_only=codes_only,
                 reordered=lengths[-1] < len(expected)-len(missing), passed=actual == expected)
 
 
+def expected_codes(path, case):
+    codes = manifest(path)
+    require(codes in (["KS1", "KS2", "KS3"], ["KS1", "KS1", "KS2", "KS2", "KS3", "KS3"]), "fixture")
+    require(case in CASES, "unknown OCR case")
+    if case == "image":
+        return codes[:1]
+    return codes[::len(codes)//3] if case == "frames" else codes
+
+
+def teacher_tokens(info):
+    tokens = info["tokens"]
+    require(isinstance(tokens, list) and 1 <= len(tokens) <= 32 and
+            all(type(token) is int and 0 <= token < 248320 for token in tokens), "invalid teacher history")
+    return tokens
+
+
 def arrays(root):
-    info = json.loads((root / "manifest.json").read_text())
+    info = manifest(root / "manifest.json")
     ids = np.fromfile(root / "prompt.u32", "<u4")
     require(len(ids) == info["input"] and np.all(ids < 248320), "input extent")
     require(info["case"] == root.name and info["stop"] in ("stop", "length"), "case or stop")
-    tokens = info["tokens"]
-    require(1 <= len(tokens) <= 32 and all(type(i) is int and 0 <= i < 248320 for i in tokens), "output IDs")
+    tokens = teacher_tokens(info)
     logits = np.fromfile(root / "output.f32", "<f4").reshape(len(tokens), 248320)
     require(np.isfinite(logits).all() and np.array_equal(logits.argmax(axis=1), tokens), "native logits")
     positions = np.zeros((len(ids), 3), dtype=np.int64)
@@ -140,29 +170,39 @@ def compare(actual, reference, limits, measure_vision=False):
 
 
 def check_weights(native, reference):
-    shards = {name: digest for name, _, digest in native if name.endswith(".safetensors") and "/" not in name}
+    require(isinstance(native, list) and isinstance(reference, dict), "weight manifest")
+    shards, seen = {}, set()
+    for entry in native:
+        require(isinstance(entry, list) and len(entry) == 3, "weight entry")
+        name, size, digest = entry
+        require(isinstance(name, str) and name and name not in seen, "empty or duplicate weight name")
+        seen.add(name)
+        require(not set(name.split("/")) & {"", ".", ".."} and "\\" not in name, "weight path")
+        if name.endswith(".safetensors") and "/" not in name:
+            require(type(size) is int and size > 0 and isinstance(digest, str) and
+                    re.fullmatch("[0-9a-f]{64}", digest), "invalid shard metadata")
+            shards[name] = digest
     require(shards and shards == reference, "different checkpoint weights")
 
 
 def audit(root, expected, reference=None, pins=None, measure_vision=False):
-    codes = json.loads(expected.read_text())
-    require(codes in (["KS1", "KS2", "KS3"], ["KS1", "KS1", "KS2", "KS2", "KS3", "KS3"]), "fixture")
+    codes = expected_codes(expected, "video")
     passed = True
     require(not measure_vision or reference, "missing vision capture")
     if reference:
-        meta = json.loads((reference / "manifest.json").read_text())
+        meta = manifest(reference / "manifest.json")
         require(meta["vision_only"] is measure_vision, "wrong reference scope")
         require(pins and meta["versions"] == pins and pins["dtype"] == "bfloat16" and
                 all(isinstance(pins[k], str) and pins[k].strip() for k in ("transformers", "processor", "snapshot")),
                 "unpinned upstream")
     for case in CASES:
         path = root / case
-        info = json.loads((path / "manifest.json").read_text())
+        info = manifest(path / "manifest.json")
         actual = arrays(path)
-        target = codes if case in ("video", "paired") else codes[:1] if case == "image" else codes[::len(codes)//3]
+        target = expected_codes(expected, case)
         result = score(info["output"], target)
         print(case, result)
-        passed &= result["passed"]
+        passed &= result["passed"] and result["codes_only"]
         if case in ("video", "paired"):
             slots, times = probe(expected.parent / "clip.mp4", case == "paired")
             require(info["frames"] == len(set(slots)) and len(info["videos"]) == 1, "frame count")
@@ -194,7 +234,7 @@ if __name__ == "__main__":
     parser.add_argument("--measure-vision", action="store_true")
     args = parser.parse_args()
     if args.expected:
-        audit(args.root, args.expected, args.reference, json.loads(args.pins.read_text()) if args.pins else None, args.measure_vision)
+        audit(args.root, args.expected, args.reference, manifest(args.pins) if args.pins else None, args.measure_vision)
     elif args.reference or args.pins or args.measure_vision:
         parser.error("reference comparison requires --expected")
     else:

@@ -16,11 +16,24 @@ def sample(pts, duration, paired):
     return indices, [pts[i] for i in indices]
 
 
-def probe(path, paired):
+def interval(pts, duration, paired, start=0, end=None):
+    end = duration if end is None else end
+    if not 0 <= start < end <= duration:
+        raise ValueError("invalid interval")
+    selected = [i for i, value in enumerate(pts) if start <= value < end]
+    slots, times = sample([pts[i] for i in selected], end-start, paired)
+    return [selected[i] for i in slots], times
+
+
+def probe(path, paired, start=0, end=None):
     raw = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
-                                   "-show_entries", "frame=best_effort_timestamp_time:stream=duration",
+                                   "-show_entries", "frame=pts_time,duration_time:stream=duration",
                                    "-of", "json", path])
     data = json.loads(raw)
-    pts = [int(Decimal(f["best_effort_timestamp_time"])*1000000) for f in data["frames"]]
+    pts = [int(Decimal(f["pts_time"])*1000000) for f in data["frames"]]
+    if not pts:
+        raise ValueError("empty presentation clock")
     duration = int(Decimal(data["streams"][0]["duration"])*1000000)
-    return sample(pts, duration, paired)
+    # Reordered VFR tracks can report a stream duration shorter than the last PTS.
+    duration = max(duration, pts[-1] + int(Decimal(data["frames"][-1].get("duration_time", "0"))*1000000))
+    return interval(pts, duration, paired, start, end)

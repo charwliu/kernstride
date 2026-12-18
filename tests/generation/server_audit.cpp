@@ -19,7 +19,6 @@ int port;
 bool images;
 bool verification;
 bool long_matrix = false;
-bool tail_matrix = false;
 bool export_matrix = false;
 S matrix_kv = "bf16";
 pid_t start(std::vector<S> args) {
@@ -70,7 +69,7 @@ struct Server {
         }
         if (long_matrix) {
             // All seven periodic images and P-1 must fit the per-request
-            // write budget. The 16K fallback fixtures run separately.
+            // write budget.
             args.insert(args.end(), {"--cache-write-mib", "20480"});
         }
         if (memory) {
@@ -221,15 +220,7 @@ int main(int argc, char** argv) {
                    (verification || (matrix && !long_matrix) ? "\nPARAMETER num_ctx 8192\n" : "\nPARAMETER num_ctx 131072\n"));
         cli({"create", "audit", "-f", spec.string()});
         if (matrix) {
-            // Keep periodic fallback fixtures independent of eviction by
-            // the much larger 128K snapshots.
-            if (S(argv[3]) != "--matrix-128k") {
-                visual_matrix(argv, S(argv[3]) == "--matrix-full" || long_matrix);
-            }
-            if (long_matrix && S(argv[3]) != "--matrix-16k") {
-                tail_matrix = true;
-                visual_matrix(argv, true);
-            }
+            visual_matrix(argv, S(argv[3]) == "--matrix-full" || long_matrix);
             return 0;
         }
         S a =

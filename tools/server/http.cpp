@@ -578,6 +578,9 @@ namespace {
             child.send("go");
         } else {
             const auto media_start = AdmissionClock::now();
+            if (std::getenv("KS_VISION_AUDIT_DIR")) {
+                std::fprintf(stderr, "audit media_begin\n");
+            }
             auto patches = r.media.resolve(scope, nullptr, {child.deadline, child.cancelled});
             if (std::getenv("KS_VISION_AUDIT_DIR")) {
                 std::fprintf(stderr,

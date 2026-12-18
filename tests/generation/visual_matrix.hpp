@@ -181,11 +181,15 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     }
     check(pos == r.ids.size(), "incomplete position trace");
     const std::regex boundary("audit cursor=([0-9]+) delta=(-?[0-9]+)");
+    A prefill;
     int last = -1;
     for (std::sregex_iterator it(log.begin(), log.end(), boundary), end; it != end; ++it) {
         const int cursor = std::stoi((*it)[1]);
         check(last < 0 ? cursor == cached : cursor > last, "nonmonotone commit");
         check(std::stoi((*it)[2]) == plan.offset(last < 0 ? cursor : plan.safe(cursor)), "boundary delta");
+        if (cursor > 0 && cursor < r.input) {
+            prefill.emplace_back(cursor);
+        }
         last = cursor;
     }
     check(last == r.input + int(pos) - 1, "final commit");
@@ -247,6 +251,8 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
             for (auto id : r.ids) {
                 tokens.emplace_back(id);
             }
+            check(!prefill.empty() && prefill.back() == r.input - 1, "missing prefill tail");
+            manifest["prefill_ends"] = prefill;
             manifest["tokens"] = tokens;
             manifest["delta"] = plan.delta;
             manifest["weights"] = j::parse(read(root / "model-audit.json")).at("manifest").at("files");
@@ -424,7 +430,8 @@ void visual_matrix(const char* const* argv, bool full) {
                                                     {"cut16k", 16384 + calibration.input - (span.start + span.end) / 2},
                                                     {"end16k", 16384 + calibration.input - span.end},
                                                     {"end128k", 131072 - 3}}) {
-                    if ((name == "end128k") != tail_matrix) continue;
+                    if ((S(argv[3]) == "--matrix-16k" && name == "end128k") ||
+                        (S(argv[3]) == "--matrix-128k" && name != "end128k")) continue;
                     S padding;
                     for (int j = 0; j < target - calibration.input; ++j) {
                         padding += name == "start16k" ? " z" : name == "end16k" ? " a" : target < 20000 ? " x" : " y";
@@ -500,6 +507,34 @@ void visual_matrix(const char* const* argv, bool full) {
             }
         }
         if (full) {
+            // Inspect the private directory between server lifetimes. Distinguish
+            // missing publications from a failure to restore a retained image.
+            std::map<int, std::vector<P>> snapshots;
+            if (long_matrix) {
+                for (const auto& file : fs::directory_iterator(root / "prefix-v1")) {
+                    if (file.path().extension() != ".ksp") continue;
+                    std::ifstream in(file.path(), std::ios::binary);
+                    uint64_t size = 0;
+                    check(bool(in.read(reinterpret_cast<char*>(&size), 8)) && size <= 1048576, "snapshot header");
+                    in.seekg(72);
+                    S header(size, ' ');
+                    check(bool(in.read(header.data(), size)), "truncated header");
+                    snapshots[j::parse(header).as_array()[2].to_number<int>()].push_back(file.path());
+                }
+                std::map<int, size_t> required;
+                for (const auto& item : samples) {
+                    const auto& first = cold.at(item.name);
+                    ++required[first.input - 1];
+                    if (item.name == "end128k") {
+                        for (int i = 1; i <= 7; ++i) ++required[i * 16384];
+                    } else {
+                        ++required[first.periodic];
+                    }
+                }
+                for (auto [cursor, count] : required) {
+                    check(snapshots[cursor].size() == count, "missing or duplicate snapshot at " + std::to_string(cursor));
+                }
+            }
             Server server(0, configured);
             for (auto& item : samples) {
                 auto replay = run_visual(item, label + "-ssd", false, !item.video, "ssd", width);
@@ -507,33 +542,19 @@ void visual_matrix(const char* const* argv, bool full) {
                 fs::remove(replay.logits);
             }
             if (long_matrix) {
-                // Truncate only the private final snapshots. Keep the periodic
-                // entries and check the exact safe cursor on the next lookup.
-                std::set<P> injected;
+                // Keep the headers intact. A bad payload must fail during
+                // load and trigger another search below that candidate.
+                const auto damage = [&](int cursor) {
+                    const auto& paths = snapshots.at(cursor);
+                    check(paths.size() == 1, "ambiguous fault injection");
+                    fs::resize_file(paths.front(), fs::file_size(paths.front()) - 1);
+                };
                 for (auto item : samples) {
-                    if (!item.name.ends_with("16k")) {
-                        continue;
-                    }
+                    const bool tail = item.name == "end128k";
                     const auto& first = cold.at(item.name);
-                    size_t damaged = 0;
-                    for (const auto& file : fs::directory_iterator(root / "prefix-v1")) {
-                        if (file.path().extension() != ".ksp" || injected.contains(file.path())) {
-                            continue;
-                        }
-                        std::ifstream in(file.path(), std::ios::binary);
-                        uint64_t size = 0;
-                        check(bool(in.read(reinterpret_cast<char*>(&size), 8)) && size <= 1048576, "snapshot header");
-                        in.seekg(72);
-                        S header(size, ' ');
-                        check(bool(in.read(header.data(), size)), "truncated header");
-                        if (j::parse(header).as_array()[2].to_number<int>() == first.input - 1) {
-                            injected.insert(file.path());
-                            fs::resize_file(file.path(), 0);
-                            ++damaged;
-                        }
-                    }
-                    check(damaged == 1 && first.periodic, "missing unique final snapshot");
-                    item.prefix = first.periodic;
+                    damage(first.input - 1);
+                    if (tail) damage(7 * 16384);
+                    item.prefix = tail ? 6 * 16384 : first.periodic;
                     auto replay = run_visual(item, label + "-fallback", false, false, "periodic", width);
                     compare_visual(first, replay, label + "/fallback/" + item.name, true);
                     fs::remove(replay.logits);

@@ -309,6 +309,22 @@ struct LocalInferenceAudit {
                     let sides = result.answer.lowercased().split { !$0.isLetter }.filter { $0 == "left" || $0 == "right" }
                     guard sides == [Substring(expected)] else { throw InferenceError("Motion answer: " + result.answer) }
                 }
+                if let reverse = ProcessInfo.processInfo.environment["KS_TEST_REVERSE_VIDEO"] {
+                    let other = try Data(contentsOf: URL(fileURLWithPath: reverse))
+                    let backward = ContentPart.video(dataURL: "data:video/mp4;base64," + other.base64EncodedString())
+                    let forward = ContentPart.video(dataURL: url)
+                    let ask = ContentPart.text("Which direction does the red square move in each clip? Give left or right for each in order.")
+                    for (a, b, expected) in [(forward, backward, ["right", "left"]), (backward, forward, ["left", "right"])] {
+                        var request = ChatRequest(input: [.message(.user, [.text("Clip 1:"), a, .text("Clip 2:"), b, ask])])
+                        request.maxOutputTokens = 24
+                        let answer = try await ChatEvents.read(runtime.events(.chat(request))).answer
+                        let words = answer.lowercased().split { !$0.isLetter }.map(String.init)
+                        guard words.filter({ $0 == "left" || $0 == "right" }) == expected else {
+                            throw InferenceError("Motion order: " + answer)
+                        }
+                    }
+                    print("Swapped video order passed")
+                }
                 print("Motion and both interval answers passed")
             }
             let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAJ0lEQVR4nO3NQQkAAAgEMA/sn9kUPg62Ass8W4FAIBAIBAKBQNASHAgtAH50KtfgAAAAAElFTkSuQmCC"
