@@ -80,6 +80,39 @@ with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run([exe, "--media-worker", "probe", clip, "video", "0", "-1", mode],
                                     capture_output=True, text=True, timeout=10)
             assert (result.returncode, result.stdout) == (2, reason+"\n"), result
+    # A left-hand white square rotates down and left at +45 degrees.
+    # Check its location on the expanded canvas, not just the reported extent.
+    marker = base / "marker.mp4"
+    run(*source[:-1], "color=black:size=128x64:rate=1:duration=3", "-vf",
+        "drawbox=x=8:y=8:w=16:h=16:color=white:t=fill", "-c:v", "libx264", marker)
+    for angle, x, y in ((45, 11, 43), (-45, 21, 11)):
+        tilted = base / f"tilted{angle}.mov"
+        run("ffmpeg", "-loglevel", "error", "-display_rotation", str(angle), "-i", marker, "-c", "copy", tilted)
+        args = [tilted, "video", "0", "-1", "auto"]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert plan[:2] == [136, 136] and (plan[4], plan[2]) == probe(tilted, False), plan
+        assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+        data = Path(f"{tilted}.patches.0").read_bytes()
+
+        def red(px, py):
+            patch = (py//32*2 + px//32)*4 + py//16%2*2 + px//16%2
+            offset = (patch*512 + py%16*16 + px%16)*6
+            return int.from_bytes(data[offset:offset+2], "little")
+
+        assert red(x, y) == 0x3f80 and red(32, 32) == 0xbf80, (angle, red(x, y), red(32, 32))
+    oversized = base / "oversized.mov"
+    run("ffmpeg", "-loglevel", "error", "-display_rotation", "45", "-i", large, "-c", "copy", oversized)
+    for stage in ("probe", "decode"):
+        grid = ["4", "4"] if stage == "decode" else []
+        result = subprocess.run([exe, "--media-worker", stage, oversized, "video", "0", "4000000", "auto", *grid],
+                                capture_output=True, timeout=10)
+        assert (result.returncode, result.stdout) == (2, b"media_limit\n"), result
+    try:
+        probe(oversized, False, end=4000000)
+    except ValueError as error:
+        assert "raster dimensions" in str(error), error
+    else:
+        raise AssertionError("unbounded rotated raster")
     variable = base / "vfr.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=10:duration=1", "-vf", "setpts=N+floor(N/4)*2",
         "-fps_mode", "vfr", "-c:v", "libx264", variable)
@@ -93,6 +126,12 @@ with tempfile.TemporaryDirectory() as tmp:
     for fraction in (1, 5, 9):
         broken = base / f"truncated-{fraction}.mp4"
         broken.write_bytes(movie[:start+(len(movie)-start)*fraction//10])
+        try:
+            probe(broken, False)
+        except ValueError as error:
+            assert "media_invalid" in str(error), error
+        else:
+            raise AssertionError("truncated video clock accepted")
         for stage in ("probe", "decode"):
             grid = ["4", "4"] if stage == "decode" else []
             result = subprocess.run([exe, "--media-worker", stage, broken, "video", "0", "-1", "auto", *grid],

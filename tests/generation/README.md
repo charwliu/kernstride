@@ -195,18 +195,22 @@ for sample in ABC AABBCC; do
   if [ "$sample" = AABBCC ]; then n=3; k=5; fi
   KS_MATRIX_EXPORT="$f/native" "$B/ks_server_audit" "$B/kernstride" "$MODEL" --matrix-export \
     "$f/1.png" "$f/$n.png" "$f/$k.png" "$f/clip.mp4" || exit 1
+  python3 "$T/visual_reference.py" "$f/native" --expected "$f/expected.json" --check-matrix || exit 1
+  python3 "$T/visual_reference.py" "$f/native" --expected "$f/expected.json"
 done
 ```
 
 导出目录保留一份模型根目录的 `tiktoken.model`。旧导出或其他模型布局可给 `visual_reference.py` 传入 `--tokenizer /path/to/tiktoken.model`。审计只使用与固定 Qwen4 参考词表 SHA-256 一致的文件，无需加载模型或执行分词器代码。按逐行 logits 的贪心 ID 还原回答，并与清单正文逐字核对。两个结束 ID 为 248046 和 248044，只能出现在末尾。第 32 步产生结束 ID 仍计为 `stop`，没有结束 ID 时必须用完 32 步并标记为 `length`。
 
+`--check-matrix` 检查同一次固定配置的五个原生导出，包括 `duplicate` 中的两份首图。对相同网格和相同 patch 逐位核对视觉特征。该项只检查导出一致性，不为 OCR 计分。四个内容用例单独验收，官方参考也只覆盖这四项。跨模型的特征按参考误差阈值验收。
+
 独立内容审计检查四个用例来自同一套冷启动 Native 导出、缓存关闭、KV 格式和基座分片清单一致。允许 BF16 和 INT8 KV。固定导出器使用 `rows=8 prefill=2048 overlap=0`，对应服务启动默认值。逐项检查文件大小、摘要格式与跨用例一致性。只有完整验收要求与参考基座的权重摘要一致。按固定处理器的完整模板核对系统指令、角色、每段媒体及时间标记、用户问题和助手提示。时间标记取每对时间槽的中点，尾帧单独成组时重复末槽。视频重新逐帧解码，与处理器使用的 PNG 逐像素比对。
 
 原始文件字节数必须精确匹配，NPZ 按验收范围检查数组集合、重名和每个 NPY 载荷的结束位置。清单中的计数、网格、时间槽、时间戳、位置偏移和分块边界均为整数。若提供 `prefill_ends`，必须为严格递增的正整数序列，终点为 P−1。Python 检查分块记录结构，C++ 固定历史回放负责按记录执行并逐位验证。
 
-每秒一帧。审计按预期文字重新绘制源图，与解码 PNG 的逐通道差最多为 4。生成与复核应使用相同的 Pillow 默认字体。原生 BF16 patch 必须能由 8 位通道归一化得到。图片反算字节须与 PNG 相同。视频允许 AVFoundation 与 FFmpeg 存在解码差异，逐通道最大差为 16，平均绝对差小于 0.25。同一帧在重叠时间槽和尾帧补齐中的数据须逐位一致。
+每秒一帧。审计按预期文字重新绘制源图，与解码 PNG 的逐通道差最多为 4。生成与复核应使用相同的 Pillow 默认字体。原生 BF16 patch 必须能由 8 位通道归一化得到。图片反算字节须与 PNG 相同。视频允许 AVFoundation 与 FFmpeg 存在解码差异，逐通道最大差为 16，平均绝对差小于 0.25。同一源帧在两种视频模式、重叠时间槽和尾帧补齐中的数据须逐位一致。
 
-`sample` 和 `interval` 只计算时间槽。`probe` 另按单轨夹具的尺寸及像素宽高比、600 秒时长和 72000 帧上限检查接纳条件。单边最多 8192，面积最多 16777216，长短边比最多 64。时间分组后含尾帧补齐的总像素最多 67108864。超出资源上限报 `media_limit`，无效宽高比报 `media_invalid`。
+`sample` 和 `interval` 只计算时间槽。`probe` 另按单轨夹具的尺寸及像素宽高比、600 秒时长和 72000 帧上限检查接纳条件。从 FFprobe 的显示矩阵计算变换后四角的包围尺寸。即使进程正常退出，错误日志中有截断或解码错误也拒绝残缺时钟。单边最多 8192，面积最多 16777216，长短边比最多 64。时间分组后含尾帧补齐的总像素最多 67108864。超出资源上限报 `media_limit`，无效宽高比报 `media_invalid`。
 
 三张图取各文字首次出现的帧。视频按完整源帧序列判分，重复帧也必须读出。逐项列出漏读、额外读出和错序。优先匹配完全一致的项，剩余项中仅大小写不同的配对记入 `case_errors`。整段代码序列只差大小写时标记 `case_only`，仍判识别失败。独立运行 `video_worker.py` 验证 4×4 patch 网格的成对、重叠和仅改变时间戳的输入。
 

@@ -295,11 +295,12 @@ def normalized_bytes():
     return ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
 
 
-def verify_pixels(actual, directory, indexes):
+def verify_pixels(actual, directory, indexes, seen=None):
     """Compare both temporal planes, including the implicit tail, to decoded PNGs."""
     from PIL import Image
     start = 0
-    seen = {}
+    if seen is None:
+        seen = {}
     values = normalized_bytes()
     for _, h, w in actual["grid"]:
         n = h*w*4
@@ -398,7 +399,20 @@ def check_archive(ref, fields=None):
     return arrays
 
 
-def audit(root, expected, reference=None, pins=None, measure_vision=False, tokenizer=None):
+def check_features(actual, seen):
+    """Compare repeated native segments within one fixed matrix, never across models."""
+    offset = 0
+    for _, h, w in actual["grid"]:
+        end = offset + h*w
+        patches = actual["patches"][4*offset:4*end]
+        key = (h, w, hashlib.sha256(patches).digest())
+        features = actual["features"][offset:end].tobytes()
+        require(seen.setdefault(key, features) == features, "different features for identical patches")
+        offset = end
+
+
+def audit(root, expected, reference=None, pins=None, measure_vision=False, tokenizer=None, check_matrix=False):
+    require(not check_matrix or not (reference or pins or measure_vision), "matrix check requires native exports only")
     pieces = vocabulary(tokenizer or root / "tiktoken.model")
     codes = expected_codes(expected, "video")
     verify_codes(expected.parent, codes)
@@ -411,16 +425,26 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
                 all(isinstance(pins[k], str) and pins[k].strip() for k in ("transformers", "processor", "snapshot")),
                 "unpinned upstream")
     identity = None
-    for case in CASES:
+    video_planes, features = {}, {}
+    cases = CASES + ("duplicate",) if check_matrix else CASES
+    for case in cases:
         path = root / case
         info = manifest(path / "manifest.json")
         actual = arrays(path, info)
-        result = score(answer(info, pieces), expected_codes(expected, case))
+        text = answer(info, pieces)
         current = export_identity(info)
         require(identity is None or current == identity, "inconsistent native exports")
         identity = current
-        print(case, result)
-        passed &= result["passed"] and result["codes_only"]
+        if check_matrix:
+            check_features(actual, features)
+            if case == "duplicate":
+                require(info["frames"] == 0 and len(actual["grid"]) == 2, "duplicate image count")
+                verify_pixels(actual, expected.parent, iter([0]*4))
+                continue
+        else:
+            result = score(text, expected_codes(expected, case))
+            print(case, result)
+            passed &= result["passed"] and result["codes_only"]
         if case in ("video", "paired"):
             if case == "video":
                 verify_clip(expected.parent, len(codes))
@@ -431,7 +455,7 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
                     "wrong video time slots")
             require(len(actual["grid"]) == (len(slots)+1)//2, "temporal group count")
             require(all((h,w)==(6,14) for _,h,w in actual["grid"]), "unexpected video resizing")
-            verify_pixels(actual, expected.parent, iter(slots + slots[-1:]*(len(slots)%2)))
+            verify_pixels(actual, expected.parent, iter(slots + slots[-1:]*(len(slots)%2)), video_planes)
         else:
             require(not info["videos"] and info["frames"] == 0, "image with video metadata")
             indexes = (0,) if case == "image" else range(0, len(codes), len(codes)//3)
@@ -447,7 +471,10 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
                 limits = None if measure_vision else meta["limits"][case]
                 print(case, "vision measurements" if measure_vision else "acceptance",
                       compare(actual, data, limits, measure_vision))
-    require(passed, "OCR content failed independently of cache replay")
+    if check_matrix:
+        print("Native matrix consistency passed (OCR accuracy not evaluated)")
+    else:
+        require(passed, "OCR content failed independently of cache replay")
 
 
 if __name__ == "__main__":
@@ -458,10 +485,14 @@ if __name__ == "__main__":
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--pins", type=Path)
     parser.add_argument("--measure-vision", action="store_true")
+    parser.add_argument("--check-matrix", action="store_true",
+                        help="Check five native exports independently of OCR accuracy")
     args = parser.parse_args()
+    if args.check_matrix and (not args.expected or args.reference or args.pins or args.measure_vision):
+        parser.error("--check-matrix requires --expected and native exports only")
     if args.expected:
         audit(args.root, args.expected, args.reference, manifest(args.pins) if args.pins else None,
-              args.measure_vision, args.tokenizer)
+              args.measure_vision, args.tokenizer, args.check_matrix)
     elif args.reference or args.pins or args.measure_vision or args.tokenizer:
         parser.error("reference comparison requires --expected")
     else:

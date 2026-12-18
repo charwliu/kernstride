@@ -40,10 +40,56 @@ class VisualReferenceTests(unittest.TestCase):
         frames = [dict(pts_time=str(i)) for i in range(5)]
         for sar, slots in (("1:1", [0, 1, 1, 2, 2, 3, 3, 4, 4]), ("2:1", list(range(5)))):
             stream = dict(width=1920, height=2160, duration="5", sample_aspect_ratio=sar)
-            data = json.dumps(dict(frames=frames, streams=[stream]))
-            with patch("subprocess.check_output", return_value=data):
+            data = dict(frames=frames, streams=[stream])
+            with patch("visual_sampling.probe_data", return_value=data):
                 self.assertEqual(probe("test", False)[0], slots)
                 self.assertEqual(probe("test", True)[0], list(range(5)))
+
+    def test_transform_bounds(self):
+        from visual_sampling import display_size
+
+        def size(matrix, sar="1:1"):
+            raw = f"0: {matrix[0]} {matrix[1]} 0\n1: {matrix[2]} {matrix[3]} 0\n2: 0 0 1073741824"
+            return display_size(dict(width=128, height=64, sample_aspect_ratio=sar,
+                                     side_data_list=[dict(displaymatrix=raw)]))
+
+        self.assertEqual(size((46340, -46340, 46340, 46340)), (136, 136))
+        self.assertEqual(size((0, 65536, -65536, 0), "3:2"), (64, 192))
+        self.assertEqual(size((-65536, 0, 32768, 65536)), (160, 64))
+        with self.assertRaisesRegex(ValueError, "singular"):
+            size((65536, 65536, -65536, -65536))
+
+    def test_probe_partial_clock(self):
+        from subprocess import CompletedProcess
+        from visual_sampling import probe_data
+        for status, errors in ((0, b"partial file"), (1, b"")):
+            partial = CompletedProcess([], status, b'{"frames":[{"pts_time":"0"}]}', errors)
+            with patch("subprocess.run", return_value=partial), self.assertRaisesRegex(ValueError, "media_invalid"):
+                probe_data("broken.mp4")
+
+    def test_video_modes_share_frames(self):
+        from PIL import Image
+        patches = np.ones((4, 2, 16, 16, 3), dtype=np.float32)
+        actual = dict(grid=[[0, 1, 1]], patches=patches, slots=[0, 1])
+        seen = {}
+        with patch("PIL.Image.open", side_effect=lambda p: Image.new("RGB", (32, 32), "white")):
+            audit.verify_pixels(actual, Path("."), iter([0, 1]), seen)
+            patches[0, 0, 0, 0, 0] = audit.normalized_bytes()[254]
+            audit.verify_pixels(actual, Path("."), iter([0, 1]))
+            with self.assertRaisesRegex(ValueError, "repeated frame"):
+                audit.verify_pixels(actual, Path("."), iter([0, 1]), seen)
+
+    def test_repeated_feature_segments(self):
+        seen = {}
+        group = dict(grid=[[17, 1, 2]], patches=np.ones((8, 3)), features=np.ones((2, 3)))
+        audit.check_features(group, seen)
+        repeated = dict(grid=[[17, 1, 2], [21, 1, 2]], patches=np.ones((16, 3)), features=np.ones((4, 3)))
+        audit.check_features(repeated, seen)
+        repeated["features"][2, 0] = 0.
+        with self.assertRaisesRegex(ValueError, "identical patches"):
+            audit.check_features(repeated, seen)
+        repeated["grid"][1] = [21, 2, 1]
+        audit.check_features(repeated, seen)
 
     def test_interval_clock(self):
         from visual_sampling import interval
@@ -105,7 +151,7 @@ class VisualReferenceTests(unittest.TestCase):
         import json
         frames = [dict(pts_time=str(t), duration_time="0.1") for t in (0, 0.1, 0.2, 0.5)]
         data = dict(frames=frames, streams=[dict(duration="0.4", width=64, height=64)])
-        with patch("subprocess.check_output", return_value=json.dumps(data)):
+        with patch("visual_sampling.probe_data", return_value=data):
             self.assertEqual(probe("test", True, 100000), ([1, 2, 3], [100000, 200000, 500000]))
             self.assertEqual(probe("test", True, 100000, 500000), ([1, 2], [100000, 200000]))
 
@@ -334,6 +380,8 @@ class VisualReferenceTests(unittest.TestCase):
               patch.object(audit, "expected_codes", return_value=["KS1"]),
               patch.object(audit, "vocabulary", return_value={42: b"KS1"}), patch("builtins.print")):
             audit.audit(root.parent, expected)
+            with self.assertRaises(FileNotFoundError):
+                audit.audit(root.parent, expected, check_matrix=True)
             for vision in (True, False):
                 fields = audit.VISION + audit.STAGES[:2] if vision else audit.DISCRETE + audit.STAGES
                 np.savez(reference / "image.npz", **{key: actual[key] for key in fields})
@@ -500,14 +548,14 @@ class VisualReferenceTests(unittest.TestCase):
         self.assertEqual(sample(pts, 9000000, False, 4)[0], list(range(9)))
         frames = [dict(pts_time=str(i)) for i in range(9)]
         stream = dict(width=3840, height=2160, duration="9")
-        with patch("subprocess.check_output", return_value=json.dumps(dict(frames=frames, streams=[stream]))):
+        with patch("visual_sampling.probe_data", return_value=dict(frames=frames, streams=[stream])):
             for paired in (False, True):
                 with self.assertRaisesRegex(ValueError, "padded frame budget"):
                     probe("test", paired)
                 self.assertEqual(probe("test", paired, end=8000000)[0], list(range(8)))
         for duration in ("600", "600.000001"):
             stream["duration"] = duration
-            with patch("subprocess.check_output", return_value=json.dumps(dict(frames=frames, streams=[stream]))):
+            with patch("visual_sampling.probe_data", return_value=dict(frames=frames, streams=[stream])):
                 if duration == "600":
                     self.assertEqual(probe("test", True, end=1000000)[0], [0])
                 else:
@@ -518,8 +566,7 @@ class VisualReferenceTests(unittest.TestCase):
         from visual_sampling import probe
         stream = dict(width=64, height=64, duration="600")
         frames = [dict(pts_time=str(i/120)) for i in range(72000)]
-        with patch("subprocess.check_output"), patch("visual_sampling.json.loads",
-                                                     return_value=dict(frames=frames, streams=[stream])):
+        with patch("visual_sampling.probe_data", return_value=dict(frames=frames, streams=[stream])):
             self.assertEqual(probe("test", True, end=1000)[0], [0])
             frames.append(dict(pts_time="599.999"))
             with self.assertRaisesRegex(ValueError, "frame count"):

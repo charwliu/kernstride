@@ -41,6 +41,10 @@ namespace {
                 CFRelease(pixels);
         }
     };
+    struct TrackDrawing {
+        CGSize display;
+        CGAffineTransform transform;
+    };
     struct Converter {
         gpu::PatchEncoder patches;
         id<MTLDevice> device = (__bridge id<MTLDevice>)patches.device();
@@ -57,12 +61,14 @@ namespace {
             if (std::getenv("KS_VISION_AUDIT") || uploaded)
                 fprintf(stderr, "vision uploaded_bytes=%zu\n", uploaded);
         }
-        std::shared_ptr<Frame> raster(CGImageRef image, unsigned w, unsigned h, CGSize unscaled = {}) {
+        std::shared_ptr<Frame> raster(CGImageRef image, unsigned w, unsigned h, CGSize unscaled = {},
+                                      const TrackDrawing* drawing = nullptr) {
             ensure(image, "Missing raster");
             const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
             // Rotated tracks can retain the clean aperture's original pixel spacing.
-            ensure((width == w && height == h) || (width == std::round(std::abs(unscaled.width)) &&
-                                                   height == std::round(std::abs(unscaled.height))),
+            const auto source = drawing ? drawing->display : CGSizeMake(w, h);
+            ensure((width == std::round(source.width) && height == std::round(source.height)) ||
+                       (width == std::round(unscaled.width) && height == std::round(unscaled.height)),
                    "Raster extent");
             auto f = std::make_shared<Frame>();
             NSDictionary* props = @{
@@ -90,7 +96,17 @@ namespace {
                 CVPixelBufferUnlockBaseAddress(pixels, 0);
                 throw std::runtime_error("Pixel conversion");
             }
-            CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+            if (drawing) {
+                // Track coordinates have a downward Y axis. Centering the transformed
+                // rectangle removes the track translation and preserves all four corners.
+                const auto t = drawing->transform;
+                CGContextTranslateCTM(context, w * .5, h * .5);
+                CGContextConcatCTM(context, CGAffineTransformMake(t.a, -t.b, -t.c, t.d, 0, 0));
+                CGContextDrawImage(context, CGRectMake(-source.width * .5, -source.height * .5,
+                                                        source.width, source.height), image);
+            } else {
+                CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+            }
             CGContextRelease(context);
             require_resource(CVPixelBufferUnlockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel unlock");
             if (cache &&
@@ -200,11 +216,25 @@ namespace {
             unscaled = clean;
             display = dimensions;
         }
-        unscaled = CGSizeApplyAffineTransform(unscaled, track.preferredTransform);
+        const auto t = track.preferredTransform;
+        const double determinant = t.a * t.d - t.b * t.c;
+        ensure(std::isfinite(determinant) && determinant != 0 && std::isfinite(t.tx) && std::isfinite(t.ty),
+               "Invalid video transform");
+        // AVAssetImageGenerator handles orthogonal unit transforms. For other
+        // matrices its transformed raster may be cropped to a single diagonal.
+        const bool orthogonal = (t.b == 0 && t.c == 0 && std::abs(t.a) == 1 && std::abs(t.d) == 1) ||
+                                (t.a == 0 && t.d == 0 && std::abs(t.b) == 1 && std::abs(t.c) == 1);
+        const TrackDrawing drawing{display, t};
+        const auto extent = [&](CGSize s) {
+            return CGSizeMake(std::abs(t.a) * s.width + std::abs(t.c) * s.height,
+                              std::abs(t.b) * s.width + std::abs(t.d) * s.height);
+        };
+        if (orthogonal)
+            unscaled = extent(unscaled);
         const bool hdr = [track hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
-        auto size = CGSizeApplyAffineTransform(display, track.preferredTransform);
-        bounds(std::abs(size.width), std::abs(size.height));
-        auto w = unsigned(std::round(std::abs(size.width))), h = unsigned(std::round(std::abs(size.height)));
+        const auto size = extent(display);
+        bounds(size.width, size.height);
+        auto w = unsigned(std::round(size.width)), h = unsigned(std::round(size.height));
         ensure(w && h, "Empty video raster");
         auto micros = [](CMTime t) { return CMTimeConvertScale(t, 1000000, kCMTimeRoundingMethod_Default).value; };
         int64_t duration = micros(asset.duration);
@@ -293,7 +323,7 @@ namespace {
             }
             videoTrack.preferredTransform = track.preferredTransform;
             gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:selection];
-            gen.appliesPreferredTrackTransform = YES;
+            gen.appliesPreferredTrackTransform = orthogonal;
             gen.apertureMode = AVAssetImageGeneratorApertureModeCleanAperture;
             if (@available(macOS 15.0, *)) {
                 gen.dynamicRangePolicy = hdr ? AVAssetImageGeneratorDynamicRangePolicyForceSDR
@@ -314,7 +344,7 @@ namespace {
                         fprintf(stderr, "video raster=%zux%zu pts_us=%lld\n", CGImageGetWidth(img.get()),
                                 CGImageGetHeight(img.get()), (long long)micros(actual));
                     ensure(img && CMTimeCompare(actual, t) == 0, "Sample time mismatch");
-                    current = converter->raster(img.get(), w, h, unscaled);
+                    current = converter->raster(img.get(), w, h, unscaled, orthogonal ? nullptr : &drawing);
                 }
                 if (i % 2 == 0)
                     previous = current;
@@ -330,7 +360,6 @@ namespace {
         printf("],%s,[", slots.size() > samples.size() ? "true" : "false");
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].second);
-        const auto t = track.preferredTransform;
         printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\",%zu]\n", track.trackID, t.a, t.b, t.c, t.d,
                t.tx, t.ty, static_cast<long long>(start), static_cast<long long>(end),
                hdr ? "hdr-to-sdr-v1" : "sdr-v1", samples.size());
