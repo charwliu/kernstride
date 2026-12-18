@@ -72,6 +72,22 @@ def publication(packer, mlx, root):
     assert result.returncode == 1 and b"Cannot publish" in result.stderr, result.stderr
     assert dest.stat().st_ino == inode and not list(dest.iterdir()) and candidate.exists()
 
+    # A link into a sibling directory would be reinterpreted after the move.
+    external = root / "external"
+    external.symlink_to(mlx / "processor")
+    processor = candidate / "processor"
+    processor.unlink()
+    processor.symlink_to("../external")
+    nested = root / "nested"
+    nested.mkdir()
+    result = subprocess.run([packer, "--publish-mlx", candidate, nested / "broken"], capture_output=True)
+    assert result.returncode == 1 and b"non-relocatable link" in result.stderr, result.stderr
+    assert candidate.exists() and not (nested / "broken").exists()
+
+    # Renaming within the same parent preserves that link.
+    subprocess.run([packer, "--publish-mlx", candidate, root / "sibling"], check=True)
+    subprocess.run([packer, "--check-mlx", root / "sibling"], check=True)
+
     dest = root / "winner"
     candidates = [stage("first"), stage("second")]
     processes = [subprocess.Popen([packer, "--publish-mlx", src, dest], stderr=subprocess.PIPE)

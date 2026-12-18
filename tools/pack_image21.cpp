@@ -85,6 +85,29 @@ void dot32(std::ofstream& out, const Tensor& w) {
         out.write(reinterpret_cast<const char*>(tile.data()), tile.size() * 2);
     }
 }
+// A rename preserves relative links within the staged tree and absolute
+// links to external blobs. Other links may break or select a different file.
+void check_relocation(const fs::path& root, const fs::path& dest) {
+    check(!fs::is_symlink(root), "staging directory is a symlink");
+    const auto base = fs::canonical(root);
+    for (const auto& entry : fs::recursive_directory_iterator(base)) {
+        if (!entry.is_symlink()) {
+            continue;
+        }
+        const auto link = fs::read_symlink(entry.path());
+        const auto target = (entry.path().parent_path() / link).lexically_normal();
+        const auto relative = target.lexically_relative(base);
+        const bool internal = !relative.empty() && *relative.begin() != "..";
+        if (!internal && link.is_relative()) {
+            const auto moved = (fs::absolute(dest) / relative).lexically_normal();
+            std::error_code ec;
+            if (fs::equivalent(target, moved, ec)) {
+                continue;
+            }
+        }
+        check(internal == link.is_relative(), "non-relocatable link " + entry.path().string());
+    }
+}
 void convert(const fs::path& root, const fs::path& dest, bool mma) {
     image21::Weights weights_in(root);
     auto& config = weights_in.transformer;
@@ -205,6 +228,7 @@ int main(int argc, char** argv) {
             if (mode == "--check-bf16") {
                 std::cout << ks::sha(serialize(ks::seal(root, files))) << '\n';
             } else if (publish) {
+                check_relocation(root, argv[3]);
                 check(ks::inventory(root) == files, "changed during validation");
                 if (renamex_np(root.c_str(), argv[3], RENAME_EXCL)) {
                     throw std::system_error(errno, std::generic_category(), "Cannot publish new snapshot");
