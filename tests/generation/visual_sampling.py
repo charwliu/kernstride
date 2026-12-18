@@ -1,8 +1,9 @@
 """Independent presentation-clock reference for single-track visual fixtures."""
-from decimal import Decimal
 from fractions import Fraction
 import json
 import subprocess
+
+from visual_edits import read_edits, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -74,22 +75,28 @@ def probe_data(path):
     track = streams[0]
     if "nb_frames" in track and track["nb_frames"] != track["nb_read_packets"]:
         raise ValueError("media_invalid: incomplete video packets")
-    return ffprobe(path, "frame=pts_time,duration_time:stream=duration,width,height,sample_aspect_ratio"
-                         ":stream_side_data=displaymatrix")
+    if int(track["nb_read_packets"]) > 72000:
+        raise ValueError("media_limit: frame count")
+    # FFmpeg's edited clock may discard preroll, renumber frames and snap
+    # the first visible PTS to zero. Map raw presentation ticks independently.
+    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,width,height,sample_aspect_ratio"
+                         ":stream_side_data=displaymatrix", "-ignore_editlist", "1")
+    stream = data["streams"][0]
+    duration, edits = read_edits(path, int(stream["id"], 0))
+    frames = data.get("frames", [])
+    if not frames or any("pts" not in frame for frame in frames):
+        raise ValueError("media_invalid: missing presentation clock")
+    ticks = [int(frame["pts"]) for frame in frames]
+    tail = int(frames[-1].get("duration", 0))
+    return stream, timeline(ticks, Fraction(stream["time_base"]), duration, edits, tail)
 
 
-def probe(path, paired, start=0, end=None):
+def probe_plan(path, paired, start=0, end=None):
     """Apply the worker's admission bounds around the independent slot calculation."""
-    data = probe_data(path)
-    pts = [int(Decimal(f["pts_time"])*1000000) for f in data["frames"]]
-    if not pts:
-        raise ValueError("empty presentation clock")
-    duration = int(Decimal(data["streams"][0]["duration"])*1000000)
-    # Reordered VFR tracks can report a stream duration shorter than the last PTS.
-    duration = max(duration, pts[-1] + int(Decimal(data["frames"][-1].get("duration_time", "0"))*1000000))
+    stream, (source_ids, pts, duration) = probe_data(path)
     if duration > 600000000 or len(pts) > 72000:
         raise ValueError("media_limit: duration or frame count")
-    width, height = display_size(data["streams"][0])
+    width, height = display_size(stream)
     pixels = width * height
     if not pixels:
         raise ValueError("media_invalid: empty raster")
@@ -97,4 +104,10 @@ def probe(path, paired, start=0, end=None):
     slots, times = interval(pts, duration, paired, start, end, max_groups)
     if (len(slots)+1)//2 > max_groups:
         raise ValueError("media_limit: padded frame budget")
-    return slots, times
+    # The worker reports source ordinals. Decoded PNGs use movie presentation order.
+    return [source_ids[i] for i in slots], times, slots
+
+
+def probe(path, paired, start=0, end=None):
+    sources, times, _ = probe_plan(path, paired, start, end)
+    return sources, times

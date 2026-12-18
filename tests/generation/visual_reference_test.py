@@ -1,5 +1,7 @@
 """Offline mutation tests for the Qwen4 video and reference contracts."""
 import hashlib
+from fractions import Fraction
+import struct
 import re
 import json
 from pathlib import Path
@@ -37,11 +39,10 @@ class VisualReferenceTests(unittest.TestCase):
 
     def test_display_budget(self):
         from visual_sampling import probe
-        frames = [dict(pts_time=str(i)) for i in range(5)]
+        clock = (range(5), list(range(0, 5000000, 1000000)), 5000000)
         for sar, slots in (("1:1", [0, 1, 1, 2, 2, 3, 3, 4, 4]), ("2:1", list(range(5)))):
             stream = dict(width=1920, height=2160, duration="5", sample_aspect_ratio=sar)
-            data = dict(frames=frames, streams=[stream])
-            with patch("visual_sampling.probe_data", return_value=data):
+            with patch("visual_sampling.probe_data", return_value=(stream, clock)):
                 self.assertEqual(probe("test", False)[0], slots)
                 self.assertEqual(probe("test", True)[0], list(range(5)))
 
@@ -70,11 +71,14 @@ class VisualReferenceTests(unittest.TestCase):
     def test_probe_counts_before_edits(self):
         from visual_sampling import probe_data
         packets = dict(streams=[dict(nb_frames="6", nb_read_packets="6")])
-        clock = dict(frames=[dict(pts_time="0")])
-        with patch("visual_sampling.ffprobe", side_effect=[packets, clock]) as read:
-            self.assertEqual(probe_data("edited.mov"), clock)
-            self.assertIn("-ignore_editlist", read.call_args_list[0].args)
-            self.assertNotIn("-ignore_editlist", read.call_args_list[1].args)
+        stream = dict(id="0x2", time_base="1/10")
+        clock = dict(frames=[dict(pts=i) for i in range(6)], streams=[stream])
+        with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]) as read,
+              patch("visual_sampling.read_edits", return_value=(Fraction(1, 5), [(Fraction(1, 5), 2, 1)])) as edits):
+            self.assertEqual(probe_data("edited.mov"), (stream, ([2, 3], [0, 100000], 200000)))
+            edits.assert_called_once_with("edited.mov", 2)
+            for call in read.call_args_list:
+                self.assertIn("-ignore_editlist", call.args)
         packets["streams"][0]["nb_read_packets"] = "5"
         with patch("visual_sampling.ffprobe", return_value=packets), self.assertRaisesRegex(ValueError, "incomplete"):
             probe_data("cut.mov")
@@ -90,6 +94,15 @@ class VisualReferenceTests(unittest.TestCase):
             audit.verify_pixels(actual, Path("."), iter([0, 1]))
             with self.assertRaisesRegex(ValueError, "repeated frame"):
                 audit.verify_pixels(actual, Path("."), iter([0, 1]), seen)
+
+    def test_repeated_source_across_edits(self):
+        from PIL import Image
+        patches = np.ones((4, 2, 16, 16, 3), dtype=np.float32)
+        actual = dict(grid=[[0, 1, 1]], patches=patches, slots=[5, 5])
+        patches[0, 1, 0, 0, 0] = audit.normalized_bytes()[254]
+        with patch("PIL.Image.open", side_effect=lambda p: Image.new("RGB", (32, 32), "white")):
+            with self.assertRaisesRegex(ValueError, "repeated frame 5"):
+                audit.verify_pixels(actual, Path("."), iter([0, 1]))
 
     def test_repeated_feature_segments(self):
         seen = {}
@@ -160,9 +173,8 @@ class VisualReferenceTests(unittest.TestCase):
 
     def test_presentation_duration(self):
         from visual_sampling import probe
-        import json
-        frames = [dict(pts_time=str(t), duration_time="0.1") for t in (0, 0.1, 0.2, 0.5)]
-        data = dict(frames=frames, streams=[dict(duration="0.4", width=64, height=64)])
+        # The movie timeline includes the final frame beyond stream duration.
+        data = (dict(width=64, height=64), (range(4), [0, 100000, 200000, 500000], 600000))
         with patch("visual_sampling.probe_data", return_value=data):
             self.assertEqual(probe("test", True, 100000), ([1, 2, 3], [100000, 200000, 500000]))
             self.assertEqual(probe("test", True, 100000, 500000), ([1, 2], [100000, 200000]))
@@ -558,31 +570,84 @@ class VisualReferenceTests(unittest.TestCase):
         # would be rejected. The file probe must enforce the resource limit.
         pts = list(range(0, 9000000, 1000000))
         self.assertEqual(sample(pts, 9000000, False, 4)[0], list(range(9)))
-        frames = [dict(pts_time=str(i)) for i in range(9)]
-        stream = dict(width=3840, height=2160, duration="9")
-        with patch("visual_sampling.probe_data", return_value=dict(frames=frames, streams=[stream])):
+        stream = dict(width=3840, height=2160)
+        with patch("visual_sampling.probe_data", return_value=(stream, (range(9), pts, 9000000))):
             for paired in (False, True):
                 with self.assertRaisesRegex(ValueError, "padded frame budget"):
                     probe("test", paired)
                 self.assertEqual(probe("test", paired, end=8000000)[0], list(range(8)))
-        for duration in ("600", "600.000001"):
-            stream["duration"] = duration
-            with patch("visual_sampling.probe_data", return_value=dict(frames=frames, streams=[stream])):
-                if duration == "600":
+        for duration in (600000000, 600000001):
+            with patch("visual_sampling.probe_data", return_value=(stream, (range(9), pts, duration))):
+                if duration == 600000000:
                     self.assertEqual(probe("test", True, end=1000000)[0], [0])
                 else:
                     with self.assertRaisesRegex(ValueError, "media_limit"):
                         probe("test", True, end=1000000)
 
     def test_frame_count_limit_before_interval(self):
-        from visual_sampling import probe
-        stream = dict(width=64, height=64, duration="600")
-        frames = [dict(pts_time=str(i/120)) for i in range(72000)]
-        with patch("visual_sampling.probe_data", return_value=dict(frames=frames, streams=[stream])):
-            self.assertEqual(probe("test", True, end=1000)[0], [0])
-            frames.append(dict(pts_time="599.999"))
-            with self.assertRaisesRegex(ValueError, "frame count"):
-                probe("test", True, end=1000)
+        from visual_edits import timeline
+        self.assertEqual(timeline(range(72000), Fraction(1, 120), Fraction(1), [])[0], list(range(120)))
+        with self.assertRaisesRegex(ValueError, "frame count"):
+            timeline(range(72001), Fraction(1, 120), Fraction(1), [])
+
+    def test_edit_boxes(self):
+        from visual_edits import read_edits
+
+        def box(kind, data):
+            return struct.pack(">I4s", len(data)+8, kind) + data
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "movie.mov"
+            for version in (0, 1):
+                prefix = bytes([version])+bytes(11+8*version)
+                mvhd = box(b"mvhd", prefix + struct.pack(">IQ" if version else ">II", 1000, 1250))
+                tkhd = box(b"tkhd", prefix + struct.pack(">I", 3))
+                entry = struct.Struct(">Qqi" if version else ">Iii")
+                raw = bytes([version])+bytes(3)+struct.pack(">I", 2)
+                raw += entry.pack(250, -1, 65536) + entry.pack(1000, 900, 65536)
+                for payload in (raw, raw[:-1], raw+b"x"):
+                    track = box(b"trak", tkhd+box(b"edts", box(b"elst", payload)))
+                    path.write_bytes(box(b"mdat", b"elst")+box(b"moov", mvhd+track))
+                    if payload == raw:
+                        self.assertEqual(read_edits(path, 3), (Fraction(5, 4), [(Fraction(1, 4), -1, 1), (1, 900, 1)]))
+                    else:
+                        with self.assertRaises(ValueError):
+                            read_edits(path, 3)
+
+    def test_edit_clock(self):
+        from visual_edits import timeline
+        from visual_sampling import probe, probe_plan
+        edits = [(Fraction(1, 4), -1, 1), (Fraction(1), 1, 1), (Fraction(1), 1, 1)]
+        clock = timeline([0, 2, 4, 6], Fraction(1, 4), Fraction(9, 4), edits)
+        self.assertEqual(clock, ([1, 2, 1, 2], [500000, 1000000, 1500000, 2000000], 2250000))
+        with patch("visual_sampling.probe_data", return_value=(dict(width=64, height=64), clock)):
+            self.assertEqual(probe_plan("test", True, 1000000, 2000000), ([2, 1], [1000000, 1500000], [1, 2]))
+            with self.assertRaises(ValueError):
+                probe("test", False, end=500000)
+            self.assertEqual(probe("test", False, end=500001), ([1], [500000]))
+
+    def test_fragment_duration(self):
+        from visual_edits import timeline
+        ticks = [2, 3, 4, 5]
+        self.assertEqual(timeline(ticks, Fraction(1), 0, [], 1)[2], 6000000)
+        self.assertEqual(timeline(ticks, Fraction(1), 0, [(0, 2, Fraction(1))], 1),
+                         ([0, 1, 2, 3], [0, 1000000, 2000000, 3000000], 4000000))
+        self.assertEqual(timeline(ticks, Fraction(1), Fraction(4), [], 1)[0], [0, 1])
+        with self.assertRaisesRegex(ValueError, "unknown presentation end"):
+            timeline(ticks, Fraction(1), 0, [])
+
+    def test_movie_time_round_once(self):
+        from visual_edits import timeline
+        ticks = [32768, 49152, 65536, 81920]
+        length = Fraction(62259, 16384)
+        self.assertEqual(timeline(ticks, Fraction(1, 16384), length, [(length, 36045, 1)]),
+                         ([1, 2, 3], [799988, 1799988, 2799988], 3799988))
+        self.assertEqual(timeline([1], Fraction(1, 2000000), Fraction(1), [])[1], [1])
+
+    def test_fixture_uses_presentation_order(self):
+        plan = ([5, 6, 7], [0, 1000000, 2000000], [0, 1, 2])
+        with patch.object(audit, "probe_plan", return_value=plan):
+            self.assertEqual(audit.fixture_plan(Path("."), 3, True), plan)
 
     def test_slot_and_tail(self):
         from PIL import Image

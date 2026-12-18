@@ -32,6 +32,17 @@ def verify(path, dimensions, profile):
     return groups
 
 
+def decoded_planes(clip, slots):
+    decoded = []
+    for group in range((len(slots)+1)//2):
+        data = Path(f"{clip}.patches.{group}").read_bytes()
+        # Each of 16 patches holds two RGB BF16 planes of 16x16 pixels.
+        assert len(data) >= 16*3072
+        for offset in (0, 1536):
+            decoded.append(b"".join(data[k+offset:k+offset+1536] for k in range(0, 16*3072, 3072)))
+    return decoded
+
+
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     source = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=4"]
@@ -139,7 +150,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (result.returncode, result.stdout) == (2, b"media_invalid\n"), result
     edited = base / "edited.mp4"
     run("ffmpeg", "-loglevel", "error", "-ss", "0.25", "-i", fast, "-c", "copy", edited)
-    assert probe(edited, False)[0]
+    clock = json.loads(run(exe, "--media-worker", "probe", edited, "video", "0", "-1", "auto").stdout)
+    assert probe(edited, False) == (clock[4], clock[2]), clock
     for fraction in (1, 5, 9):
         broken = base / f"truncated-{fraction}.mp4"
         broken.write_bytes(movie[:start+(len(movie)-start)*fraction//10])
@@ -192,17 +204,41 @@ with tempfile.TemporaryDirectory() as tmp:
         plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
         assert plan[3] == (mode == "auto") and plan[4] == slots and plan[10] == 3, plan
         assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
-        decoded = []
-        for group in range((len(slots)+1)//2):
-            data = Path(f"{clip}.patches.{group}").read_bytes()
-            # Each of 16 patches holds two RGB BF16 planes of 16x16 pixels.
-            assert len(data) >= 16*3072
-            for offset in (0, 1536):
-                decoded.append(b"".join(data[k+offset:k+offset+1536] for k in range(0, 16*3072, 3072)))
-        planes[mode] = decoded
+        planes[mode] = decoded_planes(clip, slots)
     a, b, c, pad = planes["paired"]
     assert len({a, b, c}) == 3 and c == pad
     assert planes["auto"] == [a, b, b, c, c, c]
+    for flags in ("frag_keyframe+empty_moov", "delay_moov"):
+        fragment = base / f"{flags}.mp4"
+        run("ffmpeg", "-loglevel", "error", "-i", sparse, "-c", "copy", "-movflags", flags, fragment)
+        args = [fragment, "video", "0", "-1", "paired"]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert probe(fragment, True) == (plan[4], plan[2]), plan
+    # Both cuts retain keyframe preroll. Test source ordinals and actual pixels
+    # independently of the timestamps reported by either implementation.
+    for cut, first in (("0.25", 750000), ("1", 0)):
+        for mode in ("auto", "paired"):
+            clip = base / f"trim-{cut}-{mode}.mp4"
+            run("ffmpeg", "-loglevel", "error", "-ss", cut, "-i", sparse, "-c", "copy", clip)
+            args = [clip, "video", "0", "-1", mode]
+            plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+            slots = [1, 2, 2] if mode == "auto" else [1, 2]
+            times = [first+(i-1)*1000000 for i in slots]
+            assert (plan[4], plan[2]) == probe(clip, mode == "paired") == (slots, times), plan
+            assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+            assert decoded_planes(clip, slots) == ([b, c, c, c] if mode == "auto" else [b, c])
+            for end in (10000, 750000, 750001, first+1000000):
+                result = subprocess.run([exe, "--media-worker", "probe", clip, "video", "0", str(end), mode],
+                                        capture_output=True, text=True, timeout=10)
+                if end <= first:
+                    assert (result.returncode, result.stdout) == (2, "media_invalid\n"), result
+                    try:
+                        probe(clip, mode == "paired", end=end)
+                    except ValueError:
+                        continue
+                    raise AssertionError("accepted empty edit interval")
+                trimmed = json.loads(result.stdout)
+                assert (trimmed[4], trimmed[2]) == probe(clip, mode == "paired", end=end) == ([1], [first])
     # Remux the same coded frames with different PTS. Pixel digests must stay
     # reusable while the language template receives different time markers.
     shifted = base / "shifted.mp4"

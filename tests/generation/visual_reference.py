@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 import numpy as np
-from visual_sampling import probe
+from visual_sampling import probe_plan
 
 CASES = ("image", "video", "paired", "frames")
 STAGES = ("patches", "features", "logits")
@@ -78,6 +78,13 @@ def generate(root):
         require(len(list(out.glob("*.png"))) == len(expected), "wrong decoded frame count")
         verify_codes(out, expected)
         (out / "expected.json").write_text(json.dumps(expected))
+
+
+def fixture_plan(directory, count, paired):
+    sources, times, indexes = probe_plan(directory / "clip.mp4", paired)
+    require(set(indexes) == set(range(count)) and times == [i*1000000 for i in indexes],
+            "wrong fixture clock")
+    return sources, times, indexes
 
 
 def verify_clip(directory, count):
@@ -302,6 +309,8 @@ def verify_pixels(actual, directory, indexes, seen=None):
     if seen is None:
         seen = {}
     values = normalized_bytes()
+    slots = actual["slots"]
+    plane_index = 0
     for _, h, w in actual["grid"]:
         n = h*w*4
         group = actual["patches"][start:start+n].reshape(h, w, 2, 2, 2, 16, 16, 3)
@@ -312,10 +321,13 @@ def verify_pixels(actual, directory, indexes, seen=None):
             require(np.all((plane >= -1) & (plane <= 1)), "patch outside normalized range")
             pixels = np.rint((plane+1)*127.5).astype(np.uint8)
             require(np.array_equal(plane, values[pixels]), "invalid normalized byte")
-            if frame in seen:
-                require(plane.tobytes() == seen[frame], f"repeated frame {frame} differs")
+            # Repeated edits can present one source frame at multiple PNG indexes.
+            identity = slots[min(plane_index, len(slots)-1)] if slots else frame
+            plane_index += 1
+            if identity in seen:
+                require(plane.tobytes() == seen[identity], f"repeated frame {identity} differs")
             else:
-                seen[frame] = plane.tobytes()
+                seen[identity] = plane.tobytes()
             with Image.open(directory / f"{frame+1}.png") as source:
                 require(source.size == (w*32, h*32), "expected original-size frame")
                 error = np.abs(pixels.astype(np.int16) - np.asarray(source.convert("RGB")))
@@ -448,14 +460,13 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
         if case in ("video", "paired"):
             if case == "video":
                 verify_clip(expected.parent, len(codes))
-            slots, times = probe(expected.parent / "clip.mp4", case == "paired")
-            require(times == [i*1000000 for i in slots], "wrong fixture clock")
-            require(info["frames"] == len(set(slots)) and len(info["videos"]) == 1, "frame count")
+            slots, times, indexes = fixture_plan(expected.parent, len(codes), case == "paired")
+            require(info["frames"] == len(set(indexes)) and len(info["videos"]) == 1, "frame count")
             require(actual["slots"] == slots and actual["times_us"] == times,
                     "wrong video time slots")
             require(len(actual["grid"]) == (len(slots)+1)//2, "temporal group count")
             require(all((h,w)==(6,14) for _,h,w in actual["grid"]), "unexpected video resizing")
-            verify_pixels(actual, expected.parent, iter(slots + slots[-1:]*(len(slots)%2)), video_planes)
+            verify_pixels(actual, expected.parent, iter(indexes + indexes[-1:]*(len(indexes)%2)), video_planes)
         else:
             require(not info["videos"] and info["frames"] == 0, "image with video metadata")
             indexes = (0,) if case == "image" else range(0, len(codes), len(codes)//3)

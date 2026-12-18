@@ -13,8 +13,7 @@ import transformers as hf
 from transformers.video_utils import VideoMetadata
 
 from visual_reference import CASES, expected_codes, manifest as read_manifest, require, score, teacher_tokens
-from visual_reference import completion, verify_clip, verify_codes, visual_tensors, vocabulary
-from visual_sampling import probe
+from visual_reference import completion, fixture_plan, verify_clip, verify_codes, visual_tensors, vocabulary
 
 VERSION = "5.27.1"
 SNAPSHOT = "849378c8db0d4537b7c6731738147378729d8920"
@@ -55,8 +54,11 @@ def load_processor(root):
 def inputs(proc, case, fixture):
     n = len(json.loads((fixture / "expected.json").read_text()))
     video = case in ("paired", "video")
-    slots, times = probe(fixture / "clip.mp4", case == "paired") if video else ([], [])
-    indexes = slots if video else [0] if case == "image" else range(0, n, n//3)
+    if video:
+        slots, times, indexes = fixture_plan(fixture, n, case == "paired")
+    else:
+        slots, times = [], []
+        indexes = [0] if case == "image" else range(0, n, n//3)
     pixels = [np.array(Image.open(fixture / f"{i+1}.png").convert("RGB")) for i in indexes]
     if video:
         # The pinned processor divides indices by fps to obtain presentation
@@ -67,7 +69,6 @@ def inputs(proc, case, fixture):
     else:
         kw = dict(images=pixels)
         content = [dict(type="image", image="frame.png") for _ in pixels]
-        slots = []
     content.append(dict(type="text", text="Read all visible codes in order. Return only the codes."))
     ids = proc.apply_chat_template([dict(role="user", content=content)], tokenize=True,
                                    add_generation_prompt=True, enable_thinking=False)
