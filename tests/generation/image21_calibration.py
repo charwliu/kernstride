@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from image21_checks import SYSTEM_TOKENS, check_measurements, manifest, png_bytes
+from image21_checks import SYSTEM_TOKENS, manifest, png_bytes, unique_object
 from image21_layers import checkpoints
 
 
@@ -68,6 +68,76 @@ def check_rows(folder, q4):
     return info
 
 
+def expected_plan(text_keys, vae_shapes):
+    # All text and DiT projections sampled by the fixed text-only fixture.
+    text, dit = {}, {}
+    for name in expected_moments(1, False):
+        target = text if name.startswith("model.") else dit
+        target[name + ".weight"] = False
+    for key in ("model.language_model.embed_tokens.weight", "model.visual.pos_embed.weight"):
+        text[key] = True
+    if "lm_head.weight" in text_keys:
+        text["lm_head.weight"] = True
+    # Vision linear_fc2 has 4304 input columns, incompatible with G64.
+    for layer in range(27):
+        for op in ("attn.qkv", "attn.proj", "mlp.linear_fc1"):
+            text[f"model.visual.blocks.{layer}.{op}.weight"] = False
+    for block in ("merger", *(f"deepstack_merger_list.{i}" for i in range(3))):
+        for op in ("linear_fc1", "linear_fc2"):
+            text[f"model.visual.{block}.{op}.weight"] = False
+
+    vae = {"quant_conv.weight": "ohwi", "post_quant_conv.weight": "ohwi"}
+
+    def residual(base, shortcut=False):
+        for i in (1, 2):
+            vae[f"{base}.norm{i}.gamma"] = "flatten"
+            vae[f"{base}.conv{i}.weight"] = "ohwi"
+        if shortcut:
+            vae[base + ".conv_shortcut.weight"] = "ohwi"
+
+    for side, direction, repeats, transitions in (("encoder", "down", 2, (1, 2, 3)),
+                                                  ("decoder", "up", 3, (2, 3, 4))):
+        for op in ("conv_in", "conv_out", "mid_block.attentions.0.to_qkv", "mid_block.attentions.0.proj"):
+            vae[f"{side}.{op}.weight"] = "ohwi"
+        for op in ("norm_out", "mid_block.attentions.0.norm"):
+            vae[f"{side}.{op}.gamma"] = "flatten"
+        for i in range(2):
+            residual(f"{side}.mid_block.resnets.{i}")
+        for i in range(5):
+            block = f"{side}.{direction}_blocks.{i}"
+            for j in range(repeats):
+                residual(f"{block}.resnets.{j}", j == 0 and i in transitions)
+            if i < 4:
+                sampler = f"{block}.{direction}sampler"
+                vae[sampler + ".resample.1.weight"] = "ohwi"
+                time = sampler + ".time_conv.weight"
+                if (i < 3 if side == "decoder" else i > 0) and len(vae_shapes.get(time, ())) == 4:
+                    vae[time] = "ohwi"
+    return {"text_encoder": text, "transformer": dit, "vae": vae}
+
+
+def check_plan(result, stamped, snapshot, expected):
+    identity, matrices = result.splitlines()
+    if identity != stamped.strip() or not re.fullmatch(snapshot + r" [0-9a-f]{64}", identity):
+        raise ValueError("Quantization plan identity or inventory stamp mismatch")
+    plan = json.loads(matrices, object_pairs_hook=unique_object)
+    if plan != expected or any(type(v) is not bool for part in ("text_encoder", "transformer")
+                               for v in plan[part].values()):
+        raise ValueError("Wrong quantization plan")
+
+
+def check_source_plan(packer, model, snapshot):
+    command = [packer, "--check-bf16", model]
+    stamped = subprocess.check_output([*command, "--with-stamp"], text=True)
+    result = subprocess.check_output([*command, "--quantization-plan"], text=True)
+    text_keys = json.loads((model / "text_encoder/model.safetensors.index.json").read_text())["weight_map"]
+    with (model / "vae/diffusion_pytorch_model.safetensors").open("rb") as stream:
+        length = int.from_bytes(stream.read(8), "little")
+        header = json.loads(stream.read(length))
+    shapes = {k: v["shape"] for k, v in header.items() if k != "__metadata__"}
+    check_plan(result, stamped, snapshot, expected_plan(text_keys, shapes))
+
+
 def calibration(build, bf16, mlx, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
     env["KS_IMAGE_CALIBRATE"] = "1"
@@ -94,20 +164,7 @@ def calibration(build, bf16, mlx, root):
         if name == "baseline":
             identity = subprocess.check_output([build / "ks_pack_image21", "--check-bf16", bf16], text=True)
             assert identity.strip() == info["snapshot_id"]
-            result = subprocess.check_output([build / "ks_pack_image21", "--check-bf16", bf16,
-                                              "--quantization-plan"], text=True)
-            stamp, matrices = result.splitlines()
-            assert stamp.split()[0] == info["snapshot_id"]
-            plan = json.loads(matrices)
-            uniform = {key for key, flag in plan["text_encoder"].items() if flag}
-            expected = {"model.language_model.embed_tokens.weight", "model.visual.pos_embed.weight"}
-            if "lm_head.weight" in plan["text_encoder"]:
-                expected.add("lm_head.weight")
-            assert uniform == expected
-            assert not any(plan["transformer"].values())
-            assert plan["vae"]["encoder.norm_out.gamma"] == "flatten"
-            assert plan["vae"]["decoder.conv_out.weight"] == "ohwi"
-            assert len(plan["transformer"]) == 232 and len(plan["text_encoder"]) == 341 + len(expected)
+            check_source_plan(build / "ks_pack_image21", bf16, info["snapshot_id"])
     for filename in ("image.png", "moments.tsv"):
         assert filecmp.cmp(root / "baseline" / filename, root / "reference" / filename, shallow=False), filename
 
@@ -115,7 +172,6 @@ def calibration(build, bf16, mlx, root):
 def q4_run(folder, size=128, *, direct=False, prefetch=True):
     info = json.loads((folder / "manifest.json").read_text())
     identity = manifest(info, q4=True, size=size, noise="mt19937_64", direct=direct, prefetch=prefetch)
-    check_measurements(info, 2)
     short = size == 128
     if info["dit_short_q4"] != short or info["dit_ordered"] != short:
         raise ValueError(f"Unexpected Q4 path in {folder}")

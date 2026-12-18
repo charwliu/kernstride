@@ -10,10 +10,34 @@ import torch
 
 from image21_checks import read_raw, reference_keys
 from image21_q4_reference import decode, indexed_tensors, restore_unquantized
-from image21_reference import comparison_order, metrics, reference_options
+from image21_reference import comparison_order, metrics, read_prefix_phase, reference_options
 
 
 class ReferenceChecks(unittest.TestCase):
+    def test_ordered_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "prefix.phase.raw"
+            self.assertIsNone(read_prefix_phase(folder, 2, False))
+            with self.assertRaises(FileNotFoundError):
+                read_prefix_phase(folder, 2, True)
+            data = np.zeros((2, 64, 2), dtype="<f4")
+            data.tofile(path)
+            np.testing.assert_array_equal(read_prefix_phase(folder, 2, True), data)
+            data[0, 0, 0] = np.nan
+            for invalid in (data, data[1:]):
+                invalid.tofile(path)
+                with self.assertRaises(ValueError):
+                    read_prefix_phase(folder, 2, True)
+
+    def test_nonfinite_metrics(self):
+        for value in (np.nan, np.inf, -np.inf):
+            bad = np.array([value])
+            good = np.zeros(1)
+            for args in ((bad, good), (good, bad)):
+                with self.assertRaises(ValueError):
+                    metrics(*args)
+
     def test_comparison_order(self):
         records = list(reference_keys(q4=False, dot32="dit_reduce"))
         order = comparison_order(records, 36, 36, range(1, 36))

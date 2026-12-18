@@ -546,7 +546,7 @@ target_link_libraries(ks_server_audit PRIVATE ks_frontend)
 
 if(ENGINE_ENABLE_METAL_MATVEC)
     add_executable(ks_multimodal_audit EXCLUDE_FROM_ALL generation/multimodal.cpp)
-    target_link_libraries(ks_multimodal_audit PRIVATE ks_inference)
+    target_link_libraries(ks_multimodal_audit PRIVATE ks_inference ks_artifact)
 endif()
 add_executable(ks_inference_audit generation/inference.cpp)
 target_link_libraries(ks_inference_audit PRIVATE ks_inference)

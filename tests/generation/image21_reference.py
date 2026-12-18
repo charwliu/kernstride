@@ -34,7 +34,7 @@ PREFIX_STAGES = ("text_norm", "in_proj", "gelu", "input", "time", "time_fc1", "t
 MLP5 = ("mlp5.input", "mlp5.gate", "mlp5.up", "mlp5.swiglu", "mlp5.down")
 
 
-def capture(pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks, *, forward_only=False, size=128):
+def capture(pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks, *, forward_only=False, size=128, ordered_prefix=False):
     target_rows = (size // 16) ** 2
     values = {}
     step = 0
@@ -372,12 +372,22 @@ def capture(pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks
         isolated["down_residual_add"] = metrics(fused[0].float().numpy(), separate[0].float().numpy())
         if not torch.equal(fused, separate):
             raise ValueError("Layer 0 fused residual differs from separate BF16 addition")
-        prefix_audit = audit_prefix(pipe.transformer, out, values, prefix_phase[0], apply_rotary_emb_qwen)
+        prefix_audit = audit_prefix(pipe.transformer, out, values, prefix_phase[0], apply_rotary_emb_qwen, ordered_prefix)
     return values, prediction, isolated, layers, prefix_audit
 
 
-def audit_prefix(transformer, out, values, phase, rotate):
+def read_prefix_phase(out, rows, ordered):
+    if not ordered:
+        return None
+    raw = read_raw(out / "prefix.phase.raw", "<f4").reshape(rows, 64, 2)
+    if not np.isfinite(raw).all():
+        raise ValueError("Invalid native prefix phase")
+    return raw
+
+
+def audit_prefix(transformer, out, values, phase, rotate, ordered):
     """Replay time conditioning, block zero attention and block five MLP on native operands."""
+    raw_phase = read_prefix_phase(out, len(phase), ordered)
     txt, block = transformer.txt_in, transformer.transformer_blocks[0]
     attn = block.attn
     def read(key):
@@ -409,14 +419,13 @@ def audit_prefix(transformer, out, values, phase, rotate):
         check(key + "_proj", getattr(attn, "to_" + key)(x["modulated"]))
         if key != "v":
             norm = getattr(attn, "norm_" + key)(heads(x[key + "_proj"])).bfloat16()
-            if (out / "prefix.phase.raw").exists():
+            if raw_phase is not None:
                 native = read_raw(out / f"prefix.{key}_norm.raw", "<u2")
                 native = torch.from_numpy(native).view(torch.bfloat16).reshape_as(norm)
                 result[key + "_norm"] = metrics(native[0].float().numpy(), norm[0].float().numpy())
                 norm = native
-                raw = read_raw(out / "prefix.phase.raw", "<f4").reshape(len(phase), 64, 2)
-                result["phase"] = metrics(raw, torch.view_as_real(phase).float().numpy())
-                candidate = rotate(norm, torch.view_as_complex(torch.from_numpy(raw)), use_real=False)
+                result["phase"] = metrics(raw_phase, torch.view_as_real(phase).float().numpy())
+                candidate = rotate(norm, torch.view_as_complex(torch.from_numpy(raw_phase)), use_real=False)
                 result[key + "_native_phase"] = metrics(x[key + "_rope"][0].float().numpy(),
                                                          candidate[0].flatten(1).float().numpy())
             check(key + "_rope", rotate(norm, phase, use_real=False).flatten(2))
@@ -595,6 +604,8 @@ def analyze_layer(layer, data, previous, output, mask, bf16_exp):
 def metrics(actual, ref):
     if actual.shape != ref.shape:
         raise ValueError(f"Metric shape mismatch: {actual.shape} vs {ref.shape}")
+    if not np.isfinite(actual).all() or not np.isfinite(ref).all():
+        raise ValueError("Non-finite metric input")
     err = np.abs(actual.astype(np.float64) - ref)
     first = np.flatnonzero(err)
     diff = None
@@ -644,8 +655,8 @@ def default_image(cli, model, directory, output, packed_model, size):
     rgb = metrics(np.asarray(Image.open(out / "image.png")), np.rint(prediction[:, :, :3] * 255).astype(np.uint8))
     result = dict(snapshot=info["snapshot_id"], checkpoints=len(lines), mismatches=mismatches, rgb=rgb)
     if output:
-        output.write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result))
+        output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(result, allow_nan=False))
     if mismatches or rgb["different"]:
         raise ValueError("Default prediction differs from Diffusers")
 
@@ -724,7 +735,7 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
     mlp_layers = range(1, len(text.layers)) if dot32 in ("mlp", "all", "dit", "dit_input", "dit_proj", "dit_mlp", "dit_reduce") else MLP_LAYERS
     vae_checks = {} if audit_vae else None
     values, prediction, isolated, layers, prefix_audit = capture(
-        pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks)
+        pipe, noise, out, bf16_exp, mlp_layers, attention_layers, vae_checks, ordered_prefix=dot32 == "dit_reduce")
     np.testing.assert_array_equal(pipe.scheduler.sigmas.numpy(), np.float32(report["sigmas"]))
     stages = {}
     structural = ("ids", "causal_ends", "prefix_ends", "target_ends")
@@ -801,10 +812,13 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
     if metal_vae:
         rgb = np.asarray(Image.open(production / "image.png"), dtype=np.uint8)
         result["production_rgb"] = metrics(rgb, np.rint(prediction[:, :, :3] * 255).astype(np.uint8))
+    report_json = json.dumps(result, indent=2 if output else None, allow_nan=False)
     if output:
-        output.write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result if not output else dict(first_difference=result["first_difference"],
-                                                 rgb_uint8=stages["png.uint8"], png_vs_float=stages["png"])))
+        output.write_text(report_json + "\n")
+        print(json.dumps(dict(first_difference=result["first_difference"], rgb_uint8=stages["png.uint8"],
+                              png_vs_float=stages["png"]), allow_nan=False))
+    else:
+        print(report_json)
     if dot32 == "dit_reduce" and bf16_exp and result["first_bf16_bit_difference"]:
         raise ValueError(f"BF16 bit mismatch at {result['first_bf16_bit_difference']}")
     if audit_vae and (result["first_vae_bit_difference"] or stages["png.uint8"]["different"]):

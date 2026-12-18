@@ -1,4 +1,5 @@
 """Offline regression tests for image21 benchmark and reference checks."""
+import base64
 import csv
 import hashlib
 import json
@@ -12,8 +13,9 @@ import zlib
 
 from image21 import replay
 from image21_benchmark import benchmark, measurements
-from image21_calibration import check_moments, dispatch, expected_moments, switches
+from image21_calibration import check_moments, check_plan, dispatch, expected_moments, expected_plan, switches
 from image21_checks import manifest, paired_run, png_bytes, reference_keys, reference_records, schedule
+from image21_stream import check_stream
 from image21_layers import checkpoints, keys, run
 
 
@@ -31,9 +33,13 @@ def fixture():
                 vae_backend="Metal-ordered", width=128, height=128, seed=0, noise="f32",
                 guidance=1, condition_kv="per-branch", color="sRGB", alpha="none", references=[],
                 snapshot_id="a" * 64, sigmas=[1, 0.0199999809, 0], prefix_tokens=[10],
-                condition_tokens=[10], dit_ordered=True, dit_short_q4=False, dit_ordered_mma=False,
+                condition_tokens=[10], dit_ordered=False, dit_short_q4=False, dit_ordered_mma=False,
                 dit_plan_hit=False, dit_replays=1, vae_prefetched_weights=0, vae_prepare_seconds=0,
-                mma_prepare_seconds=0)
+                mma_prepare_seconds=0, vae_tiles=0, step_seconds=[1, 1],
+                seconds=dict(load=1, condition=1, denoise=3, vae=1, png=0),
+                estimated_peak_bytes=200, metal_sampled_peak_bytes=100,
+                denoise_metal_sampled_peak_bytes=40, vae_metal_sampled_peak_bytes=20,
+                process_footprint_peak_bytes=None, process_resident_peak_bytes=None)
 
 
 class ImageChecks(unittest.TestCase):
@@ -62,7 +68,7 @@ class ImageChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             manifest(dict(fixture(), prefix_tokens=[11]), q4=False)
         manifest(dict(fixture(), condition_tokens=[8178], prefix_tokens=[8178]), q4=False)
-        manifest(dict(fixture(), vae_backend="CPU-Accelerate-audit"), q4=False, cpu_vae=True)
+        manifest(dict(fixture(), vae_metal_sampled_peak_bytes=0, vae_backend="CPU-Accelerate-audit"), q4=False, cpu_vae=True)
 
     def test_paired_native_runs(self):
         for q4 in (True, False):
@@ -75,6 +81,83 @@ class ImageChecks(unittest.TestCase):
                 with self.subTest(q4=q4, change=change), self.assertRaises(ValueError):
                     paired_run(audit, dict(audit, **change), q4=q4)
 
+    def test_schedule_override(self):
+        custom = [1, .5, 0]
+        manifest(dict(fixture(), sigmas=custom), q4=False, explicit_sigmas=custom)
+        with self.assertRaises(ValueError):
+            manifest(fixture(), q4=False, explicit_sigmas=custom)
+
+    def test_execution_limits(self):
+        q4 = dict(fixture(), weight_format="mlx-affine", bits=4, group_size=64,
+                  dit_ordered=True, dit_short_q4=True)
+        for size, tiles in ((128, 0), (512, 0), (1024, 4)):
+            info = dict(q4, width=size, height=size, sigmas=schedule(size, 2), vae_tiles=tiles,
+                        dit_short_q4=size == 128, dit_ordered=size == 128)
+            manifest(info, q4=True, size=size)
+            with self.assertRaises(ValueError):
+                manifest(dict(info, vae_tiles=tiles + 1), q4=True, size=size)
+            if size > 128:
+                with self.assertRaises(ValueError):
+                    manifest(dict(info, dit_short_q4=True, dit_ordered=True), q4=True, size=size)
+        for change in (dict(prefix_tokens=[65], condition_tokens=[65]), dict(mlp_layout="panel32-v1"),
+                       dict(dit_layout="dot32-mma-v1", dit_ordered_mma=True)):
+            with self.assertRaises(ValueError):
+                manifest(dict(q4, **change), q4=True)
+        manifest(dict(fixture(), mlp_layout="panel32-v1"), q4=False)
+        for change in (dict(mlp_layout=None), dict(dit_layout="unknown"), dict(mlp_layout="unknown"),
+                       dict(dit_ordered=True, dit_ordered_mma=True, dit_layout="dot32-mma-v1",
+                            mlp_layout="panel32-v1"), dict(step_seconds=[1]), dict(estimated_peak_bytes=False),
+                       dict(denoise_metal_sampled_peak_bytes=101), dict(vae_metal_sampled_peak_bytes=0)):
+            bad = dict(fixture(), **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                paired_run(bad, bad, q4=False)
+
+    def test_plan_mutations(self):
+        head = "lm_head.weight"
+        time = "decoder.up_blocks.0.upsampler.time_conv.weight"
+        plan = expected_plan({head}, {time: [1]*4})
+        self.assertTrue(plan["text_encoder"][head])
+        self.assertEqual(plan["vae"][time], "ohwi")
+        minimal = expected_plan(set(), {})
+        self.assertNotIn(head, minimal["text_encoder"])
+        self.assertNotIn(time, minimal["vae"])
+        snapshot = "a"*64
+        identity = snapshot + " " + "b"*64
+
+        def check(value, stamp=identity):
+            check_plan(stamp + "\n" + json.dumps(value), identity, snapshot, plan)
+
+        check(plan)
+        duplicate = json.dumps(plan).replace('"lm_head.weight":', '"lm_head.weight": false, "lm_head.weight":')
+        with self.assertRaises(ValueError):
+            check_plan(identity + "\n" + duplicate, identity, snapshot, plan)
+        for stamp in (snapshot, identity[:-1] + "0"):
+            with self.assertRaises(ValueError):
+                check(plan, stamp)
+        for part, key, replacement in (("text_encoder", head, 1), ("vae", time, "flatten"),
+                                       ("transformer", "img_in.weight", 0), ("vae", time, None),
+                                       ("transformer", "proj_out.weight", None)):
+            changed = plan[part].copy()
+            if replacement is None:
+                changed["unexpected"] = changed.pop(key)
+            else:
+                changed[key] = replacement
+            with self.assertRaises(ValueError):
+                check(dict(plan, **{part: changed}))
+
+    def test_http_events(self):
+        image = base64.b64encode(png(128, 128)).decode()
+        progress = 'event: image.progress\ndata: {"type":"image.progress","completed":1,"total":1}\n\n'
+        end = "event: image.completed\ndata: " + json.dumps(
+            dict(type="image.completed", created=1, data=[dict(b64_json=image)])) + "\n\n"
+        valid = progress + end
+        check_stream(valid)
+        for bad in (end + progress, end, valid[:-1], valid + end, valid.replace("1,", "true,", 1),
+                    valid.replace('"total":1', '"total":2,"total":1'), valid.replace("progress", "error", 1),
+                    valid.replace(image, "!"), valid.replace(image, base64.b64encode(png(2, 2)).decode())):
+            with self.assertRaises(ValueError):
+                check_stream(bad)
+
     def test_cli_plan_boundaries(self):
         manifest(dict(fixture(), dit_replays=0), q4=False, direct=True)
         for change in (dict(dit_plan_hit=True), dict(dit_plan_hit=0), dict(dit_replays=True),
@@ -85,10 +168,10 @@ class ImageChecks(unittest.TestCase):
             manifest(fixture(), q4=False, direct=True)
 
     def test_prefetch_and_dispatch(self):
-        info = dict(fixture(), vae_prefetched_weights=37, vae_prepare_seconds=.1,
+        info = dict(fixture(), dit_ordered=True, vae_prefetched_weights=37, vae_prepare_seconds=.1,
                     mma_prepare_seconds=.3, dit_ordered_mma=True)
         manifest(info, q4=False)
-        manifest(dict(info, dit_layout="dot32-mma-v1", mma_prepare_seconds=0, seconds={"condition": .2}), q4=False)
+        manifest(dict(info, dit_layout="dot32-mma-v1", mma_prepare_seconds=0, seconds=dict(info["seconds"], condition=.2)), q4=False)
         for change in (dict(vae_prefetched_weights=-1), dict(vae_prefetched_weights=0),
                        dict(vae_prefetched_weights=True), dict(vae_prefetched_weights=1.5),
                        dict(dit_ordered_mma=False), dict(dit_ordered=False), dict(vae_prepare_seconds=.4)):
@@ -140,7 +223,7 @@ class ImageChecks(unittest.TestCase):
                     run(Path(tmp), Path(tmp), Path(tmp))
 
     def test_first_and_subsequent_steps(self):
-        info = dict(seconds=dict(load=0, condition=1, denoise=15, vae=1, png=0), step_seconds=[12, 1, 2],
+        info = dict(fixture(), seconds=dict(load=0, condition=1, denoise=15, vae=1, png=0), step_seconds=[12, 1, 2],
                     metal_sampled_peak_bytes=100, process_footprint_peak_bytes=None, process_resident_peak_bytes=50)
         result = measurements(info, 3)
         self.assertEqual(result["first_step"], 12)
@@ -160,7 +243,7 @@ class ImageChecks(unittest.TestCase):
             measurements(dict(info, denoise_metal_sampled_peak_bytes=101), 3)
 
     def test_nested_timers(self):
-        info = dict(seconds=dict(load=0, condition=1, denoise=3, vae=1, png=0), step_seconds=[1, 1],
+        info = dict(fixture(), seconds=dict(load=0, condition=1, denoise=3, vae=1, png=0), step_seconds=[1, 1],
                     metal_sampled_peak_bytes=100, process_footprint_peak_bytes=None, process_resident_peak_bytes=50,
                     mma_prepare_seconds=1, vae_prepare_seconds=.5)
         measurements(info, 2)
@@ -284,7 +367,7 @@ class ImageChecks(unittest.TestCase):
             def generate(cmd, **kwargs):
                 dest = Path(cmd[-1])
                 dest.mkdir()
-                info = dict(fixture(), width=1024, height=1024, seed=2026, dit_replays=0, noise="mt19937_64", sigmas=[1, 0],
+                info = dict(fixture(), width=1024, height=1024, vae_tiles=4, seed=2026, dit_replays=0, noise="mt19937_64", sigmas=[1, 0],
                             snapshot_id=("b" if dest.name in ("after", "ks-q4") else "a") * 64,
                             seconds=dict(load=1, condition=1, denoise=2, vae=1, png=0), step_seconds=[2],
                             metal_sampled_peak_bytes=100, process_footprint_peak_bytes=None,

@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from image21_checks import check_measurements, manifest, png_bytes
+from image21_checks import manifest, png_bytes
 
 
 def validate(directory, width, height, channels, steps, *, q4, snapshot=None, **request):
@@ -21,11 +21,6 @@ def validate(directory, width, height, channels, steps, *, q4, snapshot=None, **
                            rgba=channels == 4, **request)
     if snapshot is not None and identity != snapshot:
         raise ValueError("Snapshot changed during generation")
-    check_measurements(report, steps)
-    tiles = ((width + 511) // 512) * ((height + 511) // 512) if width * height > 512**2 else 0
-    if (type(report["vae_tiles"]) is not int or report["vae_tiles"] != tiles
-            or "denoise_metal_sampled_peak_bytes" not in report or "vae_metal_sampled_peak_bytes" not in report):
-        raise ValueError("Unexpected VAE tiles or missing Metal measurements")
     png_bytes(directory, width, height, channels)
     return report
 
@@ -162,7 +157,8 @@ def test(cli, model, root):
         proc = subprocess.run([*args, "--output", output], capture_output=True, timeout=600)
         assert proc.returncode == (0 if success else 1), proc.stderr
         if success:
-            assert proc.stderr.count(b"Denoising ") == 2
+            progress = [line for line in proc.stderr.splitlines() if line.startswith(b"Denoising ")]
+            assert progress == [b"Denoising 1/2", b"Denoising 2/2"], progress
         else:
             assert not output.exists()
         return output
@@ -208,6 +204,12 @@ def test(cli, model, root):
     b = run([*generate, "--noise-f32", noise, "--seed", "92", "--sigmas", ",".join(map(str, report["sigmas"]))], "b")
     replay(report, b, q4)
     assert (a / "image.png").read_bytes() == (b / "image.png").read_bytes()
+    # A non-default grid must override both the step count and the default sigmas.
+    custom = run([cli, "image", "generate", model, *prompt, "--width", "128", "--height", "160",
+                  "--noise-f32", noise, "--seed", "92", "--steps", "3", "--sigmas", "1,0.5,0"], "custom")
+    validate(custom, 128, 160, 3, 2, q4=q4, snapshot=report["snapshot_id"], noise="f32",
+             seed=92, explicit_sigmas=[1, .5, 0])
+    assert (custom / "image.png").read_bytes() != (a / "image.png").read_bytes()
     reject = subprocess.run([*generate, "--output", a], capture_output=True)
     assert reject.returncode == 1 and (a / "image.png").read_bytes() == (b / "image.png").read_bytes()
     c = run([cli, "image", "generate", model, "--prompt", "一枝梅花", "--steps", "2",

@@ -97,7 +97,5 @@ done
 "$bin" ps --json | plutil -extract media_models.clone.loaded raw - | grep -qx true
 curl -sS -w '%{http_code}' -o /dev/null -H 'X-KernStride-Service-Ms: 1' -F model=qwen3-tts -F voice=Vivian -F input="$phrase" "$url/audio/speech" | grep -qx 504
 curl -fsS -H 'Content-Type: application/json' --data '{"model":"qwen-image-2.1","prompt":"a small red apple","size":"128x128","steps":1,"stream":true}' "$url/images/generations" >"$work/image"
-grep -qx 'event: image.progress' "$work/image"
-grep -qx 'event: image.completed' "$work/image"
-grep -q 'b64_json' "$work/image"
+python3 -B "$(dirname "$0")/image21_stream.py" "$work/image"
 echo 'Streaming transcription, TTS, clone, image generation, reload, queue and service timeouts passed'

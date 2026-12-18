@@ -1,3 +1,4 @@
+#include <boost/json.hpp>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -22,8 +23,36 @@ std::string read(const fs::path& path) {
     check(bool(f), "read");
     return {std::istreambuf_iterator<char>(f), {}};
 }
+namespace json = boost::json;
+
+bool progress(const json::object& event, unsigned step, unsigned total) {
+    return event.at("type") == "image.progress" && event.at("completed") == step && event.at("total") == total;
+}
+
+bool completed(const json::object& event, const ImageGenerationRequest& request, unsigned tokens) {
+    return event.at("type") == "image.completed" && event.at("width") == request.width &&
+           event.at("height") == request.height && event.at("rgba") == request.rgba &&
+           event.at("input_tokens") == tokens && event.at("png").as_string() == (request.output / "image.png").string() &&
+           event.at("manifest").as_string() == (request.output / "manifest.json").string();
+}
+
+bool reused(const json::object& report) {
+    return report.at("dit_plan_hit") == true && report.at("dit_replays") == 2;
+}
+
+void test_records() {
+    check(!progress({{"type", "wrong"}, {"note", "image.progress"}}, 1, 3), "misleading event");
+    check(!progress({{"type", "image.progress"}, {"completed", true}, {"total", 3}}, 1, 3), "boolean step");
+    check(!progress({{"type", "image.progress"}, {"completed", 2}, {"total", 3}}, 1, 3), "out of order");
+    check(!completed({{"type", "wrong"}, {"note", "image.completed"}}, {}, 1), "misleading terminal");
+    check(!reused({{"dit_plan_hit", true}, {"dit_replays", 20}}), "replay count prefix");
+    check(!reused({{"dit_plan_hit", 1}, {"dit_replays", 2}}), "numeric plan hit");
+}
+
 // CLI, image checkpoint, new output directory, optional language checkpoint and Responses fixture.
 int main(int argc, char** argv) try {
+    test_records();
+    if (argc == 2 && std::string_view(argv[1]) == "--check-records") return 0;
     if (argc != 4 && argc != 6) {
         return 2;
     }
@@ -59,7 +88,7 @@ int main(int argc, char** argv) try {
         check(!Runtime::admit(first) && !Runtime::begin(first, std::move(ticket)), "exclusive permit");
         auto stream = take(Runtime::begin(p, std::move(ticket)));
         check(!Runtime::begin(p, std::move(ticket)), "permit replay");
-        check(take(stream.next()).contains("image.progress"), "progress");
+        check(progress(json::parse(take(stream.next())).as_object(), 1, 3), "progress");
         stream.cancel();
         stream.cancel();
         check(bool(Runtime::admit(first)), "paused cancellation releases image slot");
@@ -70,13 +99,18 @@ int main(int argc, char** argv) try {
     if (argc == 6) {
         text = take(Model::open(argv[1], argv[4], 8192));
     }
-    auto generate = [&](PreparedRequest& prepared) {
+    auto generate = [&](PreparedRequest& prepared, const ImageGenerationRequest& request) {
         auto ticket = take(Runtime::admit(prepared));
         auto stream = take(Runtime::begin(prepared, std::move(ticket)));
-        for (unsigned i = 0; i < 3; ++i) {
-            check(take(stream.next()).contains("image.progress"), "step");
+        for (unsigned i = 1; i <= request.steps; ++i) {
+            check(progress(json::parse(take(stream.next())).as_object(), i, request.steps), "step");
         }
-        check(take(stream.next()).contains("image.completed") && !stream.next(), "terminal");
+        auto event = json::parse(take(stream.next()));
+        check(completed(event.as_object(), request, prepared.countInputTokens()), "terminal");
+        check(fs::is_regular_file(request.output / "image.png") &&
+                  fs::is_regular_file(request.output / "manifest.json"), "published artifacts");
+        auto end = stream.next();
+        check(!end && end.error().code == 410, "end of stream");
     };
     if (text) {
         check(!text->prepare(q), "language capabilities");
@@ -93,17 +127,17 @@ int main(int argc, char** argv) try {
                 }
             }
         });
-        generate(first);
+        generate(first, q);
         mixed.get();
     } else {
-        generate(first);
+        generate(first, q);
     }
     q.output = root / "second";
     auto second = take(model.prepare(q));
-    generate(second);
+    generate(second, q);
     check(read(root / "first/image.png") == read(root / "second/image.png"), "rebound image");
     auto report = read(root / "second/manifest.json");
-    check(report.contains("\"dit_plan_hit\":true") && report.contains("\"dit_replays\":2"), "plan hit");
+    check(reused(json::parse(report).as_object()), "plan hit");
     ImageEditingRequest edit;
     static_cast<ImageGenerationRequest&>(edit) = q;
     edit.output = root / "edited";
@@ -113,8 +147,8 @@ int main(int argc, char** argv) try {
     edit.rgba = true;
     auto prepared = take(model.prepare(edit));
     fs::remove(edit.images.front());
-    generate(prepared);
-    check(read(root / "edited/manifest.json").contains("\"alpha\":\"straight\""), "edit");
+    generate(prepared, edit);
+    check(json::parse(read(root / "edited/manifest.json")).at("alpha") == "straight", "edit");
     q.output = root / "stale";
     auto stale = take(model.prepare(q));
     {
