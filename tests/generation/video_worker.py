@@ -46,6 +46,49 @@ def decoded_planes(clip, slots):
     return decoded
 
 
+def check_hybrid(base):
+    # The initial six samples are in stbl. Four truns supply the other 24.
+    for bf, signed in ((0, False), (3, False), (3, True)):
+        name = f"hybrid-{bf}-{signed}"
+        encode = ("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=7",
+                  "-frames:v", "30", "-c:v", "libx264", "-bf", str(bf), "-g", "6", "-sc_threshold", "0")
+        flags = "frag_keyframe" + ("+negative_cts_offsets" if signed else "")
+        preroll = 2 if bf and not signed else 0
+        duration = 4571429 if preroll else 4285714
+        slots = [0, 4, 7, 11, 14, 18, 22, 25, 29] if preroll else [0, 4, 8, 12, 17, 21, 25, 29]
+        for scale in (7000, 1000, 3):
+            clip = base / f"{name}-{scale}.mp4"
+            run(*encode, "-movie_timescale", str(scale), "-movflags", flags, clip)
+            args = [clip, "video", "0", "-1", "paired"]
+            plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+            assert plan[8] == duration and plan[10] == 30 and plan[4] == slots, plan
+            assert (slots, plan[2]) == probe(clip, True, end=duration)
+            args[3] = str(duration)
+            assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+            planes = decoded_planes(clip, slots)
+            if scale == 7000:
+                baseline = planes
+                assert len(set(planes)) == len(slots)
+            assert planes == baseline
+
+        # Compare a dependent picture that fails random access against the
+        # same encode in an ordinary MP4, independent of the hybrid reader.
+        source = 10 if bf else 7
+        control = base / f"{name}-flat.mp4"
+        run(*encode, control)
+        sample = base / f"{name}-sample.mp4"
+        sample.write_bytes(clip.read_bytes())
+
+        def frame(path, offset):
+            us = ((source+offset)*1000000+3)//7
+            args = [path, "video", str(us), str(us+1), "paired"]
+            plan = json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout)
+            assert (plan[4], plan[2]) == ([source], [us]), plan
+            return decoded_planes(path, [source])[0]
+
+        assert frame(control, 0) == frame(sample, preroll)
+
+
 def check_fragment_offsets(base):
     # Keep the encoded frames fixed and move either all fragments or just
     # the last three. A signed trun removes B-frame preroll, not the tfdt gap.
@@ -295,6 +338,7 @@ def check_edits(base):
 
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
+    check_hybrid(base)
     check_fragment_offsets(base)
     check_fragment_duration(base)
     check_edits(base)

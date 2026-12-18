@@ -3,7 +3,7 @@ from fractions import Fraction
 import json
 import subprocess
 
-from visual_edits import fragment_ticks, read_edits, timeline
+from visual_edits import fragment_clock, read_edits, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -75,9 +75,11 @@ def probe_data(path):
     if not streams or not streams[0].get("nb_read_packets"):
         raise ValueError("media_invalid: missing video packets")
     track = streams[0]
-    if "nb_frames" in track and track["nb_frames"] != track["nb_read_packets"]:
+    packets = int(track["nb_read_packets"])
+    declared = int(track.get("nb_frames", packets))
+    if declared > packets:
         raise ValueError("media_invalid: incomplete video packets")
-    if int(track["nb_read_packets"]) > 72000:
+    if packets > 72000:
         raise ValueError("media_limit: frame count")
     # FFmpeg's edited clock may discard preroll, renumber frames and snap
     # the first visible PTS to zero. Map raw presentation ticks independently.
@@ -90,7 +92,13 @@ def probe_data(path):
     if not frames or any("pts" not in frame for frame in frames):
         raise ValueError("media_invalid: missing presentation clock")
     ticks = [int(frame["pts"]) for frame in frames]
-    ticks = fragment_ticks(path, track_id, ticks)
+    ticks, initial = fragment_clock(path, track_id, ticks)
+    # In hybrid MP4 nb_frames and mvhd can cover only the initial sample table.
+    # Accept that count only after checking every selected-track trun.
+    if (initial and len(ticks) != packets) or (declared != packets and (not initial or declared != initial)):
+        raise ValueError("media_invalid: incomplete video packets")
+    if initial and not edits:
+        duration = 0
     tail = int(frames[-1].get("duration", 0))
     return stream, timeline(ticks, Fraction(stream["time_base"]), duration, edits, tail)
 

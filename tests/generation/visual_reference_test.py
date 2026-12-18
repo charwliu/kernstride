@@ -86,7 +86,7 @@ class VisualReferenceTests(unittest.TestCase):
         stream = dict(id="0x2", time_base="1/10")
         clock = dict(frames=[dict(pts=i) for i in range(6)], streams=[stream])
         with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]) as read,
-              patch("visual_sampling.fragment_ticks", side_effect=lambda path, track, ticks: ticks),
+              patch("visual_sampling.fragment_clock", side_effect=lambda path, track, ticks: (ticks, 0)),
               patch("visual_sampling.read_edits", return_value=(Fraction(1, 5), [(Fraction(1, 5), 2, 1)])) as edits):
             self.assertEqual(probe_data("edited.mov"), (stream, ([2, 3], [0, 100000], 200000)))
             edits.assert_called_once_with("edited.mov", 2)
@@ -95,6 +95,14 @@ class VisualReferenceTests(unittest.TestCase):
         packets["streams"][0]["nb_read_packets"] = "5"
         with patch("visual_sampling.ffprobe", return_value=packets), self.assertRaisesRegex(ValueError, "incomplete"):
             probe_data("cut.mov")
+
+        for declared, total, initial in ((2, 6, 0), (3, 6, 2), (2, 7, 2), (7, 7, 2)):
+            packets = dict(streams=[dict(nb_frames=str(declared), nb_read_packets=str(total))])
+            with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]),
+                  patch("visual_sampling.fragment_clock", return_value=(list(range(6)), initial)),
+                  patch("visual_sampling.read_edits", return_value=(1, [])),
+                  self.assertRaisesRegex(ValueError, "incomplete")):
+                probe_data("bad-count.mp4")
 
     def test_video_modes_share_frames(self):
         from PIL import Image
@@ -648,7 +656,7 @@ class VisualReferenceTests(unittest.TestCase):
             self.assertEqual(probe("test", False, end=500001), ([1], [500000]))
 
     def test_signed_fragment_clock(self):
-        from visual_edits import fragment_ticks
+        from visual_edits import fragment_clock
 
         def box(kind, data):
             return struct.pack(">I4s", len(data)+8, kind) + data
@@ -656,7 +664,9 @@ class VisualReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "fragment.mp4"
             trex = box(b"trex", struct.pack(">6I", 0, 3, 1, 5, 0, 0))
-            movie = box(b"moov", box(b"mvex", trex))
+            tkhd = box(b"tkhd", bytes(12)+struct.pack(">I", 3))
+            trak = box(b"trak", tkhd+box(b"mdia", box(b"minf", box(b"stbl", b""))))
+            movie = box(b"moov", trak+box(b"mvex", trex))
             header = box(b"tfhd", struct.pack(">II", 0, 3))
             # In decode order: 100, 110, 105. The second run inherits DTS.
             first = box(b"trun", struct.pack(">IIII", 0x1000800, 2, 0, 5))
@@ -665,11 +675,33 @@ class VisualReferenceTests(unittest.TestCase):
                 base = box(b"tfdt", struct.pack(">IQ" if version else ">II", version << 24, 100))
                 path.write_bytes(movie + box(b"moof", box(b"traf", header+base+first+last)))
                 for shift in (0, 5):
-                    self.assertEqual(fragment_ticks(path, 3, [100+shift, 105+shift, 110+shift]), [100, 105, 110])
+                    self.assertEqual(fragment_clock(path, 3, [100+shift, 105+shift, 110+shift]), ([100, 105, 110], 0))
                 with self.assertRaisesRegex(ValueError, "fragment timestamps"):
-                    fragment_ticks(path, 3, [105, 110, 116])
+                    fragment_clock(path, 3, [105, 110, 116])
                 with self.assertRaisesRegex(ValueError, "fragment sample table"):
-                    fragment_ticks(path, 3, [105, 110])
+                    fragment_clock(path, 3, [105, 110])
+
+            sizes = box(b"stsz", struct.pack(">III", 0, 1, 2))
+            ctts = box(b"ctts", struct.pack(">IIIiIi", 1 << 24, 2, 1, 5, 1, -5))
+            for count in (2, 1, 3):
+                stts = box(b"stts", struct.pack(">IIII", 0, 1, count, 5))
+                table = box(b"stbl", sizes+stts+ctts)
+                track = box(b"trak", tkhd+box(b"mdia", box(b"minf", table)))
+                movie = box(b"moov", track+box(b"mvex", trex))
+                path.write_bytes(movie + box(b"moof", box(b"traf", header+base+first+last)))
+                ticks = [0, 5, 105, 110, 115]
+                if count != 2:
+                    with self.assertRaisesRegex(ValueError, "sample time"):
+                        fragment_clock(path, 3, ticks)
+                    continue
+                self.assertEqual(fragment_clock(path, 3, ticks), ([0, 5, 100, 105, 110], 2))
+                for index in (1, 3):
+                    changed = ticks.copy()
+                    changed[index] += 1
+                    with self.assertRaisesRegex(ValueError, "fragment timestamps"):
+                        fragment_clock(path, 3, changed)
+                with self.assertRaisesRegex(ValueError, "incomplete fragment samples"):
+                    fragment_clock(path, 3, ticks+[120])
 
     def test_fragment_duration(self):
         from visual_edits import timeline

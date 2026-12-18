@@ -48,17 +48,21 @@ def header_fields(data, box, movie=False):
     return struct.unpack_from(fmt, data, offset)
 
 
+def video_track(data, movie, track_id):
+    tracks = [track for track in boxes(data, *movie, b"trak")
+              if header_fields(data, child(data, track, b"tkhd")) == (track_id,)]
+    if len(tracks) != 1:
+        raise ValueError("media_invalid: ambiguous video track")
+    return tracks[0]
+
+
 def read_edits(path, track_id):
     with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
         movie = child(data, (0, len(data)), b"moov")
         scale, duration = header_fields(data, child(data, movie, b"mvhd"), movie=True)
         if not scale:
             raise ValueError("media_invalid: zero movie timescale")
-        tracks = [track for track in boxes(data, *movie, b"trak")
-                  if header_fields(data, child(data, track, b"tkhd")) == (track_id,)]
-        if len(tracks) != 1:
-            raise ValueError("media_invalid: ambiguous video track")
-        container = child(data, tracks[0], b"edts", optional=True)
+        container = child(data, video_track(data, movie, track_id), b"edts", optional=True)
         edits = child(data, container, b"elst", optional=True) if container else None
         if not edits:
             return Fraction(duration, scale), []
@@ -78,8 +82,8 @@ def read_edits(path, track_id):
         return Fraction(duration, scale), segments
 
 
-def fragment_ticks(path, track_id, ticks):
-    """Undo FFmpeg's uniform composition shift only when signed runs prove it."""
+def fragment_clock(path, track_id, ticks):
+    """Return verified presentation ticks and the initial sample count for hybrid files."""
     with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
         def number(box, offset, fmt=">I"):
             start, end = box
@@ -88,13 +92,46 @@ def fragment_ticks(path, track_id, ticks):
             return struct.unpack_from(fmt, data, start+offset)[0]
 
         root = (0, len(data))
-        mvex = child(data, child(data, root, b"moov"), b"mvex", optional=True)
+        movie = child(data, root, b"moov")
+        mvex = child(data, movie, b"mvex", optional=True)
         if not mvex:
-            return ticks
+            return ticks, 0
+        track = video_track(data, movie, track_id)
+        table = child(data, child(data, child(data, track, b"mdia"), b"minf"), b"stbl")
+        sizes = child(data, table, b"stsz", optional=True) or child(data, table, b"stz2", optional=True)
+        initial = number(sizes, 8) if sizes else 0
+        if initial > len(ticks):
+            raise ValueError("media_invalid: incomplete initial samples")
+
+        def expand(kind):
+            box = child(data, table, kind, optional=True)
+            if not box and kind == b"ctts":
+                return [0]*initial
+            if not box or number(box, 0, ">B") > int(kind == b"ctts"):
+                raise ValueError("media_invalid: sample time table")
+            entries = number(box, 4)
+            if box[1]-box[0] != 8+8*entries or entries > initial:
+                raise ValueError("media_invalid: sample time table size")
+            fmt = ">i" if number(box, 0, ">B") else ">I"
+            values = []
+            for index in range(entries):
+                count = number(box, 8+8*index)
+                if not count or count > initial-len(values):
+                    raise ValueError("media_invalid: sample time run")
+                values.extend([number(box, 12+8*index, fmt)]*count)
+            if len(values) != initial:
+                raise ValueError("media_invalid: incomplete sample time table")
+            return values
+
         default = next((number(box, 12) for box in boxes(data, *mvex, b"trex")
                         if number(box, 4) == track_id), 0)
         raw = []
         dts = 0
+        prefix = []
+        if initial:
+            for duration, cts in zip(expand(b"stts"), expand(b"ctts")):
+                prefix.append(dts+cts)
+                dts += duration
         negative = False
         for fragment in boxes(data, *root, b"moof"):
             for traf in boxes(data, *fragment, b"traf"):
@@ -115,7 +152,7 @@ def fragment_ticks(path, track_id, ticks):
                     version = flags >> 24
                     pos = 8 + (4 if flags & 1 else 0) + (4 if flags & 4 else 0)
                     stride = 4 * ((flags >> 8) & 15).bit_count()
-                    if version > 1 or pos+count*stride != run[1]-run[0] or len(raw)+count > len(ticks):
+                    if version > 1 or pos+count*stride != run[1]-run[0] or initial+len(raw)+count > len(ticks):
                         raise ValueError("media_invalid: fragment sample table")
                     for _ in range(count):
                         duration = number(run, pos) if flags & 0x100 else step
@@ -125,14 +162,20 @@ def fragment_ticks(path, track_id, ticks):
                         negative |= cts < 0
                         raw.append(dts+cts)
                         dts += duration
-        if not negative:
-            return ticks
+        if not raw:
+            return ticks, 0
+        if initial+len(raw) != len(ticks):
+            raise ValueError("media_invalid: incomplete fragment samples")
+        if not negative and not initial:
+            return ticks, 0
+        # FFprobe can normalize signed offsets differently in stbl and moof.
+        # Verify each region independently without changing decoded frame order.
+        prefix.sort()
         raw.sort()
-        # Retain genuine tfdt gaps and positive preroll. Never zero-base a
-        # clip or silently reorder decoded pixels to explain a clock mismatch.
-        if len(raw) != len(ticks) or len({a-b for a, b in zip(ticks, raw)}) != 1:
-            raise ValueError("media_invalid: inconsistent fragment timestamps")
-        return raw
+        for actual, expected in ((ticks[:initial], prefix), (ticks[initial:], raw)):
+            if len({a-b for a, b in zip(actual, expected)}) > 1:
+                raise ValueError("media_invalid: inconsistent fragment timestamps")
+        return prefix+raw, initial
 
 
 def micros(seconds):
