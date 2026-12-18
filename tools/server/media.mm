@@ -139,6 +139,70 @@ namespace {
                            (__bridge void*)b.texture);
         }
     };
+    // AVFoundation can expose signed negative rates as large positive rates
+    // and dwell edits as gaps. Check the selected track before using its segments.
+    using Bytes = std::string_view;
+    uint64_t field(Bytes data, size_t offset, size_t width = 4) {
+        ensure(offset <= data.size() && width <= data.size() - offset, "Short movie field");
+        uint64_t value = 0;
+        for (size_t i = 0; i < width; ++i)
+            value = (value << 8) | static_cast<unsigned char>(data[offset + i]);
+        return value;
+    }
+    template <class Visit> void boxes(Bytes data, Bytes kind, Visit visit) {
+        while (!data.empty()) {
+            uint64_t size = field(data, 0);
+            const size_t header = size == 1 ? 16 : 8;
+            if (size == 1)
+                size = field(data, 8, 8);
+            else if (!size)
+                size = data.size();
+            ensure(size >= header && size <= data.size(), "Invalid movie box");
+            if (data.substr(4, 4) == kind)
+                visit(data.substr(header, size - header));
+            data.remove_prefix(size);
+        }
+    }
+    Bytes child(Bytes data, Bytes kind, bool optional = false) {
+        Bytes result;
+        boxes(data, kind, [&](Bytes box) {
+            ensure(!result.data(), "Duplicate movie box");
+            result = box;
+        });
+        ensure(optional || result.data(), "Missing movie box");
+        return result;
+    }
+    void validate_edits(NSURL* url, uint32_t track_id) {
+        __attribute__((objc_precise_lifetime)) NSData* file =
+            [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
+        ensure(file.length, "Missing movie");
+        Bytes movie = child({static_cast<const char*>(file.bytes), file.length}, "moov");
+        bool found = false;
+        boxes(movie, "trak", [&](Bytes track) {
+            Bytes header = child(track, "tkhd");
+            auto version = field(header, 0, 1);
+            ensure(version <= 1, "Invalid track version");
+            if (field(header, version ? 20 : 12) != track_id)
+                return;
+            ensure(!found, "Duplicate video track");
+            found = true;
+            Bytes edits = child(child(track, "edts", true), "elst", true);
+            if (!edits.data())
+                return;
+            version = field(edits, 0, 1);
+            const size_t width = version ? 8 : 4, stride = 2 * width + 4;
+            ensure(version <= 1 && 8 + field(edits, 4) * stride == edits.size(), "Invalid edit list");
+            for (size_t i = 8; i < edits.size(); i += stride) {
+                auto source = field(edits, i + width, width);
+                if (source == (version ? UINT64_MAX : UINT32_MAX))
+                    continue; // Empty edit, no sample to play.
+                auto rate = field(edits, i + 2 * width);
+                ensure(source <= uint64_t(version ? INT64_MAX : INT32_MAX) && rate && rate <= INT32_MAX,
+                       "Unsupported video edit");
+            }
+        });
+        ensure(found, "Missing movie track");
+    }
     struct MediaLimit {};
     void bounds(double width, double height) {
         ensure(std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0, "Invalid media dimensions");
@@ -198,6 +262,7 @@ namespace {
         auto asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
         AVAssetTrack* track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         ensure(track && !asset.hasProtectedContent, "Video track unavailable");
+        validate_edits(url, track.trackID);
         // Match the generator's clean aperture and pixel aspect correction before rotation.
         ensure(track.formatDescriptions.count > 0, "Missing video format");
         CGSize display = CGSizeZero, unscaled = CGSizeZero;

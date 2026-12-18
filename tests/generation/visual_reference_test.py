@@ -472,13 +472,21 @@ class VisualReferenceTests(unittest.TestCase):
                 for i in (1, 2):
                     (args[-1].parent / f"{i}.png").write_bytes(frames[i-1])
 
-            with patch("subprocess.run", decode):
+            with (patch("subprocess.run", decode),
+                  patch.object(audit, "probe_data", return_value=({}, ([1, 4], [], 0))) as clock):
                 audit.verify_clip(root, 2)
                 with self.assertRaisesRegex(ValueError, "frame count"):
                     audit.verify_clip(root, 3)
                 (root / "2.png").write_bytes(frames[0])
                 with self.assertRaisesRegex(ValueError, "clip frame"):
                     audit.verify_clip(root, 2)
+                clock.return_value = ({}, ([4, 1, 4], [], 0))
+                for i, source in enumerate((1, 0, 1), 1):
+                    (root / f"{i}.png").write_bytes(frames[source])
+                audit.verify_clip(root, 3)
+                clock.return_value = ({}, ([4, 1, 2], [], 0))
+                with self.assertRaisesRegex(ValueError, "decoded frame count"):
+                    audit.verify_clip(root, 3)
 
     def test_npy_extent(self):
         import io

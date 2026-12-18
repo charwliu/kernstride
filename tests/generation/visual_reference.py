@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 import numpy as np
-from visual_sampling import probe_plan
+from visual_sampling import probe_data, probe_plan
 
 CASES = ("image", "video", "paired", "frames")
 STAGES = ("patches", "features", "logits")
@@ -72,10 +72,10 @@ def generate(root):
                 "-vf", f"fps={copies},setpts=N/TB", "-r", "1", "-c:v", "libx264", "-crf", "0",
                 "-pix_fmt", "yuv420p", out / "clip.mp4"]
         subprocess.run(args, check=True)
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", out / "clip.mp4", "-fps_mode", "passthrough",
-                        out / "%d.png"], check=True)
         expected = [c for c in codes for _ in range(copies)]
-        require(len(list(out.glob("*.png"))) == len(expected), "wrong decoded frame count")
+        with tempfile.TemporaryDirectory() as temp:
+            for i, frame in enumerate(clip_frames(out, len(expected), Path(temp)), 1):
+                (out / f"{i}.png").write_bytes(frame.read_bytes())
         verify_codes(out, expected)
         (out / "expected.json").write_text(json.dumps(expected))
 
@@ -87,16 +87,27 @@ def fixture_plan(directory, count, paired):
     return sources, times, indexes
 
 
+def clip_frames(directory, count, temp):
+    """Decode each required source once, then follow the full unsampled movie clock."""
+    clip = directory / "clip.mp4"
+    _, (sources, _, _) = probe_data(clip)
+    require(len(sources) == count and count > 0, "wrong presentation frame count")
+    ordered = sorted(set(sources))
+    select = "+".join(f"eq(n\\,{i})" for i in ordered)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1", "-i", clip,
+                    "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough",
+                    "-frames:v", str(len(ordered)+1), temp / "%d.png"], check=True)
+    require(len(list(temp.glob("*.png"))) == len(ordered), "wrong decoded frame count")
+    decoded = {source: temp / f"{i}.png" for i, source in enumerate(ordered, 1)}
+    return [decoded[source] for source in sources]
+
+
 def verify_clip(directory, count):
     """Bind each presentation frame to the PNG used by both processors."""
     from PIL import Image
     with tempfile.TemporaryDirectory() as temp:
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-i", directory / "clip.mp4",
-                        "-map", "0:v:0", "-fps_mode", "passthrough", "-frames:v", str(count+1),
-                        Path(temp) / "%d.png"], check=True)
-        require(len(list(Path(temp).glob("*.png"))) == count, "wrong decoded frame count")
-        for i in range(1, count+1):
-            with Image.open(Path(temp) / f"{i}.png") as frame, Image.open(directory / f"{i}.png") as png:
+        for i, path in enumerate(clip_frames(directory, count, Path(temp)), 1):
+            with Image.open(path) as frame, Image.open(directory / f"{i}.png") as png:
                 require(np.array_equal(frame.convert("RGB"), png.convert("RGB")), f"clip frame {i} differs")
 
 

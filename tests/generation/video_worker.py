@@ -1,10 +1,13 @@
-"""Run with a Metal build directory and ffmpeg with libx264 and libx265."""
+"""Run with a Metal build directory and ffmpeg with libx264 and libx265, NumPy and Pillow."""
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
+from visual_edits import child, read_edits
+from visual_reference import fixture_plan, verify_clip
 from visual_sampling import probe
 
 exe = Path(sys.argv[1]).resolve() / "kernstride"
@@ -43,8 +46,76 @@ def decoded_planes(clip, slots):
     return decoded
 
 
+def check_edits(base):
+    # Keep mdat and sample offsets untouched. Only resize the trailing movie boxes.
+    original = base / "original.mp4"
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=2:duration=3",
+        "-c:v", "libx264", "-movie_timescale", "1000", "-video_track_timescale", "1000", original)
+    data = original.read_bytes()
+    movie = child(data, (0, len(data)), b"moov")
+    assert child(data, (0, len(data)), b"mdat")[1] <= movie[0]-8
+    track = child(data, movie, b"trak")
+    container = child(data, track, b"edts")
+    edits = child(data, container, b"elst")
+    start, end = edits
+    first = read_edits(original, 1)[1][0][1]
+    clip = base / "clip.mp4"
+    args = [clip, "video", "0", "-1", "paired"]
+
+    def write(version, entries):
+        entry = struct.Struct(">Qqi" if version else ">Iii")
+        raw = bytearray(data)
+        raw[start:end] = struct.pack(">II", version << 24, len(entries)) + b"".join(
+            entry.pack(length, source, rate) for length, source, rate in entries)
+        for a, b in (movie, track, container, edits):
+            struct.pack_into(">I", raw, a-8, b-a+8+len(raw)-len(data))
+        clip.write_bytes(raw)
+
+    play = (1500, first, 65536)
+    for version in (0, 1):
+        for rate in (-65536, -1, 0):
+            bad = (1500, first, rate)
+            for entries in ([(3000, first, rate)], [bad, play], [play, bad]):
+                write(version, entries)
+                try:
+                    probe(clip, True)
+                except ValueError as error:
+                    assert "unsupported video edit" in str(error)
+                else:
+                    raise AssertionError(entries)
+                for stage, grid in (("probe", []), ("decode", ["4", "4"])):
+                    result = subprocess.run([exe, "--media-worker", stage, *args, *grid],
+                                            capture_output=True, text=True, timeout=10)
+                    assert (result.returncode, result.stdout) == (2, "media_invalid\n"), result
+                    assert not list(base.glob("clip.mp4.patches*"))
+        write(version, [(1500, -1, 0), play])
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert (plan[4], plan[2]) == probe(clip, True) == ([0, 1, 2], [1500000, 2000000, 2500000])
+    # Slowing the first three raw frames produces a valid 1 Hz fixture.
+    write(1, [(3000, first, 32768)])
+    run("ffmpeg", "-loglevel", "error", "-i", original, "-frames:v", "3", "-fps_mode", "passthrough",
+        base / "%d.png")
+    assert fixture_plan(base, 3, True) == ([0, 1, 2], [0, 1000000, 2000000], [0, 1, 2])
+    verify_clip(base, 3)
+    plan = json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout)
+    assert (plan[4], plan[2]) == probe(clip, True)
+    # Skip source 1, reorder and repeat. Numbered PNGs remain in movie order.
+    write(0, [(1000, first+i*500, 32768) for i in (2, 0, 2)])
+    assert fixture_plan(base, 3, True)[0] == [2, 0, 2]
+    try:
+        verify_clip(base, 3)
+    except ValueError as error:
+        assert "clip frame 1 differs" in str(error)
+    else:
+        raise AssertionError("accepted PNGs in source order")
+    (base / "2.png").write_bytes((base / "1.png").read_bytes())
+    (base / "1.png").write_bytes((base / "3.png").read_bytes())
+    verify_clip(base, 3)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
+    check_edits(base)
     source = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=4"]
     raster = base / "frame.png"
     run(*source, "-frames:v", "1", raster)
