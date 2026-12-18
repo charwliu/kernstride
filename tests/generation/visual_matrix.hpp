@@ -370,6 +370,11 @@ void visual_matrix(const char* const* argv, bool full) {
         const char* output = std::getenv("KS_MATRIX_EXPORT");
         check(output && *output && fs::create_directory(output), "set KS_MATRIX_EXPORT to a fresh output path");
         fs::permissions(output, fs::perms::owner_all);
+        // Retain the byte vocabulary for independent offline answer decoding.
+        const auto tokenizer = P(argv[2]) / "tiktoken.model";
+        if (fs::is_regular_file(tokenizer)) {
+            fs::copy_file(tokenizer, P(output) / "tiktoken.model");
+        }
         mode = "native";
         Server server(0, 0);
         clip["temporal_mode"] = "paired";

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -214,6 +215,7 @@ namespace {
         ensure(start >= 0 && start < end && end <= duration, "Video interval");
         auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
         ensure(cursor != nil, "Video has no sample cursor");
+        const auto bytes = std::filesystem::file_size(path.fileSystemRepresentation);
         std::vector<std::pair<CMTime, size_t>> samples;
         std::vector<CMTime> sync;
         size_t count = 0;
@@ -222,6 +224,15 @@ namespace {
             if (++count > 72000)
                 throw MediaLimit{};
             ensure(CMTIME_IS_NUMERIC(t), "Invalid video time");
+            // A fast-start movie can retain a complete sample table after
+            // truncation. Reject known out-of-file ranges before asking the
+            // generator for pixels. Non-contiguous samples have offset -1.
+            const auto range = cursor.currentSampleStorageRange;
+            if (range.offset >= 0) {
+                ensure(range.length >= 0 && uint64_t(range.offset) <= bytes &&
+                           uint64_t(range.length) <= bytes - uint64_t(range.offset),
+                       "Truncated video sample");
+            }
             for (AVAssetTrackSegment* segment in track.segments) {
                 const auto mapping = segment.timeMapping;
                 if (segment.empty || !CMTimeRangeContainsTime(mapping.source, t))

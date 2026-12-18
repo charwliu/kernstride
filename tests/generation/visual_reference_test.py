@@ -1,4 +1,8 @@
 """Offline mutation tests for the Qwen4 video and reference contracts."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -102,7 +106,6 @@ class VisualReferenceTests(unittest.TestCase):
                 audit.check_weights(rows, wrong)
 
     def test_duplicate_manifest(self):
-        import json
         with self.assertRaises(ValueError):
             json.loads('{"weights":{"x":1,"x":2}}', object_pairs_hook=audit.unique_fields)
         valid = ["m.safetensors", 100, "a"*64]
@@ -119,6 +122,105 @@ class VisualReferenceTests(unittest.TestCase):
             result = audit.score(answer, ["KS1", "KS2"])
             self.assertTrue(result["passed"])
             self.assertFalse(result["codes_only"])
+
+    def test_output_and_chat_stop(self):
+        pieces = {1: b"KS", 2: b"1", 3: b"\xe3", 4: b"\x80\x81"}
+        for eos in (248044, 248046):
+            info = dict(tokens=[1, 2, 3, 4, eos], output="KS1、", stop="stop")
+            self.assertEqual(audit.answer(info, pieces), "KS1、")
+            for change in (dict(output="KS1"), dict(stop="length"), dict(tokens=[1, eos, 2, eos]),
+                           dict(tokens=[1, 2, 3, 4], stop="length"), dict(tokens=[248056, eos])):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    audit.answer(info | change, pieces)
+        full = dict(tokens=[2]*32, output="1"*32, stop="length")
+        self.assertEqual(audit.answer(full, pieces), full["output"])
+        at_limit = dict(tokens=[2]*31+[248046], output="1"*31, stop="stop")
+        self.assertEqual(audit.answer(at_limit, pieces), at_limit["output"])
+        with self.assertRaises(ValueError):
+            audit.answer(full | {"stop": "stop"}, pieces)
+
+    def image_export(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "image"
+        root.mkdir()
+        info = dict(case="image", input=4, tokens=[42, 248046], stop="stop", output="KS1",
+                    frames=0, videos=[], grid=[[1, 1, 1]], delta=0, visual_tokens=1, prefill_ends=[2, 3])
+        np.array([1, 248056, 248068, 248069], "<u4").tofile(root / "prompt.u32")
+        rows = np.zeros((2, 248320), "<f4")
+        rows[[0, 1], info["tokens"]] = 1
+        rows.tofile(root / "output.f32")
+        np.zeros(4*2*16*16*3, "<u2").tofile(root / "0.bf16")
+        np.zeros(2048, "<f4").tofile(root / "0.f32")
+        return root, info
+
+    def test_ocr_audit_binds_answer_to_logits(self):
+        root, info = self.image_export()
+        expected = root.parent / "expected.json"
+        expected.write_text(json.dumps(["KS1", "KS2", "KS3"]))
+        (root / "manifest.json").write_text(json.dumps(info))
+        with patch.object(audit, "vocabulary", return_value={42: b"KS2"}):
+            with self.assertRaisesRegex(ValueError, "answer differs"):
+                audit.audit(root.parent, expected)
+
+    def test_pinned_vocabulary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tiktoken.model"
+            path.write_bytes(b"S1M= 39111\nMQ== 16\n")
+            with patch.object(audit, "VOCAB_SHA256", hashlib.sha256(path.read_bytes()).hexdigest()):
+                self.assertEqual(audit.vocabulary(path), {39111: b"KS", 16: b"1"})
+                path.write_bytes(b"S1M= 39112\nMQ== 16\n")
+                with self.assertRaises(ValueError):
+                    audit.vocabulary(path)
+
+    def test_export_file_extents(self):
+        root, info = self.image_export()
+        audit.arrays(root, info)
+        for path in root.iterdir():
+            original = path.read_bytes()
+            for length in (-1, 1, 2, 3, 4):
+                with self.subTest(file=path.name, length=length), self.assertRaises(ValueError):
+                    path.write_bytes(original[:-1] if length < 0 else original+bytes(length))
+                    audit.arrays(root, info)
+            path.write_bytes(original)
+
+    def test_export_integer_types_and_partition(self):
+        info = dict(case="video", input=20, frames=1, visual_tokens=1, delta=0,
+                    grid=[[1, 1, 1]], videos=[dict(slots=[0], times_us=[0])])
+        audit.check_metadata(info)  # legacy contiguous P-1
+        audit.check_metadata(info | dict(prefill_ends=[18, 19]))
+        for ends in ([], None, "19", [0, 19], [19, 19], [18, 17, 19], [20], [18], [True, 19], [19.0]):
+            with self.subTest(ends=ends), self.assertRaises(ValueError):
+                audit.check_metadata(info | dict(prefill_ends=ends))
+        for value in (True, 1.0):
+            for key in ("input", "frames", "visual_tokens", "delta"):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    audit.check_metadata(info | {key: value})
+            for index in range(3):
+                grid = [1, 1, 1]
+                grid[index] = value
+                with self.assertRaises(ValueError):
+                    audit.check_metadata(info | {"grid": [grid]})
+            for key in ("slots", "times_us"):
+                with self.assertRaises(ValueError):
+                    audit.check_metadata(info | {"videos": [info["videos"][0] | {key: [value]}]})
+
+    def test_duplicate_archive_members(self):
+        import io
+        import warnings
+        import zipfile
+        for key in audit.DISCRETE + audit.STAGES:
+            data = io.BytesIO()
+            np.savez(data, **{key: np.array([1])})
+            data.seek(0)
+            with np.load(data, allow_pickle=False) as ref:
+                audit.check_archive(ref)
+            with zipfile.ZipFile(data, "a") as archive, warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                archive.writestr(key+".npy", archive.read(key+".npy"))
+            data.seek(0)
+            with self.subTest(key=key), np.load(data, allow_pickle=False) as ref, self.assertRaises(ValueError):
+                audit.check_archive(ref)
 
     def test_ocr(self):
         target = ["KS1", "KS1", "KS2", "KS2", "KS3", "KS3"]

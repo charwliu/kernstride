@@ -57,6 +57,22 @@ with tempfile.TemporaryDirectory() as tmp:
     variable = base / "vfr.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=10:duration=1", "-vf", "setpts=N+floor(N/4)*2",
         "-fps_mode", "vfr", "-c:v", "libx264", variable)
+    # Keep the entire fast-start sample table while cutting the media data.
+    fast = base / "fast.mp4"
+    run("ffmpeg", "-loglevel", "error", "-i", variable, "-c", "copy", "-movflags", "+faststart", fast)
+    movie = fast.read_bytes()
+    start = movie.index(b"mdat") + 4
+    if movie.index(b"moov") >= start:
+        raise AssertionError("missing fast-start metadata")
+    for fraction in (1, 5, 9):
+        broken = base / f"truncated-{fraction}.mp4"
+        broken.write_bytes(movie[:start+(len(movie)-start)*fraction//10])
+        for stage in ("probe", "decode"):
+            grid = ["4", "4"] if stage == "decode" else []
+            result = subprocess.run([exe, "--media-worker", stage, broken, "video", "0", "-1", "auto", *grid],
+                                    capture_output=True, timeout=10)
+            if (result.returncode, result.stdout) != (2, b"media_invalid\n") or list(base.glob(broken.name+".patches.*")):
+                raise AssertionError((stage, fraction, result))
     for mode in ("auto", "paired"):
         slots, times = probe(variable, mode == "paired")
         plan = json.loads(run(exe, "--media-worker", "probe", variable, "video", "0", "-1", mode).stdout)

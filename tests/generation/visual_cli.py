@@ -43,7 +43,7 @@ def run(exe, model, fixture, work):
             raise RuntimeError((args, result.returncode, result.stderr[-512:]))
         return result.stdout.decode().strip()
 
-    def video(path, **options):
+    def video(path, *, invalid=False, **options):
         media = "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode()
         content = [dict(type="input_video", video_data=media, temporal_mode="paired", **options),
                    dict(type="input_text", text="Read the codes in order.")]
@@ -55,6 +55,11 @@ def run(exe, model, fixture, work):
             conn.request("POST", "/kernstride/v1/responses", json.dumps(body), {"Content-Type": "application/json"})
             response = conn.getresponse()
             data = json.load(response)
+            if invalid:
+                trace = log.read_bytes()[start:].decode()
+                if response.status != 400 or data["error"]["code"] != "invalid_request" or "reserved_bytes " in trace:
+                    raise RuntimeError((response.status, data, trace))
+                return
             if response.status != 200:
                 raise RuntimeError(data)
         finally:
@@ -166,6 +171,13 @@ def run(exe, model, fixture, work):
                 raise RuntimeError(("medium replay", follow, hit, rows, expected))
         print("Medium append and fork passed", flush=True)
     with server("--cache-ram-mib", "1024"):
+        fast = work / "fast.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", clip, "-c", "copy", "-movflags", "+faststart", fast],
+                       check=True)
+        raw = fast.read_bytes()
+        start = raw.index(b"mdat") + 4
+        fast.write_bytes(raw[:start+(len(raw)-start)//2])
+        video(fast, invalid=True)
         cached, first = video(clip)
         if cached or first.count("vision encoded rows=") != 2:
             raise RuntimeError(first)

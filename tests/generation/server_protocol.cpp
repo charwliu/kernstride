@@ -1270,6 +1270,7 @@ int main(int argc, char** argv) {
             media_plan({"--media-worker", action, "unused", "image", "0", "-1"}, control);
         } catch (const Error& e) {
             check(e.status == expected && e.code == code, "media error classification");
+            check(waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD, "unreaped media process");
             return;
         }
         throw Error("expected media error");

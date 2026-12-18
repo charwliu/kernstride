@@ -1,5 +1,7 @@
 """Generate paired OCR fixtures and compare native exports with pinned Transformers captures."""
 import argparse
+import base64
+import hashlib
 from collections import Counter
 import json
 import math
@@ -94,13 +96,74 @@ def teacher_tokens(info):
     return tokens
 
 
-def arrays(root):
-    info = manifest(root / "manifest.json")
-    ids = np.fromfile(root / "prompt.u32", "<u4")
-    require(len(ids) == info["input"] and np.all(ids < 248320), "input extent")
+# The fixed Qwen4 processor uses raw BPE byte pieces up to the two
+# chat terminators. An OCR answer must not contain other control tokens.
+VOCAB_SHA256 = "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+CHAT_END = (248046, 248044)
+
+
+def vocabulary(path):
+    data = path.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == VOCAB_SHA256, "wrong Qwen4 tiktoken.model")
+    return {int(rank): base64.b64decode(piece, validate=True)
+            for piece, rank in (line.split() for line in data.splitlines())}
+
+
+def answer(info, pieces):
+    tokens = teacher_tokens(info)
+    stopped = tokens[-1] in CHAT_END
+    require(info["stop"] == ("stop" if stopped else "length") and (stopped or len(tokens) == 32),
+            "inconsistent OCR stop")
+    content = tokens[:-1] if stopped else tokens
+    require(all(token in pieces for token in content), "control token inside OCR answer")
+    text = b"".join(pieces[token] for token in content).decode("utf-8")
+    require(text == info["output"], "answer differs from generated tokens")
+    return text
+
+
+def read_array(path, dtype, *shape):
+    count = math.prod(shape)
+    with path.open("rb") as stream:
+        values = np.fromfile(stream, dtype, count=count)
+        require(values.size == count and not stream.read(1), f"wrong extent: {path.name}")
+    return values.reshape(shape)
+
+
+def check_metadata(info):
+    for key in ("input", "frames", "visual_tokens", "delta"):
+        require(type(info[key]) is int, f"invalid {key}")
+    require(1 < info["input"] <= 8192 - 32, "invalid export length")
+    require(isinstance(info["grid"], list) and info["grid"], "missing grid")
+    for row in info["grid"]:
+        require(isinstance(row, list) and len(row) == 3 and all(type(n) is int for n in row), "grid type")
+    videos = info["videos"]
+    video = info["case"] in ("paired", "video")
+    require(isinstance(videos, list) and len(videos) == int(video), "video count")
+    for plan in videos:
+        require(isinstance(plan, dict) and set(plan) == {"slots", "times_us"}, "video plan")
+        for key, values in plan.items():
+            require(isinstance(values, list) and values and all(type(n) is int and n >= 0 for n in values),
+                    f"invalid {key}")
+    # Old captures omit the trace. As in --visual-fixed, a supplied
+    # partition must consume exactly the prefix before the held-back row.
+    previous = 0
+    ends = info.get("prefill_ends", [info["input"] - 1])
+    require(isinstance(ends, list), "prefill trace")
+    for end in ends:
+        require(type(end) is int and previous < end < info["input"], "prefill boundary")
+        previous = end
+    require(previous == info["input"] - 1, "incomplete prefill")
+
+
+def arrays(root, info=None):
+    if info is None:
+        info = manifest(root / "manifest.json")
+    check_metadata(info)
+    ids = read_array(root / "prompt.u32", "<u4", info["input"])
+    require(np.all(ids < 248320), "input IDs")
     require(info["case"] == root.name and info["stop"] in ("stop", "length"), "case or stop")
     tokens = teacher_tokens(info)
-    logits = np.fromfile(root / "output.f32", "<f4").reshape(len(tokens), 248320)
+    logits = read_array(root / "output.f32", "<f4", len(tokens), 248320)
     require(np.isfinite(logits).all() and np.array_equal(logits.argmax(axis=1), tokens), "native logits")
     positions = np.zeros((len(ids), 3), dtype=np.int64)
     cursor = base = 0
@@ -115,9 +178,9 @@ def arrays(root):
         positions[start:end] = base
         positions[start:end, 1:] += np.indices((h, w)).reshape(2, -1).T
         cursor, base = end, base + max(h, w)
-        raw = np.fromfile(root / f"{i}.bf16", "<u2").astype("<u4")
-        patches.append((raw << 16).view("<f4").reshape(h*w*4, 2, 16, 16, 3))
-        features.append(np.fromfile(root / f"{i}.f32", "<f4").reshape(h*w, 2048))
+        raw = read_array(root / f"{i}.bf16", "<u2", h*w*4, 2, 16, 16, 3).astype("<u4")
+        patches.append((raw << 16).view("<f4"))
+        features.append(read_array(root / f"{i}.f32", "<f4", h*w, 2048))
     positions[cursor:] = np.arange(base, base+len(ids)-cursor)[:, None]
     require(base-cursor == info["delta"], "position offset")
     require(sum(len(group) for group in features) == info["visual_tokens"], "visual tokens")
@@ -185,7 +248,14 @@ def check_weights(native, reference):
     require(shards and shards == reference, "different checkpoint weights")
 
 
-def audit(root, expected, reference=None, pins=None, measure_vision=False):
+def check_archive(ref):
+    names = ref.zip.namelist()
+    require(all(name.endswith(".npy") for name in names) and len(set(names)) == len(names),
+            "invalid or duplicate NPZ member")
+
+
+def audit(root, expected, reference=None, pins=None, measure_vision=False, tokenizer=None):
+    pieces = vocabulary(tokenizer or root / "tiktoken.model")
     codes = expected_codes(expected, "video")
     passed = True
     require(not measure_vision or reference, "missing vision capture")
@@ -198,9 +268,9 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False):
     for case in CASES:
         path = root / case
         info = manifest(path / "manifest.json")
-        actual = arrays(path)
+        actual = arrays(path, info)
         target = expected_codes(expected, case)
-        result = score(info["output"], target)
+        result = score(answer(info, pieces), target)
         print(case, result)
         passed &= result["passed"] and result["codes_only"]
         if case in ("video", "paired"):
@@ -219,6 +289,7 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False):
             if not measure_vision:
                 check_weights(info["weights"], meta["weights"])
             with np.load(reference / f"{case}.npz", allow_pickle=False) as ref:
+                check_archive(ref)
                 limits = None if measure_vision else meta["limits"][case]
                 print(case, "vision measurements" if measure_vision else "acceptance",
                       compare(actual, ref, limits, measure_vision))
@@ -229,13 +300,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--expected", type=Path)
+    parser.add_argument("--tokenizer", type=Path, help="Pinned tiktoken.model for older exports")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--pins", type=Path)
     parser.add_argument("--measure-vision", action="store_true")
     args = parser.parse_args()
     if args.expected:
-        audit(args.root, args.expected, args.reference, manifest(args.pins) if args.pins else None, args.measure_vision)
-    elif args.reference or args.pins or args.measure_vision:
+        audit(args.root, args.expected, args.reference, manifest(args.pins) if args.pins else None,
+              args.measure_vision, args.tokenizer)
+    elif args.reference or args.pins or args.measure_vision or args.tokenizer:
         parser.error("reference comparison requires --expected")
     else:
         generate(args.root)

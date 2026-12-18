@@ -162,6 +162,8 @@ build-release/ks_metal_tensor_tests build-release/matvec.metallib
 - `visual_cli.py` 在媒体解析、视觉编码和长预填充阶段断开连接，检查许可释放及后续执行。另用 medium 追加、分叉请求对比 RAM 命中和关闭缓存时的完整行摘要。
 - CLI 和 Swift 检查运动方向、首末半开区间及两段视频交换顺序后的答案。用 `PYTHONPATH=tests/generation python3 -c 'from visual_cli import motion_clip, Path; motion_clip(Path("motion.mp4")); motion_clip(Path("reverse.mp4"), reverse=True)'` 生成夹具。Swift 实机测试的 `KS_TEST_MOTION_VIDEO` 和 `KS_TEST_REVERSE_VIDEO` 分别指定这两个文件。
 
+视频回归保留 MP4 的前置索引，分别截去约 90%、50%、10% 的媒体数据。探测和解码都应在写入 patch 前报告 `media_invalid`。单槽 HTTP 测试要求在接纳前返回 400 并能继续处理正常视频。单次媒体工作进程的 45 秒上限与请求服务时限取较早者。10 秒门限只用于预览排队。
+
 ### 视觉分层对照记录
 
 以下为官方 BF16 视觉塔和 oQ4e 原生路径的 ABC 样本诊断值。采用相同源帧、原始图像尺寸和显式关闭推理指令。图片预处理在转换为 BF16 后逐位一致。视频使用 AVFoundation 解码并绘制到 sRGB 缓冲，三帧与 FFmpeg 参考的最大通道差均为 12。原生 patch 反算的字节与前者完全一致，偏差在进入 Metal patch 归一化之前已经存在。
@@ -195,6 +197,10 @@ for sample in ABC AABBCC; do
     "$f/1.png" "$f/$n.png" "$f/$k.png" "$f/clip.mp4" || exit 1
 done
 ```
+
+导出目录保留一份模型根目录的 `tiktoken.model`。旧导出或其他模型布局可给 `visual_reference.py` 传入 `--tokenizer /path/to/tiktoken.model`。审计只使用与固定 Qwen4 参考词表 SHA-256 一致的文件，无需加载模型或执行分词器代码。按逐行 logits 的贪心 ID 还原回答，并与清单正文逐字核对。两个结束 ID 为 248046 和 248044，只能出现在末尾。第 32 步产生结束 ID 仍计为 `stop`，没有结束 ID 时必须用完 32 步并标记为 `length`。
+
+独立比较要求原始文件字节数精确匹配，NPZ 中的数组名称唯一。清单中的计数、网格、时间槽、时间戳、位置偏移和分块边界均为整数。若提供 `prefill_ends`，必须为严格递增的正整数序列，终点为 P−1。Python 检查分块记录结构，C++ 固定历史回放负责按记录执行并逐位验证。
 
 每秒一帧。按顺序保存源文字，检查 FFmpeg 解码像素及原生 BF16 patch 的两个时间槽，包括尾帧补齐。三张图取各文字首次出现的帧。视频按完整源帧序列判分，重复帧也必须读出。逐项列出漏读、额外读出和错序，内容不符返回失败。独立运行 `video_worker.py` 验证 4×4 patch 网格的成对、重叠和仅改变时间戳的输入。
 
