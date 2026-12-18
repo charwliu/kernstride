@@ -281,7 +281,12 @@ namespace {
             cursor += max(w, h);
         }
     };
+    constexpr size_t audit_workspace = 512ull << 20;
+    enum class VaeAudit { none, ordered, metal };
+
     struct Pipeline : gpu::ImageTensor {
+        string_view dot_mode;
+        VaeAudit vae_audit = VaeAudit::none;
         const ImageGenerationRequest& request;
         Checkpoint& model;
         const vector<Media>& images;
@@ -367,14 +372,18 @@ namespace {
             dump(key, bytes.data(), bytes.size());
             hashes << key << " " << bytes.size() << " " << take(validation::content_sha256(bytes)) << "\n";
         }
+        View snapshot(View x) {
+            ensure(x->length() <= audit_workspace - tap_bytes, "Image audit workspace exceeded");
+            tap_bytes += x->length();
+            auto saved = temp(x->length());
+            copy(x, saved, x->length() / 2);
+            return saved;
+        }
         void tap(const string& key, View x) {
             if (!audit) {
                 return;
             }
-            tap_bytes += x->length();
-            ensure(tap_bytes <= (513ull << 20), "Image audit workspace exceeded");
-            auto saved = temp(x->length());
-            copy(x, saved, x->length() / 2);
+            auto saved = snapshot(x);
             taps.emplace_back(key, saved);
         }
         void flush_taps(const string& stage, bool keep = false) {
@@ -466,14 +475,13 @@ namespace {
         // Condition once using the reference reduction order. Keep the large
         // repeated denoising GEMMs on the tiled Q4 path.
         bool calibrated_q4() const {
-            return model.mlx && !model.panels && !std::getenv("KS_IMAGE_DOT32");
+            return model.mlx && !model.panels && dot_mode.empty();
         }
-        View encode(const Prompt& p, const vector<Features>& features) {
+        View encode(const Prompt& p, const vector<Features>& features, const string& branch) {
             U n = p.ids.size();
             const auto mode = std::getenv("KS_IMAGE_BF16_EXP");
             const bool bf16_exp = n <= 64 && (mode ? string_view(mode) == "1" : (default_ordered || calibrated_q4()));
-            const auto order = std::getenv("KS_IMAGE_DOT32");
-            const string_view dot32 = order && n <= 64 ? order : "";
+            const string_view dot32 = n <= 64 ? dot_mode : string_view{};
             const bool all = (n <= 64 && (default_ordered || calibrated_q4())) || dot32 == "all" || dot32 == "dit" ||
                              dot32 == "dit_input" || dot32 == "dit_proj" || dot32 == "dit_mlp" || dot32 == "dit_reduce";
             const bool ordered_mlp = all || dot32 == "mlp";
@@ -642,11 +650,12 @@ namespace {
                 // Pre-final-norm hidden states, excluding only the system message.
                 copy(x, out, p.rows() * 4096, p.drop * 4096);
             });
-            flush_taps("text.");
-            digest("text.condition", out);
+            flush_taps("text." + branch);
+            digest("text." + branch + "condition", out);
             return out;
         }
         struct Condition {
+            string branch;
             Geometry target;
             U count;
             array<KV, 32> layers;
@@ -687,7 +696,7 @@ namespace {
             if (auto mode = std::getenv("KS_IMAGE_VAE_PREFETCH"); mode && string_view(mode) == "0") {
                 return;
             }
-            if (auto audit = std::getenv("KS_IMAGE_VAE_AUDIT"); !reference.empty() && audit && string_view(audit) == "ordered") {
+            if (vae_audit == VaeAudit::ordered) {
                 return;
             }
             auto start = Clock::now();
@@ -697,8 +706,9 @@ namespace {
             if (!set || error) {
                 return;
             }
-            for (const auto& [name, t] : model.vae.tensors) {
-                if (!name.starts_with("decoder.") || t.bytes < (1u << 20)) {
+            for (const auto& name : model.decoder_convolutions) {
+                const auto& t = model.vae.tensors.at(name);
+                if (t.bytes < (1u << 20)) {
                     continue;
                 }
                 if (device->currentAllocatedSize() + t.bytes + 2 * getpagesize() > allocation_limit) {
@@ -779,15 +789,14 @@ namespace {
                 x, projection(key, k, n), rows, k, n, {}, reuse ? &reuse->dot : nullptr, short_q4_target && rows <= 64);
         }
         string_view prefix_order(U rows) const {
-            const auto mode = std::getenv("KS_IMAGE_DOT32");
             if (default_ordered) {
                 return "dit_reduce";
             }
-            if (model.panels || !mode) {
+            if (model.panels || dot_mode.empty()) {
                 return "";
             }
-            if (rows <= 64 || (rows <= 4096 && string_view(mode) == "dit_reduce")) {
-                return mode;
+            if (rows <= 64 || (rows <= 4096 && dot_mode == "dit_reduce")) {
+                return dot_mode;
             }
             return "";
         }
@@ -907,10 +916,10 @@ namespace {
                 }
                 z = (reduce || calibrated) ? layer_mod_ordered(x, mod, n, 8192)
                                            : norm(x, mod, n, 4096, true, false, 8192);
-                // Five passes keep 4096-row traces under 513 MiB including the prediction.
+                // A 4096-row shard retains at most seven pairs of 32 MiB snapshots.
                 const bool trace = prefix || shard < 0 || int(i % 5) == shard;
                 if (trace) {
-                    tap(b + "attention", x);
+                    tap(cache.branch + b + "attention", x);
                 }
                 const bool inspect5 = prefix && i == 5 && !reference.empty();
                 const bool inspect_mlp = !prefix && n == 64 && !reference.empty() && model.mlx;
@@ -940,7 +949,7 @@ namespace {
                         panel_project(gate, weight("out"), n, 12288, 4096, false, x, mod);
                     }
                     if (trace) {
-                        tap(b + "mlp", x);
+                        tap(cache.branch + b + "mlp", x);
                     }
                     continue;
                 }
@@ -954,7 +963,7 @@ namespace {
                             mlp_rows.mma, gate, mma_weights.at(b + "img_mlp.proj"), mma_weights.at(b + "img_mlp.out"));
                         gated_add(x, down, mod, 4096, 12288, true);
                         if (trace) {
-                            tap(b + "mlp", x);
+                            tap(cache.branch + b + "mlp", x);
                         }
                         continue;
                     }
@@ -974,7 +983,7 @@ namespace {
                     }
                     gated_add(x, down, mod, 4096, 12288, true);
                     if (trace) {
-                        tap(b + "mlp", x);
+                        tap(cache.branch + b + "mlp", x);
                     }
                     continue;
                 }
@@ -1005,7 +1014,7 @@ namespace {
                     project_gated_add(x, gate, projection(b + "img_mlp.out", 12288, 4096), mod, 12288, n, 12288);
                 }
                 if (trace) {
-                    tap(b + "mlp", x);
+                    tap(cache.branch + b + "mlp", x);
                 }
             }
             if (reduce || calibrated) {
@@ -1013,8 +1022,9 @@ namespace {
             }
             return fc("proj_out", norm(x, final_scale, n, 4096, true), n, 4096, 64);
         }
-        Condition prepare(const Prompt& p, View hidden, const vector<View>& latents) {
+        Condition prepare(const Prompt& p, View hidden, const vector<View>& latents, const string& branch) {
             Condition cache;
+            cache.branch = branch;
             U n = p.rows();
             cache.count = n;
             for (auto& m : images) {
@@ -1140,10 +1150,14 @@ namespace {
                                          reduce);
                     };
                     auto pos = predict(branches.front());
-                    tap("positive", pos);
+                    // Euler reads these outputs without modifying them. Keep their
+                    // leases until readback instead of allocating audit copies.
+                    if (audit) {
+                        taps.emplace_back("positive", pos);
+                    }
                     auto neg = cfg ? predict(branches.back()) : pos;
-                    if (cfg) {
-                        tap("negative", neg);
+                    if (audit && cfg) {
+                        taps.emplace_back("negative", neg);
                     }
                     run("tensor_euler_cfg", {noise, pos, neg}, args, noise->length() / 2);
                     if (planned) {
@@ -1171,9 +1185,7 @@ namespace {
             if (!audit_metal_vae) {
                 return;
             }
-            auto saved = temp(a.x->length());
-            copy(a.x, saved, a.x->length() / 2);
-            a.x = saved;
+            a.x = snapshot(a.x);
             vae_taps.emplace_back(key, a);
         }
         void flush_vae() {
@@ -1188,6 +1200,7 @@ namespace {
                 dump("vae." + key, chw.data(), chw.size() * sizeof(float));
             }
             vae_taps.clear();
+            tap_bytes = 0;
         }
         template <bool Decode>
         Raster vae_norm(const string& key, Raster a, bool activate = true) {
@@ -1484,6 +1497,8 @@ namespace {
         uint64_t budget;
         double prepared_seconds;
         bool audit, reference, mma;
+        string dot_mode;
+        VaeAudit vae_audit;
         int shard;
         ImageResult operator()(image::Callbacks callbacks) const;
     };
@@ -1499,6 +1514,7 @@ namespace {
                                     "dit_input", "dit_proj", "dit_mlp", "dit_reduce"});
         selector("KS_IMAGE_BF16_EXP", {"0", "1"});
         selector("KS_IMAGE_ORDERED_MMA", {"0", "1"});
+        selector("KS_IMAGE_VAE_AUDIT", {"ordered", "metal"});
         ImageGenerationRequest q{std::move(request), {}};
         auto edit = editing ? &q : nullptr;
         auto& model = *checkpoint;
@@ -1571,12 +1587,18 @@ namespace {
             check(!audit || reference || string_view(mode) == "1", "Invalid image audit mode");
         }
         uint64_t budget =
-            checked_add(weight_budget + (audit ? (513ull << 20) : 0), tokens * 32 * 2 * 8192 + pixels * 3600);
+            checked_add(weight_budget + (audit ? audit_workspace : 0), tokens * 32 * 2 * 8192 + pixels * 3600);
         // 32 blocks, four square and three triple-width BF16 matrices per block.
         constexpr uint64_t expanded = 32ull * 13 * 4096 * 4096 * 2;
         const auto mma_mode = std::getenv("KS_IMAGE_ORDERED_MMA");
-        const auto dot = std::getenv("KS_IMAGE_DOT32");
-        const bool native_ordered = !model.mlx && dot && string_view(dot) == "dit_reduce" && prompts.size() == 1;
+        const auto requested_dot = std::getenv("KS_IMAGE_DOT32");
+        string dot_mode = requested_dot ? requested_dot : "";
+        // Only the explicit full reduction comparison also applies to Q4.
+        if (model.mlx && dot_mode != "dit_reduce" && dot_mode != "off") {
+            dot_mode.clear();
+        }
+        const bool dot = !dot_mode.empty();
+        const bool native_ordered = !model.mlx && dot_mode == "dit_reduce" && prompts.size() == 1;
         const bool short_q4 = model.mlx && !dot && !gpu::image_flag("KS_IMAGE_FAST_MPP");
         const bool medium =
             !model.mlx && q.width == 256 && q.height == 256 && prompts.size() == 1 &&
@@ -1600,6 +1622,12 @@ namespace {
                 budget += expanded;
             }
         }
+        VaeAudit vae_audit = VaeAudit::none;
+        if (const auto mode = std::getenv("KS_IMAGE_VAE_AUDIT"); reference && mode) {
+            vae_audit = string_view(mode) == "ordered" ? VaeAudit::ordered : VaeAudit::metal;
+            check((!model.mlx || vae_audit == VaeAudit::metal) && (model.direct_mma || dot_mode == "dit_reduce"),
+                  "KS_IMAGE_VAE_AUDIT requires ordered DiT and BF16 weights for CPU decoding");
+        }
         require(budget < uint64_t(sysconf(_SC_PHYS_PAGES)) * sysconf(_SC_PAGESIZE),
                 ErrorCode::resource_limit,
                 "Insufficient memory for image model");
@@ -1618,6 +1646,8 @@ namespace {
                                audit,
                                reference,
                                mma,
+                               std::move(dot_mode),
+                               vae_audit,
                                shard};
         return {unsigned(tokens),
                 budget,
@@ -1639,6 +1669,8 @@ namespace {
         engine.allocation_limit = budget;
         engine.default_ordered = model.direct_mma || (mma && !model.mlx && q.width == 256 && q.height == 256);
         engine.audit = audit;
+        engine.dot_mode = dot_mode;
+        engine.vae_audit = vae_audit;
         engine.shard = shard;
         if (reference) {
             engine.reference = pub.tmp;
@@ -1648,6 +1680,9 @@ namespace {
                 "Image plan exceeds Metal working set");
         auto loaded = Clock::now();
         vector<Pipeline::Condition> branches;
+        auto branch = [&](size_t index) -> string {
+            return prompts.size() == 1 ? "" : index == 0 ? "positive." : "negative.";
+        };
         {
             vector<Pipeline::View> latents, hidden;
             if (!images.empty()) {
@@ -1666,8 +1701,8 @@ namespace {
                     engine.arena->clear();
                     vision.push_back(engine.vision(m));
                 }
-                for (auto& p : prompts) {
-                    hidden.push_back(engine.encode(p, vision));
+                for (size_t i = 0; i < prompts.size(); ++i) {
+                    hidden.push_back(engine.encode(prompts[i], vision, branch(i)));
                 }
             }
             engine.select(model.dit);
@@ -1677,7 +1712,7 @@ namespace {
             for (U i = 0; i < prompts.size(); i++) {
                 cancel(q);
                 engine.arena->clear();
-                branches.push_back(engine.prepare(prompts[i], hidden[i], latents));
+                branches.push_back(engine.prepare(prompts[i], hidden[i], latents, branch(i)));
             }
         }
         double condition = elapsed(loaded);
@@ -1692,15 +1727,8 @@ namespace {
         branches.clear();
         engine.select(model.vae);
         t = Clock::now();
-        const auto vae_mode = std::getenv("KS_IMAGE_VAE_AUDIT");
-        const bool ordered_vae = reference && vae_mode && string_view(vae_mode) == "ordered";
-        const bool metal_audit = reference && vae_mode && string_view(vae_mode) == "metal";
-        engine.audit_metal_vae = metal_audit;
-        if (ordered_vae || metal_audit) {
-            check((!model.mlx || metal_audit) && engine.prefix_order(64) == "dit_reduce" && q.width == 128 &&
-                      q.height == 128 && q.steps == 2 && images.empty() && q.guidance == 1,
-                  "Ordered VAE audit requires the 128x128 two-step text fixture and BF16 weights for CPU decoding");
-        }
+        const bool ordered_vae = vae_audit == VaeAudit::ordered;
+        engine.audit_metal_vae = vae_audit == VaeAudit::metal;
         const auto previous_peak = exchange(engine.metal_sampled_peak_bytes, 0);
         auto output = ordered_vae ? engine.audit_decode(z) : engine.decode(z);
         double decode = elapsed(t);

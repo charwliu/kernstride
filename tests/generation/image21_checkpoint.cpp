@@ -6,6 +6,34 @@ using namespace engine;
 namespace {
 void audit(const std::filesystem::path& root) {
     image21::Weights w(root);
+    // Large decoder extensions and optional temporal convolutions look
+    // mappable but the still-image decoder never consumes them.
+    auto& vae = w.vae.tensors;
+    const auto& decoder_sample = vae.at("decoder.mid_block.resnets.0.conv1.weight");
+    std::vector<std::string> inserted;
+    for (auto key : {"decoder.unused_extension.weight", "decoder.up_blocks.0.upsampler.time_conv.weight"}) {
+        if (vae.try_emplace(key, decoder_sample).second) {
+            inserted.emplace_back(key);
+        }
+    }
+    std::vector<std::string> decoder;
+    w.validate_tensors(nullptr, &decoder);
+    if (decoder != w.decoder_convolutions || decoder.empty()) {
+        throw std::runtime_error("Inconsistent decoder convolution list");
+    }
+    bool found = false;
+    for (const auto& key : decoder) {
+        if (key.contains("unused_extension") || key.contains("time_conv") || key.starts_with("encoder.")) {
+            throw std::runtime_error("Unconsumed decoder weight " + key);
+        }
+        found |= key == "decoder.mid_block.resnets.0.conv1.weight";
+    }
+    if (!found) {
+        throw std::runtime_error("Missing decoder convolution");
+    }
+    for (const auto& key : inserted) {
+        vae.erase(key);
+    }
     size_t rejected = 0;
     auto reject = [&](const std::string& key) {
         try {
@@ -61,7 +89,7 @@ void audit(const std::filesystem::path& root) {
         for (auto it = ts.begin(); it != ts.end();) {
             const auto key = it->first;
             auto node = ts.extract(it++);
-            if (key.starts_with("extension.")) {
+            if (key.starts_with("extension.") || key.starts_with("decoder.unused_extension.")) {
                 // Removing an unrelated fixture must leave a valid checkpoint.
                 w.validate_tensors();
                 continue;

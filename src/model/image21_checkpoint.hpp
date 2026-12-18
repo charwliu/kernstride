@@ -16,9 +16,11 @@ struct QuantizationPlan {
 struct Weights {
     Container text, dit, vae;
     std::vector<float> stats;
+    std::vector<std::string> decoder_convolutions;
     json::Value transformer;
     bool mlx = false, panels = false, direct_mma = false;
     explicit Weights(const std::filesystem::path& root, QuantizationPlan* plan = nullptr);
-    void validate_tensors(QuantizationPlan* plan = nullptr) const;
+    void validate_tensors(QuantizationPlan* plan = nullptr,
+                          std::vector<std::string>* decoder = nullptr) const;
 };
 } // namespace engine::image21

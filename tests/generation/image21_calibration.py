@@ -103,6 +103,8 @@ def dispatch(build, mlx, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
     env["KS_IMAGE_ORDERED_MMA"] = "1"
     for name, flags in (("auto", {}), ("vae-only", {"KS_IMAGE_VAE_AUDIT": "ordered"}),
+                        *((mode, {"KS_IMAGE_DOT32": mode}) for mode in
+                          ("all", "dit", "dit_input", "dit_proj", "dit_mlp")),
                         ("copy", {"KS_IMAGE_COPY_WEIGHTS": "0"}),
                         ("fast", {"KS_IMAGE_FAST_MPP": "0"}), ("mma", {"KS_IMAGE_MMA": "10"})):
         size = "256" if name == "mma" else "128"
@@ -122,8 +124,61 @@ def dispatch(build, mlx, root):
                            env=env, check=True, timeout=600)
             assert filecmp.cmp(reference / "image.png", folder / "image.png", shallow=False)
         else:
+            assert filecmp.cmp(root / "auto/image.png", folder / "image.png", shallow=False), name
             for key in ("dit_ordered_mma", "dit_short_q4", "vae_prefetched_weights"):
                 assert info[key] == baseline[key], (name, key, info[key], baseline[key])
+
+
+def layer_audits(build, mlx, root):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
+
+    def run(name, flags, *options, error=None, size=128):
+        folder = root / name
+        cmd = [build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat", "--width", str(size),
+               "--height", str(size), "--steps", "2", "--output", folder, *options]
+        result = subprocess.run(cmd, env=env | flags, capture_output=True, timeout=600)
+        if error:
+            assert result.returncode == 1 and error in result.stderr, (name, result.stderr)
+            assert not folder.exists()
+            if error == b"KS_IMAGE_VAE_AUDIT":
+                assert b"Denoising" not in result.stderr
+            return
+        assert result.returncode == 0, (name, result.stderr)
+        return folder
+
+    for mode, dot in (("unknown", "dit_reduce"), ("ordered", "dit_reduce"), ("metal", "off")):
+        run("invalid-" + mode, dict(KS_IMAGE_LAYER_AUDIT="reference", KS_IMAGE_VAE_AUDIT=mode,
+                                    KS_IMAGE_DOT32=dot), error=b"KS_IMAGE_VAE_AUDIT")
+    metal = run("metal-reference", dict(KS_IMAGE_LAYER_AUDIT="reference", KS_IMAGE_VAE_AUDIT="metal",
+                                        KS_IMAGE_DOT32="dit_reduce", KS_IMAGE_BF16_EXP="1"))
+    assert (metal / "vae.input.raw").is_file()
+    assert json.loads((metal / "manifest.json").read_text())["dit_ordered"]
+
+    for direct in ("0", "1"):
+        folder = run("cfg-" + direct, dict(KS_IMAGE_LAYER_AUDIT="1", KS_IMAGE_DIRECT=direct),
+                     "--guidance", "4", "--negative-prompt", "dog")
+        lines = (folder / "layers.sha256").read_text().splitlines()
+        names = {line.split()[0] for line in lines}
+        assert len(names) == len(lines) == 464
+        for branch in ("positive", "negative"):
+            assert f"text.{branch}.condition" in names
+            assert f"prefix.{branch}.transformer_blocks.30.mlp" in names
+            for step in (1, 2):
+                assert f"step.{step}.{branch}.transformer_blocks.31.attention" in names
+                assert f"step.{step}.{branch}" in names
+        if direct == "1":
+            for file in ("image.png", "layers.sha256"):
+                assert filecmp.cmp(root / "cfg-0" / file, folder / file, shallow=False)
+
+    # 64 snapshots of 1024 x 4096 BF16 values fill the entire 512 MiB budget.
+    full = run("limit", dict(KS_IMAGE_LAYER_AUDIT="1"), size=512)
+    shard = run("sharded", dict(KS_IMAGE_LAYER_AUDIT="shard0"), size=512)
+    lines = (full / "layers.sha256").read_text().splitlines()
+    assert len(lines) == 234
+    assert sum(int(v.split()[1]) for v in lines if v.startswith("step.1.transformer")) == 512 << 20
+    assert set((shard / "layers.sha256").read_text().splitlines()) <= set(lines)
+    assert filecmp.cmp(full / "image.png", shard / "image.png", shallow=False)
+    run("over-limit", dict(KS_IMAGE_LAYER_AUDIT="1"), size=544, error=b"Image audit workspace exceeded")
 
 
 def conversion_race(build, bf16, moments, root, restore=False):
@@ -254,6 +309,7 @@ if __name__ == "__main__":
         switches(args.build, args.mlx, Path(tmp))
         invalid_selectors(args.build, args.mlx, Path(tmp))
         dispatch(args.build, args.mlx, Path(tmp))
+        layer_audits(args.build, args.mlx, Path(tmp))
         calibration(args.build, args.bf16, args.mlx, Path(tmp))
         if args.race_moments:
             for restore in (False, True):

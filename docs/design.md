@@ -1138,7 +1138,9 @@ finish在调用任何外部读取器之前占用关闭状态，读取器同步�
 
 ##### 逐层数值回归
 
-[逐层回归](../tests/generation/image21_layers.sh) 对 BF16 和 Q4 分别指定原始模型和新目录。在 128×128 两步样本上启用 `KS_IMAGE_LAYER_AUDIT=1`，按执行顺序比较直接编码、计划重放与离线预排后的 234 个 SHA-256 检查点和完整 PNG。覆盖文本层、条件特征、前缀与去噪主干、逐步预测和潜变量、VAE 像素。审计附加缓冲上限 512 MiB，超出时拒绝。
+[逐层回归](../tests/generation/image21_layers.sh) 对 BF16 和 Q4 分别指定原始模型和新目录。在 128×128 两步样本上启用 `KS_IMAGE_LAYER_AUDIT=1`，按执行顺序比较直接编码、计划重放与离线预排后的 234 个 SHA-256 检查点和完整 PNG。覆盖文本层、条件特征、前缀与去噪主干、逐步预测和潜变量、VAE 像素。CFG 双分支分别使用 `text.positive.`、`text.negative.`、`prefix.positive.`、`prefix.negative.` 和 `step.<序号>.positive.`、`step.<序号>.negative.` 区分层记录。各步预测仍命名为 `step.<序号>.positive` 和 `step.<序号>.negative`。单分支名称保持不变。
+
+审计额外复制的快照同时最多占用 512 MiB，超出时拒绝。512×512 单分支的 64 份层快照恰好占满 512 MiB。Euler 只读预测缓冲区，审计直接持有原缓冲区至读回结束，每个分支的 128 KiB 预测值无需再复制。
 
 默认只运行 128×128。指定 `--sizes 512 1024` 时，去噪分别处理 1024 和 4096 行，覆盖 Q4 大分块投影。1024×1024 每个块的注意力与 MLP 输出各占 32 MiB。为控制审计空间，大图按块号模 5 分组，使用 `KS_IMAGE_LAYER_AUDIT=shard0` 至 `shard4`，每组最多保存 7 个块的两份输出。每种尺寸串行生成 15 次，逐组核对重复检查点、PNG、快照身份和计划重放次数，再按原顺序合并为 `尺寸.sha256`。大图审计只用于数值回归，重复执行与中间复制会影响耗时。两个脚本使用 Python 3.10 或更新版本。
 
@@ -1189,7 +1191,7 @@ A 为官方 BF16 Diffusers，B 复用其模型结构和处理器，严格替换�
 
 报告中 `quantization` 比较 B 与 A，`implementation` 比较 C 与 B，`combined` 比较 C 与 A。三者的 RMSE 不可直接相加。`same_input` 用 C 的激活在 B 中重放文本各层和部分 DiT 前缀算子。默认与有序路径的同输入投影和文本 Attention 须逐位一致。固定样本还要求这两条路径与 B 组的 693 个整图检查点及 PNG 的 RGB 字节逐位一致。有序路径另比对 107 个 VAE 检查点（含最终像素）。三种原生模式分别比较开启和关闭审计的输出。自然前向单独记录首处偏差及各阶段误差，RGB 使用裁剪至 [-1, 1] 后的三通道。固定文生图不执行视觉编码器，权重解包校验覆盖该组件。
 
-默认非 Panel32 Q4 路径在未设置 `KS_IMAGE_DOT32` 时，对不超过 64 行的文本和条件前缀分别使用有序归约。去噪时对齐时间调制、输入输出投影、LayerNorm、Q/K RMSNorm、RoPE、门控残差乘积和 Euler 的舍入。目标和前缀都不超过 64 行时也复用短有序 SDPA。此时 `manifest.json` 中的 `dit_short_q4` 与 `dit_ordered` 均为真。长目标继续使用原有投影与快速注意力。校准小图时须另测大图的 MPP、长注意力和分块 VAE。
+默认非 Panel32 Q4 路径在未设置 `KS_IMAGE_DOT32` 或忽略 BF16 专用模式时，对不超过 64 行的文本和条件前缀分别使用有序归约。去噪时对齐时间调制、输入输出投影、LayerNorm、Q/K RMSNorm、RoPE、门控残差乘积和 Euler 的舍入。目标和前缀都不超过 64 行时也复用短有序 SDPA。此时 `manifest.json` 中的 `dit_short_q4` 与 `dit_ordered` 均为真。长目标继续使用原有投影与快速注意力。校准小图时须另测大图的 MPP、长注意力和分块 VAE。
 
 128×128 两步样本的 64 行目标投影默认每组计算 16 行、3 个输出通道，尾组只写回有效列，按 32 路 FP32 点积归约，Q/K/V 和 gate/up 各自复用重排后的输入。显式有序对照每组处理 8 行。`KS_IMAGE_FAST_MPP=1` 保留原有高速投影，使用 64×16×128 MPP 分块，每组 64 个线程，沿 K 连续累加。审计模式额外捕获两步去噪第 0 块的投影输入和输出。`same_input` 中的 `step.*` 项用实际 Metal 调制结果重放 Q/K/V，用实际 Metal SDPA 结果重放输出投影。整图检查点仍单独统计，以区分投影误差和上游误差。
 
@@ -1197,9 +1199,9 @@ A 为官方 BF16 Diffusers，B 复用其模型结构和处理器，严格替换�
 
 `KS_IMAGE_ORDERED_MMA=1` 可跳过步数门槛，`0` 则关闭。Q4 模型使用前请取消设置 `KS_IMAGE_DOT32`，并关闭 `KS_IMAGE_FAST_MPP`。在上述参考命令末尾加 `--mma` 可强制检查 MMA 是否命中、693 个检查点和最终 RGB 是否一致。清单中的 `dit_ordered_mma` 表示选核结果，`mma_prepare_seconds` 包含在去噪总耗时中，单步耗时不含这笔一次性开销。
 
-`KS_IMAGE_BF16_EXP` 和 `KS_IMAGE_ORDERED_MMA` 仅接受 `0`、`1` 或未设置。`KS_IMAGE_DOT32` 接受参考脚本的 `--dot32` 枚举值，包括显式关闭有序点积的 `off`。未知值在请求准备阶段报错。仅在 `KS_IMAGE_LAYER_AUDIT=reference` 时，`KS_IMAGE_VAE_AUDIT=ordered` 才会阻止 VAE 权重预取。
+`KS_IMAGE_BF16_EXP` 和 `KS_IMAGE_ORDERED_MMA` 仅接受 `0`、`1` 或未设置。`KS_IMAGE_DOT32` 接受参考脚本的 `--dot32` 枚举值，包括显式关闭有序点积的 `off`。Q4 仅响应显式 `off` 和完整的 `dit_reduce` 对照，其他 BF16 专用模式保留 Q4 默认选核。`KS_IMAGE_VAE_AUDIT` 接受 `ordered` 和 `metal`。未知值在请求准备阶段报错。仅在 `KS_IMAGE_LAYER_AUDIT=reference` 时执行 VAE 审计，准备阶段要求使用有序 DiT，CPU 的 `ordered` 模式还要求 BF16 权重并关闭 VAE 权重预取。
 
-有序 MMA 在提交 DiT 权重重排后、等待该批完成前，使用独立的 Metal 驻留集合提前准备 VAE 解码器的映射权重。只选取至少 1 MiB 的可直接映射张量，受现有分配预算限制。解码时复用这些映射，未命中时仍按需加载。设置 `KS_IMAGE_VAE_PREFETCH=0` 可关闭提前准备。清单的 `vae_prefetched_weights` 为实际请求驻留的张量数，`vae_prepare_seconds` 是主机准备耗时，已包含在 `mma_prepare_seconds` 和去噪总耗时中。比较首次 VAE 时，每个样本应在新进程内完成生成，同时记录含加载的总时间、去噪总时间、单步 GPU 时间和首次解码墙钟时间。
+有序 MMA 在提交 DiT 权重重排后、等待该批完成前，使用独立的 Metal 驻留集合提前准备 VAE 解码器的映射权重。只选取静态图像解码路径中至少 1 MiB 的可直接映射卷积权重，跳过视频时间卷积和无关扩展，受现有分配预算限制。解码时复用这些映射，未命中时仍按需加载。设置 `KS_IMAGE_VAE_PREFETCH=0` 可关闭提前准备。清单的 `vae_prefetched_weights` 为实际请求驻留的张量数，`vae_prepare_seconds` 是主机准备耗时，已包含在 `mma_prepare_seconds` 和去噪总耗时中。比较首次 VAE 时，每个样本应在新进程内完成生成，同时记录含加载的总时间、去噪总时间、单步 GPU 时间和首次解码墙钟时间。
 
 官方 BF16 文生图使用 `KS_IMAGE_DOT32=dit_reduce KS_IMAGE_BF16_EXP=1` 对齐官方参考。单分支、64 行目标、至多 64 行前缀时，有序路径从两步起优先采用 MMA。选核仍要求 Apple9 及以上，含重排权重的估算峰值不得超过推荐工作集的一半。不满足条件时沿用有序点积。256×256 的自动选择见上方性能验收。下列命令同时核对生产与审计路径的选核、BF16 检查点、FP32 VAE 和 PNG。将 `--mma` 换成 `--no-mma` 可对照原有序点积。
 

@@ -193,7 +193,7 @@ Weights::Weights(const filesystem::path& root, QuantizationPlan* plan) {
         check(!mlx && !panels && layout->string() == mma_name, "Invalid ordered MMA layout");
         direct_mma = true;
     }
-    validate_tensors(plan);
+    validate_tensors(plan, &decoder_convolutions);
 }
 
 namespace {
@@ -308,10 +308,13 @@ namespace {
         });
     }
 
-    void autoencoder(const Container& c, bool mlx, QuantizationPlan* plan) {
+    void autoencoder(const Container& c, bool mlx, QuantizationPlan* plan, vector<string>* decoder) {
         auto conv = [&](const string& name, U out, U in, U k = 3) {
             tensor(c, name + ".weight", mlx ? Shape{out, k, k, in} : Shape{out, in, k, k}, DType::f32);
             tensor(c, name + ".bias", {out}, DType::f32);
+            if (decoder && (name.starts_with("decoder.") || name == "post_quant_conv")) {
+                decoder->push_back(name + ".weight");
+            }
             if (plan) {
                 plan->vae[name + ".weight"] = "ohwi";
             }
@@ -375,7 +378,10 @@ namespace {
     }
 } // namespace
 
-void Weights::validate_tensors(QuantizationPlan* plan) const {
+void Weights::validate_tensors(QuantizationPlan* plan, vector<string>* decoder) const {
+    if (decoder) {
+        decoder->clear();
+    }
     if (plan) {
         check(!mlx && !panels && !direct_mma, "Quantization requires unpacked BF16");
         *plan = {};
@@ -391,7 +397,7 @@ void Weights::validate_tensors(QuantizationPlan* plan) const {
     if (plan && text.tensors.contains("lm_head.weight")) {
         plan->matrices["text_encoder"]["lm_head.weight"] = true;
     }
-    autoencoder(vae, mlx, plan);
+    autoencoder(vae, mlx, plan, decoder);
     // Optional MLX matrices (e.g. lm_head) may be omitted. If present as
     // packed weights, they still need a complete affine representation.
     if (mlx) {
