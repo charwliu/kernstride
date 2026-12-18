@@ -49,3 +49,5 @@ cmake --build build-release --target ks_qwen4_prefix_audit
 ```
 
 `corpus.json` 是记录列表，每项包含 `id`、`genre`（`code`、`dialogue` 或 `prose`）、相对清单的 UTF‑8 `path`、起始前缀长度 `prefill` 和评分位置数 `positions`。三类合计至少 16,384 个评分位置。换用 `--regression-only` 可独立运行随仓库保存的第 69 步用例，检查固定回放和自由生成中的 MTP 是否与原生逐词解码一致。
+
+可离线运行 `ctest --test-dir build-release -R 'qwen4-audit-unit|comparison-fixture-unit|comparison-run-unit'` 和 `python3 tests/generation/qwen4_comparison_test.py`。Python 用例需要 NumPy。测试覆盖词元输入、完整词表行、原生 trace 配置和词元计数、MTP 批次、视觉审计环境隔离及服务检查点覆盖。

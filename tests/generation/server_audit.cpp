@@ -8,6 +8,7 @@
 #include <thread>
 #include "../../tools/server/native.hpp"
 #include "visual_stream.hpp"
+#include "qwen4_audit_checks.hpp"
 using namespace ks;
 namespace {
 S host, exe, mode;
@@ -169,11 +170,7 @@ int main(int argc, char** argv) {
         host = "127.0.0.1:" + std::to_string(port);
         setenv("KERNSTRIDE_HOST", host.c_str(), 1);
         setenv("KERNSTRIDE_HOME", root.c_str(), 1);
-        if (verification) {
-            unsetenv("KS_VISION_AUDIT");
-        } else {
-            setenv("KS_VISION_AUDIT", "1", 1);
-        }
+        audit::configure_visual_audit(verification);
         unsetenv("KERNSTRIDE_API_KEY");
         int rows = argc == 8 && !matrix ? std::stoi(argv[7]) : 8;
         auto spec = root / "Modelfile";
@@ -209,14 +206,7 @@ int main(int argc, char** argv) {
             }
             std::vector<S> samples;
             for (auto& file : fs::directory_iterator(root / "samples")) {
-                auto fixture = j::parse(read(file.path() / "fixture.json"));
-                auto& points = fixture.at("checkpoints").as_array();
-                check(points.size() == 83 && fixture.at("required_checks").as_array().size() == 83, "capture coverage");
-                for (auto& point : points) {
-                    auto& source = point.at("source");
-                    check(hash_file(file.path() / str(source.at("file"))) == str(source.at("sha256")), "tensor digest");
-                }
-                samples.push_back(serialize(fixture));
+                samples.push_back(audit::check_capture(file.path() / "fixture.json", mode));
             }
             check(samples.size() == 2 && samples.front() == samples.back(), "verification samples differ");
             std::cout << mode << " round 3 passed all 83 checkpoints\n";

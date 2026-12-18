@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from compare_qwen4_oq4e import first_difference
+from compare_qwen4_oq4e import VOCABULARY, check_ids, first_difference
 
 
 MIN_POSITIONS = 16_384
@@ -43,7 +43,7 @@ def load_sequences(tokenizer, manifest, free_limit):
             text = source.read_bytes()
             tokens = list(tokenizer.encode(text.decode("utf-8"), add_special_tokens=False))
             start, count = case["prefill"], case["positions"]
-            if not (0 < start < start + count <= min(len(tokens), CAPACITY) and start + free_limit <= CAPACITY):
+            if type(start) is not int or type(count) is not int or not (0 < start < start + count <= min(len(tokens), CAPACITY) and start + free_limit <= CAPACITY):
                 raise ValueError(f"Invalid lengths for {name}, which encodes to {len(tokens)} tokens")
             cases.append({**case, "sha256": hashlib.sha256(text).hexdigest(), "source_tokens": len(tokens),
                           "prompt_ids": tokens[:start], "continuation_ids": tokens[start:start + count]})
@@ -51,6 +51,13 @@ def load_sequences(tokenizer, manifest, free_limit):
         if {case["genre"] for case in cases} != GENRES or sum(case["positions"] for case in cases) < MIN_POSITIONS:
             raise ValueError("The corpus requires all three genres and at least 16,384 scored positions")
     return cases + [regression]
+
+
+def fixed_top1(mx, row):
+    if tuple(row.shape) != (VOCABULARY,):
+        raise ValueError("Incomplete oMLX vocabulary")
+    # Evaluate the reduction and the finite check together at the sampler boundary.
+    return mx.where(mx.all(mx.isfinite(row)), mx.argmax(row).astype(mx.int32), -1)
 
 
 async def capture_omlx(model, manifest, output, free_limit):
@@ -101,7 +108,7 @@ async def capture_omlx(model, manifest, output, free_limit):
                 if (self is adapter and tuple(ids.shape) == (1, 1) and offset < len(continuation)
                         and int(ids.item()) == expected_inputs[offset]):
                     logits = getattr(result, "logits", result)
-                    pending = mx.argmax(logits[0, -1])
+                    pending = fixed_top1(mx, logits[0, -1])
                 return result
 
             def replay_sampler(params, request=None):
@@ -114,7 +121,10 @@ async def capture_omlx(model, manifest, output, free_limit):
                         return fallback(logprobs)
                     if pending is None or logprobs.shape[0] != 1:
                         raise RuntimeError(f"oMLX replay missed logits at fixed position {offset + 1}")
-                    predictions.append(int(pending.item()))
+                    token = int(pending.item())
+                    if token < 0:
+                        raise ValueError(f"Non-finite oMLX logits at position {offset + 1}")
+                    predictions.append(token)
                     pending = None
                     return mx.full((1,), continuation[offset], dtype=mx.uint32)
 
@@ -160,6 +170,8 @@ def capture_native(binary, model, output, cases, free_limit):
                 if len(words) < 2 or words[0] not in known_names:
                     continue
                 name, kind, *values = words
+                if any(not re.fullmatch(r"[0-9]+", v) for v in values):
+                    raise ValueError(f"Invalid native integer {name} {kind}")
                 if kind in results[name]:
                     raise ValueError(f"Duplicate native result {name} {kind}")
                 results[name][kind] = [int(v) for v in values]
@@ -169,11 +181,30 @@ def capture_native(binary, model, output, cases, free_limit):
     return results
 
 
-def summarize(cases, native):
+def summarize(cases, native, free_limit):
     summaries = []
     regression = None
     for case in cases:
         results = native[case["id"]]
+        fixed = {"fixed"} if "genre" in case else {"fixed", "fixed_mtp"}
+        if set(results) != fixed | {"free", "free_mtp", "free_mtp_batches"}:
+            raise ValueError(f"Unexpected result fields for {case['id']}")
+        for kind in fixed | {"free", "free_mtp"}:
+            check_ids(results[kind])
+            if kind in fixed and len(results[kind]) != len(case["continuation_ids"]):
+                raise ValueError(f"Invalid {kind} length")
+            if kind not in fixed and len(results[kind]) > free_limit:
+                raise ValueError(f"Too many {kind} tokens")
+        batches = results["free_mtp_batches"]
+        # First selection comes from prefill. A final batch can select EOS without emitting it.
+        maximum = min(len(results["free_mtp"]), max(0, free_limit - 2))
+        if (len(batches) != 1 or type(batches[0]) is not int or not 0 <= batches[0] <= maximum
+                or (free_limit >= 3 and results["free_mtp"] and not batches[0])):
+            raise ValueError("Invalid MTP verification count")
+        check_ids(case["omlx_fixed"])
+        check_ids(case["omlx_free"])
+        if len(case["omlx_free"]) > free_limit:
+            raise ValueError("Too many oMLX free tokens")
         kernel_fixed = results["fixed"]
         omlx_fixed = case["omlx_fixed"]
         if len(omlx_fixed) != len(kernel_fixed):
@@ -236,7 +267,7 @@ def main():
     output.mkdir()
     details, cases = asyncio.run(capture_omlx(model, args.corpus, output, args.free_limit))
     native = capture_native(args.native, model, output, cases, args.free_limit)
-    report = summarize(cases, native)
+    report = summarize(cases, native, args.free_limit)
     report.update(reference=details, model=str(model),
                   native_profile="qwen4-safetensors-affine-metal-tensor-cpu-dispatch-v1", native_kv_format="bf16",
                   free_limit=args.free_limit,

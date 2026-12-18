@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include "qwen4_audit_checks.hpp"
 #include <optional>
 #include <print>
 #include <ranges>
@@ -51,12 +51,14 @@ Sequence read_sequence(const std::filesystem::path& file, size_t free_limit) {
     Sequence sequence;
     sequence.id = file.stem().string();
     std::ifstream input(file);
-    input >> sequence.prompt_size >> sequence.fixed_mtp;
-    require(bool(input), ErrorCode::io, "Cannot read Qwen4 audit sequence header");
-    sequence.tokens.assign(std::istream_iterator<uint32_t>(input), std::istream_iterator<uint32_t>());
-    require(input.eof() && sequence.prompt_size && sequence.prompt_size < sequence.tokens.size() &&
-                sequence.tokens.size() <= capacity && sequence.prompt_size + free_limit <= capacity &&
-                std::ranges::all_of(sequence.tokens, [](uint32_t id) { return id < vocabulary; }),
+    std::string size, flag;
+    require(bool(input >> size >> flag) && (flag == "0" || flag == "1"),
+            ErrorCode::invalid_argument, "Invalid Qwen4 audit header");
+    sequence.prompt_size = audit::decimal(size);
+    sequence.fixed_mtp = flag == "1";
+    sequence.tokens = audit::token_ids(input, capacity);
+    require(sequence.prompt_size && sequence.prompt_size < sequence.tokens.size() &&
+                sequence.prompt_size + free_limit <= capacity,
             ErrorCode::invalid_argument, "Qwen4 audit token IDs or sequence lengths");
     return sequence;
 }
@@ -228,10 +230,7 @@ void reference_audit(const std::filesystem::path& model, const std::filesystem::
                      const std::filesystem::path& reference_file, bool mtp = false, std::string_view coverage = {}) {
     constexpr size_t positions = 128, row_bytes = vocabulary * sizeof(float);
     std::ifstream input(prompt_file);
-    std::vector<uint32_t> prompt{std::istream_iterator<uint32_t>(input), {}};
-    require(input.eof() && !prompt.empty() && prompt.size() <= capacity - positions &&
-                std::ranges::all_of(prompt, [](auto id) { return id < vocabulary; }),
-            ErrorCode::invalid_argument, "Invalid reference prompt");
+    auto prompt = audit::token_ids(input, capacity - positions);
     // The device verification graph exports accepted logits only in audit mode.
     require(::setenv("KS_VISION_AUDIT", "1", 1) == 0, ErrorCode::io, "Cannot enable verification logits");
     const auto window = prompt.size() + positions <= 4096 ? 4096u : capacity;
@@ -466,8 +465,8 @@ int main(int argc, char** argv) {
                 print_ids(sequence.id, "free_mtp_batches", std::span(&count, 1));
             }
         }
-    } catch (const Failure& failure) {
-        std::println(stderr, "{}", failure.error.message);
+    } catch (const std::exception& failure) {
+        std::println(stderr, "{}", failure.what());
         return 1;
     }
 }

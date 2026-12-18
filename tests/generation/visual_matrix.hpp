@@ -185,7 +185,7 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     }
     r.logits = root / (label + "-" + item.name + ".f32");
     fs::rename(root / "output.f32", r.logits);
-    check(fs::file_size(r.logits) == r.ids.size() * 248320 * 4, "logit extent");
+    check(fs::file_size(r.logits) == r.ids.size() * audit::vocabulary * sizeof(float), "logit extent");
     if (width >= 4) {
         check(std::stoi(match[3]) == width && log.contains("audit tree physical=" + std::to_string(width) + " "),
               "requested DFlash2 width was not exercised");
@@ -207,11 +207,16 @@ bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool 
     double peak = 0, sum = 0;
     bool identical = true;
     std::ifstream left(a.logits, std::ios::binary), right(b.logits, std::ios::binary);
-    std::vector<float> x(248320), y(248320);
-    for (size_t i = 0; i < comparable; ++i) {
-        check(bool(left.read(reinterpret_cast<char*>(x.data()), x.size() * 4)) &&
-                  bool(right.read(reinterpret_cast<char*>(y.data()), y.size() * 4)),
-              "missing FP32 rows");
+    std::vector<float> x(audit::vocabulary), y(audit::vocabulary);
+    auto read_row = [](std::ifstream& file, std::vector<float>& row, const VisualRun& run, size_t i) {
+        check(bool(file.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(float))), "missing FP32 row");
+        audit::check_row(row, run.ids.at(i), run.hashes.at(i));
+    };
+    // Validate even the divergent suffix, but compare only rows with identical history.
+    for (size_t i = 0; i < std::max(a.ids.size(), b.ids.size()); ++i) {
+        if (i < a.ids.size()) read_row(left, x, a, i);
+        if (i < b.ids.size()) read_row(right, y, b, i);
+        if (i >= comparable) continue;
         identical &= std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
         for (size_t j = 0; j < x.size(); ++j) {
             const double d = std::abs(double(x[j]) - y[j]);
@@ -245,7 +250,7 @@ void visual_matrix(const char* const* argv, bool full) {
         samples.push_back({"append", {a, question}, false, 0, "Read the code again."});
         samples.push_back({"fork", {a, question}, false, 0, "Repeat it in lowercase."});
     }
-    setenv("KS_VISION_AUDIT_DIR", root.c_str(), 1);
+    check(setenv("KS_VISION_AUDIT_DIR", root.c_str(), 1) == 0, "visual audit directory");
     std::map<S, VisualRun> baseline;
     bool equal = true;
     const char* filter = std::getenv("KS_MATRIX_WIDTH");

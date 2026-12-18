@@ -9,6 +9,49 @@ from pathlib import Path
 import subprocess
 
 
+VOCABULARY = 248320
+
+
+def check_ids(ids):
+    if not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < VOCABULARY for i in ids):
+        raise ValueError("Invalid Qwen4 token IDs")
+
+
+def check_trace(candidate, model, prompt, capacity, limit):
+    expected = dict(profile="qwen4-safetensors-affine-metal-tensor-cpu-dispatch-v1",
+                    model=str(model), formatted_prompt=prompt, input_mode="raw", kv_format="bf16",
+                    capacity=capacity, max_tokens=limit, diagnostic_export=True)
+    for key, value in expected.items():
+        if type(candidate.get(key)) is not type(value) or candidate[key] != value:
+            raise ValueError(f"Unexpected native trace {key}")
+    if "mtp" in candidate or "dflash2" in candidate:
+        raise ValueError("Speculative trace in native comparison")
+    for key in ("prompt_ids", "selected_ids", "emitted_ids", "eog_ids"):
+        check_ids(candidate[key])
+    selected = candidate["selected_ids"]
+    eog = set(candidate["eog_ids"])
+    count = len(selected)
+    consumed = len(candidate["prompt_ids"]) + count - 1
+    if (not candidate["prompt_ids"] or not 1 <= count <= limit or consumed > capacity
+            or type(candidate["selected_count"]) is not int or candidate["selected_count"] != count
+            or type(candidate["consumed_count"]) is not int or candidate["consumed_count"] != consumed):
+        raise ValueError("Invalid trace token accounting")
+    eos = selected[-1] in eog
+    if (candidate["stop_reason"] != ("eos" if eos else "max_tokens") or (not eos and count != limit)
+            or eog.intersection(selected[:-1]) or candidate["emitted_ids"] != (selected[:-1] if eos else selected)):
+        raise ValueError("Invalid trace stop or emitted tokens")
+
+
+def read_logits(path):
+    import numpy as np
+
+    with path.open("rb") as stream:
+        data = stream.read(VOCABULARY * 4 + 1)
+    if len(data) != VOCABULARY * 4:
+        raise ValueError(f"Wrong FP32 vocabulary extent in {path}")
+    return np.frombuffer(data, dtype="<f4")
+
+
 def first_difference(reference, candidate):
     common = min(len(reference), len(candidate))
     position = next((i for i in range(common) if reference[i] != candidate[i]), common)
@@ -116,7 +159,7 @@ async def capture_omlx(model, prompt, candidate, output):
         per_position = []
         with (output / "omlx-logits.f32").open("xb") as stream:
             for i, row in enumerate(rows):
-                actual = np.fromfile(output / "kernstride" / f"step-{i}" / "logits.f32", dtype="<f4")
+                actual = read_logits(output / "kernstride" / f"step-{i}" / "logits.f32")
                 if row.ndim != 1 or row.size == 0 or actual.shape != row.shape:
                     raise ValueError(f"Logit shape mismatch at selection {i + 1}")
                 if not np.isfinite(row).all() or not np.isfinite(actual).all():
@@ -169,9 +212,7 @@ def main():
                         "--output", str(args.output / "kernstride")], stdout=log, stderr=subprocess.STDOUT, check=True)
 
     candidate = json.loads((args.output / "kernstride" / "manifest.json").read_text())
-    expected_profile = "qwen4-safetensors-affine-metal-tensor-cpu-dispatch-v1"
-    if candidate["profile"] != expected_profile or candidate["stop_reason"] == "context_limit":
-        raise ValueError("Comparison requires Qwen4 affine Metal Tensor with enough context for generation")
+    check_trace(candidate, model, prompt, args.capacity, args.max_tokens)
     report = asyncio.run(capture_omlx(model, prompt, candidate, args.output))
     report.update({"model": str(model), "model_metadata_sha256": snapshot_metadata,
                    "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
