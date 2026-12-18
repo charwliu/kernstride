@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <format>
 #include <fstream>
 #include <future>
 #include <optional>
@@ -646,6 +647,10 @@ public:
     } metrics;
     static bool finite_features(std::span<const float> values) {
         return std::ranges::all_of(values, [](float x) { return std::isfinite(x); });
+    }
+    std::string audit_limits() const {
+        return std::format(
+            "ram={} disk={} feature_ram={} feature_disk={}", memory, quota, feature_memory, feature_quota);
     }
     uint64_t feature_budget() const {
         return feature_memory;

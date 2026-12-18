@@ -16,6 +16,20 @@ void reject(F test) {
 }
 
 void visual_mutations() {
+    const std::string hit =
+        "audit media_ms=1.000\nworker_first_token_ms 1.500 suffix_prefill_ms=0.000 selection_ms=0.125\n";
+    const std::string miss = hit + "audit media_ms=2.500\nvision encoded rows=4\naudit vit_ms=3.000\n";
+    require(stage_timings(hit).contains("vit_ms=N/A") && stage_timings(miss).contains("media_ms=3.500000"));
+    for (const auto& bad : {hit + hit,
+                            hit + "audit vit_ms=1.000\n",
+                            miss.substr(0, miss.find("audit vit")),
+                            hit.substr(hit.find("worker")),
+                            "audit media_ms=1.000\n"s}) {
+        reject([&] { stage_timings(bad); });
+    }
+    require(visual_equivalent(true, false, false) && !visual_equivalent(false, true, false));
+    reject([] { visual_equivalent(true, false, true); });
+    reject([] { visual_equivalent(false, true, true); });
     const std::string grid = "audit visual start=5 height=2 width=3 base=5\n";
     const std::string plan = "audit input=12 delta=-3\n";
     VisualPlan valid(grid + plan);
@@ -23,6 +37,7 @@ void visual_mutations() {
     require(valid.spans != rotated.spans && valid.delta == rotated.delta);
     require(valid.offset(5) == 0 && valid.offset(11) == -3 && valid.input == 12);
     for (int i = 6; i < 11; ++i) {
+        require(valid.safe(i) == 5 && valid.offset(valid.safe(i)) == 0);
         reject([&] { valid.offset(i); });
     }
     for (auto text : {"audit input=12 delta=0\n"s,

@@ -1,0 +1,6 @@
+{
+  "transformers": "5.27.1",
+  "snapshot": "849378c8db0d4537b7c6731738147378729d8920",
+  "processor": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+  "dtype": "bfloat16"
+}

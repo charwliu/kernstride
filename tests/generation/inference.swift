@@ -314,10 +314,19 @@ struct LocalInferenceAudit {
                     let data = try Data(contentsOf:URL(fileURLWithPath:path))
                     let clip = ContentPart.video(dataURL:"data:video/mp4;base64," + data.base64EncodedString(),
                                                  intervalUs:1000000..<3000000, temporal:.paired)
-                    let sliced = try runtime.prepare(.chat(ChatRequest(input:[.message(.user,[clip])])))
+                    var clipQuery = ChatRequest(input:[.message(.user,[clip, .text("Describe the frames in chronological order.")])])
+                    clipQuery.maxOutputTokens = 24
+                    let sliced = try runtime.prepare(.chat(clipQuery))
                     guard sliced.mediaFormats.first?.intervalUs == 1000000..<3000000,
                           sliced.mediaFormats.first?.timestampsUs == [1000000,2000000] else {
                         throw InferenceError("Incorrect clip time range")
+                    }
+                    let result = try await ChatEvents.read(sliced.events(session:"video-range"))
+                    guard !result.answer.isEmpty else { throw InferenceError("Empty clip answer") }
+                    try runtime.reset(session:"video-range")
+                    let bad = ContentPart.video(dataURL:"data:video/mp4;base64,AA==")
+                    guard (try? runtime.prepare(.chat(ChatRequest(input:[.message(.user,[bad])])))) == nil else {
+                        throw InferenceError("Accepted invalid video")
                     }
                 }
                 print("Mixed image and overlapping video resources passed")

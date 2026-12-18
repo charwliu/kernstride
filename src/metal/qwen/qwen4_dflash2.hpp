@@ -151,10 +151,10 @@ private:
         return graph.tiled_q4_register(device, weight(graph, name), table, uint32_t(shape[1]));
     }
 
-    std::pair<Id, std::optional<Table>>
-    norm(MetalTensorGraphBuilder& graph, const std::string& name, Id input, uint32_t tokens) const {
+    std::pair<Id, std::optional<Table>> norm(MetalTensorGraphBuilder& graph, const std::string& name, Id input,
+                                             uint32_t tokens, bool prepare_tile = true) const {
         const auto y = graph.floats(uint64_t{tokens} * hidden);
-        if (register_tile_ && tokens == rows) {
+        if (prepare_tile && register_tile_ && tokens == rows) {
             static_assert(rows == GGUF_TABLE16_ROWS && hidden == 2048);
             return {y, graph.rms_table16_2048(input, weight(graph, name), y)};
         }
@@ -343,13 +343,33 @@ public:
     /** Append just the committed backbone rows. Context K/V do not traverse the draft's transformer layers. */
     void append(MetalTensorGraphBuilder& graph, MetalMatvec& device, Id capture, Id first, uint32_t tokens,
                 std::optional<Id> committed, graph::Binding status) const {
-        const auto projected = project(graph, device, "fc.weight", capture, tokens, status);
-        const auto [x, table] = norm(graph, "hidden_norm.weight", projected, tokens);
+        // Committed history must use the scalar consume reduction, even in a
+        // verification batch. Register tiles change both FC and KV rounding.
+        const auto context_projection =
+            [&](const std::string& name, Id input, unsigned in, unsigned out, std::optional<Table> prepared = {}) {
+                if (!committed) {
+                    return project(graph, device, name, input, tokens, status, out == hidden ? 1 : 2, true, prepared);
+                }
+                const auto y = graph.floats(uint64_t{tokens} * out);
+                graph.affine_matmul(weight(graph, name),
+                                    graph.read(input),
+                                    graph.write(y),
+                                    status,
+                                    out,
+                                    in,
+                                    tokens,
+                                    false,
+                                    AffineMath::bf16_consume);
+                return graph.round_bf16(y);
+            };
+        const auto projected = context_projection("fc.weight", capture, hidden * depth, hidden);
+        const auto [x, table] = norm(graph, "hidden_norm.weight", projected, tokens, !committed);
         const auto phases = tiled_rotary(graph, first, tokens);
-        const bool parallel = table && committed;
-        const auto begin = graph.description.nodes.size();
-        const auto store = [&](uint32_t layer, Id kv, Id gain) {
-            graph.kernel(parallel ? "tensor_tiled_draft_context_bf16" : "tensor_tiled_draft_context",
+        for (uint32_t layer = 0; layer < depth; ++layer) {
+            const auto p = std::format("layers.{}.self_attn.", layer);
+            const auto gain = weight(graph, p + "k_norm.weight");
+            const auto kv = context_projection(p + "kv_proj.weight", x, hidden, 2 * kv_width, table);
+            graph.kernel("tensor_tiled_draft_context",
                          {kv_heads, tokens, 1},
                          256,
                          {graph.read(kv),
@@ -360,29 +380,6 @@ public:
                           graph.update(cache_[layer].key),
                           graph.update(cache_[layer].value)},
                          {graph.arg(7, std::array{capacity_, tokens, uint32_t(committed.has_value()), 0u})});
-        };
-        // Keep all five outputs live until the projection wave is complete.
-        // The context kernel reads BF16 directly, without an FP32 staging copy.
-        std::array<Id, depth> outputs{}, gains{};
-        for (uint32_t layer = 0; layer < depth; ++layer) {
-            const auto p = std::format("layers.{}.self_attn.", layer);
-            gains[layer] = weight(graph, p + "k_norm.weight");
-            if (parallel) {
-                outputs[layer] =
-                    graph.tiled_q4_register(device, weight(graph, p + "kv_proj.weight"), *table, 2 * kv_width);
-            } else {
-                store(layer,
-                      project(graph, device, p + "kv_proj.weight", x, tokens, status, 2, true, table),
-                      gains[layer]);
-            }
-        }
-        if (parallel) {
-            for (uint32_t layer = 0; layer < depth; ++layer) {
-                store(layer, outputs[layer], gains[layer]);
-            }
-            for (size_t i = begin; i < graph.description.nodes.size(); ++i) {
-                std::get<graph::Kernel>(graph.description.nodes[i].operation).concurrent = true;
-            }
         }
     }
 

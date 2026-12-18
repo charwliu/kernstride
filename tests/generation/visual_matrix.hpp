@@ -13,7 +13,8 @@ struct VisualInput {
     A parts;
     bool video = false;
     int target = 0;
-    S follow;
+    S follow, assistant;
+    int prefix = 0;
 };
 // Disconnect after the first published text delta. The server must retire the
 // interrupted worker before the next request can consume a snapshot.
@@ -77,7 +78,7 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     }
     A history{O{{"role", "user"}, {"content", content}}};
     if (!item.follow.empty()) {
-        history.emplace_back(O{{"role", "assistant"}, {"content", "Acknowledged."}});
+        history.emplace_back(O{{"role", "assistant"}, {"content", item.assistant}});
         history.emplace_back(O{{"role", "user"}, {"content", item.follow}});
     }
     const int budget = sample ? 6 : 32;
@@ -86,6 +87,9 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
            {"stream", stream},
            {chat ? "max_tokens" : "max_output_tokens", budget},
            {chat ? "messages" : "input", history}};
+    if (export_matrix) {
+        body["instructions"] = "Reasoning effort is set to off.";
+    }
     auto offset = fs::file_size(logfile);
     S request_id;
     auto response = post("http://" + host + endpoint, serialize(body), 200, stream, &request_id);
@@ -129,22 +133,27 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     if (expected == "cold") {
         check(cached == 0, "cold cursor");
     }
-    if (!item.follow.empty()) {
-        check(cached > 0, "append/fork prefix not reused");
+    if (!item.follow.empty() && expected.empty()) {
+        check(cached == item.prefix && item.prefix > 0, "wrong longest reusable image prefix");
     }
-    bool crossed = false;
+    if (item.name == "start16k") {
+        check(plan.spans.front().start == 16384, "16K start");
+    }
+    if (item.name == "end16k") {
+        check(plan.spans.front().end == 16384, "16K end");
+    }
     r.spans = plan.spans;
-    for (auto span : plan.spans) {
-        if (span.start < 16384 && span.end > 16384) {
-            crossed = true;
-            if (item.name == "cut16k" && expected == "cold") {
-                check(log.contains("prefix published tokens=" + std::to_string(span.start) + " ") &&
-                          !log.contains("prefix published tokens=16384 "),
-                      "unsafe periodic snapshot");
-            }
+    if (item.name.ends_with("16k")) {
+        if (item.name == "cut16k") {
+            check(plan.safe(16384) < 16384, "missing visual crossing");
+        }
+        if (expected == "cold") {
+            const auto target = plan.safe(16384);
+            check(log.contains("prefix published tokens=" + std::to_string(target) + " ") &&
+                      (target == 16384 || !log.contains("prefix published tokens=16384 ")),
+                  "unsafe periodic snapshot");
         }
     }
-    check(item.name != "cut16k" || crossed, "missing visual crossing");
     const std::regex row("fp32 ([0-9a-f]{64}) top1=([0-9]+)");
     for (std::sregex_iterator i(log.begin(), log.end(), row), end; i != end; ++i) {
         r.hashes.push_back((*i)[1].str());
@@ -171,7 +180,7 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     for (std::sregex_iterator it(log.begin(), log.end(), boundary), end; it != end; ++it) {
         const int cursor = std::stoi((*it)[1]);
         check(last < 0 ? cursor == cached : cursor > last, "nonmonotone commit");
-        check(std::stoi((*it)[2]) == plan.offset(cursor), "boundary delta");
+        check(std::stoi((*it)[2]) == plan.offset(last < 0 ? cursor : plan.safe(cursor)), "boundary delta");
         last = cursor;
     }
     check(last == r.input + int(pos) - 1, "final commit");
@@ -179,13 +188,73 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     auto details = usage.is_null() ? nullptr : &usage.at(chat ? "completion_tokens_details" : "output_tokens_details");
     auto summary = audit::visual_rounds(
         log, sample ? "sample" : mode, sample ? 0 : width, r.ids.size(), r.stop == "stop", details);
-    for (auto key : {"media_ms", "vit_ms", "suffix_prefill_ms"}) {
-        std::regex timing(S(key) + "=([0-9]+[.][0-9]+)");
-        double total = 0;
-        for (std::sregex_iterator it(log.begin(), log.end(), timing), end; it != end; ++it) {
-            total += std::stod((*it)[1]);
+    summary += audit::stage_timings(log);
+    const std::regex config("audit config (mode=([a-z0-9]+) kv=(bf16|int8) rows=([0-9]+) prefill=[0-9]+ overlap=[01] "
+                            "ram=[0-9]+ disk=[0-9]+ feature_ram=[0-9]+ feature_disk=[0-9]+)\n");
+    check(std::regex_search(log, match, config) && match[2] == mode && match[3] == "bf16" &&
+              (mode != "dflash2" || std::stoi(match[4]) == width),
+          "wrong visual configuration");
+    summary += " " + match[1].str();
+    int visual = 0;
+    for (const auto& span : plan.spans) {
+        visual += span.end - span.start;
+    }
+    int frames = 0;
+    const std::regex video("audit video times=(\\[[^\n]+?\\]) slots=(\\[[^\n]+?\\]) overlap=([01])");
+    A videos;
+    for (std::sregex_iterator it(log.begin(), log.end(), video), end; it != end; ++it) {
+        auto times = j::parse((*it)[1].str()).as_array();
+        auto slots = j::parse((*it)[2].str()).as_array();
+        check(times.size() == slots.size() && !times.empty(), "video sampling plan");
+        int n = int(times.size());
+        check((*it)[3] == "0" || n % 2 == 1, "unpaired overlap slots");
+        frames += (*it)[3] == "1" ? (n + 1) / 2 : n;
+        videos.emplace_back(O{{"times_us", times}, {"slots", slots}});
+    }
+    check((frames > 0) == item.video, "missing video sampling plan");
+    summary += " sampled_frames=" + std::to_string(frames) + " visual_tokens=" + std::to_string(visual);
+    if (!stream && !chat && !sample) {
+        A grids;
+        for (const auto& span : plan.spans) {
+            grids.emplace_back(A{span.start, span.height, span.width});
         }
-        summary += " " + S(key) + "=" + std::to_string(total);
+        O manifest{{"run", label},
+                   {"case", item.name},
+                   {"output", r.output},
+                   {"stop", r.stop},
+                   {"input", r.input},
+                   {"frames", frames},
+                   {"videos", videos},
+                   {"visual_tokens", visual},
+                   {"grid", grids},
+                   {"config", match[1].str()}};
+        if (export_matrix) {
+            check(fs::file_size(root / "output.f32") == r.ids.size() * audit::vocabulary * sizeof(float),
+                  "visual reference logits extent");
+            check(fs::file_size(root / "prompt.u32") == size_t(r.input) * sizeof(uint32_t),
+                  "visual reference prompt extent");
+            A tokens;
+            for (auto id : r.ids) {
+                tokens.emplace_back(id);
+            }
+            manifest["tokens"] = tokens;
+            manifest["delta"] = plan.delta;
+            manifest["weights"] = j::parse(read(root / "model-audit.json")).at("manifest").at("files");
+            const auto destination = fs::path(std::getenv("KS_MATRIX_EXPORT")) / item.name;
+            check(fs::create_directory(destination), "fresh export directory");
+            auto copy = [&](const S& name) {
+                fs::copy_file(root / name, destination / name);
+                fs::remove(root / name);
+            };
+            copy("prompt.u32");
+            for (size_t i = 0; i < plan.spans.size(); ++i) {
+                copy(std::to_string(i) + ".bf16");
+                copy(std::to_string(i) + ".f32");
+            }
+            fs::copy_file(root / "output.f32", destination / "output.f32");
+            atomic(destination / "manifest.json", serialize(manifest));
+        }
+        std::cout << "manifest " << serialize(manifest) << std::endl;
     }
     if (log.contains("vision encoded rows=")) summary += " feature=encoded";
     if (log.contains("vision hit rows=")) summary += " feature=ram";
@@ -221,6 +290,7 @@ bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool 
     const size_t comparable = std::min(rows, common + 1);
     double peak = 0, sum = 0;
     bool identical = true;
+    size_t matched = 0;
     std::ifstream left(a.logits, std::ios::binary), right(b.logits, std::ios::binary);
     std::vector<float> x(audit::vocabulary), y(audit::vocabulary);
     // Validate even the divergent suffix, but compare only rows with identical history.
@@ -232,6 +302,7 @@ bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool 
             read_visual_row(right, y, b, i);
         }
         if (i >= comparable) continue;
+        matched += a.ids[i] == b.ids[i];
         identical &= std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
         for (size_t j = 0; j < x.size(); ++j) {
             const double d = std::abs(double(x[j]) - y[j]);
@@ -246,16 +317,21 @@ bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool 
         check(a.positions == b.positions, "state positions differ: " + name);
     }
     std::cout << name << " tokens=" << tokens << " bits=" << bits << " first_fork=" << (a.ids == b.ids ? 0 : common + 1)
-              << " same_history_rows=" << comparable << " max_abs=" << peak
+              << " top1_matches=" << matched << " same_history_rows=" << comparable << " max_abs=" << peak
               << " rmse=" << std::sqrt(sum / (comparable * x.size())) << std::endl;
-    check(!exact || (tokens && bits), "cache replay mismatch " + name);
-    return tokens && bits;
+
+    return audit::visual_equivalent(tokens, bits, exact);
 }
 void visual_matrix(const char* const* argv, bool full) {
     auto image = [](const S& file) {
         return O{{"type", "input_image"}, {"image_url", "data:image/png;base64," + base64(read(file), false)}};
     };
     O a = image(argv[4]), b = image(argv[5]), c = image(argv[6]);
+    if (export_matrix) {
+        for (auto* image : {&a, &b, &c}) {
+            (*image)["detail"] = "original";
+        }
+    }
     O clip{{"type", "input_video"}, {"video_data", "data:video/mp4;base64," + base64(read(argv[7]), false)}};
     O question{{"type", "input_text"}, {"text", "Read all visible codes in order. Return only the codes."}};
     std::vector<VisualInput> samples{{"image", {a, question}}, {"video", {clip, question}, true}};
@@ -267,6 +343,26 @@ void visual_matrix(const char* const* argv, bool full) {
         samples.push_back({"fork", {a, question}, false, 0, "Repeat it in lowercase."});
     }
     check(setenv("KS_VISION_AUDIT_DIR", root.c_str(), 1) == 0, "visual audit directory");
+    if (export_matrix) {
+        const char* output = std::getenv("KS_MATRIX_EXPORT");
+        check(output && *output && fs::create_directory(output), "set KS_MATRIX_EXPORT to a fresh output path");
+        fs::permissions(output, fs::perms::owner_all);
+        mode = "native";
+        Server server(0, 0);
+        clip["temporal_mode"] = "paired";
+        samples.push_back({"paired", {clip, question}, true});
+        samples.push_back({"frames", {a, b, c, question}});
+        for (const auto& item : samples) {
+            auto run = run_visual(item, "export", false, false, "cold", 0);
+            std::ifstream file(run.logits, std::ios::binary);
+            std::vector<float> row(audit::vocabulary);
+            for (size_t i = 0; i < run.ids.size(); ++i) {
+                read_visual_row(file, row, run, i);
+            }
+            fs::remove(run.logits);
+        }
+        return;
+    }
     std::map<S, VisualRun> baseline;
     bool equal = true;
     const char* filter = std::getenv("KS_MATRIX_WIDTH");
@@ -274,30 +370,52 @@ void visual_matrix(const char* const* argv, bool full) {
     check(selected == "all" || selected == "0" || selected == "2" || selected == "4" || selected == "8" ||
               selected == "16",
           "invalid KS_MATRIX_WIDTH");
-    for (int width : {0, 2, 4, 8, 16}) {
+    for (int configured : {0, 2, 4, 8, 16, -1}) {
+        if (configured < 0 && (!full || long_matrix || selected != "all")) {
+            continue;
+        }
+        // Keep the documented default independent of the implementation constant.
+        const int width = configured < 0 ? 8 : configured;
         if (width && selected != "all" && selected != std::to_string(width)) {
             continue;
         }
         mode = width == 0 ? "native" : width == 2 ? "mtp" : "dflash2";
-        const S label = mode + "-" + std::to_string(width);
+        const S label = mode + "-" + (configured < 0 ? "default" : std::to_string(width));
         std::map<S, VisualRun> cold;
         {
-            Server server(long_matrix ? 4096 : full ? 2048 : 512, width);
+            Server server(long_matrix ? 4096 : full ? 2048 : 512, configured);
             if (long_matrix && !width) {
                 auto calibration = run_visual(samples.front(), "calibrate", false, false, "cold", width);
                 samples.clear();
-                for (int target : {16384 + 48, 131072 - 32}) {
+                const auto span = calibration.spans.front();
+                for (auto [name, target] :
+                     std::vector<std::pair<S, int>>{{"start16k", 16384 + calibration.input - span.start},
+                                                    {"cut16k", 16384 + calibration.input - (span.start + span.end) / 2},
+                                                    {"end16k", 16384 + calibration.input - span.end},
+                                                    {"end128k", 131072 - 32}}) {
                     S padding;
                     for (int j = 0; j < target - calibration.input; ++j) {
-                        padding += target < 20000 ? " x" : " y";
+                        padding += name == "start16k" ? " z" : name == "end16k" ? " a" : target < 20000 ? " x" : " y";
                     }
-                    samples.push_back({target < 20000 ? "cut16k" : "end128k",
-                                       {O{{"type", "input_text"}, {"text", padding}}, a, question},
-                                       false,
-                                       target});
+                    A parts{O{{"type", "input_text"}, {"text", padding}}, a, question};
+                    if (name.ends_with("16k")) {
+                        // A periodic snapshot needs at least 2048 remaining tokens.
+                        S tail;
+                        for (int i = 0; i < 2048; ++i) {
+                            tail += " b";
+                        }
+                        parts.emplace_back(O{{"type", "input_text"}, {"text", tail}});
+                        target += 2048;
+                    }
+                    samples.push_back({name, parts, false, target});
                 }
             }
             for (auto& item : samples) {
+                if (!item.follow.empty()) {
+                    item.assistant = baseline.at("image").output;
+                    check(!item.assistant.empty(), "missing generated image reply");
+                    item.prefix = cold.at("image").input - 1;
+                }
                 auto run = run_visual(item, label, false, false, item.follow.empty() ? "cold" : "", width);
                 if (!width) {
                     baseline[item.name] = run;
@@ -327,7 +445,7 @@ void visual_matrix(const char* const* argv, bool full) {
             }
         }
         if (full) {
-            Server server(0, width);
+            Server server(0, configured);
             for (auto& item : samples) {
                 auto replay = run_visual(item, label + "-ssd", false, !item.video, "ssd", width);
                 compare_visual(cold.at(item.name), replay, label + "/ssd/" + item.name, true);

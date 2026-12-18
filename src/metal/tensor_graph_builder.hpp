@@ -26,7 +26,8 @@ namespace engine::gpu::detail {
 
 enum class AffineMath {
     fp32_ordered,
-    bf16_simd_mma
+    bf16_simd_mma,
+    bf16_consume // Match a single-token projection even when several rows are submitted.
 };
 enum class TopKMath {
     f32,
@@ -1227,9 +1228,9 @@ public:
                                  affine.format,
                                  0u,
                                  static_cast<uint32_t>(scaled_silu)};
-        const bool mma = math == AffineMath::bf16_simd_mma;
-        const bool registers =
-            mma && !scaled_silu && supports_affine_register_tile(weights, rows, columns, tokens, prefer_register);
+        const bool mma = math == AffineMath::bf16_simd_mma || math == AffineMath::bf16_consume;
+        const bool registers = math == AffineMath::bf16_simd_mma && !scaled_silu &&
+                               supports_affine_register_tile(weights, rows, columns, tokens, prefer_register);
         require(!round_register_output || registers,
                 ErrorCode::invalid_argument,
                 "Metal affine BF16-rounded output requires the register tile");

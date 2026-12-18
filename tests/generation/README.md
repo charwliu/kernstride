@@ -96,6 +96,18 @@ cmake --build build-release --target ks_qwen4_prefix_audit
 
 原生 [降维投影](../../src/metal/tensor_tiled_affine.metal) 的 `EpHyperLow` 在乘 0.25 并计算 SiLU 前先舍入至 BF16。MLX 融合核直接对 FP32 归约结果做缩放与 SiLU。单独补入这次舍入能解释绝大部分低秩差异，但仍有每步两个元素不同。该实验针对指定融合核，无法确定历史服务是否采用相同分派，也不足以归因最终词元变化。保留原生数学路径和原始参考样本。
 
+### 剩余两个降维通道
+
+对齐 SiLU 指数函数后，差异仍存在。使用同一 BF16 输入，将第 0 层 Q8 权重按组解码为 `code × scale + bias`，分别保留 FP32 与先舍入到 FP16，在 CPU 用双精度重算点积。两路均在除以 4 前及 SiLU 后舍入至 BF16。前者复现补入 BF16 舍入的 MLX，后者复现[原生列投影](../../src/metal/kernels/gguf_column_tile.h)的半精度解码权重。两种预填充方式及三个步骤的各 256 个输出均匹配各自对照。
+
+| 步 | 差异通道（从 0 起） | 仿射点积 | 权重先舍入至 FP16 的点积 |
+|---|---|---|---|
+| 62 | 7、55 | −6.798543、−19.811254 | −6.796419、−19.813135 |
+| 92 | 163、186 | −10.219024、−17.562238 | −10.218173、−17.563739 |
+| 93 | 12、135 | −26.063948、−17.561877 | −26.061648、−17.563188 |
+
+六个点积均跨过 BF16 舍入中点。回归测试固定这些点积及两侧的激活结果，覆盖舍入边界。该结论只解释降维输出，未证明最终 top‑1 的唯一原因。
+
 ## 视觉状态与恢复回归
 
 ```sh
@@ -108,8 +120,48 @@ done
 build-release/ks_metal_tensor_tests build-release/matvec.metallib
 ```
 
-`--visual-state` 使用 5 个文本词元后的 2×3 合并网格与合成视觉特征。宽度 2 使用 MTP，其余宽度使用 DFlash2。连续运行 8 轮，至少一轮拒绝候选，再推进两步。重置后按相同树宽回放，检查所有候选、父节点、接受路径、完整 logits 和状态摘要。再按已提交历史逐词回放，逐位置检查完整 FP32 logits，在每轮边界检查主干 KV、卷积、活动递归状态、PLE 和 MTP 前一残差。DFlash2 另检查每次提交范围外的草稿 K/V 槽保持不变。同宽恢复要求完整草稿缓存逐位一致。不同分派下逐词和树验证的草稿缓存按不同块数单列，该指标不代表主干输出分叉。
+`--visual-state` 使用 5 个文本词元后的 2×3 合并网格与合成视觉特征。宽度 2 使用 MTP，其余宽度使用 DFlash2。连续运行 8 轮，至少一轮拒绝候选，再推进两步。重置后按相同树宽回放，检查所有候选、父节点、接受路径、完整 logits 和状态摘要。再按已提交历史逐词回放，逐位置检查完整 FP32 logits，在每轮边界检查主干 KV、卷积、活动递归状态、PLE 和 MTP 前一残差。DFlash2 另检查每次提交范围外的草稿 K/V 槽保持不变。同宽恢复要求完整草稿缓存逐位一致。树验证提交的 FC 与 K/V 投影采用和逐词消费一致的 BF16 MMA 归约，逐词回放也要求草稿缓存逐位一致。只替换其中一个投影时，4 行样本仍有 80/80 个块次不同。两处同时替换后，4、8、16 行分别为 0/80。
 
 `--checkpoint` 在原有两步逐词恢复对照之外，于仍有生成空间的边界各执行一次恢复前后验证，要求所有候选的完整 logits 和树结构逐位一致。`ks_metal_tensor_tests` 直接向接受核输入不同兄弟顺序、拒绝及部分接受的树，同时核对输出、提交路径、未使用行和 GDN 掩码。
 
 完整视觉矩阵还会在图像 Responses 端点运行流式对照，在 Chat 端点验证非零温度逐词采样，取消后重新请求同一图像并比较冷算。采样词元可不同于完整 FP32 行的 argmax。日志中的 `media_ms` 合计两阶段媒体解析与解码预处理调用，包含缓存查询，`vit_ms` 是视觉编码调用的墙钟时间，`suffix_prefill_ms` 只计尚需填充的后缀。各阶段可能包含在首词延迟中，不能重复相加。
+
+## 视觉内容、处理器与语言参考
+
+`--matrix-full` 额外启动一次未指定 `--verify-rows` 的 DFlash2 服务，检查默认 8 行。追加和分叉沿用本轮基准生成的助手正文，核对原图的 P−1 快照。各请求报告实际采样帧数、视觉词元数、总输入、验证宽度、KV、预填充及缓存配置。阶段未执行显示 `N/A`，应有计时记录缺失则失败。跨宽度报告相同历史上的完整 FP32 误差和 top‑1 命中数，贪心一致性检查覆盖 ID、正文和停止原因。同配置回放仍要求所有位相同。
+
+`--matrix-long` 让 16K 分别落在段首、内部和段末，保留至少 2048 个后续词元以触发周期发布。长矩阵为测试服务设置 20 GiB 单请求写入预算和 24 GiB 前缀磁盘配额，使 128K 的周期快照与最终快照可以同时落盘。聊天模板通常在媒体之后添加文本，因此 P−1 的三个位置由 `--visual-state` 直接构造，验证安全边界、禁止段内保存、恢复后末行只消费一次及完整 logits。损坏位置偏移、网格或草稿块布局后要求拒绝，再用完好快照恢复。
+
+### 离线与实机步骤
+
+需要 NumPy、Pillow 11 以上和带 libx264 的 FFmpeg。使用新目录以避免复用残留产物。导出目录包含原始输入和模型结果，仅对测试夹具使用。为对齐固定处理器，导出请求显式加入关闭推理的系统指令，图像使用原始尺寸。常规缓存矩阵仍采用默认请求。
+
+```sh
+T=tests/generation
+B=build-release
+python3 "$T/visual_reference_test.py"
+python3 "$T/visual_reference.py" "$WORK/ocr"
+python3 "$T/visual_cli.py" "$B/kernstride" "$MODEL" "$WORK/ocr/ABC"
+for sample in ABC AABBCC; do
+  f="$WORK/ocr/$sample"
+  n=2
+  k=3
+  if [ "$sample" = AABBCC ]; then n=3; k=5; fi
+  KS_MATRIX_EXPORT="$f/native" "$B/ks_server_audit" "$B/kernstride" "$MODEL" --matrix-export \
+    "$f/1.png" "$f/$n.png" "$f/$k.png" "$f/clip.mp4" || exit 1
+done
+```
+
+每秒一帧。按顺序保存源文字，检查 FFmpeg 解码像素及原生 BF16 patch 的两个时间槽，包括尾帧补齐。三张图取各文字首次出现的帧。视频按完整源帧序列判分，重复帧也必须读出。逐项列出漏读、额外读出和错序，内容不符返回失败。独立运行 `video_worker.py` 验证 4×4 patch 网格的成对、重叠和仅改变时间戳的输入。
+
+使用 [固定版本](fixtures/qwen4_visual_versions.json) 的官方 BF16 快照、Transformers 5.27.1、PyTorch、torchvision 和 tiktoken。只从本机快照加载已核对哈希的处理器代码。下例仅测量视觉阶段，输出误差不具有阈值验收结论。检查输入词元、时间槽、时间戳、网格、三轴位置及偏移。原生三轴值由已校验的网格重建，设备实际输入由图内审计另外检查。
+
+```sh
+for f in "$WORK/ocr/ABC" "$WORK/ocr/AABBCC"; do
+  python3 "$T/visual_upstream.py" "$BF16" "$f" "$f/vision" --vision-only || exit 1
+  python3 "$T/visual_reference.py" "$f/native" --expected "$f/expected.json" \
+    --reference "$f/vision" --measure-vision --pins "$T/fixtures/qwen4_visual_versions.json"
+done
+```
+
+完整参考使用 `visual_upstream.py BF16 FIXTURE OUT --native NATIVE --limits LIMITS.json`，再运行上述比较器并去掉 `--measure-vision`。先单独贪心生成，再用固定的原生续写历史计算提示末行及后续完整 logits。要求基座权重文件 SHA-256 一致。量化语言模型导出不可代替同权重 BF16 对照。阈值文件按 `image`、`video`、`paired`、`frames` 分组，每组为 `patches`、`features`、`logits` 分别给出 `max_abs` 和 `rmse` 的有限非负数值上限。缺失阈值、非有限值、离散项不一致均拒绝。不得据被测结果反推阈值。

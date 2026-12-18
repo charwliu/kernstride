@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (uploaded > 0 if flag == "1" else uploaded == 0), (flag, uploaded)
     sparse = base / "sparse.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=1:duration=3", "-c:v", "libx264", sparse)
+    planes = {}
     for mode, slots in [("auto", [0, 1, 1, 2, 2]), ("paired", [0, 1, 2])]:
         # Each decode owns its patch paths and creates them exclusively.
         clip = base / f"{mode}.mp4"
@@ -61,6 +62,26 @@ with tempfile.TemporaryDirectory() as tmp:
         plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
         assert plan[3] == (mode == "auto") and plan[4] == slots and plan[10] == 3, plan
         assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+        decoded = []
+        for group in range((len(slots)+1)//2):
+            data = Path(f"{clip}.patches.{group}").read_bytes()
+            # Each of 16 patches holds two RGB BF16 planes of 16x16 pixels.
+            assert len(data) >= 16*3072
+            for offset in (0, 1536):
+                decoded.append(b"".join(data[k+offset:k+offset+1536] for k in range(0, 16*3072, 3072)))
+        planes[mode] = decoded
+    a, b, c, pad = planes["paired"]
+    assert len({a, b, c}) == 3 and c == pad
+    assert planes["auto"] == [a, b, b, c, c, c]
+    # Remux the same coded frames with different PTS. Pixel digests must stay
+    # reusable while the language template receives different time markers.
+    shifted = base / "shifted.mp4"
+    run("ffmpeg", "-loglevel", "error", "-itsscale", "1.5", "-i", sparse, "-c", "copy", shifted)
+    args = [shifted, "video", "0", "-1", "paired"]
+    plan = json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout)
+    assert plan[2] == [0, 1500000, 3000000], plan
+    for i in range(2):
+        assert Path(f"{shifted}.patches.{i}").read_bytes() == Path(f"{base}/paired.mp4.patches.{i}").read_bytes()
     sdr = base / "anamorphic.mp4"
     run(*source, "-vf", "setsar=3/2", "-c:v", "libx264", "-g", "5", "-sc_threshold", "0", sdr)
     verify(sdr, [192, 96], "sdr-v1")

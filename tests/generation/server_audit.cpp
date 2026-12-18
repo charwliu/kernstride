@@ -18,6 +18,7 @@ int port;
 bool images;
 bool verification;
 bool long_matrix = false;
+bool export_matrix = false;
 pid_t start(std::vector<S> args) {
     args.insert(args.begin(), exe);
     std::vector<char*> av;
@@ -48,9 +49,21 @@ void cli(std::vector<S> args) {
 struct Server {
     pid_t pid;
     Server(int ram, int rows, int memory = 0) {
-        std::vector<S> args{
-            "serve", "--video", "--sessions", "1", "--cache-ram-mib", std::to_string(ram), "--cache-ssd-mib",
-            verification ? "0" : long_matrix ? "16384" : "4096"};
+        std::vector<S> args{"serve",
+                            "--video",
+                            "--sessions",
+                            "1",
+                            "--cache-ram-mib",
+                            std::to_string(ram),
+                            "--cache-ssd-mib",
+                            verification || export_matrix ? "0"
+                            : long_matrix                 ? "24576"
+                                                          : "4096"};
+        if (long_matrix) {
+            // All seven periodic images and P-1 must fit the per-request
+            // write budget. Keep the earlier 16K test snapshots on disk too.
+            args.insert(args.end(), {"--cache-write-mib", "20480"});
+        }
         if (memory) {
             args.insert(args.end(), {"--memory-mib", std::to_string(memory)});
         }
@@ -58,7 +71,7 @@ struct Server {
         if (mode != "native") {
             args.push_back("--" + mode);
         }
-        if (mode == "dflash2") {
+        if (mode == "dflash2" && rows > 0) {
             args.insert(args.end(), {"--verify-rows", std::to_string(rows)});
         }
         if (verification) {
@@ -163,12 +176,14 @@ Record ask(S sample, S origin, S feature = {}) {
 } // namespace
 int main(int argc, char** argv) {
     long_matrix = argc == 8 && S(argv[3]) == "--matrix-long";
-    const bool matrix = argc == 8 && (S(argv[3]) == "--matrix" || S(argv[3]) == "--matrix-full" || long_matrix);
+    export_matrix = argc == 8 && S(argv[3]) == "--matrix-export";
+    const bool matrix =
+        argc == 8 && (S(argv[3]) == "--matrix" || S(argv[3]) == "--matrix-full" || long_matrix || export_matrix);
     verification = argc == 5 && S(argv[4]) == "--verification" && (S(argv[3]) == "mtp" || S(argv[3]) == "dflash2");
     if (!verification && argc != 4 && argc != 7 && argc != 8) {
-        std::cerr
-            << "ks_server_audit EXE MODEL_DIR native|mtp|dflash2 [a.png b.png clip.mp4 [ROWS] | --verification]\n"
-            << "ks_server_audit EXE MODEL_DIR --matrix|--matrix-full|--matrix-long a.png b.png c.png clip.mp4\n";
+        std::cerr << "ks_server_audit EXE MODEL_DIR native|mtp|dflash2 [a.png b.png clip.mp4 [ROWS] | --verification]\n"
+                  << "ks_server_audit EXE MODEL_DIR --matrix|--matrix-full|--matrix-long|--matrix-export a.png b.png "
+                     "c.png clip.mp4\n";
         return 2;
     }
     Temp temp;
@@ -183,6 +198,10 @@ int main(int argc, char** argv) {
         setenv("KERNSTRIDE_HOST", host.c_str(), 1);
         setenv("KERNSTRIDE_HOME", root.c_str(), 1);
         audit::configure_visual_audit(verification);
+        unsetenv("KS_VISION_EXPORT");
+        if (export_matrix) {
+            check(!setenv("KS_VISION_EXPORT", "1", 1), "enable visual export");
+        }
         unsetenv("KERNSTRIDE_API_KEY");
         int rows = argc == 8 && !matrix ? std::stoi(argv[7]) : 8;
         auto spec = root / "Modelfile";

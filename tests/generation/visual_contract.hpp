@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <regex>
 #include <sstream>
 #include <vector>
@@ -37,6 +38,14 @@ struct VisualPlan {
         }
         require(input > 0);
     }
+    int safe(int cursor) const {
+        for (const auto& span : spans) {
+            if (span.start < cursor && cursor < span.end) {
+                return span.start;
+            }
+        }
+        return cursor;
+    }
     int offset(int cursor) const {
         int result = 0;
         for (auto s : spans) {
@@ -49,6 +58,30 @@ struct VisualPlan {
         return result;
     }
 };
+
+inline std::string stage_timings(const std::string& log) {
+    const bool encoded = log.contains("vision encoded rows=");
+    std::string report;
+    for (const auto* key : {"media_ms", "vit_ms", "suffix_prefill_ms"}) {
+        const std::regex timing(std::string("(?:^|[ \n])") + key + "=([0-9]+[.][0-9]+)(?=[ \n]|$)");
+        int count = 0;
+        double total = 0;
+        for (std::sregex_iterator it(log.begin(), log.end(), timing), end; it != end; ++it) {
+            total += std::stod((*it)[1]);
+            ++count;
+        }
+        const std::string name(key);
+        const int expected = name == "media_ms" ? 1 + encoded : name == "vit_ms" ? int(encoded) : 1;
+        require(count == expected && std::isfinite(total));
+        report += " " + name + "=" + (count ? std::to_string(total) : "N/A");
+    }
+    return report;
+}
+
+inline bool visual_equivalent(bool tokens, bool bits, bool exact) {
+    require(!exact || (tokens && bits));
+    return tokens;
+}
 
 inline void visual_accounting(const Responses& response, bool chat, const std::string& log, int input, int cached,
                               int tokens, int budget, bool stopped, const std::string& request) {

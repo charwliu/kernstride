@@ -260,6 +260,38 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
     for (size_t i = 0; i < span.features.size(); ++i) {
         span.features[i] = float(int(i % 257) - 128) / 1024;
     }
+    // A chat template normally appends text. Exercise held-back visual
+    // rows directly so that the head can also fall inside a grid.
+    for (uint32_t cursor : {5u, 8u, 11u}) {
+        const auto safe = cursor == 8 ? span.start : cursor;
+        std::vector<uint32_t> prompt(cursor + 1, 123);
+        auto replay = [&](bool restore) {
+            take(session.reset());
+            take(session.set_visual_inputs({span}));
+            const auto prefix = std::span(prompt).first(safe);
+            take(session.consume_prefix(prefix));
+            if (restore) {
+                auto saved = take(session.checkpoint());
+                take(session.reset());
+                take(session.restore(prefix, saved));
+                take(session.set_visual_inputs({span}));
+            }
+            if (safe < cursor) {
+                take(session.consume_prefix(std::span(prompt).subspan(safe, cursor - safe)));
+                require(!session.checkpoint(), ErrorCode::numerical, "published interior visual state");
+            }
+            const auto result = take(session.consume(prompt.back(), true));
+            require(result.next_position == prompt.size() && result.logits.size() == vocabulary,
+                    ErrorCode::numerical,
+                    "held-back visual head");
+            return result.logits;
+        };
+        const auto cold = replay(false), warm = replay(true);
+        require(!std::memcmp(cold.data(), warm.data(), cold.size() * sizeof(float)),
+                ErrorCode::numerical,
+                "visual head replay");
+    }
+    take(session.reset());
     take(session.set_visual_inputs({span}));
     std::vector<uint32_t> history(32);
     for (uint32_t i = 0; i < history.size(); ++i) {
@@ -267,7 +299,32 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
     }
     take(session.consume_prefix(history));
     uint32_t token = 123;
-    const auto state = take(session.checkpoint());
+    auto state = take(session.checkpoint());
+    auto reject_restore = [&] {
+        auto bad = session.restore(history, state);
+        require(!bad && !session.prefill_position(), ErrorCode::numerical, "invalid visual checkpoint accepted");
+    };
+    take(session.reset());
+    auto& data = state.back().data;
+    std::string_view plan(reinterpret_cast<const char*>(data.data()), data.size());
+    for (auto marker : {"-3", "2,3,"}) {
+        auto at = plan.find(marker);
+        require(at != plan.npos, ErrorCode::numerical, "missing visual manifest field");
+        if (plan[at] == '-') {
+            ++at;
+        }
+        data[at] ^= std::byte{1};
+        reject_restore();
+        data[at] ^= std::byte{1};
+    }
+    if (!mtp) {
+        auto draft = std::ranges::find_if(state, [](auto& b) { return b.name.starts_with("DFlash2 BF16 "); });
+        require(draft != state.end(), ErrorCode::numerical, "missing draft block");
+        draft->name += "!";
+        reject_restore();
+        draft->name.pop_back();
+    }
+    take(session.restore(history, state));
     struct Round {
         runtime::VerificationTrace tree;
         Fingerprints expected;
@@ -307,8 +364,7 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
     }
     take(session.reset());
     take(session.restore(history, state));
-    // Require the entire draft cache and selected tree to match with identical
-    // dispatch. A scalar projection uses a different reduction from a tree.
+    // Check the selected tree before comparing against forced scalar history.
     for (auto& [tree, expected] : rounds) {
         auto replay = verified_round(session, tree.tokens.front(), width, width);
         compare_round(tree, replay);
@@ -316,7 +372,6 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
     }
     take(session.reset());
     take(session.restore(history, state));
-    size_t draft_differences = 0;
     for (auto& [tree, expected] : rounds) {
         for (auto row : tree.accepted) {
             auto actual = take(session.consume(tree.tokens[row], true));
@@ -331,13 +386,9 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
         require(scalar.size() == expected.size(), ErrorCode::numerical, "Visual state inventory mismatch");
         for (auto& [name, digest] : expected) {
             require(scalar.contains(name), ErrorCode::numerical, "Missing visual state: " + name);
-            if (name.starts_with("DFlash2 BF16 ")) {
-                draft_differences += scalar.at(name) != digest;
-            } else {
-                require(scalar.at(name) == digest,
-                        ErrorCode::numerical,
-                        "Visual state differs: " + name + " at " + std::to_string(history.size()));
-            }
+            require(scalar.at(name) == digest,
+                    ErrorCode::numerical,
+                    "Visual state differs: " + name + " at " + std::to_string(history.size()));
         }
     }
     for (auto& logits : tail) {
@@ -349,12 +400,10 @@ void visual_state(const std::filesystem::path& model, uint32_t width) {
         token = uint32_t(std::ranges::max_element(logits) - logits.begin());
     }
     require(rejected, ErrorCode::numerical, "Missing visual rejection");
-    std::println("visual width={} fixed history={} rejected rounds={} backbone and restore bitwise OK, "
-                 "cross-width draft block differences={}",
+    std::println("visual width={} fixed history={} rejected rounds={} backbone, draft and restore bitwise OK",
                  width,
                  history.size(),
-                 rejected,
-                 draft_differences);
+                 rejected);
 }
 
 // Compare complete, finite FP32 distributions across a destructive reset, not just top-1.

@@ -886,6 +886,19 @@ struct PrefixCacheTest {
             check(cache.snapshot_at(16384, 16384, total, cache.safe_boundary(total - 1)) ==
                       (total < 18432 ? Snapshot::skip : Snapshot::periodic), "2K periodic snapshot threshold");
         }
+        for (size_t cut : {16384u, 32768u}) {
+            for (size_t before : {0u, 3u, 6u}) {
+                cache.begin_media();
+                const auto start = cut - before;
+                cache.add_media(start, 2, 3, "pixels");
+                const auto safe = before == 3 ? start : cut;
+                check(cache.safe_boundary(cut) == safe &&
+                          cache.snapshot_at(safe, cut, cut + 4096, cut + 4095) == Snapshot::periodic &&
+                          cache.snapshot_at(safe, cut, cut + 1, cache.safe_boundary(cut)) == Snapshot::final,
+                      "visual periodic and held-back cursor");
+            }
+        }
+        cache.begin_media();
         cache.add_media(16380, 2, 4, "pixels");
         check(cache.snapshot_at(16380, 16384, 16388, cache.safe_boundary(16387)) == Snapshot::final &&
                   cache.snapshot_at(16380, 16384, 16383, cache.safe_boundary(16382)) == Snapshot::final &&
@@ -913,6 +926,17 @@ struct PrefixCacheTest {
         check(plan(16388, -4, 2, 4, 'a') && !plan(16387, -4, 2, 4, 'a') &&
                   !plan(16388, -3, 2, 4, 'a') && !plan(16388, -4, 4, 2, 'a') &&
                   !plan(16388, -4, 2, 4, '0') && !plan(16388, -4, 2, 4, 'z'), "visual cursor, offset, grid and digest validation");
+        cache.begin_media();
+        cache.add_media(16380, 2, 4, "pixels");
+        cache.add_media(16390, 1, 2, "new");
+        check(cache.media_identity(16388) == previous && plan(16388, -4, 2, 4, 'a'),
+              "later replacement invalidated earlier span");
+        cache.begin_media();
+        cache.add_media(16380, 2, 4, "new");
+        cache.add_media(16390, 1, 2, "pixels");
+        check(cache.media_identity(16388) != previous && !cache.matches_plan(visual), "reordered media reused");
+        cache.begin_media();
+        cache.add_media(16380, 2, 4, "pixels");
         visual.media = previous;
         check(!plan(16388, -4, 2, 4, 'a'), "legacy visual snapshot without feature binding rejected");
         unsetenv("KS_WORKER_ID");
@@ -1544,6 +1568,13 @@ int main(int argc, char** argv) {
     auto pinned = paired.pin("a");
     pinned.verify("a");
     rejects([&] { pinned.verify("b"); });
+    const auto leased_file = paired.jobs.front().args.at(2);
+    const auto original = read(leased_file);
+    atomic(leased_file, original + "changed");
+    rejects([&] { pinned.verify("a"); });
+    expect_control([&] { paired.resolve("a"); }, 503, "invalid_request");
+    atomic(leased_file, original);
+    pinned.verify("a");
     auto& patch = paired.jobs.front().patches.front();
     patch.front() ^= 1;
     rejects([&] { pinned.verify("a"); });
@@ -1651,6 +1682,11 @@ int main(int argc, char** argv) {
         m.append(segments, O{{"type", "input_video"}, {"temporal_mode", "bad"}}, false, true);
     });
     A times{0, 100000, 200000};
+    auto key = [](bool padded, const S& planes) {
+        return ks::image_grid::feature_prefix("decoder", true, padded, 64, 64, 2, 2) + sha(planes);
+    };
+    check(key(false, "AB") != key(false, "BA") && key(false, "CC") != key(true, "CC"),
+          "order or padding missing from feature identity");
     auto id = frame_identity(times, 0, 0, 300000);
     check(id != frame_identity(A{1, 100000, 200000}, 0, 0, 300000), "rounded presentation time collision");
     check(id != frame_identity(times, 1, 0, 300000), "frame group collision");

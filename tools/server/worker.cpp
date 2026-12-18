@@ -4,6 +4,7 @@
  */
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <list>
 #include <map>
@@ -87,6 +88,14 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
     const auto tree_rows = rows ? uint32_t(std::stoul(rows)) : 8u;
     const bool audit = std::getenv("KS_VISION_AUDIT") != nullptr;
     const char* audit_root = audit ? std::getenv("KS_VISION_AUDIT_DIR") : nullptr;
+    const auto* export_flag = std::getenv("KS_VISION_EXPORT");
+    const bool export_visual = audit_root && export_flag && std::string_view(export_flag) == "1";
+    const auto dump_visual = [&](const std::string& name, std::span<const std::byte> bytes) {
+        std::ofstream stream(std::filesystem::path(audit_root) / name, std::ios::binary | std::ios::noreplace);
+        stream.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        stream.close();
+        require(bool(stream), ErrorCode::io, "Export visual reference");
+    };
     std::unique_ptr<std::FILE, decltype(&std::fclose)> audit_rows(nullptr, &std::fclose);
     const auto capture_round = std::getenv("KS_WORKER_CAPTURE") ? std::stoul(std::getenv("KS_WORKER_ROUND")) : 0ul;
     auto record = [&](std::span<const float> logits) {
@@ -258,6 +267,17 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         }
         active_media = cache.media_identity();
         if (audit_root) {
+            std::fprintf(stderr,
+                         "audit config mode=%s kv=%s rows=%u prefill=%u overlap=%d %s\n",
+                         mode.c_str(),
+                         kv.c_str(),
+                         tree_rows,
+                         prefix_width,
+                         int(std::getenv("KS_WORKER_OVERLAP") != nullptr),
+                         cache.audit_limits().c_str());
+            if (export_visual) {
+                dump_visual("prompt.u32", std::as_bytes(std::span(ids)));
+            }
             int64_t offset = 0;
             for (const auto& v : media) {
                 std::fprintf(stderr,
@@ -356,6 +376,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 require(unwrap(validation::content_sha256(patches)) == digests.array()[i].string(),
                         ErrorCode::invalid_format,
                         "Visual patch digest");
+                if (export_visual) {
+                    dump_visual(std::to_string(i) + ".bf16", patches);
+                }
             }
             if (!encoder) {
                 encoder = std::make_unique<gpu::VisionEncoder>(path);
@@ -373,6 +396,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 const auto& v = media[i];
                 require(PrefixCache::finite_features(encoded[j]), ErrorCode::numerical, "Non-finite visual features");
                 spans[i].features = std::move(encoded[j]);
+                if (export_visual) {
+                    dump_visual(std::to_string(i) + ".f32", std::as_bytes(std::span(spans[i].features)));
+                }
                 cache.save_feature(v.key, spans[i].features, writes);
                 std::fprintf(stderr, "vision encoded rows=%u video=%d padded=%d\n", v.h * v.w, v.video, v.padded);
             }

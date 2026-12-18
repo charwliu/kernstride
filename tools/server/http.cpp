@@ -583,6 +583,15 @@ namespace {
                 std::fprintf(stderr,
                              "audit media_ms=%.3f\n",
                              std::chrono::duration<double, std::milli>(AdmissionClock::now() - media_start).count());
+                for (const auto& job : r.media.jobs) {
+                    if (job.args.at(3) == "video") {
+                        std::fprintf(stderr,
+                                     "audit video times=%s slots=%s overlap=%d\n",
+                                     serialize(job.plan.at(2)).c_str(),
+                                     serialize(job.plan.at(4)).c_str(),
+                                     int(job.plan.at(3).as_bool()));
+                    }
+                }
             }
             // Cold inputs acquire their verified patch digests during the first decode.
             // Keep the original scope and previously pinned digests for activate() to verify.
