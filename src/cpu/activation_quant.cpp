@@ -41,7 +41,13 @@ namespace {
         require(std::isfinite(d), ErrorCode::numerical, "Nonfinite weight scale");
         return d;
     }
-    /** @brief 解包 K 型 6 位分组尺度和最小值。 @param b 块。 @param g 分组号。 @return 尺度、最小值。 */
+
+    /**
+     * @brief 解包 K 型 6 位分组尺度和最小值。
+     * @param b 块。
+     * @param g 分组号。
+     * @return 尺度、最小值。
+     */
     std::pair<int, int> scale_min(std::span<const std::byte> b, size_t g) {
         if (g < 4) {
             return {byte(b, 4 + g) & 63, byte(b, 8 + g) & 63};
