@@ -2,12 +2,13 @@
 # Requires an isolated -DKS_TEST_EXPERT_IO=ON build. The fixture never writes a shard.
 set -eu
 umask 077
+checker=$(dirname "$0")/audit_logits.py
 exe=$(cd "$1" && pwd)/kernstride
 model=$(cd "$2" && pwd)
 work=$(mktemp -d "${TMPDIR:?}/ks-expert-fault.XXXXXX")
 export KERNSTRIDE_HOME=$work KERNSTRIDE_HOST=127.0.0.1:${KS_TEST_PORT:-31625}
 export KS_TEST_SHORT_EXPERT_READ="$work/trigger" KS_VISION_AUDIT=1 KS_VISION_AUDIT_DIR=$work
-unset KERNSTRIDE_API_KEY
+unset KERNSTRIDE_API_KEY KS_VISION_AUDIT_BY_SLOT
 server=
 trap 'status=$?; if [ -n "$server" ]; then kill "$server" 2>/dev/null || :; wait "$server" || :; fi; if [ "$status" != 0 ]; then tail -16 "$work/log"; fi; rm -rf "$work"' EXIT
 printf 'FROM "%s"\nPARAMETER num_ctx 2048\n' "$model" >"$work/Modelfile"
@@ -35,11 +36,14 @@ rm -f "$work/output.f32" "$KS_TEST_SHORT_EXPERT_READ"
 test "$(plutil -extract sessions.0.phase raw "$work/failed")" = failed
 test "$(plutil -extract sessions.0.position raw "$work/failed")" = 0
 test "$(plutil -extract sessions.0.generation raw "$work/failed")" -gt "$(plutil -extract sessions.0.generation raw "$work/before")"
+offset=$(wc -c <"$work/log")
 test "$(request)" = 200
+python3 "$checker" "$work/log" "$offset" 4 "$work/output.f32"
 test "$(plutil -extract usage.input_tokens_details.cached_tokens raw "$work/result")" = 0
-test "$(wc -c <"$work/output.f32")" -eq $((4*248320*4))
 mv "$work/output.f32" "$work/recovered.f32"
 "$exe" clear-cache
+offset=$(wc -c <"$work/log")
 test "$(request)" = 200
+python3 "$checker" "$work/log" "$offset" 4 "$work/output.f32"
 cmp "$work/recovered.f32" "$work/output.f32"
 echo 'Layer 20 short read discarded the generation, no bad prefix, recovered logits identical'

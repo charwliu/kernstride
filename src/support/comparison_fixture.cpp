@@ -5,8 +5,10 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <tuple>
 #include "kernstride/quant.hpp"
@@ -199,7 +201,7 @@ namespace {
         if (point.kind == CheckKind::ple) {
             fields(meta, {"previous_ids", "cursor"});
             const auto& ids = meta.at("previous_ids").array();
-            require(point.layer && meta.at("cursor").u64() == point.position % 9 &&
+            require(point.layer == 1 && meta.at("cursor").u64() == point.position % 9 &&
                         ids.size() == std::min<uint64_t>(3, point.position),
                     ErrorCode::invalid_format,
                     "PLE ring cursor or history");
@@ -519,19 +521,25 @@ parse_fixture(const json::Value& document, const std::filesystem::path& fixture_
                 "Duplicate native checkpoint boundary");
             out.checkpoints.push_back(std::move(point));
         }
-        std::set<uint64_t> states;
+        std::map<uint64_t, std::string> logits;
+        std::set<uint64_t> states, consumed;
         for (const auto& p : out.checkpoints) {
-            if (p.kind != CheckKind::verification && p.kind != CheckKind::logits && p.kind != CheckKind::stage) {
+            if (p.kind == CheckKind::logits) {
+                logits.emplace(p.position, p.source.sha256);
+            } else if (p.kind != CheckKind::verification && p.kind != CheckKind::stage) {
                 states.insert(p.position);
             }
         }
-        for (const auto& p : out.checkpoints) {
+        for (auto& p : out.checkpoints) {
             if (p.kind == CheckKind::verification) {
-                auto committed = p.position + p.metadata.at("accepted").array().size() - 1;
-                require(boundaries.contains({committed, CheckKind::logits, UINT32_MAX, {}}) &&
-                            states.contains(committed),
+                const auto committed = p.position + p.metadata.at("accepted").array().size() - 1;
+                require(logits.contains(committed) && states.contains(committed),
                         ErrorCode::invalid_format,
                         "Missing post-commit logits or state");
+                p.committed_logits_sha256 = logits.at(committed);
+                for (auto pos = p.position; pos <= committed; ++pos) {
+                    require(consumed.insert(pos).second, ErrorCode::invalid_format, "Overlapping verification rounds");
+                }
             }
         }
         require(final_position == inputs.size(),
@@ -592,6 +600,29 @@ Result<std::optional<std::vector<float>>> load_reference(const Checkpoint& check
         auto decoded = cpu::decode(checkpoint.dtype, copy, result);
         if (!decoded) {
             fail_owned(std::move(decoded).error());
+        }
+        if (checkpoint.kind == CheckKind::verification) {
+            // Only transitions inside the accepted path are greedy. The surrounding
+            // teacher-forced history need not follow the model's predictions.
+            constexpr size_t vocab = 248320;
+            const auto& path = checkpoint.metadata.at("accepted").array();
+            const auto& tokens = checkpoint.metadata.at("tokens").array();
+            require(!path.empty() && result.size() == tokens.size() * vocab &&
+                        std::ranges::all_of(result, [](float x) { return std::isfinite(x); }),
+                    ErrorCode::invalid_format, "Invalid verification logits");
+            for (size_t i = 0; i < path.size(); ++i) {
+                const auto index = path[i].u64();
+                require(index < tokens.size(), ErrorCode::invalid_format, "Invalid verification row");
+                const auto row = std::span(result).subspan(index * vocab, vocab);
+                if (i + 1 < path.size()) {
+                    const auto choice = size_t(std::ranges::max_element(row) - row.begin());
+                    require(choice == tokens.at(path[i + 1].u64()).u64(), ErrorCode::invalid_format,
+                            "Accepted candidate differs from parent top-1");
+                } else {
+                    require(digest(std::as_bytes(row)) == checkpoint.committed_logits_sha256,
+                            ErrorCode::invalid_format, "Last accepted logits differ from committed logits");
+                }
+            }
         }
         return result;
     });

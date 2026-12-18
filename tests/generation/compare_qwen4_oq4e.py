@@ -17,15 +17,15 @@ def check_ids(ids):
         raise ValueError("Invalid Qwen4 token IDs")
 
 
-def check_trace(candidate, model, prompt, capacity, limit):
+def check_trace(candidate, model, prompt, capacity, limit, *, mtp=False, trace=True):
     expected = dict(profile="qwen4-safetensors-affine-metal-tensor-cpu-dispatch-v1",
                     model=str(model), formatted_prompt=prompt, input_mode="raw", kv_format="bf16",
-                    capacity=capacity, max_tokens=limit, diagnostic_export=True)
+                    capacity=capacity, max_tokens=limit, diagnostic_export=trace)
     for key, value in expected.items():
         if type(candidate.get(key)) is not type(value) or candidate[key] != value:
             raise ValueError(f"Unexpected native trace {key}")
-    if "mtp" in candidate or "dflash2" in candidate:
-        raise ValueError("Speculative trace in native comparison")
+    if ("mtp" in candidate) != mtp or "dflash2" in candidate:
+        raise ValueError("Unexpected speculative decoding configuration")
     for key in ("prompt_ids", "selected_ids", "emitted_ids", "eog_ids"):
         check_ids(candidate[key])
     selected = candidate["selected_ids"]

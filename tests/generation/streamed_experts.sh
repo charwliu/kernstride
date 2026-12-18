@@ -2,6 +2,7 @@
 # Run with a local oQ4e or 8bit snapshot containing both MTP and dflash2/.
 set -eu
 umask 077
+checker=$(dirname "$0")/audit_logits.py
 exe=$(cd "$1" && pwd)/kernstride
 model=$(cd "$2" && pwd)
 work=$(mktemp -d "${TMPDIR:?set TMPDIR}/ks-experts.XXXXXX")
@@ -16,7 +17,7 @@ stop() {
 trap 'stop; rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 export KERNSTRIDE_HOME="$work" KERNSTRIDE_HOST="127.0.0.1:${KS_TEST_PORT:-31489}"
-unset KERNSTRIDE_API_KEY
+unset KERNSTRIDE_API_KEY KS_VISION_AUDIT_BY_SLOT
 tokens=${KS_TEST_TOKENS:-1024}
 case $tokens in 1024) context=2048 ;; 2052) context=4096 ;; 131060) context=131072 ;; *) exit 2 ;; esac
 printf 'FROM "%s"\nPARAMETER num_ctx %s\n' "$model" "$context" >"$work/Modelfile"
@@ -56,6 +57,7 @@ run() {
         sleep .1
     done
     for trial in cold hot; do
+        offset=$(wc -c <"$out/log")
         curl -fsS --max-time 3600 -H 'Content-Type: application/json' --data-binary "@$work/input" \
             "http://$KERNSTRIDE_HOST/v1/responses" >"$out/response" || { tail "$out/log"; exit 1; }
         "$exe" ps --json >"$out/$trial.stats"
@@ -90,7 +92,7 @@ run() {
             grep '^proposed=' "$out/log" | tail -1 | grep -Eq " tree_rows=$rows request_id=req_[0-9a-f]{32}$"
         fi
         plutil -extract status raw "$out/response" >>"$out/$trial.positions"
-        test "$(wc -c <"$out/output.f32")" -eq $((12 * 248320 * 4))
+        python3 "$checker" "$out/log" "$offset" 12 "$out/output.f32"
         mv "$out/output.f32" "$out/$trial.f32"
         if [ "$variant" = full ] && [ "$trial" = cold ] && [ "$order" = forward ]; then
             cp "$out/$trial.f32" "$ref.f32"

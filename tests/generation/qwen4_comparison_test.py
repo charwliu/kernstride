@@ -61,6 +61,16 @@ class Qwen4Comparison(unittest.TestCase):
             return summarize([case], {case["id"]: {**results, **changes}}, limit)["step69_regression"]
 
         self.assertTrue(check()["compatible_with_fixture"])
+        # A serial/MTP match cannot excuse a new cross-engine divergence.
+        known = ids.copy()
+        known[case["first_difference"] - 1] = case["known_native_top1"]
+        self.assertTrue(check(fixed=known, fixed_mtp=known)["compatible_with_fixture"])
+        for position in (11, 62, 71, 74, 89, 92, 93, 126):
+            changed = known.copy()
+            changed[position - 1] += 1
+            report = check(fixed=changed, fixed_mtp=changed)
+            self.assertFalse(report["compatible_with_fixture"])
+            self.assertIsNone(report["mtp_fixed_first_difference"])
         check(free=[], free_mtp=[], free_mtp_batches=[0])
         check(limit=1, free_mtp_batches=[0])
         for batches in ([], [-1], [1, 2], [0], [2], [True]):

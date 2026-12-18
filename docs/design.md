@@ -1312,7 +1312,7 @@ build/ks_server_audit build/kernstride "$MODEL_DIR" dflash2
 
 **已实现。** `ks_compare REFERENCE.json ACTUAL.json` 对两份 `engine-comparison-fixture-v1` 样本核对模型、执行配置、容量、输入词元、分块边界和必检位置。只有参考侧指定门限。分块输入必须提供严格递增、以词元总数结束的 `chunk_ends`。逐词输入省略时每词一块。每项记录逻辑轴序、实际数据类型、形状、文件长度和 SHA‑256。
 
-INT8 KV 使用 `I8` 有符号码，元数据包含每个位置两头的 `scales` 及每 32 行的物理 `pages`。层级 `ple` 保存 9×8192 环形历史、`cursor` 和最多三个 `previous_ids`。全局 `verification` 保存提交前各有效候选的完整 logits，元数据包含 `anchor`、`tokens`、`parents`、`valid_rows` 和 `accepted`。行号从零开始，根的父行为 null。锚点位置从 1 开始，提交末位置必须另有 logits 和状态检查点。
+INT8 KV 使用 `I8` 有符号码，元数据包含每个位置两头的 `scales` 及每 32 行的物理 `pages`。Qwen4 的 `ple` 只出现在从零开始计数的第 1 层，保存 9×8192 环形历史、`cursor` 和最多三个 `previous_ids`。全局 `verification` 保存提交前各有效候选的完整 logits，元数据包含 `anchor`、`tokens`、`parents`、`valid_rows` 和 `accepted`。行号从零开始，根的父行为 null。锚点位置从 1 开始，提交末位置必须另有 logits 和状态检查点。同一条历史中各轮实际消费的位置不能重叠。验证轮内每个接受的子词元必须是父行的贪心选择，最后接受行的原始 FP32 位模式必须与同一份样本的提交后 logits 一致。轮外的教师强制输入不受贪心选择约束。实际侧额外声明的必检项没有参考门限，记为 `unverified`。
 
 **已实现。** Metal Server 的 `--capture-verification DIR` 在每个贪心请求的指定验证轮自动导出 `verification-*/fixture.json` 和张量文件。`--capture-round` 从 1 起算，默认 1。配合 `--dflash2` 或 `--mtp` 使用，未进入目标轮时无样本。记录有效候选词元、父索引、接受路径、候选完整 FP32 logits 和最后提交行的 logits，以及提交后的 30 层 GDN 卷积和有效递归状态、10 层 QSA 有效 BF16 K/V 与 PLE 环。DFlash2 在独立副本中展开延迟状态。导出会增加显存和耗时，不用于性能测量。
 

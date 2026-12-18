@@ -39,6 +39,7 @@ struct Checkpoint {
     json::Value metadata;               ///< KV、PLE 和验证树原生元数据。
     ReferenceFile source;               ///< 原始参考内容身份。
     Policy policy;                      ///< 显式数值门限及掩码策略。
+    std::string committed_logits_sha256{}; ///< verification 最后接受行对应的提交后词表摘要。
 };
 /** @brief 只包含已验证元数据的教师强制样本；尚未访问模型或参考文件。 */
 struct Fixture {

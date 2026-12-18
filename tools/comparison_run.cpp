@@ -171,17 +171,17 @@ V compare_bundles(const Fixture& reference, const Fixture& actual) {
     V::Array rows;
     Status overall = Status::passed;
     for (const auto& p : reference.checkpoints) {
-        const auto found = lookup.find(p.id);
+        const auto found = lookup.extract(p.id);
         V::Object row{{"id", V(p.id)},
                       {"position", json::number(p.position)},
                       {"kind", V(std::string(kind_name(p.kind)))},
                       {"boundary", V(std::string(p.kind == CheckKind::verification ? "pre_commit" : "post_commit"))}};
         auto status = Status::unverified;
         auto ref = take(load_reference(p));
-        if (found == lookup.end() || !ref) {
+        if (found.empty() || !ref) {
             row.emplace("reason", V(std::string("missing_checkpoint")));
         } else {
-            const auto& a = *found->second;
+            const auto& a = *found.mapped();
             if (a.position != p.position || a.layer != p.layer || a.stage != p.stage || a.kind != p.kind ||
                 a.shape != p.shape || a.axes != p.axes || a.dtype != p.dtype ||
                 json::dump(a.metadata) != json::dump(p.metadata)) {
@@ -209,6 +209,19 @@ V compare_bundles(const Fixture& reference, const Fixture& actual) {
         }
         row.emplace("status", V(std::string(status_name(status))));
         rows.emplace_back(std::move(row));
+    }
+    // Every declared checkpoint is required. Extra actual rows have no reference policy.
+    for (const auto& [id, point] : lookup) {
+        if (overall == Status::passed) {
+            overall = Status::unverified;
+        }
+        rows.emplace_back(V::Object{{"id", V(id)},
+                                    {"position", json::number(point->position)},
+                                    {"kind", V(std::string(kind_name(point->kind)))},
+                                    {"boundary", V(std::string(point->kind == CheckKind::verification
+                                                                  ? "pre_commit" : "post_commit"))},
+                                    {"status", V(std::string("unverified"))},
+                                    {"reason", V(std::string("missing_reference"))}});
     }
     return V(V::Object{{"status", V(std::string(status_name(overall)))},
                        {"reference", reference.reference},

@@ -215,6 +215,8 @@ size_t states() {
     at(ring, "axes") = json_value(R"(["ring_slot","residual"])");
     at(ring, "metadata") = json_value(R"({"cursor":1,"previous_ids":[7]})");
     at(at(ring, "source"), "bytes") = json::number(uint64_t{9 * 8192 * 4});
+    check(!parse_fixture(ple, "sample.json"), "PLE outside block 1");
+    at(ring, "layer") = json::number(uint64_t{1});
     check(bool(parse_fixture(ple, "sample.json")), "PLE complete ring");
     at(at(ring, "metadata"), "previous_ids") = json_value("[8]");
     check(!parse_fixture(ple, "sample.json"), "Wrong PLE token");
@@ -274,7 +276,7 @@ size_t states() {
         const auto result = parse_fixture(sample, "sample.json");
         check(!result && result.error().code == ErrorCode::unsupported, "Removed fixture architecture rejected");
     }
-    return 16;
+    return 17;
 }
 /** @brief 仅管理本进程独占创建的小型临时目录。 */
 struct Temporary {

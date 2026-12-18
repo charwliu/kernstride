@@ -2,6 +2,7 @@
 # Two workers share expert weights, but keep independent output and state.
 set -eu
 umask 077
+checker=$(dirname "$0")/audit_logits.py
 exe=$(cd "$1" && pwd)/kernstride
 model=$(cd "$2" && pwd)
 work=$(mktemp -d "${TMPDIR:?}/ks-expert-share.XXXXXX")
@@ -38,7 +39,7 @@ for slot in 0 1; do
     hits=$((hits+count))
 done
 test "$hits" -gt 0
-test "$(wc -c <"$work/output.0.f32")" -eq $((16*248320*4))
+python3 "$checker" "$work/log" 0 16 "$work/output.0.f32" "$work/output.1.f32"
 cmp "$work/output.0.f32" "$work/output.1.f32"
 for session in red blue; do
     plutil -extract output.0.content.0.text raw "$work/$session.json" >"$work/$session.txt"

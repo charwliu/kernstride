@@ -2,11 +2,12 @@
 # Same checkpoint, prompt and persistent cache across worker restarts.
 set -eu
 umask 077
+checker=$(dirname "$0")/audit_logits.py
 exe="$1/kernstride"
 id=${2:-Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16}
 work=$(mktemp -d "${TMPDIR:?}/ks-kv.XXXXXX")
 export KERNSTRIDE_HOME="$work" KERNSTRIDE_HOST="127.0.0.1:${KS_TEST_PORT:-31893}" HF_HUB_OFFLINE=1
-unset KERNSTRIDE_API_KEY
+unset KERNSTRIDE_API_KEY KS_VISION_AUDIT_BY_SLOT
 pid=
 stop() {
     if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; pid=; fi
@@ -29,7 +30,7 @@ for kv in bf16 int8 int8; do
     echo "kv=$kv cached=$cached"
     count=$(plutil -extract usage.output_tokens raw "$work/out")
     test "$count" -gt 0
-    test "$(wc -c <"$work/output.f32")" -eq $((count * 248320 * 4))
+    python3 "$checker" "$work/log" 0 "$count" "$work/output.f32"
     if test -f "$work/$kv.f32"; then
         inputs=$(plutil -extract usage.input_tokens raw "$work/out")
         test "$cached" -eq $((inputs - 1))

@@ -2,6 +2,7 @@
 # Repeat one greedy token with and without logit auditing.
 set -eu
 umask 077
+checker=$(dirname "$0")/audit_logits.py
 exe="$1/kernstride"
 id=${2:-Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16}
 work=$(mktemp -d "${TMPDIR:?}/ks-prefix.XXXXXX")
@@ -92,6 +93,7 @@ with snapshot.open("r+b") as file:
     file.write(hashlib.sha256(changed).hexdigest().encode() + changed)
 PYTHON
         fi
+        offset=$(wc -c <"$work/log")
         curl -fsS --max-time 300 -H 'Content-Type: application/json' --data '{"model":"test","input":"Repeat this sentence exactly as written. This sentence should contain enough tokens to create a persistent prefix for the next run.","max_output_tokens":1,"temperature":0}' "http://$KERNSTRIDE_HOST/v1/responses" >"$work/out"
         cached=$(plutil -extract usage.input_tokens_details.cached_tokens raw "$work/out")
         inputs=$(plutil -extract usage.input_tokens raw "$work/out")
@@ -105,7 +107,7 @@ PYTHON
         echo "$mode $run cached=$cached inputs=$inputs"
         test "$cached" -eq "$expected"
         if [ "$mode" != live ]; then
-            test "$(wc -c <"$audit_file")" -eq $((248320 * 4))
+            python3 "$checker" "$work/log" "$offset" 1 "$audit_file"
             if [ -f "$work/reference" ]; then cmp "$work/reference" "$audit_file"; fi
             mv "$audit_file" "$work/reference"
         fi
@@ -120,10 +122,11 @@ PYTHON
         fi
     done
     if [ "$mode" = cold ]; then
+        offset=$(wc -c <"$work/log")
         curl -fsS --max-time 300 -H 'Content-Type: application/json' --data '{"model":"test","input":"Repeat this sentence exactly as written. This sentence should contain enough tokens to create a persistent prefix for the next run.","max_output_tokens":3,"temperature":0.7}' "http://$KERNSTRIDE_HOST/v1/responses" >"$work/sampled"
         count=$(plutil -extract usage.output_tokens raw "$work/sampled")
         test "$count" -gt 0
-        test "$(wc -c <"$work/output.f32")" -eq $((count * 248320 * 4))
+        python3 "$checker" --sampled "$work/log" "$offset" "$count" "$work/output.f32"
         head -c 993280 "$work/output.f32" | cmp "$work/reference" -
         mv "$work/output.f32" "$work/sample.f32"
         echo "sampled audit rows=$count"
