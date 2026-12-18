@@ -511,7 +511,7 @@ DiT 去噪的默认密集注意力内核 `dense4` 每组处理 4 条查询，按
 
 [离线量化工具](../tools/quantize_image21.py) 从官方 BF16 分片生成混合精度快照。先用真实文生图和编辑请求采集输入通道平方和。至少包含一次编辑以覆盖视觉编码器。下例假设 `MODEL` 是官方模型目录，输出目录均不存在。量化工具依赖 Python、PyTorch、NumPy、safetensors 和同版本的 `ks_pack_image21`。省略 `--validator` 时依次查找仓库的 `build`、`cmake-build-release` 和 PATH。推理本身不需要这些依赖。
 
-量化前用 `--check-bf16` 检查未打包的官方快照，在临时目录中完成写入后再用 `--check-mlx` 复核目标快照，两次均检查配置、权重和处理器词表。分片必须与指定索引逐键一致，重命名及生成量化系数时不得覆盖其他张量。文本、视觉和 DiT 源张量要求 BF16，VAE 要求 FP32。校准文件每行依次为矩阵名、正十进制行数和非空的逐通道平方和。同名记录必须等宽，各项及累计值均须有限。词嵌入、视觉位置表及语言输出头固定使用均匀权重。
+量化前用 `--check-bf16` 检查未打包的官方快照，在同一父目录中完成临时写入后用 `--publish-mlx` 复核目标快照并独占发布。若其他进程已创建目标目录，发布失败且保留该目录。可单独用 `--check-mlx` 检查转换结果。源和目标均检查配置、权重和处理器词表。分片必须与指定索引逐键一致，重命名及生成量化系数时不得覆盖其他张量。文本、视觉和 DiT 源张量要求 BF16，VAE 要求 FP32。校准文件以 `# kernstride-image-moments-v1 <snapshot_id>` 开头，身份与生成清单及 `--check-bf16` 输出一致。每个文件须匹配量化源快照，旧版无头文件需要重新采集。其余每行依次为矩阵名、正十进制行数和非空的逐通道平方和。同名记录必须等宽，各项及累计值均须有限。词嵌入、视觉位置表及语言输出头固定使用均匀权重。
 
 ```sh
 KS_IMAGE_CALIBRATE=1 kernstride image generate "$MODEL" --prompt "窗台上的橘猫" \
@@ -530,6 +530,8 @@ cmake --build build --target ks_pack_image21 &&
 ```
 
 该示例为新模型创建本地快照，生成的版本号只用于本机。已有缓存可向 `kernstride image generate` 或 `kernstride image edit` 直接传入 `Synomancer/Qwen-Image-2.1-KS-Q4`。指定历史版本时传入完整快照目录。
+
+每次实际投影只采集一次输入，审计重算不计入统计。DiT 最后一层前缀只计算 K、V。转换只改写张量名开头的已知模型前缀，扩展键中间的同名片段原样保留。
 
 工具用输入通道均方根加权，按采样相对误差排序。文本编码器和 DiT 分别预留最多 1% 的可量化参数保留 BF16。其余组从最小值和最大值初始化，进行两轮加权最小二乘拟合，选择误差最小的候选。嵌入按均匀权重处理。`quantization_report.json` 记录保留矩阵、量化数量、张量字节数及拟合前后的组误差总和。该误差只衡量权重重建。实际画质需要用独立提示词和编辑输入验证。
 
@@ -1145,13 +1147,14 @@ build/ks_multimodal_audit build/kernstride "$MODEL" results-mixed "$QWEN4" reque
 
 最后两项参数可同时省略。传入时，使用包含内联图片的本地 Responses 请求与出图并发运行。
 
-使用本地权重逐个运行。第一项使用 Python 标准库，分别传入官方 BF16 和 MLX 4bit 模型目录。第二项是只针对官方 BF16 快照的可选外部参考。第三项通过 Swift 验证进度、取消和再次生成。第四项使用离线量化环境验证打包顺序、常量组和校准加权误差。
+使用本地权重逐个运行。第一项使用 Python 标准库，分别传入官方 BF16 和 MLX 4bit 模型目录。第二项是只针对官方 BF16 快照的可选外部参考。第三项通过 Swift 验证进度、取消和再次生成。第四项使用离线量化环境验证打包顺序、常量组和校准加权误差。第五项用未打包的官方 BF16 和 MLX Q4 快照验证采样次数、审计一致性、来源身份和并发发布。
 
 ```sh
 python3 tests/generation/image21.py build/kernstride "$MODEL"
 python3 tests/generation/image21_reference.py build/kernstride "$MODEL" --report reference.json
 sh tests/generation/image21_swift.sh build "$MODEL"
 python3 tests/generation/image21_quantization.py
+python3 tests/generation/image21_calibration.py build "$MODEL" "$KSQ4"
 ```
 
 [三模型基准](../tests/generation/image21_benchmark.py) 依次在独立进程运行 BF16、MLX-4bit 和 KS-Q4。模型参数接受快照目录或包含 `refs/main` 的本地 Hub 缓存目录。默认 1024×1024、20 步、种子 2026、引导强度 1，核对各次请求的参数和实际 sigma，保存命令、各阶段耗时、逐步时间、PNG 及进程统计。墙钟时间包含进程启动、模型装载、生成、写盘和退出。

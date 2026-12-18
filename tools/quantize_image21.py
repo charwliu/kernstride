@@ -14,12 +14,18 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 
-def statistics(files):
+def statistics(files, snapshot_id):
+    if not re.fullmatch("[0-9a-f]{64}", snapshot_id):
+        raise ValueError("Invalid source snapshot identity")
     sums, counts = {}, {}
     number = re.compile(r"[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?")
     for filename in files:
         with filename.open() as f:
-            for line in f:
+            if f.readline().rstrip("\n") != f"# kernstride-image-moments-v1 {snapshot_id}":
+                raise ValueError(f"Missing or mismatched calibration snapshot: {filename}")
+            if not (line := f.readline()):
+                raise ValueError(f"Empty calibration: {filename}")
+            while line:
                 key, count, *values = line.split()
                 if (not re.fullmatch(r"[1-9][0-9]*", count) or not values
                         or not all(map(number.fullmatch, values))):
@@ -33,6 +39,7 @@ def statistics(files):
                 if rows >= 2**64 or not torch.isfinite(v).all():
                     raise ValueError(f"Calibration overflow for {key}")
                 sums[key], counts[key] = v, rows
+                line = f.readline()
     if not sums:
         raise ValueError("Empty calibration")
     # Regularize channels underrepresented in a short calibration run.
@@ -76,9 +83,13 @@ def fit(x, importance):
 
 
 def rename(key):
-    return (key.replace("model.language_model.", "language_model.model.")
-            .replace("model.visual.", "vision_tower.").replace("time_text_embed.timestep_embedder.", "time_text_embed.")
-            .replace("modulation.1.", "modulation.0.").replace("lm_head.weight", "language_model.lm_head.weight"))
+    for src, dst in (("model.language_model.", "language_model.model."),
+                     ("model.visual.", "vision_tower."), ("lm_head.", "language_model.lm_head."),
+                     ("time_text_embed.timestep_embedder.", "time_text_embed."),
+                     ("modulation.1.", "modulation.0.")):
+        if key.startswith(src):
+            return dst + key[len(src):]
+    return key
 
 
 def source_shards(src, name):
@@ -214,9 +225,10 @@ def main():
     args.validator = Path(args.validator).resolve()
     if args.output.exists() or args.output.is_symlink():
         parser.error("Output must be a new directory")
-    subprocess.run([args.validator, "--check-bf16", args.source], check=True)
+    source = subprocess.run([args.validator, "--check-bf16", args.source], check=True, stdout=subprocess.PIPE,
+                            text=True)
     torch.set_num_threads(8)
-    stats = statistics(args.moments)
+    stats = statistics(args.moments, source.stdout.strip())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         dest = Path(tmp) / "model"
@@ -228,8 +240,7 @@ def main():
             shutil.copyfile(args.source / "LICENSE", dest / "LICENSE")
         report = {name: component(args.source, dest, name, stats) for name in ("text_encoder", "transformer", "vae")}
         (dest / "quantization_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
-        subprocess.run([args.validator, "--check-mlx", dest], check=True)
-        dest.rename(args.output)
+        subprocess.run([args.validator, "--publish-mlx", dest, args.output], check=True)
 
 
 if __name__ == "__main__":

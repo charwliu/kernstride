@@ -3,7 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include "../src/model/image21_checkpoint.hpp"
-#include "kernstride/qwen_tokenizer.hpp"
+#include "server/model.hpp"
 
 namespace {
 using namespace engine;
@@ -180,22 +180,35 @@ void convert(const fs::path& root, const fs::path& dest, bool mma) {
 }
 } // namespace
 int main(int argc, char** argv) {
-    const std::string_view mode = argc == 3 ? argv[1] : "";
-    bool mma = argc == 4 && std::string_view(argv[3]) == "--ordered-mma";
-    if (argc != 3 && !mma) {
+    const std::string_view mode = argc >= 2 ? argv[1] : "";
+    const bool publish = mode == "--publish-mlx";
+    const bool validate = mode == "--check-bf16" || mode == "--check-mlx";
+    const bool mma = argc == 4 && std::string_view(argv[3]) == "--ordered-mma";
+    if (publish ? argc != 4 : argc != 3 && (validate || !mma)) {
         std::cerr << "Usage: ks_pack_image21 SOURCE NEW_DIRECTORY [--ordered-mma]\n"
-                     "       ks_pack_image21 --check-bf16|--check-mlx DIRECTORY\n";
+                     "       ks_pack_image21 --check-bf16|--check-mlx DIRECTORY\n"
+                     "       ks_pack_image21 --publish-mlx TEMP_DIRECTORY NEW_DIRECTORY\n";
         return 2;
     }
     try {
-        if (mode == "--check-bf16" || mode == "--check-mlx") {
+        if (publish || validate) {
             const fs::path root = argv[2];
+            check(fs::is_regular_file(root / "model_index.json"), "missing model_index.json");
+            const auto files = ks::inventory(root);
             const image21::Weights weights(root);
-            check(!weights.panels && !weights.direct_mma && weights.mlx == (mode == "--check-mlx"),
+            check(!weights.panels && !weights.direct_mma && weights.mlx == (mode != "--check-bf16"),
                   "expected unpacked " + std::string(mode == "--check-bf16" ? "BF16" : "MLX") + " snapshot");
             auto tokenizer = QwenTokenizer::load_qwen3_vl(root / "processor");
             if (!tokenizer) {
                 fail_owned(std::move(tokenizer).error());
+            }
+            if (mode == "--check-bf16") {
+                std::cout << ks::sha(serialize(ks::seal(root, files))) << '\n';
+            } else if (publish) {
+                check(ks::inventory(root) == files, "changed during validation");
+                if (renamex_np(root.c_str(), argv[3], RENAME_EXCL)) {
+                    throw std::system_error(errno, std::generic_category(), "Cannot publish new snapshot");
+                }
             }
             return 0;
         }

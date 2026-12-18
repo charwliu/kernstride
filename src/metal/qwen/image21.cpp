@@ -311,11 +311,12 @@ namespace {
             f.exceptions(ios::failbit | ios::badbit);
             f.open(path);
             f.imbue(locale::classic());
-            f << setprecision(9);
+            f << "# kernstride-image-moments-v1 " << model.identity << '\n' << setprecision(9);
             for (const auto& [key, m] : moments) {
                 f << key << ' ' << m.rows;
                 auto data = static_cast<const float*>(m.sum->contents());
                 for (size_t i = 0; i < m.sum->length() / 4; ++i) {
+                    check(isfinite(data[i]) && data[i] >= 0, "Invalid calibration sum " + key);
                     f << ' ' << data[i];
                 }
                 f << '\n';
@@ -418,6 +419,10 @@ namespace {
                 }
             }
             return w;
+        }
+        // Diagnostic replays must not contribute additional calibration rows.
+        View audit_fc(const string& key, View x, U rows, U k, U n) {
+            return project_weight(x, projection(key, k, n), rows, k, n);
         }
         View fc(const string& key, View x, U rows, U k, U n, U activation = 0, bool bias = false, View skip = {}) {
             observe(key, x, rows, k);
@@ -575,7 +580,7 @@ namespace {
                         x = project_dot32(attended, w, n, 4096, 4096, x);
                     } else {
                         if (inspect && i < attention_layers) {
-                            tap("layer." + to_string(i) + ".o_proj", fc(output_name, attended, n, 4096, 4096));
+                            tap("layer." + to_string(i) + ".o_proj", audit_fc(output_name, attended, n, 4096, 4096));
                         }
                         x = fc(output_name, std::move(attended), n, 4096, 4096, 0, false, x);
                     }
@@ -616,7 +621,7 @@ namespace {
                         x = project_dot32(gate, w, n, 12288, 4096, x);
                     } else {
                         if (inspect_mlp) {
-                            trace("down", fc(down_name, gate, n, 12288, 4096));
+                            trace("down", audit_fc(down_name, gate, n, 12288, 4096));
                         }
                         x = fc(down_name, gate, n, 12288, 4096, 0, false, x);
                     }
@@ -888,7 +893,7 @@ namespace {
                     gated_add(x, projected, mod, 4096, 4096, true);
                 } else {
                     if (inspect) {
-                        tap("out_proj", fc(a + "to_out.0", att, n, 4096, 4096));
+                        tap("out_proj", audit_fc(a + "to_out.0", att, n, 4096, 4096));
                     }
                     observe(a + "to_out.0", att, n, 4096);
                     project_gated_add(x, att, projection(a + "to_out.0", 4096, 4096), mod, 4096, n, 4096);
@@ -900,8 +905,15 @@ namespace {
                 if (trace) {
                     tap(b + "attention", x);
                 }
-                observe(b + "img_mlp.gate_layer", z, n, 4096);
-                observe(b + "img_mlp.proj", z, n, 4096);
+                const bool inspect5 = prefix && i == 5 && !reference.empty();
+                const bool inspect_mlp = !prefix && n == 64 && !reference.empty() && model.mlx;
+                const bool ordered_mlp = mode == "dit_mlp" || reduce;
+                // Separate projections observe in prefix_fc. Panel and fused
+                // SwiGLU kernels consume both inputs without calling it.
+                if (model.panels || !(ordered_mlp || inspect_mlp)) {
+                    observe(b + "img_mlp.gate_layer", z, n, 4096);
+                    observe(b + "img_mlp.proj", z, n, 4096);
+                }
                 if (model.panels) {
                     auto weight = [&](const string& part) {
                         auto key = b + "img_mlp." + part + ".panel32";
@@ -925,9 +937,6 @@ namespace {
                     }
                     continue;
                 }
-                const bool inspect5 = prefix && i == 5 && !reference.empty();
-                const bool inspect_mlp = !prefix && n == 64 && !reference.empty() && model.mlx;
-                const bool ordered_mlp = mode == "dit_mlp" || reduce;
                 if (ordered_mlp || inspect_mlp) {
                     // At 64 rows the fast MLP uses separate projections. Capture
                     // the gate before the in-place SiLU without rerunning GEMMs.
@@ -964,8 +973,8 @@ namespace {
                 }
                 if (inspect5) {
                     tap("mlp5.input", z);
-                    tap("mlp5.gate", fc(b + "img_mlp.gate_layer", z, n, 4096, 12288));
-                    tap("mlp5.up", fc(b + "img_mlp.proj", z, n, 4096, 12288));
+                    tap("mlp5.gate", audit_fc(b + "img_mlp.gate_layer", z, n, 4096, 12288));
+                    tap("mlp5.up", audit_fc(b + "img_mlp.proj", z, n, 4096, 12288));
                 }
                 auto gate = project_swiglu(z,
                                            projection(b + "img_mlp.gate_layer", 4096, 12288),
@@ -975,7 +984,7 @@ namespace {
                                            12288);
                 if (inspect5) {
                     tap("mlp5.swiglu", gate);
-                    tap("mlp5.down", fc(b + "img_mlp.out", gate, n, 12288, 4096));
+                    tap("mlp5.down", audit_fc(b + "img_mlp.out", gate, n, 12288, 4096));
                 }
                 observe(b + "img_mlp.out", gate, n, 12288);
                 if (ordered) {
@@ -1030,7 +1039,7 @@ namespace {
                         txt = project_dot32(txt, projection("txt_in.out_layer", 4096, 4096), n, 4096, 4096);
                     } else {
                         if (!reference.empty()) {
-                            tap("in_proj", fc("txt_in.in_layer", txt, n, 4096, 4096));
+                            tap("in_proj", audit_fc("txt_in.in_layer", txt, n, 4096, 4096));
                         }
                         txt = fc("txt_in.in_layer", txt, n, 4096, 4096, 1);
                         if (!reference.empty()) {

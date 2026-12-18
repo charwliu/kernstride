@@ -11,7 +11,10 @@ import torch
 from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from quantize_image21 import component, fit, main, statistics
+from quantize_image21 import component, fit, main, rename, statistics
+
+SNAPSHOT = "a" * 64
+HEADER = f"# kernstride-image-moments-v1 {SNAPSHOT}\n"
 
 
 class ImageQuantization(unittest.TestCase):
@@ -42,11 +45,11 @@ class ImageQuantization(unittest.TestCase):
     def test_moments(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "moments.tsv"
-            path.write_text("proj 1 1 4\nproj 3 15 32\n")
-            self.assertEqual(statistics([path])["proj"].tolist(), [2., 3.])
-            path.write_text("proj 3 nan 0\n")
+            path.write_text(HEADER + "proj 1 1 4\nproj 3 15 32\n")
+            self.assertEqual(statistics([path], SNAPSHOT)["proj"].tolist(), [2., 3.])
+            path.write_text(HEADER + "proj 3 nan 0\n")
             with self.assertRaises(ValueError):
-                statistics([path])
+                statistics([path], SNAPSHOT)
 
 
     def test_invalid_calibration(self):
@@ -56,8 +59,31 @@ class ImageQuantization(unittest.TestCase):
                          "a 0 1", "a 18446744073709551616 1", "a 1 1 2\na 1 3",
                          "a 1 3\na 1 1 2", "a 1 3e38\na 1 3e38"):
                 with self.subTest(line=line), self.assertRaises(ValueError):
-                    p.write_text(line)
-                    statistics([p])
+                    p.write_text(HEADER + line)
+                    statistics([p], SNAPSHOT)
+
+    def test_snapshot_identity(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b = Path(root) / "a", Path(root) / "b"
+            a.write_text(HEADER + "proj 1 4")
+            b.write_text(HEADER + "proj 1 14")
+            self.assertEqual(statistics([a, b], SNAPSHOT)["proj"].item(), 3)
+            for header in ("", HEADER.replace(SNAPSHOT, "b" * 64), HEADER.replace("v1", "v2")):
+                b.write_text(header + "proj 1 14")
+                with self.assertRaisesRegex(ValueError, "snapshot"):
+                    statistics([a, b], SNAPSHOT)
+            with self.assertRaisesRegex(ValueError, "snapshot"):
+                statistics([a], "b" * 64)
+
+    def test_prefix_only(self):
+        for src, dst in (("model.language_model.", "language_model.model."),
+                         ("model.visual.", "vision_tower."), ("lm_head.", "language_model.lm_head."),
+                         ("time_text_embed.timestep_embedder.", "time_text_embed."),
+                         ("modulation.1.", "modulation.0.")):
+            key = src + "weight"
+            self.assertEqual(rename(key), dst + "weight")
+            self.assertEqual(rename("extension." + key), "extension." + key)
+            self.assertEqual(rename(src + key), dst + key)
 
     def test_nonfinite_fit(self):
         for x in (float("nan"), float("inf"), 3e38):
@@ -146,17 +172,18 @@ class Checkpoint(unittest.TestCase):
             (self.src / folder).mkdir(parents=True)
         (self.src / "model_index.json").write_text("{}")
         moments = self.root / "m"
-        moments.write_text("a 1 1")
+        moments.write_text(HEADER + "a 1 1")
         output = self.root / "new"
         failure = subprocess.CalledProcessError(1, "validator")
-        for results in ([failure], [None, failure]):
+        success = subprocess.CompletedProcess([], 0, stdout=SNAPSHOT + "\n")
+        for results in ([failure], [success, failure]):
             with patch.object(sys, "argv", ["quantize", str(self.src), str(output), str(moments),
                                             "--validator", "validator"]), \
                     patch("quantize_image21.component", return_value={}) as convert, \
                     patch("quantize_image21.subprocess.run", side_effect=results) as run:
                 with self.assertRaises(subprocess.CalledProcessError):
                     main()
-                self.assertEqual([c.args[0][1] for c in run.call_args_list], ["--check-bf16", "--check-mlx"][:len(results)])
+                self.assertEqual([c.args[0][1] for c in run.call_args_list], ["--check-bf16", "--publish-mlx"][:len(results)])
                 self.assertEqual(convert.call_count, 3 if len(results) == 2 else 0)
                 self.assertFalse(output.exists())
 

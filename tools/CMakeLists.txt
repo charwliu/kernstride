@@ -58,9 +58,11 @@ if(ENGINE_ENABLE_METAL_MATVEC)
 endif()
 
 find_path(KS_BOOST_INCLUDE boost/json/src.hpp HINTS /opt/homebrew/include /usr/local/include REQUIRED)
-add_library(ks_frontend STATIC server/chat.cpp server/command.cpp server/json.cpp server/protocol.cpp server/media.cpp server/http.cpp server/cli.cpp)
-target_include_directories(ks_frontend SYSTEM PUBLIC "${KS_BOOST_INCLUDE}")
-target_link_libraries(ks_frontend PUBLIC ks_generation_cli "-lcurl")
+add_library(ks_artifact STATIC server/json.cpp server/artifact_hash.cpp)
+target_include_directories(ks_artifact SYSTEM PUBLIC "${KS_BOOST_INCLUDE}")
+target_link_libraries(ks_artifact PUBLIC ks_core)
+add_library(ks_frontend STATIC server/chat.cpp server/command.cpp server/protocol.cpp server/media.cpp server/http.cpp server/cli.cpp)
+target_link_libraries(ks_frontend PUBLIC ks_artifact ks_generation_cli "-lcurl")
 target_link_libraries(kernstride PRIVATE ks_frontend)
 
 # App-facing local worker runtime. No listener or client-side HTTP transport.
@@ -76,7 +78,7 @@ if(ENGINE_ENABLE_METAL_MATVEC)
 endif()
 
 add_executable(ks_pack_image21 pack_image21.cpp)
-target_link_libraries(ks_pack_image21 PRIVATE ks_core)
+target_link_libraries(ks_pack_image21 PRIVATE ks_artifact)
 target_compile_options(ks_pack_image21 PRIVATE ${ENGINE_CXX_COMPILE_OPTIONS})
 
 # Single-process text and vision API. Keep the LLVM C++ runtime private to

@@ -1,4 +1,3 @@
-#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
 #include <boost/beast/core/string.hpp>
@@ -26,15 +25,6 @@
 
 namespace ks {
 namespace {
-    S hex(const unsigned char* b) {
-        S s;
-        for (int i = 0; i < 32; i++) {
-            s += "0123456789abcdef"[b[i] / 16];
-            s += "0123456789abcdef"[b[i] % 16];
-        }
-        return s;
-    }
-
     P tag(const S& name) {
         if (engine::is_hub_model_id(name)) {
             return opt.home / ("model-hf@" + sha(name) + ".json");
@@ -1600,27 +1590,6 @@ stream_idle_timeout_ms = 600000
         while (interactive);
     }
 } // namespace
-
-S sha(const S& s) {
-    unsigned char b[32];
-    CC_SHA256(s.data(), static_cast<CC_LONG>(s.size()), b);
-    return hex(b);
-}
-
-S hash_file(const P& p) {
-    std::ifstream f(p, std::ios::binary);
-    std::vector<char> b(1024 * 1024);
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    while (f) {
-        f.read(b.data(), static_cast<uint32_t>(b.size()));
-        CC_SHA256_Update(&ctx, b.data(), static_cast<CC_LONG>(f.gcount()));
-    }
-    check(f.eof(), "file hash");
-    unsigned char d[32];
-    CC_SHA256_Final(d, &ctx);
-    return hex(d);
-}
 
 void atomic(const P& p, const S& s, bool replace) {
     fs::create_directories(p.parent_path());
