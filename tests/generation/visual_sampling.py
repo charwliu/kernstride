@@ -82,7 +82,7 @@ def ffprobe(path, fields, *options):
     return json.loads(result.stdout)
 
 
-def probe_data(path):
+def probe_data(path, *, check_rasters=False):
     # A cut exactly between packets can produce a clean EOF. Count physical
     # samples before applying edits, which can hide or repeat displayed frames.
     raw = ffprobe(path, "stream=nb_frames,nb_read_packets", "-ignore_editlist", "1", "-count_packets")
@@ -98,7 +98,8 @@ def probe_data(path):
         raise ValueError("media_limit: frame count")
     # FFmpeg's edited clock may discard preroll, renumber frames and snap
     # the first visible PTS to zero. Map raw presentation ticks independently.
-    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,sample_aspect_ratio"
+    fields = "pts,duration,width,height" if check_rasters else "pts,duration"
+    data = ffprobe(path, f"frame={fields}:stream=id,time_base,sample_aspect_ratio"
                          ":stream_side_data=crop_left,crop_right,crop_top,crop_bottom", "-ignore_editlist", "1")
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
@@ -124,7 +125,15 @@ def probe_data(path):
     if initial and not edits:
         duration = 0
     tail = int(frames[-1].get("duration", 0))
-    return stream, timeline(ticks, Fraction(stream["time_base"]), duration, edits, tail)
+    clock = timeline(ticks, Fraction(stream["time_base"]), duration, edits, tail)
+    if check_rasters:
+        # Check decoder output before FFmpeg's PNG encoder can silently
+        # scale a changed frame back to the dimensions of the first one.
+        for index in set(clock[0]):
+            frame = frames[index]
+            if (frame.get("width"), frame.get("height")) != coded:
+                raise ValueError(f"wrong decoded raster at source frame {index}")
+    return stream, clock
 
 
 def probe_plan(path, paired, start=0, end=None):

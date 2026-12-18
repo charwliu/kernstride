@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import io
 from collections import Counter
 import json
 import math
@@ -55,7 +56,7 @@ def verify_codes(directory, codes, case=None):
         code = codes[i]
         with Image.open(directory / f"{i+1}.png") as frame:
             source = render_code(code)
-            require(frame.mode == "RGB" and frame.size == source.size and
+            require(frame.mode == "RGB" and "transparency" not in frame.info and frame.size == source.size and
                     np.max(np.abs(np.asarray(frame, dtype=int)-np.asarray(source))) <= 4,
                     f"frame {i+1} does not show {code}")
 
@@ -117,7 +118,7 @@ def clip_frames(directory, count, temp):
     """Decode each required source once, then follow the full unsampled movie clock."""
     clip = directory / "clip.mp4"
     from PIL import Image
-    stream, (sources, _, _) = probe_data(clip)
+    stream, (sources, _, _) = probe_data(clip, check_rasters=True)
     geometry = display_geometry(stream)
     require(min(geometry[0]) > 0, "empty display raster")
     coded = stream["width"], stream["height"]
@@ -129,7 +130,7 @@ def clip_frames(directory, count, temp):
     ordered = sorted(set(sources))
     select = "+".join(f"eq(n\\,{i})" for i in ordered)
     subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1", *options, "-i", clip,
-                    "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough",
+                    "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough", "-noautoscale",
                     "-frames:v", str(len(ordered)+1), temp / "%d.png"], check=True)
     require(len(list(temp.glob("*.png"))) == len(ordered), "wrong decoded frame count")
     decoded = {source: temp / f"{i}.png" for i, source in enumerate(ordered, 1)}
@@ -354,7 +355,22 @@ def normalized_bytes():
     return ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
 
 
-def verify_pixels(actual, directory, indexes, seen=None):
+def video_profiles(clip, times):
+    """Build source-to-sRGB transforms without reading native patch data."""
+    from PIL import ImageCms
+    result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip,
+                             *map(str, times)], check=True, stdout=subprocess.PIPE, timeout=90)
+    profiles = result.stdout.splitlines()
+    require(len(profiles) == len(times), "missing video color profile")
+    srgb = ImageCms.createProfile("sRGB")
+    transforms = {}
+    for profile in set(profiles):
+        source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
+        transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
+    return [transforms[p] for p in profiles]
+
+
+def verify_pixels(actual, directory, indexes, seen=None, profiles=None):
     """Compare both temporal planes, including the implicit tail, to decoded PNGs."""
     from PIL import Image
     start = 0
@@ -382,7 +398,13 @@ def verify_pixels(actual, directory, indexes, seen=None):
                 seen[identity] = plane.tobytes()
             with Image.open(directory / f"{frame+1}.png") as source:
                 require(source.size == (w*32, h*32), "expected original-size frame")
-                error = np.abs(pixels.astype(np.int16) - np.asarray(visible_rgb(source)))
+                expected = visible_rgb(source)
+                if profiles is not None:
+                    # Processor PNGs preserve FFmpeg RGB codes. The native
+                    # patch input is rendered to an sRGB bitmap by Core Graphics.
+                    from PIL import ImageCms
+                    expected = ImageCms.applyTransform(expected, profiles[frame])
+                error = np.abs(pixels.astype(np.int16) - np.asarray(expected))
                 if actual["slots"]:
                     require(error.max() <= 16 and error.mean() < .25, f"wrong decoded frame {frame}")
                 else:
@@ -490,6 +512,7 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
                 "unpinned upstream")
     identity = None
     video_planes, features = {}, {}
+    profiles = None
     cases = CASES + ("duplicate",) if check_matrix else CASES
     for case in cases:
         path = root / case
@@ -518,7 +541,11 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
                     "wrong video time slots")
             require(len(actual["grid"]) == (len(slots)+1)//2, "temporal group count")
             require(all((h,w)==(6,14) for _,h,w in actual["grid"]), "unexpected video resizing")
-            verify_pixels(actual, expected.parent, iter(indexes + indexes[-1:]*(len(indexes)%2)), video_planes)
+            if profiles is None:
+                # fixture_plan has verified the one-second presentation clock.
+                profiles = video_profiles(expected.parent / "clip.mp4", [i*1000000 for i in range(len(codes))])
+            verify_pixels(actual, expected.parent, iter(indexes + indexes[-1:]*(len(indexes)%2)),
+                          video_planes, profiles)
         else:
             require(not info["videos"] and info["frames"] == 0, "image with video metadata")
             indexes = (0,) if case == "image" else range(0, len(codes), len(codes)//3)

@@ -166,6 +166,21 @@ class VisualReferenceTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "incomplete")):
                 probe_data("bad-count.mp4")
 
+    def test_reference_checks_selected_source_rasters(self):
+        from visual_sampling import probe_data
+        packets = dict(streams=[dict(nb_read_packets="3")])
+        frames = [dict(pts=i, width=w, height=64) for i, w in enumerate((96, 64, 64))]
+        clock = dict(frames=frames, streams=[dict(id="1", time_base="1/1")])
+        with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]*3),
+              patch("visual_sampling.sample_geometry", return_value=((64, 64), None, None, (65536, 0, 0, 65536))),
+              patch("visual_sampling.read_edits", return_value=(2, [(2, 1, 1)])),
+              patch("visual_sampling.fragment_clock", return_value=([0, 1, 2], 0))):
+            self.assertEqual(probe_data("edited.mov", check_rasters=True)[1][0], [1, 2])
+            frames[1]["height"] = 96
+            self.assertEqual(probe_data("edited.mov")[1][0], [1, 2])
+            with self.assertRaisesRegex(ValueError, "wrong decoded raster at source frame 1"):
+                probe_data("edited.mov", check_rasters=True)
+
     def test_video_modes_share_frames(self):
         from PIL import Image
         patches = np.ones((4, 2, 16, 16, 3), dtype=np.float32)
@@ -631,6 +646,14 @@ class VisualReferenceTests(unittest.TestCase):
             for index, code in enumerate(codes, 1):
                 audit.render_code(code).save(root / f"{index}.png")
             audit.verify_codes(root, codes)
+            audit.render_code("KS2").save(root / "4.png", transparency=(0, 0, 0))
+            with Image.open(root / "4.png") as hidden:
+                self.assertEqual(hidden.mode, "RGB")
+                self.assertIn("transparency", hidden.info)
+            for case in (None, "video", "paired"):
+                with self.assertRaisesRegex(ValueError, "frame 4"):
+                    audit.verify_codes(root, codes, case)
+            audit.verify_codes(root, codes, "frames")
             for wrong in (Image.new("RGB", (448, 192), "white"), audit.render_code("KS1"),
                           audit.render_code("Ks2"), audit.render_code("KS3")):
                 wrong.save(root / "4.png")

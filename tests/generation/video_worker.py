@@ -367,6 +367,58 @@ def check_track_display(base):
         raise AssertionError("accepted hidden RGB")
 
 
+def check_reference_rasters(base):
+    from PIL import Image
+    from visual_reference import verify_pixels, video_profiles
+    import numpy as np
+
+    folder = base / "raster-audit"
+    folder.mkdir()
+    clip = folder / "clip.mp4"
+    for width in (64, 96):
+        run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={width}x64:rate=2",
+            "-frames:v", "2", "-c:v", "libx264", "-qp", "0", "-g", "1", folder / f"{width}.ts")
+    for a, b in ((64, 96), (96, 64), (64, 64)):
+        inputs = "|".join(str(folder / f"{w}.ts") for w in (a, b, a))
+        run("ffmpeg", "-y", "-loglevel", "error", "-i", f"concat:{inputs}", "-c", "copy", clip)
+        # The PNG encoder normally rescales the middle two frames. Even
+        # matching PNGs cannot establish that all decoded rasters agreed.
+        run("ffmpeg", "-y", "-loglevel", "error", "-i", clip, "-fps_mode", "passthrough", folder / "%d.png")
+        if a == b:
+            verify_clip(folder, 6)
+        else:
+            try:
+                verify_clip(folder, 6)
+            except ValueError as error:
+                assert "wrong decoded raster at source frame 2" in str(error)
+            else:
+                raise AssertionError("accepted an auto-scaled resolution change")
+
+    # Reuse the same AVC samples. Only the transfer characteristic differs.
+    gray = folder / "gray.mp4"
+    Image.new("RGB", (64, 64), (128, 128, 128)).save(folder / "gray.png")
+    run("ffmpeg", "-loglevel", "error", "-loop", "1", "-framerate", "1", "-i", folder / "gray.png",
+        "-frames:v", "2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "0", "-g", "1", gray)
+    values = []
+    for transfer in (1, 13, 8):
+        path = folder / f"transfer-{transfer}.mp4"
+        tags = f"h264_metadata=colour_primaries=1:transfer_characteristics={transfer}:matrix_coefficients=1"
+        run("ffmpeg", "-loglevel", "error", "-i", gray, "-c", "copy", "-bsf:v", tags, "-color_primaries", "1",
+            "-color_trc", str(transfer), "-colorspace", "1", "-movflags", "+write_colr", path)
+        clip.write_bytes(path.read_bytes())
+        for i in (1, 2):
+            (folder / f"{i}.png").write_bytes((folder / "gray.png").read_bytes())
+        verify_clip(folder, 2)
+        result = run(exe, "--media-worker", "decode", path, "video", "0", "-1", "paired", "4", "4")
+        plan = json.loads(result.stdout)
+        raw = np.fromfile(f"{path}.patches.0", dtype="<u2")
+        patches = (raw.astype("<u4") << 16).view("<f4").reshape(16, 2, 16, 16, 3)
+        actual = dict(grid=[[0, 2, 2]], slots=plan[4], patches=patches)
+        verify_pixels(actual, folder, iter([0, 1]), profiles=video_profiles(path, plan[2]))
+        values.append(round(float(patches[0, 0, 0, 0, 0]+1)*127.5))
+    assert values[1] == 128 and values[1] < values[0] < values[2], values
+
+
 def check_small_avc(base):
     # Lossless AVC support depends on the platform decoder. A valid clock
     # does not guarantee pixel support. Never exclude all short rasters.
@@ -827,6 +879,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     check_clean_aperture(base)
     check_track_display(base)
+    check_reference_rasters(base)
     check_small_avc(base)
     check_video_dependencies(base)
     check_hybrid(base)
