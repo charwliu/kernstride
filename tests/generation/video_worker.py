@@ -89,6 +89,73 @@ def check_hybrid(base):
         assert frame(control, 0) == frame(sample, preroll)
 
 
+def check_hybrid_hdr(base):
+    # Keep the compressed samples and HDR metadata identical. The ordinary
+    # container exercises the existing composition + ForceSDR color conversion.
+    for transfer in (16, 18):
+        hybrid = base / f"hybrid-hdr-{transfer}.mp4"
+        flat = base / f"flat-hdr-{transfer}.mp4"
+        run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=7",
+            "-frames:v", "30", "-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le",
+            "-x265-params", f"keyint=6:scenecut=0:open-gop=0:bframes=0:colorprim=9:transfer={transfer}:colormatrix=9",
+            "-movflags", "frag_keyframe", "-movie_timescale", "3", hybrid)
+        run("ffmpeg", "-loglevel", "error", "-i", hybrid, "-c", "copy", "-tag:v", "hvc1", flat)
+        original = hybrid.read_bytes()
+        assert len(list(boxes(original, 0, len(original), b"moof"))) == 4
+
+        def decode(path, start, end):
+            args = [path, "video", str(start), str(end), "paired"]
+            plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+            assert plan[9] == "hdr-to-sdr-v1"
+            assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+            assert not list(base.glob("ks-hdr-*.mov"))
+            return plan[4], plan[2], decoded_planes(path, plan[4])
+
+        slots, times, planes = decode(hybrid, 0, -1)
+        assert (slots, times) == probe(hybrid, True) and len(set(planes)) == len(slots)
+        assert (slots, times, planes) == decode(flat, 0, -1)
+        assert hybrid.read_bytes() == original
+        # A second decode cannot create the existing patch files. The decoder
+        # copy must also be released when writing the first group fails.
+        failed = subprocess.run([exe, "--media-worker", "decode", hybrid, "video", "0", "-1", "paired", "4", "4"],
+                                capture_output=True, text=True, timeout=45)
+        assert (failed.returncode, failed.stdout) == (3, "media_unavailable\n"), failed
+        assert not list(base.glob("ks-hdr-*.mov"))
+        assert decoded_planes(hybrid, slots) == planes
+        # Full sampling skips three of the four previously inaccessible frames.
+        for source in (7, 13, 19, 25):
+            us = (source*1000000+3)//7
+            sample = base / f"hdr-{transfer}-{source}.mp4"
+            control = base / f"control-{transfer}-{source}.mp4"
+            sample.write_bytes(original)
+            control.write_bytes(flat.read_bytes())
+            result = decode(sample, us, us+1)
+            assert result[:2] == ([source], [us])
+            assert result == decode(control, us, us+1)
+            assert sample.read_bytes() == original
+
+        # A two-sample run can store the same two flags inline instead of
+        # using tfhd defaults and first_sample_flags. Preserve all offsets.
+        short = base / f"short-{transfer}.mp4"
+        run("ffmpeg", "-loglevel", "error", "-i", hybrid, "-c", "copy", "-tag:v", "hvc1",
+            "-frames:v", "8", "-movflags", "frag_keyframe", short)
+        raw = bytearray(short.read_bytes())
+        traf = child(raw, child(raw, (0, len(raw)), b"moof"), b"traf")
+        a, end = child(raw, traf, b"tfhd")
+        c, stop = child(raw, traf, b"trun")
+        assert struct.unpack_from(">I", raw, a) == (0x39,)
+        assert struct.unpack_from(">II", raw, c) == (0x205, 2)
+        default, first = raw[end-4:end], raw[c+12:c+16]
+        assert end <= c-8 and stop == c+24
+        struct.pack_into(">I4sI", raw, a-8, end-a+4, b"tfhd", 0x19)
+        struct.pack_into(">I4sI", raw, c-8, stop-c+12, b"trun", 0x601)
+        raw[end-4:stop] = raw[end:c+12] + raw[c+16:c+20] + first + raw[c+20:stop] + default
+        short.write_bytes(raw)
+        control = base / f"short-control-{transfer}.mp4"
+        control.write_bytes(flat.read_bytes())
+        assert decode(short, 1000000, 1000001) == decode(control, 1000000, 1000001)
+
+
 def check_fragment_offsets(base):
     # Keep the encoded frames fixed and move either all fragments or just
     # the last three. A signed trun removes B-frame preroll, not the tfdt gap.
@@ -339,6 +406,7 @@ def check_edits(base):
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     check_hybrid(base)
+    check_hybrid_hdr(base)
     check_fragment_offsets(base)
     check_fragment_duration(base)
     check_edits(base)

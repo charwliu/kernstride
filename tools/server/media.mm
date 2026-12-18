@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <unistd.h>
 #include "image_grid.hpp"
 #include "video_plan.hpp"
 #include "vision.hpp"
@@ -340,6 +342,84 @@ namespace {
         ensure(found, "Missing movie track");
         return clocks;
     }
+    // AVFoundation can fail on the picture following a fragment sync sample
+    // marked independent after an initial sample table. Drop only that redundant
+    // dependency hint in a private decoder copy. Keep the non-sync bit, timing,
+    // coded bytes and original composition (including its HDR tone mapping).
+    struct HDRSource {
+        // AVAssetTrack does not retain its asset. Keep both the file and
+        // the asset alive until all images have been generated.
+        AVURLAsset* asset = nil;
+        std::string path;
+        int fd = -1;
+
+        ~HDRSource() {
+            if (fd >= 0) {
+                close(fd);
+                unlink(path.c_str());
+            }
+        }
+
+        AVAssetTrack* prepare(NSURL* url, AVAssetTrack* track) {
+            __attribute__((objc_precise_lifetime)) NSData* file =
+                [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
+            require_resource(file != nil, "Video source read");
+            Bytes data{static_cast<const char*>(file.bytes), file.length};
+            auto normalize = [&](Bytes box, size_t pos) {
+                // sample_depends_on=2 -> unknown, only on sync samples.
+                if ((field(box, pos) & 0x03010000) != 0x02000000)
+                    return;
+                if (fd < 0) {
+                    path = url.URLByDeletingLastPathComponent.fileSystemRepresentation;
+                    path += "/ks-hdr-XXXXXX.mov";
+                    fd = mkstemps(path.data(), 4);
+                    require_resource(fd >= 0, "Video scratch file");
+                    auto handle = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
+                    require_resource([handle writeData:file error:nil], "Video scratch copy");
+                }
+                const char value = box[pos] & ~0x02;
+                require_resource(pwrite(fd, &value, 1, box.data() - data.data() + pos) == 1, "Video sample flags");
+            };
+            const auto trackID = uint32_t(track.trackID);
+            boxes(child(child(data, "moov"), "mvex"), "trex", [&](Bytes defaults) {
+                if (field(defaults, 4) == trackID)
+                    normalize(defaults, 20);
+            });
+            boxes(data, "moof", [&](Bytes fragment) {
+                boxes(fragment, "traf", [&](Bytes traf) {
+                    auto header = child(traf, "tfhd");
+                    if (field(header, 4) != trackID)
+                        return;
+                    const auto flags = field(header, 0);
+                    // tfhd has an optional 64-bit base offset and three optional
+                    // 32-bit fields before default_sample_flags.
+                    if (flags & 0x20)
+                        normalize(header, 8 + (flags & 1 ? 8 : 0) + 4 * std::popcount(flags & 0x1a));
+                    boxes(traf, "trun", [&](Bytes run) {
+                        const auto mask = field(run, 0), count = field(run, 4);
+                        size_t pos = 8 + (mask & 1 ? 4 : 0);
+                        if (mask & 4) { // first_sample_flags
+                            normalize(run, pos);
+                            pos += 4;
+                        }
+                        if (mask & 0x400) { // per-sample flags after duration and size
+                            pos += 4 * std::popcount(mask & 0x300);
+                            const auto stride = 4 * std::popcount(mask & 0xf00);
+                            for (size_t i = 0; i < count; ++i, pos += stride)
+                                normalize(run, pos);
+                        }
+                    });
+                });
+            });
+            if (fd < 0)
+                return track;
+            auto copy = [NSURL fileURLWithFileSystemRepresentation:path.c_str() isDirectory:NO relativeToURL:nil];
+            asset = [AVURLAsset URLAssetWithURL:copy options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+            auto source = [asset trackWithTrackID:track.trackID];
+            ensure(source && [source.mediaType isEqual:AVMediaTypeVideo], "Missing HDR track");
+            return source;
+        }
+    };
     // Random access can fail on dependent pictures after a hybrid MP4 switches
     // from stbl to moof. Read each selected sync range once in presentation order.
     struct RangeReader {
@@ -620,14 +700,16 @@ namespace {
                 ranges.back() = CMTimeRangeGetUnion(ranges.back(), CMTimeRangeFromTimeToTime(begin, stop));
             }
         }
+        HDRSource hdrSource;
         AVAssetImageGenerator* gen = nil;
         RangeReader reader;
         if (decode && !sequential) {
+            auto source = hdr && clocks.hybrid ? hdrSource.prepare(url, track) : track;
             auto selection = [AVMutableComposition composition];
             auto videoTrack = [selection addMutableTrackWithMediaType:AVMediaTypeVideo
                                                      preferredTrackID:kCMPersistentTrackID_Invalid];
             for (auto range : ranges) {
-                ensure([videoTrack insertTimeRange:range ofTrack:track atTime:range.start error:nil],
+                ensure([videoTrack insertTimeRange:range ofTrack:source atTime:range.start error:nil],
                        "Video sync range");
                 if (std::getenv("KS_VISION_AUDIT"))
                     fprintf(stderr, "video range_us=%lld..%lld\n", (long long)micros(range.start),
