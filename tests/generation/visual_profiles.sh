@@ -8,17 +8,7 @@ fi
 build=$1
 fixture=$4
 unset KS_MATRIX_WIDTH
-python3 - "$2" "$3" <<'PYTHON'
-import json
-from pathlib import Path
-import sys
-
-for model, bits in zip(sys.argv[1:], (4, 8)):
-    config = json.loads((Path(model) / "config.json").read_text())
-    widths = [config[key]["bits"] for key in ("quantization", "quantization_config") if key in config]
-    if not widths or any(width != bits for width in widths):
-        raise SystemExit(f"expected {bits}-bit base quantization in {model}")
-PYTHON
+python3 "$(dirname "$0")/visual_profiles.py" "$2" "$3"
 mkdir "$5"
 failed=0
 for profile in oq4e eight_bit; do

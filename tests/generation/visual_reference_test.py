@@ -1,5 +1,6 @@
 """Offline mutation tests for the Qwen4 video and reference contracts."""
 import hashlib
+import re
 import json
 from pathlib import Path
 import tempfile
@@ -33,6 +34,16 @@ class VisualReferenceTests(unittest.TestCase):
         self.assertEqual(sample(list(range(8)), 2500000, True)[0], [0, 2, 4, 5, 7])
         with self.assertRaises(ValueError):
             sample([0, 0, 10], 100, True)
+
+    def test_display_budget(self):
+        from visual_sampling import probe
+        frames = [dict(pts_time=str(i)) for i in range(5)]
+        for sar, slots in (("1:1", [0, 1, 1, 2, 2, 3, 3, 4, 4]), ("2:1", list(range(5)))):
+            stream = dict(width=1920, height=2160, duration="5", sample_aspect_ratio=sar)
+            data = json.dumps(dict(frames=frames, streams=[stream]))
+            with patch("subprocess.check_output", return_value=data):
+                self.assertEqual(probe("test", False)[0], slots)
+                self.assertEqual(probe("test", True)[0], list(range(5)))
 
     def test_interval_clock(self):
         from visual_sampling import interval
@@ -93,7 +104,7 @@ class VisualReferenceTests(unittest.TestCase):
         from visual_sampling import probe
         import json
         frames = [dict(pts_time=str(t), duration_time="0.1") for t in (0, 0.1, 0.2, 0.5)]
-        data = dict(frames=frames, streams=[dict(duration="0.4")])
+        data = dict(frames=frames, streams=[dict(duration="0.4", width=64, height=64)])
         with patch("subprocess.check_output", return_value=json.dumps(data)):
             self.assertEqual(probe("test", True, 100000), ([1, 2, 3], [100000, 200000, 500000]))
             self.assertEqual(probe("test", True, 100000, 500000), ([1, 2], [100000, 200000]))
@@ -104,6 +115,38 @@ class VisualReferenceTests(unittest.TestCase):
         for wrong in ({}, {"base.safetensors": "b"*64}, {"draft.safetensors": "a"*64}):
             with self.assertRaises(ValueError):
                 audit.check_weights(rows, wrong)
+
+    def test_file_manifest(self):
+        shard = ["base.safetensors", 123, "a"*64]
+        reference = {shard[0]: shard[2]}
+        audit.check_weights([shard], reference, {shard[0]: 123})
+        for size in (124, 123.0, False):
+            with self.assertRaises(ValueError):
+                audit.check_weights([shard], reference, {shard[0]: size})
+        for size, digest in [(False, "b"*64), (-1, "b"*64), (1, None), (1, "bad")]:
+            with self.assertRaises(ValueError):
+                audit.weight_shards([shard, ["config.json", size, digest]])
+
+    def test_visual_profiles(self):
+        from visual_profiles import check_profile
+        for bits in (4, 8):
+            quant = dict(bits=bits, group_size=64)
+            specs = {"lm_head": (6 if bits == 4 else 8, 64), "mlp.switch_mlp.up_proj": (bits, 64),
+                     "mlp.shared_expert.up_proj": (8, 128), "mlp.shared_expert_gate": (8, 64),
+                     "ple.ngram_embedding.shards.0": (bits, 32)}
+            names = ["language_model."+name+".scales" for name in specs]
+            for name, (width, group) in specs.items():
+                quant["language_model."+name] = dict(bits=width, group_size=group)
+            check_profile(dict(quantization=quant), names, bits)
+            for wrong in (float(bits), 12-bits):
+                with self.assertRaises(ValueError):
+                    check_profile(dict(quantization=quant | dict(bits=wrong)), names, bits)
+            for name in specs:
+                key = "language_model."+name
+                for change in (dict(bits=5), dict(group_size=16), dict(mode="nf4")):
+                    bad = quant | {key: quant[key] | change}
+                    with self.subTest(key=key, change=change), self.assertRaises(ValueError):
+                        check_profile(dict(quantization=quant, quantization_config=bad), names, bits)
 
     def test_duplicate_manifest(self):
         with self.assertRaises(ValueError):
@@ -144,9 +187,11 @@ class VisualReferenceTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name) / "image"
         root.mkdir()
-        info = dict(case="image", input=11, tokens=[42, 248046], stop="stop", output="KS1",
-                    frames=0, videos=[], grid=[[2, 1, 1]], delta=0, visual_tokens=1, prefill_ends=[9, 10])
-        np.array([1, 248053, 248056, 248054, 248046, 198, 248045, 74455, 198, 248068, 248069], "<u4").tofile(root / "prompt.u32")
+        ids = audit.HEADER + [248053, 248056, 248054] + audit.QUESTION
+        info = dict(case="image", input=len(ids), tokens=[42, 248046], stop="stop", output="KS1",
+                    frames=0, videos=[], grid=[[17, 1, 1]], delta=0, visual_tokens=1,
+                    prefill_ends=[len(ids)-2, len(ids)-1])
+        np.array(ids, "<u4").tofile(root / "prompt.u32")
         rows = np.zeros((2, 248320), "<f4")
         rows[[0, 1], info["tokens"]] = 1
         rows.tofile(root / "output.f32")
@@ -229,17 +274,21 @@ class VisualReferenceTests(unittest.TestCase):
         weights = {x: a, y: b, "language": b}
         contents = {a: [x], b: [y, "language"]}
 
+        tensors = {x: MagicMock(dtype="bf16"), y: MagicMock(dtype="bf16")}
+
         def opener(path, framework):
             shard = MagicMock()
             shard.__enter__.return_value = shard
             shard.keys.return_value = contents[path.name]
-            shard.get_tensor.side_effect = {x: 1, y: 2}.__getitem__
+            shard.get_tensor.side_effect = tensors.__getitem__
             return shard
 
         def load(index):
-            return audit.visual_tensors(Path("."), index, opener)
+            return audit.visual_tensors(Path("."), index, opener, "bf16")
 
-        self.assertEqual(load(weights), {"x": 1, "y": 2})
+        self.assertEqual(load(weights), {"x": tensors[x], "y": tensors[y]})
+        with patch.object(tensors[y], "dtype", "float32"), self.assertRaisesRegex(ValueError, "BF16"):
+            load(weights)
         for index in ({y: b, "language": a}, weights | {x: b}, weights | {"model.visual.z": b},
                       weights | {x: "../a.safetensors"}, weights | {x: None}):
             with self.subTest(index=index), self.assertRaises(ValueError):
@@ -252,8 +301,14 @@ class VisualReferenceTests(unittest.TestCase):
         rows = [["a.safetensors", 1, "a"*64]]
         config = "mode=native kv=bf16 rows=8 prefill=2048 overlap=0 ram=0 disk=0 feature_ram=0 feature_disk=0"
         info = dict(run="export", source="cold", config=config, weights=rows)
-        self.assertEqual(audit.export_identity(info), (config, {"a.safetensors": "a"*64}))
+        self.assertEqual(audit.export_identity(info), (config, rows))
         audit.export_identity(info | dict(config=config.replace("bf16", "int8")))
+        changed = [[rows[0][0], 2, rows[0][2]]]
+        self.assertNotEqual(audit.export_identity(info), audit.export_identity(info | dict(weights=changed)))
+        for field in ("rows=16", "prefill=2049", "prefill=1", "overlap=1", "rows=99999999999999999999"):
+            wrong = re.sub(field.split("=")[0]+r"=\d+", field, config)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                audit.export_identity(info | dict(config=wrong))
         for change in (dict(run="other"), dict(source="ssd"), dict(weights=[]),
                        dict(config=config.replace("native", "mtp")), dict(config=config.replace("ram=0", "ram=1"))):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -288,14 +343,18 @@ class VisualReferenceTests(unittest.TestCase):
                     meta["weights"] = {"a.safetensors": "a"*64}
                     (reference / "manifest.json").write_text(json.dumps(meta))
                 audit.audit(root.parent, expected, reference, pins, vision)
+            for sizes in (None, {}, {"a.safetensors": 2}):
+                (reference / "manifest.json").write_text(json.dumps(meta | dict(weight_sizes=sizes)))
+                with self.assertRaisesRegex(ValueError, "shard sizes"):
+                    audit.audit(root.parent, expected, reference, pins)
 
     def test_media_and_assistant_markers(self):
         root, info = self.image_export()
         prompt = root / "prompt.u32"
         ids = np.fromfile(prompt, "<u4")
         audit.arrays(root, info)
-        for index, value in [(0, 248056), (0, 248057), (1, 42), (2, 248057), (3, 42)] + [
-                (i, 42) for i in range(-7, 0)]:
+        for index, value in [(0, 248056), (0, 248057), (17, 248057)] + [
+                (i, 42) for i in range(len(ids))]:
             altered = ids.copy()
             altered[index] = value
             altered.tofile(prompt)
@@ -305,10 +364,10 @@ class VisualReferenceTests(unittest.TestCase):
     def test_video_outer_markers(self):
         root, info = self.image_export()
         root = root.rename(root.parent / "video")
-        ids = [1]*16 + [248053, 27, 248053, 248057, 248054, 248054, 248046, 198, 248045, 74455, 198, 248068, 248069]
-        info.update(case="video", input=len(ids), frames=1, grid=[[19, 1, 1]],
-                    videos=[dict(slots=[0], times_us=[0])], prefill_ends=[len(ids)-1])
-        for index in (None, 16, 18, 19, 20, 21):
+        ids = audit.HEADER + [248053, 27, 15, 13, 20, 6283, 29, 248053, 248057, 248054, 248054] + audit.QUESTION
+        info.update(case="video", input=len(ids), frames=2, grid=[[24, 1, 1]],
+                    videos=[dict(slots=[0, 1], times_us=[0, 1000000])], prefill_ends=[len(ids)-1])
+        for index in (None, *range(16, 27)):
             altered = ids.copy()
             if index is not None:
                 altered[index] = 42
@@ -316,7 +375,7 @@ class VisualReferenceTests(unittest.TestCase):
             if index is None:
                 audit.arrays(root, info)
             else:
-                with self.subTest(index=index), self.assertRaisesRegex(ValueError, "media markers"):
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, "OCR prompt"):
                     audit.arrays(root, info)
 
     def test_ocr_controls(self):

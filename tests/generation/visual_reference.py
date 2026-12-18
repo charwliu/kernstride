@@ -76,7 +76,7 @@ def verify_clip(directory, count):
                 require(np.array_equal(frame.convert("RGB"), png.convert("RGB")), f"clip frame {i} differs")
 
 
-def visual_tensors(root, weights, opener):
+def visual_tensors(root, weights, opener, dtype):
     """Inspect indexed shard headers, materializing only the vision tower."""
     prefix = "model.visual."
     require(isinstance(weights, dict), "weight map")
@@ -92,7 +92,9 @@ def visual_tensors(root, weights, opener):
                 if key.startswith(prefix):
                     require(key in expected and weights[key] == name, f"unexpected vision tensor {key} in {name}")
                     expected.remove(key)
-                    tensors[key[len(prefix):]] = shard.get_tensor(key)
+                    tensor = shard.get_tensor(key)
+                    require(tensor.dtype == dtype, f"expected BF16 vision tensor {key}")
+                    tensors[key[len(prefix):]] = tensor
     require(not expected, f"missing vision tensors {sorted(expected)}")
     return tensors
 
@@ -195,6 +197,37 @@ def check_metadata(info):
     require(previous == info["input"] - 1, "incomplete prefill")
 
 
+# Pinned processor for the two one-frame-per-second OCR fixtures.
+# System "Reasoning effort is set to off." followed by the user header.
+HEADER = [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198]
+# "Read all visible codes in order. Return only the codes." and the closed thinking turn.
+QUESTION = [4274, 660, 9155, 13513, 303, 1906, 13, 3301, 1132, 279, 13513, 13,
+            248046, 198, 248045, 74455, 198, 248068, 248069]
+
+
+def check_prompt(ids, info):
+    expected = HEADER.copy()
+    video = bool(info["videos"])
+    if video:
+        expected.append(248053)
+        times = info["videos"][0]["times_us"]
+        require(len(info["grid"]) == (len(times)+1)//2, "timestamp count")
+    for i, (start, h, w) in enumerate(info["grid"]):
+        if video:
+            # <X.Y seconds> at the midpoint of the pair, repeating the odd tail.
+            total = times[2*i] + times[min(2*i+1, len(times)-1)]
+            seconds, fraction = divmod(total, 2000000)
+            require(seconds < 10 and fraction in (0, 1000000), "unexpected OCR clock")
+            expected.extend([27, 15+seconds, 13, 15+fraction//200000, 6283, 29])
+        expected.append(248053)
+        require(start == len(expected) and h > 0 and w > 0 and start+h*w < len(ids), "media grid")
+        expected.extend([248057 if video else 248056] * (h*w))
+        expected.append(248054)
+    if video:
+        expected.append(248054)
+    require(ids.tolist() == expected + QUESTION, "wrong OCR prompt")
+
+
 def arrays(root, info=None):
     if info is None:
         info = manifest(root / "manifest.json")
@@ -205,28 +238,12 @@ def arrays(root, info=None):
     tokens = teacher_tokens(info)
     logits = read_array(root / "output.f32", "<f4", len(tokens), 248320)
     require(np.isfinite(logits).all() and np.array_equal(logits.argmax(axis=1), tokens), "native logits")
-    require(ids[-7:].tolist() == [248046, 198, 248045, 74455, 198, 248068, 248069],
-            "wrong assistant prompt")
-    # Video has one additional outer pair around the timestamped groups.
-    video = bool(info["videos"])
-    markers = np.zeros(len(ids), dtype=np.uint32)
-    if video:
-        last, h, w = info["grid"][-1]
-        outer = last + h*w + 1
-        # The fixed system message and user header consume 16 IDs.
-        require(16 < info["grid"][0][0]-1 < outer < len(ids), "video envelope")
-        markers[16] = 248053
-        markers[outer] = 248054
+    check_prompt(ids, info)
     positions = np.zeros((len(ids), 3), dtype=np.int64)
     cursor = base = 0
     patches, features = [], []
     for i, (start, h, w) in enumerate(info["grid"]):
         end = start + h*w
-        require(cursor < start < end < len(ids) and h > 0 and w > 0, "grid")
-        pad = 248057 if info["videos"] else 248056
-        require(not markers[start-1:end+1].any(), "overlapping media markers")
-        markers[start-1], markers[end] = 248053, 248054
-        markers[start:end] = pad
         positions[cursor:start] = np.arange(base, base+start-cursor)[:, None]
         base += start-cursor
         positions[start:end] = base
@@ -235,8 +252,6 @@ def arrays(root, info=None):
         raw = read_array(root / f"{i}.bf16", "<u2", h*w*4, 2, 16, 16, 3).astype("<u4")
         patches.append((raw << 16).view("<f4"))
         features.append(read_array(root / f"{i}.f32", "<f4", h*w, 2048))
-    require(np.array_equal(np.where((ids >= 248053) & (ids <= 248057), ids, 0), markers),
-            "wrong media markers")
     positions[cursor:] = np.arange(base, base+len(ids)-cursor)[:, None]
     require(base-cursor == info["delta"], "position offset")
     require(sum(len(group) for group in features) == info["visual_tokens"], "visual tokens")
@@ -297,25 +312,31 @@ def weight_shards(native):
         require(isinstance(name, str) and name and name not in seen, "empty or duplicate weight name")
         seen.add(name)
         require(not set(name.split("/")) & {"", ".", ".."} and "\\" not in name, "weight path")
+        require(type(size) is int and 0 <= size < 2**64 and isinstance(digest, str) and
+                re.fullmatch("[0-9a-f]{64}", digest), "invalid file metadata")
         if name.endswith(".safetensors") and "/" not in name:
-            require(type(size) is int and size > 0 and isinstance(digest, str) and
-                    re.fullmatch("[0-9a-f]{64}", digest), "invalid shard metadata")
+            require(size > 0, "empty shard")
             shards[name] = digest
     require(shards, "empty weight manifest")
     return shards
 
 
-def check_weights(native, reference):
+def check_weights(native, reference, sizes=None):
     require(weight_shards(native) == reference, "different checkpoint weights")
+    # Legacy captures record only SHA-256. New full references also bind lengths.
+    if sizes is not None:
+        require(isinstance(sizes, dict) and all(type(n) is int for n in sizes.values()) and
+                sizes == {name: n for name, n, _ in native if name in reference}, "different shard sizes")
 
 
 def export_identity(info):
     require(info["run"] == "export" and info["source"] == "cold", "wrong export origin")
     config = info["config"]
     require(isinstance(config, str) and re.fullmatch(
-        r"mode=native kv=(bf16|int8) rows=[1-9][0-9]* prefill=[1-9][0-9]* overlap=[01] "
+        r"mode=native kv=(bf16|int8) rows=8 prefill=2048 overlap=0 "
         r"ram=0 disk=0 feature_ram=0 feature_disk=0", config), "wrong export config")
-    return config, weight_shards(info["weights"])
+    weight_shards(info["weights"])
+    return config, sorted(info["weights"])
 
 
 def check_archive(ref, fields=None):
@@ -358,6 +379,7 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
             if case == "video":
                 verify_clip(expected.parent, len(codes))
             slots, times = probe(expected.parent / "clip.mp4", case == "paired")
+            require(times == [i*1000000 for i in slots], "wrong fixture clock")
             require(info["frames"] == len(set(slots)) and len(info["videos"]) == 1, "frame count")
             require(actual["slots"] == slots and actual["times_us"] == times,
                     "wrong video time slots")
@@ -370,7 +392,9 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
             verify_pixels(actual, expected.parent, iter(i for i in indexes for _ in range(2)))
         if reference:
             if not measure_vision:
-                check_weights(info["weights"], meta["weights"])
+                if "weight_sizes" in meta:
+                    require(isinstance(meta["weight_sizes"], dict), "invalid shard sizes")
+                check_weights(info["weights"], meta["weights"], meta.get("weight_sizes"))
             with np.load(reference / f"{case}.npz", allow_pickle=False) as ref:
                 fields = VISION + STAGES[:2] if measure_vision else DISCRETE + STAGES
                 data = check_archive(ref, fields)

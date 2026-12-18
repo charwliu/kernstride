@@ -54,6 +54,13 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (uploaded > 0 if flag == "1" else uploaded == 0), (flag, uploaded)
     sparse = base / "sparse.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=1:duration=3", "-c:v", "libx264", sparse)
+    # Five overlapping groups exceed the 4K display budget. Four fit.
+    large = base / "large.mp4"
+    run(*source[:-1], "color=size=3840x2160:rate=1:duration=5", "-c:v", "libx264", "-preset", "ultrafast", large)
+    for end, expected in ((5000000, [0, 1, 2, 3, 4]), (4000000, [0, 1, 1, 2, 2, 3, 3])):
+        slots, times = probe(large, False, end=end)
+        plan = json.loads(run(exe, "--media-worker", "probe", large, "video", "0", str(end), "auto").stdout)
+        assert slots == plan[4] == expected and times == plan[2], plan
     variable = base / "vfr.mp4"
     run(*source[:-1], "testsrc2=size=64x64:rate=10:duration=1", "-vf", "setpts=N+floor(N/4)*2",
         "-fps_mode", "vfr", "-c:v", "libx264", variable)

@@ -76,11 +76,15 @@ def inputs(proc, case, fixture):
     return batch, slots, times
 
 
-def vision_model(root, config):
+def vision_weights(root):
     from safetensors import safe_open
-    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
     weights = read_manifest(root / "model.safetensors.index.json")["weight_map"]
-    tensors = visual_tensors(root, weights, safe_open)
+    return visual_tensors(root, weights, safe_open, torch.bfloat16)
+
+
+def vision_model(root, config):
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
+    tensors = vision_weights(root)
     tower = Qwen4MoeVisionModel(config.vision_config)
     tower.load_state_dict(tensors, strict=True, assign=True)
     return tower.eval()
@@ -116,6 +120,8 @@ def capture(args):
             model = hf.Qwen4MoeModel(config)
         tower = vision_model(root, config)
     else:
+        # Check the source before from_pretrained can cast mixed weights to BF16.
+        vision_weights(root)
         language = hf.Qwen4MoeForConditionalGeneration.from_pretrained(
             root, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa").eval()
         model = language.model
@@ -154,7 +160,9 @@ def capture(args):
                     vision_only=args.vision_only)
     if not args.vision_only:
         manifest["limits"] = read_manifest(args.limits)
-        manifest["weights"] = {p.name: digest(p) for p in sorted(root.glob("*.safetensors"))}
+        shards = sorted(root.glob("*.safetensors"))
+        manifest["weights"] = {p.name: digest(p) for p in shards}
+        manifest["weight_sizes"] = {p.name: p.stat().st_size for p in shards}
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
