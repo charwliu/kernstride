@@ -58,6 +58,26 @@ class VisualReferenceTests(unittest.TestCase):
                 self.assertEqual(probe("test", False)[0], slots)
                 self.assertEqual(probe("test", True)[0], list(range(5)))
 
+    def test_clean_aperture_budget(self):
+        from visual_sampling import display_size, probe
+        crop = dict(crop_top=8, crop_bottom=8, crop_left=14, crop_right=2)
+        rotate = dict(displaymatrix="0: 0 65536 0\n1: -65536 0 0\n2: 0 0 1073741824")
+        stream = dict(width=96, height=64, sample_aspect_ratio="3:2", side_data_list=[rotate, crop])
+        self.assertEqual(display_size(stream), (48, 120))
+        # FFprobe's integral margins cannot preserve fractional clap edges.
+        stream["clean_aperture"] = (Fraction(159, 2), 48, 6, 0)
+        self.assertEqual(display_size(stream), (48, 119))
+        for invalid in ((80, 48, 9, 0), (80, 48, 0, -9), (0, 48, 0, 0)):
+            with self.assertRaisesRegex(ValueError, "media_invalid"):
+                display_size(dict(stream, clean_aperture=invalid))
+        with self.assertRaisesRegex(ValueError, "media_limit"):
+            display_size(dict(stream, width=8193))
+
+        clock = (range(5), list(range(0, 5000000, 1000000)), 5000000)
+        stream = dict(width=3840, height=2160, clean_aperture=(1920, 1080, 0, 0))
+        with patch("visual_sampling.probe_data", return_value=(stream, clock)):
+            self.assertEqual(probe("test", False)[0], [0, 1, 1, 2, 2, 3, 3, 4, 4])
+
     def test_transform_bounds(self):
         from visual_sampling import display_size
 

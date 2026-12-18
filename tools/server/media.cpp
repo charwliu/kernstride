@@ -239,7 +239,7 @@ namespace {
         }
         PreviewLease(const PreviewLease&) = delete;
     };
-    constexpr auto video_version = "patch-v7";
+    constexpr auto video_version = "patch-v8";
     const S& decoder_identity() {
         static const S value = [] {
             struct utsname info{};

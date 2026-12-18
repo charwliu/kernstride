@@ -3,7 +3,7 @@ from fractions import Fraction
 import json
 import subprocess
 
-from visual_edits import fragment_clock, read_edits, timeline
+from visual_edits import clean_aperture, fragment_clock, read_edits, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -38,6 +38,23 @@ def check_dimensions(width, height):
 def display_size(stream):
     """Enclose all four corners using the MOV/MP4 16.16 linear transform."""
     width, height = stream["width"], stream["height"]
+    check_dimensions(width, height)
+    # The coded size has its own limit. The temporal budget uses the
+    # clean display size after pixel aspect and track rotation.
+    if "clean_aperture" in stream:
+        w, h, dx, dy = stream["clean_aperture"]
+        if w + 2*abs(dx) > width or h + 2*abs(dy) > height:
+            raise ValueError("media_invalid: clean aperture outside frame")
+        width, height = w, h
+    else:
+        margins = ("crop_left", "crop_right", "crop_top", "crop_bottom")
+        for side in stream.get("side_data_list", []):
+            if any(k in side for k in margins):
+                if not all(type(side.get(k)) is int and side[k] >= 0 for k in margins):
+                    raise ValueError("media_invalid: crop margins")
+                width -= side["crop_left"] + side["crop_right"]
+                height -= side["crop_top"] + side["crop_bottom"]
+                break
     check_dimensions(width, height)
     sar = stream.get("sample_aspect_ratio", "N/A")
     if sar not in ("N/A", "0:1"):
@@ -83,11 +100,16 @@ def probe_data(path):
         raise ValueError("media_limit: frame count")
     # FFmpeg's edited clock may discard preroll, renumber frames and snap
     # the first visible PTS to zero. Map raw presentation ticks independently.
-    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,width,height,sample_aspect_ratio"
-                         ":stream_side_data=displaymatrix", "-ignore_editlist", "1")
+    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,width,height,sample_aspect_ratio,codec_tag_string"
+                         ":stream_side_data=displaymatrix,crop_left,crop_right,crop_top,crop_bottom", "-ignore_editlist", "1")
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
     duration, edits = read_edits(path, track_id)
+    tag = stream.get("codec_tag_string")
+    if tag in ("avc1", "avc3", "hvc1", "hev1", "av01", "vp09", "mp4v"):
+        aperture = clean_aperture(path, track_id, tag)
+        if aperture:
+            stream["clean_aperture"] = aperture
     frames = data.get("frames", [])
     if not frames or any("pts" not in frame for frame in frames):
         raise ValueError("media_invalid: missing presentation clock")

@@ -47,6 +47,8 @@ namespace {
     struct TrackDrawing {
         CGSize display;
         CGAffineTransform transform;
+        CGRect aperture;
+        CGRect frame;
     };
     struct Converter {
         gpu::PatchEncoder patches;
@@ -67,10 +69,25 @@ namespace {
         std::shared_ptr<Frame> raster(CGImageRef image, unsigned w, unsigned h, CGSize unscaled = {},
                                       const TrackDrawing* drawing = nullptr) {
             ensure(image, "Missing raster");
+            // A composition generator scales the entire picture to tkhd,
+            // ignoring clap offsets. Crop in top-left coded coordinates before
+            // scaling or rotating. Keep fractional edges for the final draw.
+            std::unique_ptr<CGImage, decltype(&CGImageRelease)> crop(nullptr, CGImageRelease);
+            CGRect aperture = CGRectZero;
+            if (drawing && !CGRectEqualToRect(drawing->aperture, drawing->frame)) {
+                ensure(CGImageGetWidth(image) == drawing->frame.size.width &&
+                           CGImageGetHeight(image) == drawing->frame.size.height, "Coded raster extent");
+                auto rect = CGRectIntegral(drawing->aperture);
+                crop.reset(CGImageCreateWithImageInRect(image, rect));
+                ensure(crop && CGImageGetWidth(crop.get()) == rect.size.width &&
+                           CGImageGetHeight(crop.get()) == rect.size.height, "Video aperture crop");
+                image = crop.get();
+                aperture = CGRectOffset(drawing->aperture, -rect.origin.x, -rect.origin.y);
+            }
             const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
             // Rotated tracks can retain the clean aperture's original pixel spacing.
             const auto source = drawing ? drawing->display : CGSizeMake(w, h);
-            ensure((width == std::round(source.width) && height == std::round(source.height)) ||
+            ensure(crop || (width == std::round(source.width) && height == std::round(source.height)) ||
                        (width == std::round(unscaled.width) && height == std::round(unscaled.height)),
                    "Raster extent");
             auto f = std::make_shared<Frame>();
@@ -105,8 +122,15 @@ namespace {
                 const auto t = drawing->transform;
                 CGContextTranslateCTM(context, w * .5, h * .5);
                 CGContextConcatCTM(context, CGAffineTransformMake(t.a, -t.b, -t.c, t.d, 0, 0));
-                CGContextDrawImage(context, CGRectMake(-source.width * .5, -source.height * .5,
-                                                        source.width, source.height), image);
+                auto dest = CGRectMake(-source.width * .5, -source.height * .5, source.width, source.height);
+                if (crop && !CGRectEqualToRect(aperture, CGRectMake(0, 0, width, height))) {
+                    CGContextClipToRect(context, dest);
+                    const auto sx = source.width / aperture.size.width, sy = source.height / aperture.size.height;
+                    dest.origin.x -= aperture.origin.x * sx;
+                    dest.origin.y -= (height - CGRectGetMaxY(aperture)) * sy;
+                    dest.size = CGSizeMake(width * sx, height * sy);
+                }
+                CGContextDrawImage(context, dest, image);
             } else {
                 CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
             }
@@ -543,7 +567,7 @@ namespace {
         // Match the generator's clean aperture and pixel aspect correction before rotation.
         ensure(track.formatDescriptions.count > 0, "Missing video format");
         CGSize display = CGSizeZero, unscaled = CGSizeZero;
-        bool fullAperture = true;
+        CGRect aperture = CGRectZero, frame = CGRectZero;
         for (id item in track.formatDescriptions) {
             auto format = (__bridge CMVideoFormatDescriptionRef)item;
             auto coded = CMVideoFormatDescriptionGetDimensions(format);
@@ -556,8 +580,13 @@ namespace {
             bounds(clean.width, clean.height);
             ensure(CGSizeEqualToSize(unscaled, CGSizeZero) || CGSizeEqualToSize(unscaled, clean),
                    "Variable video aperture");
-            fullAperture &= CGRectEqualToRect(CMVideoFormatDescriptionGetCleanAperture(format, true),
-                                              CGRectMake(0, 0, coded.width, coded.height));
+            const auto rect = CMVideoFormatDescriptionGetCleanAperture(format, true);
+            const auto full = CGRectMake(0, 0, coded.width, coded.height);
+            ensure(CGRectContainsRect(full, rect) && CGSizeEqualToSize(clean, rect.size), "Invalid clean aperture");
+            ensure(CGRectIsEmpty(frame) || (CGRectEqualToRect(frame, full) && CGRectEqualToRect(aperture, rect)),
+                   "Variable video crop");
+            aperture = rect;
+            frame = full;
             unscaled = clean;
             display = dimensions;
         }
@@ -569,15 +598,15 @@ namespace {
         // matrices its transformed raster may be cropped to a single diagonal.
         const bool orthogonal = (t.b == 0 && t.c == 0 && std::abs(t.a) == 1 && std::abs(t.d) == 1) ||
                                 (t.a == 0 && t.d == 0 && std::abs(t.b) == 1 && std::abs(t.c) == 1);
-        const TrackDrawing drawing{display, t};
+        const TrackDrawing drawing{display, t, aperture, frame};
         const auto extent = [&](CGSize s) {
             return CGSizeMake(std::abs(t.a) * s.width + std::abs(t.c) * s.height,
                               std::abs(t.b) * s.width + std::abs(t.d) * s.height);
         };
         const bool hdr = [track hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
-        // CleanAperture may scale MP4 but leave MOV at coded width. Where
-        // there is no crop, apply pixel aspect once in the same sRGB raster.
-        const bool encoded = fullAperture && !CGSizeEqualToSize(display, unscaled);
+        // Decode the same coded raster for MOV and MP4. Apply clean aperture
+        // and pixel aspect once, independent of the container's track size.
+        const bool encoded = !CGRectEqualToRect(frame, aperture) || !CGSizeEqualToSize(display, unscaled);
         const bool applyTransform = orthogonal && !encoded;
         if (applyTransform)
             unscaled = extent(unscaled);
@@ -752,7 +781,7 @@ namespace {
                 ensure(open.size() == sourceTimes.size(), "Incomplete decode order");
             }
             auto source = clocks.hybrid || clocks.hasDependencies || !open.empty() || encoded
-                              ? decoder.prepare(url, track, open, clocks.hybrid, encoded ? unscaled : CGSizeZero)
+                              ? decoder.prepare(url, track, open, clocks.hybrid, encoded ? frame.size : CGSizeZero)
                               : track;
             auto selection = [AVMutableComposition composition];
             auto videoTrack = [selection addMutableTrackWithMediaType:AVMediaTypeVideo

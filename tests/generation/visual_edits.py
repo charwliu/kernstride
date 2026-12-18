@@ -56,6 +56,31 @@ def video_track(data, movie, track_id):
     return tracks[0]
 
 
+def clean_aperture(path, track_id, tag):
+    """Read exact clap dimensions. FFprobe rounds crop margins to whole pixels."""
+    with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
+        movie = child(data, (0, len(data)), b"moov")
+        track = video_track(data, movie, track_id)
+        table = child(data, child(data, child(data, track, b"mdia"), b"minf"), b"stbl")
+        start, end = child(data, table, b"stsd")
+        apertures = set()
+        for a, z in boxes(data, start+8, end, tag.encode("ascii")):
+            # VisualSampleEntry has a 78-byte fixed prefix before its boxes.
+            clap = child(data, (a+78, z), b"clap", optional=True)
+            if not clap:
+                apertures.add(None)
+                continue
+            if clap[1]-clap[0] != 32:
+                raise ValueError("media_invalid: clean aperture size")
+            fields = struct.unpack_from(">4IiIiI", data, clap[0])
+            if not all(fields[1::2]):
+                raise ValueError("media_invalid: clean aperture denominator")
+            apertures.add(tuple(Fraction(n, d) for n, d in zip(fields[::2], fields[1::2])))
+        if len(apertures) > 1:
+            raise ValueError("media_invalid: variable clean aperture")
+        return next(iter(apertures), None)
+
+
 def read_edits(path, track_id):
     with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
         movie = child(data, (0, len(data)), b"moov")

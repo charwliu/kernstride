@@ -46,6 +46,81 @@ def decoded_planes(clip, slots):
     return decoded
 
 
+def check_clean_aperture(base):
+    from visual_sampling import display_size, probe_data
+
+    def aperture(source, path, width, height, x, y, fit=False):
+        data = bytearray(source.read_bytes())
+        parents = []
+        box = (0, len(data))
+        for kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"):
+            box = child(data, box, kind)
+            parents.append(box)
+        assert child(data, (0, len(data)), b"mdat")[1] <= parents[0][0]
+        if fit:
+            header, _ = child(data, parents[1], b"tkhd")
+            assert data[header] == 0
+            struct.pack_into(">II", data, header+76, width << 16, height << 16)
+        parents.append(child(data, (box[0]+8, box[1]), b"avc1"))
+        extra = struct.pack(">I4s4IiIiI", 40, b"clap", width, 1, height, 1, x, 1, y, 1)
+        for start, stop in parents:
+            struct.pack_into(">I", data, start-8, stop-start+8+len(extra))
+        data[stop:stop] = extra
+        path.write_bytes(data)
+
+    def decode(path, dimensions):
+        args = [path, "video", "0", "-1", "paired"]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert tuple(plan[:2]) == display_size(probe_data(path)[0]) == dimensions
+        assert (plan[4], plan[2]) == probe(path, True)
+        assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+        return decoded_planes(path, plan[4])
+
+    # Match a physical, lossless crop. Use luma only so chroma interpolation
+    # at the border cannot vary between the two independent encodes.
+    source = ("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x128:rate=7",
+              "-frames:v", "12", "-c:v", "libx264", "-qp", "0", "-g", "1")
+    for sar, size in (("1/1", (128, 96)), ("3/2", (192, 96))):
+        full = base / f"coded-{size[0]}.mp4"
+        run(*source, "-vf", f"hue=s=0,setsar={sar}", full)
+        seen = set()
+        for x, y in ((0, 0), (6, 0), (0, -6), (-4, 4)):
+            name = f"{size[0]}-{x}-{y}"
+            reference = base / f"physical-{name}.mp4"
+            run(*source, "-vf", f"hue=s=0,crop=128:96:{16+x}:{16+y},setsar={sar}", reference)
+            expected = decode(reference, size)
+            seen.add(expected[0])
+            for fit in (False, True):
+                clip = base / f"clap-{name}-{fit}.mp4"
+                aperture(full, clip, 128, 96, x, y, fit)
+                original = clip.read_bytes()
+                assert decode(clip, size) == expected, clip
+                assert clip.read_bytes() == original
+        assert len(seen) == 4
+
+    invalid = base / "outside-aperture.mp4"
+    aperture(full, invalid, 128, 96, 18, 0)
+    for stage, grid in (("probe", []), ("decode", ["4", "4"])):
+        failed = subprocess.run([exe, "--media-worker", stage, invalid, "video", "0", "-1", "paired", *grid],
+                                capture_output=True, text=True, timeout=10)
+        assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), failed
+    try:
+        probe(invalid, True)
+    except ValueError as error:
+        assert "media_invalid" in str(error)
+    else:
+        raise AssertionError("out-of-frame clean aperture accepted")
+
+    large = base / "large-coded.mp4"
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",
+        "-frames:v", "12", "-c:v", "libx264", "-preset", "ultrafast", large)
+    small = base / "large-clean.mp4"
+    aperture(large, small, 1280, 720, 0, 0)
+    plan = json.loads(run(exe, "--media-worker", "probe", small, "video", "0", "-1", "paired").stdout)
+    assert plan[:2] == [1280, 720] and plan[4] == list(range(12))
+    assert (plan[4], plan[2]) == probe(small, True)
+
+
 def check_video_dependencies(base):
     def decode(path, start=0, end=-1):
         args = [path, "video", str(start), str(end), "paired"]
@@ -484,6 +559,7 @@ def check_edits(base):
 
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
+    check_clean_aperture(base)
     check_video_dependencies(base)
     check_hybrid(base)
     check_hybrid_hdr(base)
