@@ -14,6 +14,7 @@ from safetensors import safe_open
 import torch
 import transformers
 
+from image21_checks import paired_run, reference_records
 from image21_layers import keys
 from image21_mlp import replay_block, trace_attention_mlp
 from image21_reference import capture, metrics, PROMPT
@@ -129,17 +130,11 @@ def native_values(folder, reference):
     for key in structural:
         x = np.fromfile(folder / (key + ".raw"), "<u4")
         np.testing.assert_array_equal(x, reference[key], err_msg=key)
-    for line in (folder / "layers.sha256").read_text().splitlines():
-        key, size, sha = line.split()
-        raw = (folder / (key + ".raw")).read_bytes()
-        if len(raw) != int(size) or hashlib.sha256(raw).hexdigest() != sha:
-            raise ValueError(f"Invalid native checkpoint {key}")
+    for key, raw in reference_records(folder, q4=True):
         if key not in reference:
             continue
         x = (np.frombuffer(raw, "<f4") if key == "vae.pixels" else
              (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4"))
-        if key in values:
-            raise ValueError(f"Duplicate native checkpoint {key}")
         values[key] = x.reshape(reference[key].shape)
     missing = reference.keys() - values.keys() - set(structural) - {"vae.clamped"}
     if missing or set(keys(None)) - values.keys():
@@ -251,18 +246,19 @@ def run(args, tmp):
                         "--steps", "2", "--width", "128", "--height", "128", "--noise-f32", initial,
                         "--output", out], check=True, env=env | flags, timeout=600)
         info = json.loads((out / "manifest.json").read_text())
-        if info["dit_ordered_mma"] != (mode == "mma"):
+        if info["dit_ordered_mma"] is not (mode == "mma"):
             raise ValueError(f"Unexpected MMA selection for {mode}")
-        if (info["bits"], info["group_size"], info["noise"], info["guidance"], info["condition_kv"]) != (
-                4, 64, "f32", 1, "per-branch"):
-            raise ValueError("Expected Q4 G64, fixed noise, no CFG, per-branch KV")
         plain = tmp / (mode + "-plain")
         plain_flags = {k: v for k, v in flags.items() if not k.endswith("_AUDIT")}
         subprocess.run([args.build / "kernstride", "image", "generate", args.q4, "--prompt", PROMPT,
                         "--steps", "2", "--width", "128", "--height", "128", "--noise-f32", initial,
                         "--output", plain], check=True, env=env | plain_flags, timeout=600)
-        if json.loads((plain / "manifest.json").read_text())["dit_ordered_mma"] != (mode == "mma"):
-            raise ValueError(f"Unexpected plain MMA selection for {mode}")
+        production = json.loads((plain / "manifest.json").read_text())
+        identity = paired_run(info, production, q4=True)
+        if mode == "default":
+            baseline = identity
+        elif identity != baseline:
+            raise ValueError("Q4 snapshot or condition changed across modes")
         np.testing.assert_array_equal(np.asarray(Image.open(plain / "image.png")),
                                       np.asarray(Image.open(out / "image.png")))
         folders[mode], manifests[mode] = out, info
@@ -279,8 +275,6 @@ def run(args, tmp):
             np.testing.assert_array_equal(pipe.scheduler.sigmas.numpy(), np.float32(info["sigmas"]))
         return values, prediction
 
-    if len({info["snapshot_id"] for info in manifests.values()}) != 1:
-        raise ValueError("Snapshot changed during comparison")
     official, _ = forward()
     matrices = load_q4(pipe, args.q4, dict(line.split() for line in hashes))
     vae = {}

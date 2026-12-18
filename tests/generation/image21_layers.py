@@ -2,10 +2,11 @@
 import argparse
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import subprocess
+
+from image21_checks import manifest
 
 
 def keys(shard):
@@ -39,24 +40,19 @@ def compare(root, size, snapshots=None):
             path = root / (tag + mode)
             report = json.loads((path / "manifest.json").read_text())
             layout = "packed" if mode == "packed" else "original"
-            snapshot = report["snapshot_id"]
-            if len(bytes.fromhex(snapshot)) != 32 or snapshots.setdefault(layout, snapshot) != snapshot:
+            q4 = "weight_format" in report
+            snapshot, prefix = manifest(report, q4=q4, size=size, noise="mt19937_64")
+            if snapshots.setdefault(layout, snapshot) != snapshot:
                 raise ValueError(f"Snapshot changed in {path}")
             if layout == "packed" and snapshot == snapshots["original"]:
                 raise ValueError(f"Packed checkpoint has original identity in {path}")
-            identity = [report.get(k) for k in ("seed", "guidance", "noise", "sigmas", "prefix_tokens",
-                                                "condition_tokens", "precision", "weight_format", "bits", "group_size")]
+            identity = (prefix, q4)
             if common is None:
                 common = identity
-            sigmas = report["sigmas"]
-            if (common != identity or identity[:3] != [0, 1, "mt19937_64"]
-                    or len(sigmas) != 3 or not all(map(math.isfinite, sigmas))
-                    or not sigmas[0] == 1 > sigmas[1] > sigmas[2] == 0
-                    or report["condition_tokens"] != report["prefix_tokens"] or report["references"]
-                    or report["precision"] != "bf16" or report["condition_kv"] != "per-branch"):
+            if common != identity:
                 raise ValueError(f"Different run parameters in {path}")
-            prefix, = report["prefix_tokens"]
-            if (report["width"] != size or report["height"] != size or report["dit_replays"] != int(mode != "direct")
+            if (any(report[k] is not False for k in ("dit_ordered", "dit_ordered_mma", "dit_short_q4"))
+                    or type(report["dit_replays"]) is not int or report["dit_replays"] != int(mode != "direct")
                     or report.get("mlp_layout") != ("panel32-v1" if mode == "packed" else None)):
                 raise ValueError(f"Unexpected execution path in {path}")
             lines = (path / "layers.sha256").read_text().splitlines()
@@ -91,6 +87,9 @@ def run(args):
     root = args.output.resolve()
     root.mkdir(mode=0o700)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
+    # Panel32 does not implement the short ordered Q4 path. Hold dispatch
+    # constant while comparing layout and replay. BF16 is unordered here too.
+    env["KS_IMAGE_DOT32"] = "off"
     packed = root / "panels"
     subprocess.run([args.build / "ks_pack_image21", args.model, packed], check=True)
     snapshots = {}

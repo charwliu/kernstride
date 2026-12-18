@@ -16,6 +16,7 @@ from PIL import Image
 import torch
 import transformers
 
+from image21_checks import manifest, paired_run, reference_records
 from image21_layers import keys
 
 
@@ -618,11 +619,13 @@ def default_image(cli, model, directory, output, packed_model, size):
                     "--width", str(size), "--height", str(size), "--noise-f32", initial, "--output", out],
                    check=True, timeout=600, env=env)
     info = json.loads((out / "manifest.json").read_text())
-    if not info["dit_ordered_mma"] or bool(packed_model) != (info.get("dit_layout") == "dot32-mma-v1"):
+    manifest(info, q4=False, size=size)
+    if info["dit_ordered_mma"] is not True or bool(packed_model) != (info.get("dit_layout") == "dot32-mma-v1"):
         raise ValueError("Expected automatic BF16 MMA selection")
     pipe = diffusers.QwenImage21Pipeline.from_pretrained(
         model, dtype={"default": torch.bfloat16, "vae": torch.float32}, local_files_only=True)
     values, prediction = capture(pipe, noise, out, True, range(1, 36), 36, None, forward_only=True, size=size)
+    np.testing.assert_array_equal(pipe.scheduler.sigmas.numpy(), np.float32(info["sigmas"]))
     mismatches = []
     lines = (out / "layers.sha256").read_text().splitlines()
     for expected, line in zip(keys(None), lines, strict=True):
@@ -676,27 +679,16 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
         raise ValueError("Expected direct mapping of ordered weights")
     if mma is not None and report["dit_ordered_mma"] != mma:
         raise ValueError("Unexpected audit MMA selection")
-    if (report.get("bits") or report["condition_kv"] != "per-branch" or report["guidance"] != 1
-            or report["noise"] != "f32" or report["precision"] != "bf16" or report["vae"] != "fp32"):
-        raise ValueError("Expected BF16, per-branch KV, no CFG")
+    if metal_vae:
+        paired_run(report, plain_info, q4=False)
+    else:
+        manifest(report, q4=False, cpu_vae=ordered_vae)
+    checkpoints = {key for key, _ in reference_records(out, q4=False, dot32=dot32)}
     pipe = diffusers.QwenImage21Pipeline.from_pretrained(
         model, dtype={"default": torch.bfloat16, "vae": torch.float32}, local_files_only=True)
     if (pipe.vae.dtype != torch.float32 or pipe.text_encoder.dtype != torch.bfloat16
             or pipe.transformer.dtype != torch.bfloat16):
         raise ValueError("Reference precision mismatch")
-    hashes = {}
-    for line in (out / "layers.sha256").read_text().splitlines():
-        key, count, digest = line.split()
-        if key in hashes:
-            raise ValueError(f"Duplicate native checkpoint {key}")
-        hashes[key] = (int(count), digest)
-    expected = list(keys(None))
-    if [k for k in hashes if k in expected] != expected:
-        raise ValueError("Missing or reordered native checkpoints")
-    for key, identity in hashes.items():
-        raw = (out / (key + ".raw")).read_bytes()
-        if identity != (len(raw), hashlib.sha256(raw).hexdigest()):
-            raise ValueError(f"Audit hash mismatch at {key}")
     text = getattr(pipe.text_encoder.model, "language_model", pipe.text_encoder.model)
     attention_layers = len(text.layers) if dot32 in ("all", "dit", "dit_input", "dit_proj", "dit_mlp", "dit_reduce") else 16
     mlp_layers = range(1, len(text.layers)) if dot32 in ("mlp", "all", "dit", "dit_input", "dit_proj", "dit_mlp", "dit_reduce") else MLP_LAYERS
@@ -736,7 +728,7 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
             if key in structural:
                 actual = np.frombuffer(raw, "<u4")
             else:
-                if key not in hashes:
+                if key not in checkpoints:
                     raise ValueError(f"Missing checkpoint {key}")
                 if key == "vae.pixels":
                     actual = np.frombuffer(raw, "<f4")

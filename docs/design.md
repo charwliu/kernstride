@@ -1138,7 +1138,7 @@ finish在调用任何外部读取器之前占用关闭状态，读取器同步�
 
 ##### 逐层数值回归
 
-[逐层回归](../tests/generation/image21_layers.sh) 对 BF16 和 Q4 分别指定原始模型和新目录。在 128×128 两步样本上启用 `KS_IMAGE_LAYER_AUDIT=1`，按执行顺序比较直接编码、计划重放与离线预排后的 234 个 SHA-256 检查点和完整 PNG。覆盖文本层、条件特征、前缀与去噪主干、逐步预测和潜变量、VAE 像素。CFG 双分支分别使用 `text.positive.`、`text.negative.`、`prefix.positive.`、`prefix.negative.` 和 `step.<序号>.positive.`、`step.<序号>.negative.` 区分层记录。各步预测仍命名为 `step.<序号>.positive` 和 `step.<序号>.negative`。单分支名称保持不变。
+[逐层回归](../tests/generation/image21_layers.sh) 对 BF16 和 Q4 分别指定原始模型和新目录。在 128×128 两步样本上启用 `KS_IMAGE_LAYER_AUDIT=1`，按执行顺序比较直接编码、计划重放与离线预排后的 234 个 SHA-256 检查点和完整 PNG。Panel32 不支持短有序 Q4 路径，三组均设置 `KS_IMAGE_DOT32=off` 以隔离布局与重放的影响。默认短有序路径由下文的 Q4 参考脚本验证。覆盖文本层、条件特征、前缀与去噪主干、逐步预测和潜变量、VAE 像素。CFG 双分支分别使用 `text.positive.`、`text.negative.`、`prefix.positive.`、`prefix.negative.` 和 `step.<序号>.positive.`、`step.<序号>.negative.` 区分层记录。各步预测仍命名为 `step.<序号>.positive` 和 `step.<序号>.negative`。单分支名称保持不变。
 
 审计额外复制的快照同时最多占用 512 MiB，超出时拒绝。512×512 单分支的 64 份层快照恰好占满 512 MiB。Euler 只读预测缓冲区，审计直接持有原缓冲区至读回结束，每个分支的 128 KiB 预测值无需再复制。
 
@@ -1163,7 +1163,7 @@ python3 tests/generation/image21_quantization.py
 python3 tests/generation/image21_calibration.py build "$MODEL" "$KSQ4"
 ```
 
-[三模型基准](../tests/generation/image21_benchmark.py) 依次在独立进程运行 BF16、MLX-4bit 和 KS-Q4。模型参数接受快照目录或包含 `refs/main` 的本地 Hub 缓存目录。默认 1024×1024、20 步、种子 2026、引导强度 1，核对各次请求的参数和实际 sigma，保存命令、各阶段耗时、逐步时间、PNG 及进程统计。墙钟时间包含进程启动、模型装载、生成、写盘和退出。
+[三模型基准](../tests/generation/image21_benchmark.py) 依次在独立进程运行 BF16、MLX-4bit 和 KS-Q4。模型参数接受快照目录或包含 `refs/main` 的本地 Hub 缓存目录。默认 1024×1024、20 步、种子 2026、引导强度 1，核对各次请求的参数和实际 sigma，保存命令、各阶段耗时、逐步时间、PNG 及进程统计。墙钟时间包含进程启动、模型装载、生成、写盘和退出。CSV 的 `first_step` 记录 DiT 首步秒数，`median_step` 只统计后续步骤，单步运行时留空。每个进程都按请求尺寸和步数独立核对 FP32 FlowMatch 日程。
 
 ```sh
 python3 tests/generation/image21_benchmark.py build/kernstride "$BF16" "$MLX4" "$KSQ4" results-1024
@@ -1186,6 +1186,8 @@ python3 tests/generation/image21_benchmark.py build/kernstride "$KSQ4" results-k
 cmake --build build --target kernstride ks_image_tensor_tests
 python3 tests/generation/image21_q4_reference.py build "$BF16" "$KS_Q4" q4-reference.json
 ```
+
+BF16 和 Q4 参考脚本在同一原生模型上配对运行生产与审计路径时，核对快照标识、单分支条件长度、选核和实际日程。原始模型、预打包模型和独立量化模型各自使用自己的快照标识。128×128 两步参考审计按执行顺序验证全部记录及原始数据摘要，包含未参与数值对比的辅助投影。可用 `python3 tests/generation/image21_checks_test.py` 离线检查这些规则。
 
 A 为官方 BF16 Diffusers，B 复用其模型结构和处理器，严格替换全部组件权重。Python 独立解包 334 个文本及视觉矩阵和 225 个 DiT 矩阵，按 G64 做 FP32 仿射变换后舍入 BF16，逐矩阵对照 Metal 解码结果的 SHA-256。未量化张量和恢复为原布局的 VAE 权重须与 A 相同。B 组按 A 的实际步幅重建 OIHW 卷积权重。1×1 卷积的单元素维度可能让转置后的 OHWI 张量仍被视为连续，保留其步幅会改变 CPU 卷积的计算顺序。C 分别运行原生默认路径、设置 `KS_IMAGE_FAST_MPP=1` 的 MPP 对照路径和显式设置 `KS_IMAGE_DOT32=dit_reduce KS_IMAGE_BF16_EXP=1` 的有序路径。后者从 Q4 权重按需解码到 BF16，与 BF16 共用短投影的 32 路 FP32 点积和残差写回。仅 Python 参考端需要存储整套解码权重。
 
