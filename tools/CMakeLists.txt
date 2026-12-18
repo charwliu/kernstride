@@ -88,6 +88,7 @@ target_compile_options(ks_pack_image21 PRIVATE ${ENGINE_CXX_COMPILE_OPTIONS})
 # this library so that a Swift host can continue using Apple's system libc++.
 if(ENGINE_ENABLE_METAL_MATVEC)
     add_library(ks_chat SHARED local_chat.cpp server/media.mm)
+    target_include_directories(ks_chat SYSTEM PRIVATE "${KS_BOOST_INCLUDE}")
     target_include_directories(ks_chat PRIVATE "${PROJECT_SOURCE_DIR}/src/metal/qwen")
     target_link_libraries(ks_chat PRIVATE ks_generation_cli
         "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation"

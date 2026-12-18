@@ -50,21 +50,25 @@ def decoded_planes(clip, slots):
 def check_clean_aperture(base):
     from visual_sampling import display_size, probe_data
 
-    def aperture(source, path, width, height, x, y, fit=False, tag=b"avc1"):
-        data = bytearray(source.read_bytes())
+    def video_boxes(data, tag=b"avc1"):
         parents = []
         box = (0, len(data))
         for kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"):
             box = child(data, box, kind)
             parents.append(box)
         assert child(data, (0, len(data)), b"mdat")[1] <= parents[0][0]
+        parents.append(child(data, (box[0]+8, box[1]), tag))
+        return parents
+
+    def aperture(source, path, width, height, x, y, fit=False, tag=b"avc1"):
+        data = bytearray(source.read_bytes())
+        parents = video_boxes(data, tag)
         if fit:
             header, _ = child(data, parents[1], b"tkhd")
             assert data[header] == 0
             struct.pack_into(">II", data, header+76, width << 16, height << 16)
-        parents.append(child(data, (box[0]+8, box[1]), tag))
-        extra = struct.pack(">I4s4IiIiI", 40, b"clap", width.numerator, width.denominator, height, 1,
-                            x.numerator, x.denominator, y, 1)
+        extra = struct.pack(">I4s4IiIiI", 40, b"clap", width.numerator, width.denominator, height.numerator,
+                            height.denominator, x.numerator, x.denominator, y.numerator, y.denominator)
         for start, stop in parents:
             struct.pack_into(">I", data, start-8, stop-start+8+len(extra))
         data[stop:stop] = extra
@@ -79,17 +83,17 @@ def check_clean_aperture(base):
         assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
         return decoded_planes(path, plan[4])
 
-    def reject(path):
+    def reject(path, code="media_invalid", end=-1):
         for stage, grid in (("probe", []), ("decode", ["4", "4"])):
-            failed = subprocess.run([exe, "--media-worker", stage, path, "video", "0", "-1", "paired", *grid],
+            failed = subprocess.run([exe, "--media-worker", stage, path, "video", "0", str(end), "paired", *grid],
                                     capture_output=True, text=True, timeout=10)
-            assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), (path, failed)
+            assert (failed.returncode, failed.stdout) == (2, code + "\n"), (path, failed)
         try:
-            probe(path, True)
+            probe(path, True, end=None if end == -1 else end)
         except ValueError as error:
-            assert "media_invalid" in str(error)
+            assert code in str(error), error
         else:
-            raise AssertionError(f"invalid clean aperture accepted: {path}")
+            raise AssertionError(f"invalid video geometry accepted: {path}")
 
     # Match a physical, lossless crop. Use luma only so chroma interpolation
     # at the border cannot vary between the two independent encodes.
@@ -146,6 +150,65 @@ def check_clean_aperture(base):
         invalid.write_bytes(raw)
         reject(invalid)
 
+    # Both signs touch the coded boundary exactly. Some platform formats
+    # silently return the full rectangle instead of the fractional crop.
+    for axis in (0, 1):
+        sides = []
+        for sign in (-1, 1):
+            path = base / f"edge-{axis}-{sign}.mp4"
+            size = [128, 96]
+            size[axis] += Fraction(1, 5)
+            offset = [0, 0]
+            offset[axis] = sign * Fraction(159, 10)
+            aperture(square, path, *size, *offset)
+            sides.append(decode(path, (128, 96)))
+            offset[axis] += sign * Fraction(1, 10000000)
+            aperture(square, invalid, *size, *offset)
+            reject(invalid)
+        assert sides[0] != sides[1]
+
+    # Keep the exact product 80.1 * 265/267 = 79.5 through half-up rounding.
+    # Equivalent declarations must also render identical pixels.
+    halves = []
+    for factor in (1, 3, 6, 10000000):
+        path = base / f"half-{factor}.mp4"
+        aperture(square, path, Fraction(801, 10), 96, 0, 0)
+        data = bytearray(path.read_bytes())
+        parents = video_boxes(data)
+        pos, _ = child(data, (parents[-1][0]+78, parents[-1][1]), b"pasp")
+        struct.pack_into(">II", data, pos, 265*factor, 267*factor)
+        path.write_bytes(data)
+        halves.append(decode(path, (80, 96)))
+    assert all(planes == halves[0] for planes in halves)
+
+    # Limit the interval to one frame so temporal budgeting cannot mask a
+    # missing single-raster check after rounding the transformed dimensions.
+    for w, h, error in ((1.45, 90, "media_invalid"), (90, 1.45, "media_invalid"),
+                        (4159.6, 4032.6, "media_limit"), (4032.6, 4159.6, "media_limit")):
+        data = bytearray(square.read_bytes())
+        header, _ = child(data, video_boxes(data)[1], b"tkhd")
+        assert data[header] == 0
+        struct.pack_into(">i", data, header+40, round(w*65536/160))
+        struct.pack_into(">i", data, header+56, round(h*65536/128))
+        invalid.write_bytes(data)
+        reject(invalid, error, 100000)
+
+    # Even a description not selected by the first packet must agree with
+    # the track's coded dimensions and independently meet admission limits.
+    for axis in (0, 1):
+        for value, error in ((192, "media_invalid"), (10000, "media_limit")):
+            data = bytearray(square.read_bytes())
+            parents = video_boxes(data)
+            start, end = parents[-1]
+            second = data[start-8:end]
+            struct.pack_into(">H", second, 8+24+2*axis, value)
+            struct.pack_into(">I", data, parents[-2][0]+4, 2)
+            for a, z in parents[:-1]:
+                struct.pack_into(">I", data, a-8, z-a+8+len(second))
+            data[end:end] = second
+            invalid.write_bytes(data)
+            reject(invalid, error)
+
     # QuickTime video descriptions share the same geometry even for tags
     # outside the usual MP4 codec set (including the space in "png ").
     for codec, tag in (("prores_ks", b"apcn"), ("mjpeg", b"jpeg"), ("png", b"png ")):
@@ -184,10 +247,7 @@ def check_clean_aperture(base):
     # Leave the AVC bitstream at 3:2. Equivalent unsigned container ratios
     # must produce the same pixels, even when the platform falls back to 3:2.
     data = bytearray((base / "coded-192.mp4").read_bytes())
-    box = (0, len(data))
-    for kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"):
-        box = child(data, box, kind)
-    a, z = child(data, (box[0]+8, box[1]), b"avc1")
+    a, z = video_boxes(data)[-1]
     pos, _ = child(data, (a+78, z), b"pasp")
     for ratio, variants in (
         ((3, 2), [(0, 1), (1, 0), (0, 0), None]),

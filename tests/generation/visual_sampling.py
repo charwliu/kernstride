@@ -3,7 +3,7 @@ from fractions import Fraction
 import json
 import subprocess
 
-from visual_edits import fragment_clock, read_edits, sample_geometry, timeline
+from visual_edits import check_dimensions, fragment_clock, read_edits, sample_geometry, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -26,13 +26,6 @@ def interval(pts, duration, paired, start=0, end=None, max_groups=8):
     selected = [i for i, value in enumerate(pts) if start <= value < end]
     slots, times = sample([pts[i] for i in selected], end-start, paired, max_groups)
     return [selected[i] for i in slots], times
-
-
-def check_dimensions(width, height):
-    if width > 8192 or height > 8192 or width*height > 16777216:
-        raise ValueError("media_limit: raster dimensions")
-    if min(width, height) <= 0 or max(width, height) > 64*min(width, height):
-        raise ValueError("media_invalid: raster aspect ratio")
 
 
 def display_geometry(stream):
@@ -79,6 +72,7 @@ def display_geometry(stream):
         check_dimensions(width, height)
         break
     size = int(width + Fraction(1, 2)), int(height + Fraction(1, 2))
+    check_dimensions(*size)
     return size, aperture, (a*aspect, b*aspect, c, d)
 
 
@@ -116,7 +110,7 @@ def probe_data(path):
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
     duration, edits = read_edits(path, track_id)
-    aperture, aspect = sample_geometry(path, track_id)
+    aperture, aspect = sample_geometry(path, track_id, (stream["width"], stream["height"]))
     if aperture:
         stream["clean_aperture"] = aperture
     if aspect:
@@ -143,8 +137,6 @@ def probe_plan(path, paired, start=0, end=None):
         raise ValueError("media_limit: duration or frame count")
     width, height = display_size(stream)
     pixels = width * height
-    if not pixels:
-        raise ValueError("media_invalid: empty raster")
     max_groups = 33554432 // pixels
     slots, times = interval(pts, duration, paired, start, end, max_groups)
     if (len(slots)+1)//2 > max_groups:

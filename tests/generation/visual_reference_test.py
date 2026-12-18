@@ -97,6 +97,28 @@ class VisualReferenceTests(unittest.TestCase):
         with patch("visual_sampling.probe_data", return_value=(stream, clock)):
             self.assertEqual(probe("test", False)[0], [0, 1, 1, 2, 2, 3, 3, 4, 4])
 
+    def test_exact_display_rounding(self):
+        from visual_sampling import display_size
+        stream = dict(width=160, height=128, clean_aperture=(Fraction(801, 10), 96, 0, 0))
+        for factor in (1, 3, 6, 10000000):
+            stream["sample_aspect_ratio"] = f"{265*factor}:{267*factor}"
+            self.assertEqual(display_size(stream), (80, 96))
+        stream["side_data_list"] = [dict(displaymatrix="0 65536 0\n-65536 0 0\n0 0 1073741824")]
+        self.assertEqual(display_size(stream), (96, 80))
+        stream["sample_aspect_ratio"] = "2649999999:2670000000"
+        self.assertEqual(display_size(stream), (96, 79))
+
+    def test_rounded_display_bounds(self):
+        from visual_sampling import display_size
+        # The exact display fits, but rounding either axis can exceed a limit.
+        for w, h, code in ((1.45, 90, "media_invalid"), (90, 1.45, "media_invalid"),
+                           (4159.6, 4032.6, "media_limit"), (4032.6, 4159.6, "media_limit")):
+            matrix = f"{round(w*512)} 0 0\n0 {round(h*512)} 0\n0 0 1073741824"
+            with self.assertRaisesRegex(ValueError, code):
+                display_size(dict(width=128, height=128, side_data_list=[dict(displaymatrix=matrix)]))
+        self.assertEqual(display_size(dict(width=4096, height=4096)), (4096, 4096))
+        self.assertEqual(display_size(dict(width=64, height=1)), (64, 1))
+
     def test_transform_bounds(self):
         from visual_sampling import display_size
 
@@ -123,14 +145,14 @@ class VisualReferenceTests(unittest.TestCase):
     def test_probe_counts_before_edits(self, geometry):
         from visual_sampling import probe_data
         packets = dict(streams=[dict(nb_frames="6", nb_read_packets="6")])
-        stream = dict(id="0x2", time_base="1/10")
+        stream = dict(id="0x2", time_base="1/10", width=160, height=128)
         clock = dict(frames=[dict(pts=i) for i in range(6)], streams=[stream])
         with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]) as read,
               patch("visual_sampling.fragment_clock", side_effect=lambda path, track, ticks: (ticks, 0)),
               patch("visual_sampling.read_edits", return_value=(Fraction(1, 5), [(Fraction(1, 5), 2, 1)])) as edits):
             self.assertEqual(probe_data("edited.mov"), (stream, ([2, 3], [0, 100000], 200000)))
             edits.assert_called_once_with("edited.mov", 2)
-            geometry.assert_called_once_with("edited.mov", 2)
+            geometry.assert_called_once_with("edited.mov", 2, (160, 128))
             for call in read.call_args_list:
                 self.assertIn("-ignore_editlist", call.args)
         packets["streams"][0]["nb_read_packets"] = "5"
@@ -687,11 +709,17 @@ class VisualReferenceTests(unittest.TestCase):
 
             def read(count, entries):
                 path.write_bytes(box(b"moov", track(1, 0, b"") + track(2, count, entries)))
-                return sample_geometry(path, 2)
+                return sample_geometry(path, 2, (160, 128))
 
             self.assertEqual(read(2, first+second), ((40, 96, Fraction(-1, 2), 0), 2))
             with self.assertRaisesRegex(ValueError, "description count"):
                 read(1, first+second)
+            for dimension in (24, 26):
+                for extent, code in ((192, "media_invalid"), (8193, "media_limit")):
+                    changed = bytearray(indexed)
+                    struct.pack_into(">H", changed, dimension, extent)
+                    with self.assertRaisesRegex(ValueError, code):
+                        read(2, first+box(b"png ", changed+crop+short))
             for payload in (rgb+short, rgb+crop+short+wide, rgb+crop+box(b"pasp", bytes(7)),
                             rgb+crop+box(b"pasp", struct.pack(">II", 1, 2)), indexed[:-1], rgb[:-1]):
                 with self.assertRaisesRegex(ValueError, "media_invalid"):

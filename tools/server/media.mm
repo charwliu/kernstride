@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <bit>
+#include <boost/multiprecision/cpp_int.hpp>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,7 @@ namespace {
         CGSize display;
         CGAffineTransform transform;
         CGRect aperture;
+        CGRect enclosure;
         CGRect frame;
     };
     struct Converter {
@@ -77,7 +79,7 @@ namespace {
             if (drawing && !CGRectEqualToRect(drawing->aperture, drawing->frame)) {
                 ensure(CGImageGetWidth(image) == drawing->frame.size.width &&
                            CGImageGetHeight(image) == drawing->frame.size.height, "Coded raster extent");
-                auto rect = CGRectIntegral(drawing->aperture);
+                auto rect = drawing->enclosure;
                 crop.reset(CGImageCreateWithImageInRect(image, rect));
                 ensure(crop && CGImageGetWidth(crop.get()) == rect.size.width &&
                            CGImageGetHeight(crop.get()) == rect.size.height, "Video aperture crop");
@@ -199,18 +201,42 @@ namespace {
         ensure(optional || result.data(), "Missing movie box");
         return result;
     }
-    struct PixelAspect {
-        uint64_t horizontal = 0, vertical = 0;
+    using Rational = boost::multiprecision::cpp_rational;
+    struct MediaLimit {};
+    template <class T> void bounds(const T& width, const T& height) {
+        ensure(width > 0 && height > 0, "Invalid media dimensions");
+        if (width > 8192 || height > 8192 || width * height > 16777216)
+            throw MediaLimit{};
+        ensure(std::max(width, height) <= 64 * std::min(width, height), "Unsupported media aspect ratio");
+    }
+    struct Aperture {
+        Rational width, height, x, y;
+        bool operator==(const Aperture&) const = default;
 
-        bool operator==(PixelAspect other) const {
-            return bool(horizontal) == bool(other.horizontal) &&
-                   horizontal * other.vertical == other.horizontal * vertical;
+        // Enclose the exact edges before converting coordinates to CGFloat.
+        CGRect enclosure() const {
+            auto ceilPixel = [](const Rational& value) {
+                const auto n = unsigned(value);
+                return n + (value != n);
+            };
+            const auto left = unsigned(x), top = unsigned(y);
+            return CGRectMake(left, top, ceilPixel(x + width) - left, ceilPixel(y + height) - top);
+        }
+
+        CGRect rect() const {
+            return CGRectMake(double(x), double(y), double(width), double(height));
         }
     };
-    // AVFoundation may silently discard an invalid clap and report the full
-    // coded frame. Validate the selected track before trusting that fallback.
-    PixelAspect sample_geometry(Bytes table) {
-        PixelAspect aspect;
+    struct SampleGeometry {
+        unsigned width, height;
+        std::optional<Aperture> crop;
+        std::optional<Rational> aspect;
+        bool operator==(const SampleGeometry&) const = default;
+    };
+    // AVFoundation can replace a valid fractional crop touching an edge
+    // with the full frame. Keep the source fractions through display rounding.
+    SampleGeometry sample_geometry(Bytes table) {
+        SampleGeometry geometry{};
         auto descriptions = child(table, "stsd");
         const auto count = field(descriptions, 4);
         size_t seen = 0;
@@ -227,32 +253,38 @@ namespace {
             }
             // pasp fields are unsigned. AVFoundation can silently substitute
             // the bitstream aspect if either spacing exceeds INT32_MAX.
-            PixelAspect spacing;
+            SampleGeometry current{unsigned(field(entry, 24, 2)), unsigned(field(entry, 26, 2)), {}, {}};
+            bounds(current.width, current.height);
             if (auto pasp = child(extensions, "pasp", true); pasp.data()) {
                 ensure(pasp.size() == 8, "Invalid pixel aspect size");
                 const auto h = field(pasp, 0), v = field(pasp, 4);
                 if (h && v)
-                    spacing = {h, v};
+                    current.aspect = Rational(h, v);
             }
-            ensure(seen == 1 || spacing == aspect, "Variable pixel aspect");
-            aspect = spacing;
-            auto clap = child(extensions, "clap", true);
-            if (!clap.data())
-                return;
-            ensure(clap.size() == 32, "Invalid clean aperture size");
-            for (size_t axis = 0; axis < 2; ++axis) {
-                const auto extent = field(entry, 24 + 2 * axis, 2);
-                const auto n = field(clap, 8 * axis), d = field(clap, 8 * axis + 4);
-                const auto offset = int64_t(int32_t(field(clap, 16 + 8 * axis)));
-                const auto scale = field(clap, 20 + 8 * axis);
-                // Both edges fit iff size + 2*abs(centerOffset) <= extent.
-                ensure(n && d && scale &&
-                           __int128(n) * scale + 2 * __int128(std::abs(offset)) * d <= __int128(extent) * d * scale,
+            if (auto clap = child(extensions, "clap", true); clap.data()) {
+                ensure(clap.size() == 32, "Invalid clean aperture size");
+                auto fraction = [&](size_t pos) {
+                    const auto n = field(clap, pos), d = field(clap, pos + 4);
+                    ensure(d, "Invalid clean aperture denominator");
+                    return Rational(pos < 16 ? int64_t(n) : int64_t(int32_t(n)), d);
+                };
+                auto& crop = current.crop.emplace();
+                crop.width = fraction(0);
+                crop.height = fraction(8);
+                crop.x = (current.width - crop.width) / 2 + fraction(16);
+                crop.y = (current.height - crop.height) / 2 + fraction(24);
+                ensure(crop.x >= 0 && crop.y >= 0 && crop.x + crop.width <= current.width &&
+                           crop.y + crop.height <= current.height,
                        "Invalid clean aperture");
+                bounds(crop.width, crop.height);
             }
+            if (seen == 1)
+                geometry = std::move(current);
+            else
+                ensure(current == geometry, "Variable video sample geometry");
         });
         ensure(seen && seen == count, "Invalid video sample description count");
-        return aspect;
+        return geometry;
     }
     struct EditClock {
         int64_t start = 0, length = 0, source = 0;
@@ -275,7 +307,6 @@ namespace {
             return int64_t(us);
         }
     };
-    struct MediaLimit {};
     struct FragmentAnchor {
         int64_t decode, shift;
     };
@@ -331,7 +362,7 @@ namespace {
         return anchors;
     }
     struct VideoClock {
-        PixelAspect aspect;
+        SampleGeometry geometry{};
         CGSize trackSize{};
         std::vector<FragmentAnchor> anchors;
         bool hybrid = false, hasDependencies = false;
@@ -374,7 +405,7 @@ namespace {
             ensure(!found, "Duplicate video track");
             found = true;
             auto table = child(child(child(trak, "mdia"), "minf"), "stbl");
-            clocks.aspect = sample_geometry(table);
+            clocks.geometry = sample_geometry(table);
             const size_t pos = version ? 88 : 76;
             clocks.trackSize = CGSizeMake(field(header, pos) / 65536., field(header, pos + 4) / 65536.);
             clocks.hasDependencies = child(table, "sdtp", true).data();
@@ -563,11 +594,12 @@ namespace {
             return source;
         }
     };
-    void bounds(double width, double height) {
-        ensure(std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0, "Invalid media dimensions");
-        if (width * height > 16777216 || width > 8192 || height > 8192)
-            throw MediaLimit{};
-        ensure(std::max(width, height) <= 64 * std::min(width, height), "Unsupported media aspect ratio");
+    Rational pixel_aspect(CMVideoFormatDescriptionRef format) {
+        auto info = (__bridge NSDictionary*)CMFormatDescriptionGetExtension(
+            format, kCMFormatDescriptionExtension_PixelAspectRatio);
+        auto h = [info[(__bridge NSString*)kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing] longLongValue];
+        auto v = [info[(__bridge NSString*)kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing] longLongValue];
+        return h > 0 && v > 0 ? Rational(h, v) : Rational(1);
     }
     int media(bool decode, NSString* path, bool video, int64_t start, int64_t end, bool paired, unsigned gw,
               unsigned gh, bool analyze, gpu::VisionInput* local = nullptr) {
@@ -626,61 +658,62 @@ namespace {
         const auto mediaScale = track.naturalTimeScale;
         // Match the generator's clean aperture and pixel aspect correction before rotation.
         ensure(track.formatDescriptions.count > 0, "Missing video format");
+        const auto& geometry = clocks.geometry;
+        const auto frame = CGRectMake(0, 0, geometry.width, geometry.height);
+        auto aspect = geometry.aspect;
         bool aspectOverride = false;
-        CGSize display = CGSizeZero, unscaled = CGSizeZero;
-        CGRect aperture = CGRectZero, frame = CGRectZero;
+        CGRect aperture = CGRectZero;
         for (id item in track.formatDescriptions) {
             auto format = (__bridge CMVideoFormatDescriptionRef)item;
             auto coded = CMVideoFormatDescriptionGetDimensions(format);
             bounds(coded.width, coded.height);
-            auto dimensions = CMVideoFormatDescriptionGetPresentationDimensions(format, true, true);
-            auto clean = CMVideoFormatDescriptionGetPresentationDimensions(format, false, true);
-            bounds(clean.width, clean.height);
-            if (auto aspect = clocks.aspect; aspect.horizontal) {
-                const auto width = clean.width * aspect.horizontal / aspect.vertical;
-                aspectOverride |= dimensions.width != width;
-                dimensions.width = width;
+            ensure(coded.width == frame.size.width && coded.height == frame.size.height, "Variable coded dimensions");
+            const auto fallback = pixel_aspect(format);
+            if (geometry.aspect) {
+                aspectOverride |= *aspect != fallback;
+            } else {
+                ensure(!aspect || *aspect == fallback, "Variable pixel aspect");
+                aspect = fallback;
             }
-            bounds(dimensions.width, dimensions.height);
-            ensure(CGSizeEqualToSize(display, CGSizeZero) || CGSizeEqualToSize(display, dimensions),
-                   "Variable presentation dimensions");
-            ensure(CGSizeEqualToSize(unscaled, CGSizeZero) || CGSizeEqualToSize(unscaled, clean),
-                   "Variable video aperture");
-            const auto rect = CMVideoFormatDescriptionGetCleanAperture(format, true);
-            const auto full = CGRectMake(0, 0, coded.width, coded.height);
-            ensure(CGRectContainsRect(full, rect) && CGSizeEqualToSize(clean, rect.size), "Invalid clean aperture");
-            ensure(CGRectIsEmpty(frame) || (CGRectEqualToRect(frame, full) && CGRectEqualToRect(aperture, rect)),
-                   "Variable video crop");
-            aperture = rect;
-            frame = full;
-            unscaled = clean;
-            display = dimensions;
+            if (!geometry.crop) {
+                const auto rect = CMVideoFormatDescriptionGetCleanAperture(format, true);
+                ensure(CGRectContainsRect(frame, rect) && !CGRectIsEmpty(rect), "Invalid clean aperture");
+                ensure(CGRectIsEmpty(aperture) || CGRectEqualToRect(aperture, rect), "Variable video crop");
+                aperture = rect;
+            }
         }
+        if (geometry.crop)
+            aperture = geometry.crop->rect();
+        auto unscaled = aperture.size;
+        const Rational width = geometry.crop ? geometry.crop->width : Rational(unscaled.width);
+        const Rational height = geometry.crop ? geometry.crop->height : Rational(unscaled.height);
+        bounds(width, height);
+        const Rational displayWidth = width * aspect.value();
+        bounds(displayWidth, height);
+        const auto display = CGSizeMake(double(displayWidth), unscaled.height);
         const auto t = track.preferredTransform;
-        const double determinant = t.a * t.d - t.b * t.c;
-        ensure(std::isfinite(determinant) && determinant != 0 && std::isfinite(t.tx) && std::isfinite(t.ty),
+        ensure(std::isfinite(t.a) && std::isfinite(t.b) && std::isfinite(t.c) && std::isfinite(t.d) &&
+                   std::isfinite(t.tx) && std::isfinite(t.ty) && Rational(t.a) * t.d != Rational(t.b) * t.c,
                "Invalid video transform");
         // AVAssetImageGenerator handles orthogonal unit transforms. For other
         // matrices its transformed raster may be cropped to a single diagonal.
         const bool orthogonal = (t.b == 0 && t.c == 0 && std::abs(t.a) == 1 && std::abs(t.d) == 1) ||
                                 (t.a == 0 && t.d == 0 && std::abs(t.b) == 1 && std::abs(t.c) == 1);
-        const TrackDrawing drawing{display, t, aperture, frame};
-        const auto extent = [&](CGSize s) {
-            return CGSizeMake(std::abs(t.a) * s.width + std::abs(t.c) * s.height,
-                              std::abs(t.b) * s.width + std::abs(t.d) * s.height);
-        };
+        const auto enclosure = geometry.crop ? geometry.crop->enclosure() : CGRectIntegral(aperture);
+        const TrackDrawing drawing{display, t, aperture, enclosure, frame};
         const bool hdr = [track hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
-        // Decode the same coded raster for MOV and MP4. Apply clean aperture
-        // and pixel aspect once, independent of the container's track size.
-        const bool encoded = aspectOverride || !CGSizeEqualToSize(clocks.trackSize, frame.size) ||
-                             !CGRectEqualToRect(frame, aperture) || !CGSizeEqualToSize(display, unscaled);
+        // Apply the track's exact 16.16 coefficients before rounding either axis.
+        // Check the actual integer allocation against the same limits as the parent.
+        const Rational dx = Rational(std::abs(t.a)) * displayWidth + Rational(std::abs(t.c)) * height;
+        const Rational dy = Rational(std::abs(t.b)) * displayWidth + Rational(std::abs(t.d)) * height;
+        bounds(dx, dy);
+        const unsigned w = unsigned(dx + Rational(1, 2)), h = unsigned(dy + Rational(1, 2));
+        bounds(w, h);
+        const bool encoded = !CGSizeEqualToSize(clocks.trackSize, frame.size) ||
+                             !CGRectEqualToRect(frame, aperture) || *aspect != 1 || aspectOverride;
         const bool applyTransform = orthogonal && !encoded;
         if (applyTransform)
-            unscaled = extent(unscaled);
-        const auto size = extent(display);
-        bounds(size.width, size.height);
-        auto w = unsigned(std::round(size.width)), h = unsigned(std::round(size.height));
-        ensure(w && h, "Empty video raster");
+            unscaled = CGSizeMake(w, h);
         auto micros = [](CMTime t) { return CMTimeConvertScale(t, 1000000, kCMTimeRoundingMethod_Default).value; };
         auto resolveInterval = [&](int64_t duration) {
             if (duration > 600000000)

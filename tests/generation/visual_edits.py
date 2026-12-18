@@ -56,11 +56,19 @@ def video_track(data, movie, track_id):
     return tracks[0]
 
 
+def check_dimensions(width, height):
+    if width > 8192 or height > 8192 or width*height > 16777216:
+        raise ValueError("media_limit: raster dimensions")
+    if min(width, height) <= 0 or max(width, height) > 64*min(width, height):
+        raise ValueError("media_invalid: raster aspect ratio")
+
+
 def entry_geometry(data, start, end):
     """Read VisualSampleEntry extensions, skipping a private QuickTime palette."""
     if end-start < 78:
         raise ValueError("media_invalid: short video sample entry")
     width, height = struct.unpack_from(">HH", data, start+24)
+    check_dimensions(width, height)
     depth, palette = struct.unpack_from(">HH", data, start+74)
     start += 78
     if depth <= 8 and not palette:
@@ -83,7 +91,7 @@ def entry_geometry(data, start, end):
 
     clap = child(data, (start, end), b"clap", optional=True)
     if not clap:
-        return None, aspect
+        return (width, height), None, aspect
     if clap[1]-clap[0] != 32:
         raise ValueError("media_invalid: clean aperture size")
     fields = struct.unpack_from(">4IiIiI", data, clap[0])
@@ -93,10 +101,11 @@ def entry_geometry(data, start, end):
     w, h, dx, dy = aperture
     if not w or not h or w + 2*abs(dx) > width or h + 2*abs(dy) > height:
         raise ValueError("media_invalid: invalid clean aperture")
-    return aperture, aspect
+    check_dimensions(w, h)
+    return (width, height), aperture, aspect
 
 
-def sample_geometry(path, track_id):
+def sample_geometry(path, track_id, coded):
     """Read all descriptions of the selected video track regardless of codec tag."""
     with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
         movie = child(data, (0, len(data)), b"moov")
@@ -109,7 +118,10 @@ def sample_geometry(path, track_id):
         geometry = None
         seen = 0
         for a, z in boxes(data, start+8, end, None):
-            current = entry_geometry(data, a, z)
+            dimensions, aperture, aspect = entry_geometry(data, a, z)
+            if dimensions != coded:
+                raise ValueError("media_invalid: inconsistent coded dimensions")
+            current = aperture, aspect
             if geometry is not None and current != geometry:
                 raise ValueError("media_invalid: variable sample geometry")
             geometry = current
