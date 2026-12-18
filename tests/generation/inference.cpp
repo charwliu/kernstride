@@ -1,3 +1,4 @@
+#include "response_audit.hpp"
 #include "kernstride/inference.hpp"
 #include <iostream>
 #include <future>
@@ -122,21 +123,12 @@ int main(int argc, char** argv) try {
     if (Runtime::begin(other, std::move(permit))) {
         return 6;
     }
-    bool delta = false;
-    for (;;) {
-        auto event = take(stream.next());
-        delta |= event.contains("response.output_text.delta");
-        if (event.contains("response.completed") || event.contains("response.incomplete")) {
-            if (!delta || !event.contains("\"input_tokens\":" + std::to_string(other.countInputTokens()))) {
-                return 7;
-            }
-            auto fresh = take(Runtime::admit(other, "reused"));
-            stream.cancel(); // stale generation cannot release the new lease
-            if (Runtime::admit(other, "another") || !Runtime::reset(model, "reused")) return 39;
-            std::cout << "Prepared input matched generated usage and streamed text\n";
-            return 0;
-        }
-    }
+    if (audit::read_response(stream, other.countInputTokens()).empty()) return 7;
+    auto fresh = take(Runtime::admit(other, "reused"));
+    stream.cancel(); // stale generation cannot release the new lease
+    if (Runtime::admit(other, "another") || !Runtime::reset(model, "reused")) return 39;
+    std::cout << "Prepared input matched generated usage and streamed text\n";
+    return 0;
 }
 catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

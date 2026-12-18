@@ -1,3 +1,4 @@
+#include "response_audit.hpp"
 #include <boost/json.hpp>
 #include <fstream>
 #include <future>
@@ -120,12 +121,7 @@ int main(int argc, char** argv) try {
         auto ticket = take(Runtime::admit(language, "mixed"));
         auto mixed = std::async(std::launch::async, [&] {
             auto stream = take(Runtime::begin(language, std::move(ticket)));
-            for (;;) {
-                auto event = take(stream.next());
-                if (event.contains("response.completed") || event.contains("response.incomplete")) {
-                    break;
-                }
-            }
+            audit::read_response(stream, language.countInputTokens());
         });
         generate(first, q);
         mixed.get();

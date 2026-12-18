@@ -1,13 +1,16 @@
 // Test-only translation unit. KS_TTS_SAVE and KS_TTS_COMPARE take separate
-// private directories for bitwise A/B. Stage/layer output ends in wall ms
-// and Metal command-buffer ms. KS_TTS_DETAIL adds isolated convolution taps.
+// private directories for bitwise A/B. Report stage wall medians and
+// per-layer wall and GPU times in ms. KS_TTS_DETAIL adds isolated convolution taps.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <numeric>
 #include <span>
 #include <vector>
 static std::vector<float> readFloats(const std::string& name) {
@@ -21,22 +24,55 @@ static std::vector<float> readFloats(const std::string& name) {
     if (!file.read(reinterpret_cast<char*>(data.data()), n)) {
         throw std::runtime_error(name);
     }
+    if (!std::ranges::all_of(data, [](float x) { return std::isfinite(x); }))
+        throw std::runtime_error("Nonfinite " + name);
     return data;
 }
+namespace fs = std::filesystem;
+static void checkDirectories() {
+    auto save = std::getenv("KS_TTS_SAVE"), compare = std::getenv("KS_TTS_COMPARE");
+    for (auto dir : {save, compare}) {
+        if (dir && (!fs::is_directory(dir) || fs::equivalent(dir, ".")))
+            throw std::runtime_error("Use dedicated TTS baseline directories outside the reference files");
+    }
+    if (save && compare && fs::equivalent(save, compare))
+        throw std::runtime_error("TTS save and comparison directories coincide");
+}
+
+static void checkInputs(std::span<const float> window, std::span<const float> encoded,
+                        std::span<const float> input, std::span<const float> cp) {
+    if (encoded.empty() || encoded.size() % 16 || window.size() != std::min<size_t>(384, encoded.size()) ||
+        !std::ranges::equal(window, encoded.first(window.size())) ||
+        !std::ranges::all_of(encoded, [](float x) { return x >= 0 && x < 2048 && x == std::trunc(x); }))
+        throw std::runtime_error("Invalid codec window or codebook");
+    if (input.size() != 10 * 2048 || cp.size() != 2 * 2048 ||
+        !std::ranges::equal(cp.first(2048), input.last(2048)))
+        throw std::runtime_error("Invalid fixed Talker or Code Predictor input");
+}
+
+static double cosine(std::span<const float> a, std::span<const float> b) {
+    auto dot = [](auto x, auto y) { return std::inner_product(x.begin(), x.end(), y.begin(), 0.0); };
+    if (a.size() != b.size()) throw std::runtime_error("Speaker width mismatch");
+    auto value = dot(a, b) / std::sqrt(dot(a, a) * dot(b, b));
+    if (!std::isfinite(value)) throw std::runtime_error("Invalid speaker embedding");
+    return value;
+}
+
 static bool valid = true;
 static bool rawReference = false;
 static void compareBits(const std::string& name, std::span<const float> v) {
-    if (auto dir = std::getenv("KS_TTS_SAVE")) {
-        std::ofstream file(std::string(dir) + "/" + name, std::ios::binary);
-        if (!file.write(reinterpret_cast<const char*>(v.data()), v.size_bytes())) {
-            throw std::runtime_error(name);
-        }
-    }
     if (auto dir = std::getenv("KS_TTS_COMPARE")) {
         auto baseline = readFloats(std::string(dir) + "/" + name);
         if (baseline.size() != v.size() || std::memcmp(v.data(), baseline.data(), v.size_bytes()) != 0) {
             throw std::runtime_error("Bitwise mismatch " + name);
         }
+    }
+    if (auto dir = std::getenv("KS_TTS_SAVE")) {
+        // Exclusive creation also protects individual aliased files in distinct directories.
+        std::ofstream file(fs::path(dir) / name, std::ios::binary | std::ios::noreplace);
+        file.write(reinterpret_cast<const char*>(v.data()), v.size_bytes());
+        file.close();
+        if (!file) throw std::runtime_error("Cannot create baseline " + name);
     }
 }
 static void compareAudio(const std::string& name, std::span<const float> v) {
@@ -76,16 +112,33 @@ static void compareAudio(const std::string& name, std::span<const float> v) {
 int main(int argc, char** argv) try {
     using namespace engine::gpu;
     rawReference = argc == 3 && std::string_view(argv[2]) == "--raw";
-    if (argc != 2 && !rawReference) {
+    const bool pairs = argc == 7 && std::string_view(argv[2]) == "--speaker-pairs";
+    if (argc != 2 && !rawReference && !pairs) {
         return 2;
+    }
+    checkDirectories();
+    if (argc == 2 && std::string_view(argv[1]) == "--check-fixture") {
+        checkInputs(readFloats("window"), readFloats("encode"), readFloats("input"), readFloats("cp"));
+        return 0;
     }
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     TTS t(argv[1]);
+    if (pairs) {
+        auto speaker = [&](const char* file) {
+            auto pcm = readFloats(file);
+            ensure(pcm.size() >= 24000 && pcm.size() <= 30 * 24000, "Expected 1-30s of 24kHz PCM");
+            return t.speaker(pcm);
+        };
+        auto a = speaker(argv[3]), b = speaker(argv[4]), x = speaker(argv[5]), y = speaker(argv[6]);
+        std::cout << "speaker matched " << cosine(a, x) << " " << cosine(b, y)
+                  << " crossed " << cosine(a, y) << " " << cosine(b, x) << std::endl;
+        return 0;
+    }
     auto samples = readFloats("samples"), w = readFloats("window");
-    ensure(w.size() % 16 == 0 && w.size() <= 384, "Invalid codes");
+    auto input = readFloats("input"), predictor = readFloats("cp");
+    checkInputs(w, readFloats("encode"), input, predictor);
     Codes codes(w.size() / 16);
     for (unsigned i = 0; i < w.size(); i++) {
-        ensure(w[i] >= 0 && w[i] < 2048, "Invalid ID");
         codes[i / 16][i % 16] = unsigned(w[i]);
     }
     AudioTensor::F text;
@@ -93,8 +146,9 @@ int main(int argc, char** argv) try {
         auto row = t.embedding(id, -1);
         text.insert(text.end(), row.begin(), row.end());
     }
-    auto x = t.upload(readFloats("input"), 2048), cp = t.upload(readFloats("cp"), 2048);
+    auto x = t.upload(input, 2048), cp = t.upload(predictor, 2048);
     auto first = t.upload(t.embedding(2149), 2048);
+    std::map<S, std::vector<double>> timings;
     for (unsigned i = 0; i <= 11; i++) {
         t.tracing = !i;
         t.profile = i > 6;
@@ -106,8 +160,8 @@ int main(int argc, char** argv) try {
             double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             if (!i) {
                 compareAudio(key, y);
-            } else if (!t.profile) {
-                std::cout << key << " " << ms << " " << t.gpuMs << std::endl;
+            } else if (i > 1 && !t.profile) {
+                timings[key].push_back(ms);
             }
         };
         auto gpu = [&](S key, auto f) {
@@ -159,6 +213,11 @@ int main(int argc, char** argv) try {
                             "talker.code_predictor.lm_head.1");
             });
         }
+    }
+    for (auto& [key, times] : timings) {
+        ensure(times.size() == 5, "Expected five measurements after warmup");
+        std::ranges::sort(times);
+        std::cout << "median_ms " << key << " " << times[2] << std::endl;
     }
     if (std::getenv("KS_TTS_DETAIL")) {
         t.detail = t.profile = true;

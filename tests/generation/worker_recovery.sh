@@ -64,23 +64,7 @@ wait "$client"
 second_id=$(request_id)
 test "$second_id" != "$first_id"
 grep -q "^request failed .*request_id=$second_id" "$work/log"
-python3 - "$work/stream" <<'PYTHON'
-import json, sys
-with open(sys.argv[1]) as stream:
-    events = [json.loads(line[6:]) for line in stream if line.startswith("data: ")]
-assert [e["sequence_number"] for e in events] == list(range(len(events)))
-assert events[0]["type"] == "response.created"
-assert [e["type"] for e in events if e["type"] in
-        ("response.failed", "response.completed", "response.incomplete")] == ["response.failed"]
-assert events[-1]["type"] == "response.failed"
-first, last = events[0]["response"], events[-1]["response"]
-assert all(first[k] == last[k] for k in ("id", "model", "created_at"))
-assert last["status"] == "failed" and last["error"]["message"]
-assert last["error"]["code"] == "worker_exit" and last["error"]["type"] == "server_error", last["error"]
-text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
-assert text and last["output"][0]["content"][0]["text"] == text
-PYTHON
-test "$(grep -c '^event: response.created' "$work/stream")" = 1
+python3 -B "$(dirname "$0")/recovery_events.py" "$work/stream"
 test "$(grep -c '^prefill recovery ' "$work/log")" = 1
 grep -E '^warmup_pipelines|^prefill recovery' "$work/log"
 "$exe" ps --json > "$work/status"

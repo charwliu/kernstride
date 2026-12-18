@@ -12,9 +12,86 @@ actor Counter {
         return "KS_VERIFIED_5821"
     }
 }
+// These two fixtures request plain text, without tools.
+private struct ChatEvents {
+    var index = 0
+    var id: String?
+    var answer = ""
+    var reasoning = 0
+    var done = false
+
+    mutating func accept(_ event: [String:Any]) throws {
+        guard !done, let type = event["type"] as? String,
+              let seq = event["sequence_number"] as? NSNumber,
+              ["i","q","Q"].contains(String(cString:seq.objCType)), seq == NSNumber(value:index)
+        else { throw InferenceError("Unexpected chat event sequence") }
+        defer { index += 1 }
+        if index < 2 || type == "response.completed" || type == "response.incomplete" {
+            guard let response = event["response"] as? [String:Any],
+                  let key = response["id"] as? String, !key.isEmpty, id == nil || key == id,
+                  let status = response["status"] as? String,
+                  let output = response["output"] as? [[String:Any]]
+            else { throw InferenceError("Invalid response envelope") }
+            id = key
+            if index < 2 {
+                guard type == (index == 0 ? "response.created" : "response.in_progress"),
+                      status == "in_progress", output.isEmpty else { throw InferenceError("Missing chat start") }
+                return
+            }
+            guard type == "response." + status,
+                  let usage = response["usage"] as? [String:Any],
+                  let details = usage["output_tokens_details"] as? [String:Any],
+                  let count = details["reasoning_tokens"] as? NSNumber,
+                  ["i","q","Q"].contains(String(cString:count.objCType)), let tokens = count as? Int, tokens >= 0
+            else { throw InferenceError("Invalid chat terminal") }
+            if !output.isEmpty || !answer.isEmpty {
+                guard output.count == 1, output[0]["type"] as? String == "message",
+                      output[0]["status"] as? String == status,
+                      let content = output[0]["content"] as? [[String:Any]], content.count == 1,
+                      content[0]["type"] as? String == "output_text", content[0]["text"] as? String == answer
+                else { throw InferenceError("Chat output differs from deltas") }
+            }
+            reasoning = tokens
+            done = true
+        } else if type == "response.output_text.delta", let delta = event["delta"] as? String {
+            answer += delta
+        } else if !["response.output_item.added","response.content_part.added","response.output_text.done",
+                    "response.content_part.done","response.output_item.done"].contains(type) {
+            throw InferenceError("Unexpected text response event")
+        }
+    }
+
+    static func read(_ events: AsyncThrowingStream<Data,Error>) async throws -> ChatEvents {
+        var state = ChatEvents()
+        for try await data in events {
+            guard let event = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+            else { throw InferenceError("Invalid response event") }
+            try state.accept(event)
+        }
+        guard state.done else { throw InferenceError("Missing chat terminal") }
+        return state
+    }
+
+    static func mutations() throws {
+        let start: [String:Any] = ["id":"r", "status":"in_progress", "output":[]]
+        var state = ChatEvents()
+        try state.accept(["type":"response.created", "sequence_number":0, "response":start])
+        try state.accept(["type":"response.in_progress", "sequence_number":1, "response":start])
+        var probe = state
+        let delta: [String:Any] = ["type":"response.function_call_arguments.delta", "sequence_number":2, "delta":"12"]
+        precondition((try? probe.accept(delta)) == nil && probe.answer.isEmpty)
+        let result: [String:Any] = ["id":"r", "status":"incomplete", "output":[],
+                                    "usage":["output_tokens_details":["reasoning_tokens":0]]]
+        try state.accept(["type":"response.incomplete", "sequence_number":2, "response":result])
+        precondition((try? state.accept(["type":"response.incomplete", "sequence_number":3, "response":result])) == nil)
+        precondition((try? state.accept(["type":"response.output_text.delta", "sequence_number":3, "delta":"12"])) == nil)
+    }
+}
+
 @main
 struct LocalInferenceAudit {
     static func main() async throws {
+        try ChatEvents.mutations()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),
@@ -286,14 +363,7 @@ struct LocalInferenceAudit {
         }
         var anonymous = ChatRequest(input:[.message(.user,[.text("Hello")])])
         anonymous.maxOutputTokens = 1
-        var terminal = false
-        for try await data in runtime.events(.chat(anonymous)) {
-            let event = try JSONSerialization.jsonObject(with:data) as? [String:Any]
-            if let type = event?["type"] as? String, ["response.completed","response.incomplete"].contains(type) {
-                terminal = true
-            }
-        }
-        guard terminal else { throw InferenceError("Anonymous chat failed") }
+        _ = try await ChatEvents.read(runtime.events(.chat(anonymous)))
         print("Prepared request budget, single consumption and draft diagnostics passed")
         if ProcessInfo.processInfo.environment["KS_TEST_PREPARED_ONLY"] == "1" { return }
         let model = try KernstrideLanguageModel(runtime:runtime,session:id,ledger:ledger)
@@ -301,20 +371,11 @@ struct LocalInferenceAudit {
         var question = ChatRequest(input:[.message(.user,[.text("What is 7+5? Respond only with the number.")])])
         question.reasoning = true
         question.maxOutputTokens = 512
-        var answer = ""
-        var reasoningCount = 0
-        for try await data in runtime.events(.chat(question), session:"reasoning") {
-            let event = try JSONSerialization.jsonObject(with:data) as? [String:Any]
-            if let text = event?["delta"] as? String { answer += text }
-            if let response = event?["response"] as? [String:Any], let usage = response["usage"] as? [String:Any],
-               let details = usage["output_tokens_details"] as? [String:Any] {
-                reasoningCount = details["reasoning_tokens"] as? Int ?? 0
-            }
-        }
-        guard reasoningCount > 0, answer.contains("12"), !answer.contains("<think>") else {
+        let result = try await ChatEvents.read(runtime.events(.chat(question), session:"reasoning"))
+        guard result.reasoning > 0, result.answer.trimmingCharacters(in:.whitespacesAndNewlines) == "12" else {
             throw InferenceError("Reasoning isolation or usage")
         }
-        print("Reasoning tokens \(reasoningCount), answer verified")
+        print("Reasoning tokens \(result.reasoning), answer verified")
         let session = LanguageModelSession(model:model, tools:[tool])
         let reply = try await session.respond(to:"Call readTaskStatus exactly once for task test. Return the exact status received.")
         guard reply.content.contains("KS_VERIFIED_5821"), await count.calls == 1 else { throw InferenceError("Tool result missing") }

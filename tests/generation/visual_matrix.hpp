@@ -24,7 +24,7 @@ void cancel_visual(const VisualInput& item) {
                                {"stream", true},
                                {"max_output_tokens", 32},
                                {"input", A{O{{"role", "user"}, {"content", item.parts}}}}});
-    S received;
+    audit::VisualStream received(false);
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     auto h = handle.get();
     check(h, "cancel curl");
@@ -34,12 +34,16 @@ void cancel_visual(const VisualInput& item) {
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &received);
     auto interrupt = +[](char* data, size_t size, size_t count, void* target) -> size_t {
-        auto& text = *static_cast<S*>(target);
-        text.append(data, size * count);
-        return text.contains("response.output_text.delta") ? 0 : size * count;
+        auto& stream = *static_cast<audit::VisualStream*>(target);
+        try {
+            stream.feed({data, size * count}, true);
+            return stream.response.text.empty() ? size * count : 0;
+        } catch (...) {
+            return 0; // Never propagate C++ exceptions through libcurl.
+        }
     };
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, interrupt);
-    check(curl_easy_perform(h) == CURLE_WRITE_ERROR && received.contains("response.output_text.delta"),
+    check(curl_easy_perform(h) == CURLE_WRITE_ERROR && !received.response.text.empty(),
           "missing cancellation point");
     for (int i = 0; i < 300; ++i) {
         auto log = read(logfile).substr(offset);
@@ -79,34 +83,14 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     auto response = post("http://" + host + endpoint, serialize(body), 200, stream);
     auto log = read(logfile).substr(offset);
     VisualRun r;
+    S response_id = stream ? S{} : str(response.at("id"));
     if (stream) {
-        std::istringstream lines(str(response));
-        S line;
-        while (std::getline(lines, line)) {
-            if (!line.starts_with("data: ") || line == "data: [DONE]") {
-                continue;
-            }
-            auto event = j::parse(line.substr(6));
-            check(!event.as_object().contains("error"), "stream error");
-            if (chat) {
-                if (event.at("choices").as_array().empty()) {
-                    continue;
-                }
-                auto& choice = event.at("choices").at(0).as_object();
-                r.output += field(choice.at("delta").as_object(), "content");
-                if (!choice.at("finish_reason").is_null()) {
-                    r.stop = str(choice.at("finish_reason"));
-                }
-            } else {
-                const auto type = field(event.as_object(), "type");
-                if (type == "response.output_text.delta") {
-                    r.output += str(event.at("delta"));
-                }
-                if (type == "response.completed" || type == "response.incomplete") {
-                    r.stop = str(event.at("response").at("status"));
-                }
-            }
-        }
+        audit::VisualStream events(chat);
+        events.feed(str(response));
+        check(events.done, "missing stream terminator");
+        response_id = str(events.response.id);
+        r.output = events.response.text;
+        r.stop = events.response.status;
     } else if (chat) {
         r.output = str(response.at("choices").at(0).at("message").at("content"));
         r.stop = str(response.at("choices").at(0).at("finish_reason"));
@@ -163,7 +147,8 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
         r.hashes.push_back((*i)[1].str());
         r.ids.push_back(std::stoi((*i)[2].str()));
     }
-    check(!r.ids.empty() && log.contains(" output " + std::to_string(r.ids.size()) + "\n"), "visual row count");
+    check(!r.ids.empty() && log.contains(" output " + std::to_string(r.ids.size()) +
+                                         " response_id=" + response_id + " request_id="), "visual row count");
     const std::regex token("audit token=([0-9]+) cursor=([0-9]+) rope=([0-9]+)");
     size_t pos = 0;
     for (std::sregex_iterator it(log.begin(), log.end(), token), end; it != end; ++it, ++pos) {

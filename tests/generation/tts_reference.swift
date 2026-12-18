@@ -39,16 +39,23 @@ func capture(_ name: String, _ x: MLXArray) {
         tracing = true
         capture("samples",MLXArray(samples)); capture("input",embeds); capture("cp",cp); capture("mel",mel)
         capture("window",window.transposed(0,2,1)); capture("codes",codes)
+        var times: [String:[Double]] = [:]
+        var warmup = false
         func measure(_ label: String,_ body: ()->MLXArray) {
             let t = DispatchTime.now().uptimeNanoseconds
             last = t
             let y = body()
             eval(y)
             let elapsed = DispatchTime.now().uptimeNanoseconds - t
-            if tracing { capture(label,y) } else if !profile { print(label,Double(elapsed)/1e6) }
+            if tracing { capture(label,y) }
+            else if !profile && !warmup {
+                times[label, default: []].append(Double(elapsed)/1e6)
+                if times[label]!.count == 5 { print("median_ms", label, times[label]!.sorted()[2]) }
+            }
         }
         for iteration in 0...11 {
             tracing = iteration == 0
+            warmup = iteration == 1
             profile = iteration > 6
             measure("projection") { model.talker.embedText(ids) }
             measure("talk") { model.talker(inputsEmbeds: embeds,offset: MLXArray(Int32(0))).0 }

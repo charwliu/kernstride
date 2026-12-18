@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include "../../tools/server/native.hpp"
+#include "visual_stream.hpp"
 using namespace ks;
 namespace {
 S host, exe, mode;
