@@ -1,3 +1,4 @@
+#include "model_lock.hpp"
 #include "response_audit.hpp"
 #include <boost/json.hpp>
 #include <fstream>
@@ -66,6 +67,7 @@ int main(int argc, char** argv) try {
     for (auto part : {"processor", "text_encoder", "scheduler", "transformer", "vae"}) {
         fs::create_directory_symlink(source / part, snapshot / part);
     }
+    ks_test::ModelLock model_lock;
     auto model = take(Model::open(argv[1], snapshot.string()));
     check(model.descriptor().json.contains("image.edit") && !model.prepare(ChatRequest::text("test")), "image capabilities");
     ImageGenerationRequest q;

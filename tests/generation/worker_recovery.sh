@@ -1,6 +1,7 @@
 #!/bin/sh
 # Isolate the service and target only its own single resident child.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 exe=$(cd "$1" && pwd)/kernstride
 model=$(cd "$2" && pwd)

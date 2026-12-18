@@ -1,6 +1,7 @@
 #!/bin/sh
 # Requires an isolated -DKS_TEST_EXPERT_IO=ON build. The fixture never writes a shard.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 checker=$(dirname "$0")/audit_logits.py
 exe=$(cd "$1" && pwd)/kernstride

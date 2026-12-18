@@ -265,7 +265,9 @@ def main():
     model = args.model.resolve(strict=True)
     output = args.output.resolve()
     output.mkdir()
-    details, cases = asyncio.run(capture_omlx(model, args.corpus, output, args.free_limit))
+    from model_lock import model_lock
+    with model_lock():
+        details, cases = asyncio.run(capture_omlx(model, args.corpus, output, args.free_limit))
     native = capture_native(args.native, model, output, cases, args.free_limit)
     report = summarize(cases, native, args.free_limit)
     report.update(reference=details, model=str(model),

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Use an isolated registry, profile and loopback endpoint.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 exe=$(cd "$1" && pwd)/kernstride
 model=$(cd "$2" && pwd)

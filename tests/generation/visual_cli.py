@@ -113,5 +113,7 @@ def run(exe, model, fixture, work):
 
 
 if __name__ == "__main__":
+    from model_lock import hold_for_process
+    hold_for_process()
     with tempfile.TemporaryDirectory() as directory:
         run(*map(Path, sys.argv[1:]), Path(directory))

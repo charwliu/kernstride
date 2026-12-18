@@ -858,6 +858,8 @@ if __name__ == "__main__":
     vae.add_argument("--ordered-vae", action="store_true",
                         help="Audit the CPU Accelerate FP32 decoder and require exact RGB bytes")
     args = parser.parse_args()
+    from model_lock import hold_for_process
+    hold_for_process()
     if not args.default_size:
         try:
             args.dot32, args.bf16_exp, args.mma = reference_options(

@@ -5,6 +5,9 @@ add_library(ks_generation_cli STATIC qwen4_generate.cpp generation_request.cpp c
 target_link_libraries(ks_generation_cli PUBLIC ks_core)
 target_compile_options(ks_generation_cli PRIVATE ${ENGINE_CXX_COMPILE_OPTIONS})
 add_executable(kernstride generate.cpp)
+if(BUILD_TESTING)
+    target_compile_definitions(kernstride PRIVATE KS_TEST_MODEL_LOCK=1)
+endif()
 find_program(KS_SWIFTC swiftc REQUIRED)
 set(KS_SPEECH_WORKER "${PROJECT_BINARY_DIR}/ks_speech_worker")
 add_custom_command(OUTPUT "${KS_SPEECH_WORKER}"

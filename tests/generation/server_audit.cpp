@@ -1,4 +1,5 @@
 // Explicit local GPU acceptance. The service, registry and snapshots live under a private directory.
+#include "model_lock.hpp"
 #include <cmath>
 #include <cstring>
 #include <curl/curl.h>
@@ -195,6 +196,7 @@ int main(int argc, char** argv) {
                      "c.png clip.mp4\n";
         return 2;
     }
+    ks_test::ModelLock model_lock(ks_test::ModelLock::Lifetime::server_tree);
     Temp temp;
     try {
         root = temp.path;

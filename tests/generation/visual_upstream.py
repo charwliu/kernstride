@@ -157,4 +157,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.vision_only and not (args.native and args.limits):
         parser.error("full capture requires --native and --limits")
+    from model_lock import hold_for_process
+    hold_for_process()
     capture(args)

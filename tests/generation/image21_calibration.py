@@ -451,6 +451,8 @@ if __name__ == "__main__":
         parser.add_argument(arg, type=Path)
     parser.add_argument("--race-moments", type=Path, help="Complete BF16 edit calibration for a full CPU conversion race")
     args = parser.parse_args()
+    from model_lock import hold_for_process
+    hold_for_process()
     with tempfile.TemporaryDirectory() as tmp:
         publication(args.build / "ks_pack_image21", args.mlx.resolve(), Path(tmp))
         switches(args.build, args.mlx, Path(tmp))

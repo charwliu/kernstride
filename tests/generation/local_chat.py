@@ -113,6 +113,8 @@ def exercise(build, model, mode, image):
 
 
 if len(sys.argv) == 5:
+    from model_lock import hold_for_process
+    hold_for_process()
     exercise(*sys.argv[1:])
 else:
     build, model = sys.argv[1:]

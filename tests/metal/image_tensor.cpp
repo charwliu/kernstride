@@ -1,5 +1,6 @@
 // Manual Metal timing and bitwise regression for dense prefix attention and
 // FP32 implicit convolution. The packed timing includes OIHW -> HWIO.
+#include "../generation/model_lock.hpp"
 #include <algorithm>
 #include <random>
 #include "kernstride/comparison_fixture.hpp"
@@ -9,6 +10,7 @@ using engine::gpu::ImageTensor;
 // Hash the actual Metal decoder output, including mapped weight offsets.
 // Compare with the independent CPU decoder in image21_q4_reference.py.
 static int q4_hashes(const std::filesystem::path& root) {
+    ks_test::ModelLock model_lock;
     ImageTensor gpu;
     for (auto component : {"text_encoder", "transformer"}) {
         auto model = engine::read_safetensors_index(root / component);

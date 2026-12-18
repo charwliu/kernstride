@@ -1,6 +1,7 @@
 #!/bin/sh
 # Same checkpoint, prompt and persistent cache across worker restarts.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 checker=$(dirname "$0")/audit_logits.py
 exe="$1/kernstride"

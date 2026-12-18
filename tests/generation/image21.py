@@ -245,5 +245,7 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     parser.add_argument("model", type=Path)
     args = parser.parse_args()
+    from model_lock import hold_for_process
+    hold_for_process()
     with tempfile.TemporaryDirectory() as directory:
         test(args.executable.resolve(), args.model, Path(directory))

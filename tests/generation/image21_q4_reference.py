@@ -253,6 +253,9 @@ def run(args, tmp):
                                      text=True, env=env).splitlines()
     if len(hashes) != 559:
         raise ValueError("Expected exactly 559 Metal weight hashes")
+    # The native hash probe owns the lock until it exits.
+    from model_lock import hold_for_process
+    hold_for_process()
     folders = {}
     manifests = {}
     exact_modes = ["default", "ordered"]

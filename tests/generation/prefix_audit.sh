@@ -1,6 +1,7 @@
 #!/bin/sh
 # Repeat one greedy token with and without logit auditing.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 checker=$(dirname "$0")/audit_logits.py
 exe="$1/kernstride"

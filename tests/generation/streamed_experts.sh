@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run with a local oQ4e or 8bit snapshot containing both MTP and dflash2/.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 checker=$(dirname "$0")/audit_logits.py
 exe=$(cd "$1" && pwd)/kernstride

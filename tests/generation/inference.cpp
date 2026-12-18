@@ -1,3 +1,4 @@
+#include "model_lock.hpp"
 #include "response_audit.hpp"
 #include "kernstride/inference.hpp"
 #include <iostream>
@@ -36,6 +37,7 @@ int main(int argc, char** argv) try {
         return 2;
     }
     if (argc == 5 && std::string_view(argv[4]) != "int8") return 2;
+    ks_test::ModelLock model_lock;
     auto kv = argc == 5 ? KVFormat::int8 : KVFormat::bf16;
     auto otherKV = argc == 5 ? KVFormat::bf16 : KVFormat::int8;
     // An existing non-checkpoint must not pin the process to the failed open.

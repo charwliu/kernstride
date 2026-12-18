@@ -78,6 +78,8 @@ if __name__ == "__main__":
     parser.add_argument("--prompt", default="A close-up photograph of a red apple with one green leaf "
                         "on a wooden table, warm natural window light.")
     args = parser.parse_args()
+    from model_lock import hold_for_process
+    hold_for_process()
     if not 1 <= args.steps <= 1000 or (args.ks_baseline and (args.bf16 or args.mlx)) or (
             not args.ks_baseline and not (args.bf16 and args.mlx)):
         parser.error("Use 1–1000 steps and provide either bf16 and mlx or --ks-baseline")

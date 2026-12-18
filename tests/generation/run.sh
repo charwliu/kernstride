@@ -1,6 +1,7 @@
 #!/bin/sh
 # Local cached Qwen4. The first request must run without a registry or service.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 exe="$(cd "$1" && pwd)/kernstride"
 id=${2:-Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16}

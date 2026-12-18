@@ -1,3 +1,4 @@
+#include "model_lock.hpp"
 #include <algorithm>
 #include <boost/beast/core/detail/base64.hpp>
 #include <boost/json.hpp>
@@ -70,6 +71,7 @@ int main(int argc, char** argv) try {
     if (argc != 2) {
         return 2;
     }
+    ks_test::ModelLock model_lock;
     auto model = take(Model::openSpeech(argv[1]));
     auto description = json::parse(model.descriptor().json);
     auto& tasks = description.at("tasks").as_array();

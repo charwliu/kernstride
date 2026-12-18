@@ -213,7 +213,9 @@ def main():
 
     candidate = json.loads((args.output / "kernstride" / "manifest.json").read_text())
     check_trace(candidate, model, prompt, args.capacity, args.max_tokens)
-    report = asyncio.run(capture_omlx(model, prompt, candidate, args.output))
+    from model_lock import model_lock
+    with model_lock():
+        report = asyncio.run(capture_omlx(model, prompt, candidate, args.output))
     report.update({"model": str(model), "model_metadata_sha256": snapshot_metadata,
                    "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
                    "prompt_ids": candidate["prompt_ids"], "kernstride_profile": candidate["profile"],

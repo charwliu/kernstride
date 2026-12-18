@@ -1,4 +1,5 @@
 // Exercise private slot transitions without adding test hooks to the server ABI.
+#include "model_lock.hpp"
 #include "../../tools/server/http.cpp"
 
 using namespace ks;
@@ -1626,6 +1627,7 @@ int main(int argc, char** argv) try {
         return 1; // Simulate a worker exiting before the ready handshake.
     }
     check(argc == 2 || argc == 3, "usage: ks_runtime_release MODEL_DIR [CUSTOM_VOICE_DIR]");
+    ks_test::ModelLock model_lock;
     auto tokenizer = engine::QwenTokenizer::load(argv[1]);
     check(bool(tokenizer), "tokenizer");
     output_minimum(*tokenizer);

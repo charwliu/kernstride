@@ -1,4 +1,5 @@
 // Pass local BF16, MLX, calibrated or packed snapshots. Only descriptors are mutated.
+#include "model_lock.hpp"
 #include "../../src/model/image21_checkpoint.hpp"
 #include <iostream>
 
@@ -159,6 +160,7 @@ int main(int argc, char** argv) try {
     if (argc < 2) {
         return 2;
     }
+    ks_test::ModelLock model_lock;
     for (int i = 1; i < argc; ++i) {
         audit(argv[i]);
     }

@@ -1,5 +1,6 @@
 // Manual Metal audit. Optional arguments: model directory and AB, BC, CC
 // patch files from a 448x192 ABC video decoded with the 28x12 grid.
+#include "model_lock.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -222,6 +223,7 @@ int main(int argc, char** argv) {
     if (argc != 5) {
         return 2;
     }
+    ks_test::ModelLock model_lock;
     VisionEncoder tower(argv[1]);
     std::vector<VisionInput> inputs{{argv[2], 12, 28}, {argv[3], 12, 28}, {argv[4], 12, 28}};
     setenv("KS_VISION_MPP", "0", 1);

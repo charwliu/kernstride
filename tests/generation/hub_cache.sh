@@ -1,6 +1,7 @@
 #!/bin/sh
 # Offline integration with a cached, vision-capable Qwen4 and no pre-existing registry.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 build=$(cd "$1" && pwd)
 id=${2:-Synomancer/Qwen4-35B-A3B-oQ4e-mtp-bf16}

@@ -1,6 +1,7 @@
 // Test-only translation unit. KS_TTS_SAVE and KS_TTS_COMPARE take separate
 // private directories for bitwise A/B. Report stage wall medians and
 // per-layer wall and GPU times in ms. KS_TTS_DETAIL adds isolated convolution taps.
+#include "model_lock.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -122,6 +123,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    ks_test::ModelLock model_lock;
     TTS t(argv[1]);
     if (pairs) {
         auto speaker = [&](const char* file) {

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Two registrations, no shared snapshots. Only the resident slot can serve a live hit.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 exe=$(cd "$1" && pwd)/kernstride
 model=$(cd "$2" && pwd)

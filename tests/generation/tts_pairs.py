@@ -14,7 +14,9 @@ def pairs(build, custom, base, folder):
     target = "今天的天气很好，我们一起去公园。"
 
     def run(*args):
-        return records(subprocess.check_output([build / "kernstride", "speech", *args], text=True, timeout=180))
+        from model_lock import model_lock
+        with model_lock():
+            return records(subprocess.check_output([build / "kernstride", "speech", *args], text=True, timeout=180))
 
     def generate(name, model, voice, mode, text, *options):
         path = folder / (name + ".wav")

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Two workers share expert weights, but keep independent output and state.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 checker=$(dirname "$0")/audit_logits.py
 exe=$(cd "$1" && pwd)/kernstride

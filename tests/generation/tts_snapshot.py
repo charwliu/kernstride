@@ -14,6 +14,8 @@ from speech_checks import records, synthesis, transcript
 
 
 build, base, *custom = (Path(arg).resolve() for arg in sys.argv[1:])
+from model_lock import hold_for_process
+hold_for_process()
 exe = build / "kernstride"
 api = ctypes.CDLL(str(build / "libks_inference.dylib"))
 api.ks_model_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p]

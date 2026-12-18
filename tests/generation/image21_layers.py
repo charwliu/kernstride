@@ -125,6 +125,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--sizes", type=int, choices=(128, 512, 1024), nargs="+", default=[128])
     args = parser.parse_args()
+    from model_lock import hold_for_process
+    hold_for_process()
     if len(set(args.sizes)) != len(args.sizes):
         parser.error("Duplicate image size")
     run(args)

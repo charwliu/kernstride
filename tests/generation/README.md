@@ -2,6 +2,25 @@
 
 详见[数值与性能对照](../../docs/design.md#qwen4-数值与性能对照)。
 
+## 真实模型测试互斥
+
+同一 macOS 用户的各个 Codex 会话、工作树和构建目录共用 `/private/tmp/kernstride-real-model-<uid>.lock`。模型审计程序、真实模型脚本和启用 `BUILD_TESTING` 的 `kernstride bench` 会等待独占锁。测试驱动负责覆盖整轮服务及其 worker，单个测试内部的多会话验证仍可执行。无权重单元测试、参数检查和合成夹具保持并行。
+
+锁由内核管理，最后一个持锁描述符关闭时自动释放。文件会保留，请勿删除。切换工作树后要重新构建旧的测试二进制。直接启动的日常 `kernstride serve` 和 `run` 不会主动加锁。临时编写的真实模型测试若尚未接入锁，可用以下方式启动。
+
+```sh
+python3 tests/generation/model_lock.py /path/to/custom-model-test "$MODEL"
+```
+
+每条调用链只由一层负责加锁。请勿用上述命令再次包裹已加锁的测试。Python 对照脚本在启动自行加锁的原生审计前先释放参考模型阶段的锁。
+
+以下回归无需模型权重，会实际占用全局锁，请单独运行。
+
+```sh
+cmake --build build --target ks_server_audit ks_qwen4_prefix_audit ks_inference_audit
+python3 tests/generation/model_lock_test.py build -v
+```
+
 ## MTP 与逐词解码
 
 将 `MODEL` 设为带 MTP 权重的 oQ4e 或 8bit 快照路径，分别测试两种权重。工具先保存 Native 的 128 行完整 FP32 logits，释放模型后加载 MTP，使用 BF16 KV 重新生成。检查每个已提交词元及整行 logits，遇到差异时报告首个位置并失败。工具还会重置会话，将全部候选设为结束词元，验证只提交锚点，再恢复正常验证并逐位检查后续 logits。

@@ -12,4 +12,4 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ks-speech-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 swiftc -I swift swift/Inference.swift swift/Image.swift tests/generation/SpeechChecks.swift "tests/generation/$audit.swift" \
     -L"$build" -lks_inference -Xlinker -rpath -Xlinker "$build" -o "$work/audit"
-"$work/audit" "$build/kernstride" "$@"
+python3 "$(dirname "$0")/model_lock.py" "$work/audit" "$build/kernstride" "$@"

@@ -1,4 +1,5 @@
 /** @file @brief Audit fixed prefixes and speculative verification on the native Qwen4 Metal graph. */
+#include "model_lock.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -824,6 +825,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (std::string_view(argv[2]) == "--trace-lifetime") {
+            ks_test::ModelLock model_lock;
             trace_lifetime(argv[1], argv[3]);
             std::println("Trace lifetime after rejected restore, restore and reset OK");
             return 0;
@@ -832,6 +834,7 @@ int main(int argc, char** argv) {
             const std::string_view coverage = argc == 5 ? argv[4] : "";
             require(argc == 4 || coverage == "--require-sibling" || coverage == "--require-lookup",
                     ErrorCode::invalid_argument, "Invalid MTP parity option");
+            ks_test::ModelLock model_lock;
             reference_audit(argv[1], argv[3], {}, true, coverage);
             return 0;
         }
@@ -841,6 +844,7 @@ int main(int argc, char** argv) {
                     "Expected --reference PROMPT_IDS LOGITS_F32 [4|8|16] or --dflash-parity PROMPT_IDS 4|8|16");
             std::string_view w = external && argc == 5 ? "8" : argv[argc - 1];
             require(w == "4" || w == "8" || w == "16", ErrorCode::invalid_argument, "Invalid verification width");
+            ks_test::ModelLock model_lock;
             reference_audit(argv[1], argv[3], external ? argv[4] : "", false, {}, w == "4" ? 4 : w == "8" ? 8 : 16);
             return 0;
         }
@@ -850,6 +854,7 @@ int main(int argc, char** argv) {
             require(argc == (fixed ? 5 : 4) && (width == 2 || width == 4 || width == 8 || width == 16),
                     ErrorCode::invalid_argument,
                     "Visual width");
+            ks_test::ModelLock model_lock;
             if (fixed) {
                 visual_fixed(argv[1], argv[4], width);
             } else {
@@ -860,6 +865,7 @@ int main(int argc, char** argv) {
         if (std::string_view(argv[2]) == "--checkpoint") {
             require(argc == 4 || (argc == 5 && std::string_view(argv[4]) == "--short"),
                     ErrorCode::invalid_argument, "Invalid checkpoint audit option");
+            ks_test::ModelLock model_lock;
             checkpoint_audit(argv[1], argv[3], argc == 5 ? 4096 : capacity);
             return 0;
         }
@@ -875,6 +881,7 @@ int main(int argc, char** argv) {
             const auto& seq = sequences.back();
             if (std::max(seq.tokens.size(), seq.prompt_size + free_limit) > window) window = capacity;
         }
+        ks_test::ModelLock model_lock;
         const auto decoder = take(QwenPieceDecoder::load(argv[1]));
         const auto eog = decoder.model_end_tokens();
         {

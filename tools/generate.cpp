@@ -1,6 +1,9 @@
 /** @file
  * @brief 按模型内容选择已有进程内生成实现，显式选择文本模式与后端。
  */
+#ifdef KS_TEST_MODEL_LOCK
+#include "../tests/generation/model_lock.hpp"
+#endif
 #include <array>
 #include <csignal>
 #include <cstdio>
@@ -84,6 +87,12 @@ int generate(GenerationRequest request) {
         request.draft_model = take(resolve_model_directory(request.draft_model));
     }
     (void)take(inspect_model(request.model));
+#ifdef KS_TEST_MODEL_LOCK
+    std::optional<ks_test::ModelLock> model_lock;
+    if (!request.conversation) {
+        model_lock.emplace();
+    }
+#endif
     return request.conversation ? run_chat(request) : run_qwen4(request, metrics);
 }
 } // namespace

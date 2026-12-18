@@ -1,6 +1,7 @@
 #!/bin/sh
 # Uses only system-generated reference speech. Requires installed zh-CN ASR assets.
 set -eu
+[ "${KS_MODEL_LOCK_PID:-}" = "$$" ] || exec python3 "$(dirname "$0")/model_lock.py" /bin/sh "$0" "$@"
 umask 077
 bin="$1/kernstride"
 work=$(mktemp -d "${TMPDIR:-/tmp}/ks-media.XXXXXX")

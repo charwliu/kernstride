@@ -21,6 +21,14 @@ func capture(_ name: String, _ x: MLXArray) {
 @main struct Reference {
     static func main() throws {
         let args = CommandLine.arguments
+        // Darwin O_EXLOCK shares the advisory lock used by model_lock.hpp.
+        let path = "/private/tmp/kernstride-real-model-\(geteuid()).lock"
+        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var lockInfo = stat()
+        guard fstat(fd, &lockInfo) == 0, lockInfo.st_uid == geteuid(), lockInfo.st_nlink == 1,
+              lockInfo.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EACCES) }
         let root = URL(fileURLWithPath: args[1])
         let config = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("config.json"))) as! [String:Any]
         let base = config["tts_model_type"] as? String == "base"

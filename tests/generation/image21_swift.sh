@@ -8,4 +8,4 @@ trap 'rm -rf "$work"' EXIT
 swiftc -module-cache-path "$work/modules" -I swift swift/Inference.swift swift/Image.swift tests/generation/image21.swift \
     -L"$build" -lks_inference -Xlinker -rpath -Xlinker "$build" \
     -o "$work/test-image"
-"$work/test-image" "$build/kernstride" "$model" "$work/result"
+python3 "$(dirname "$0")/model_lock.py" "$work/test-image" "$build/kernstride" "$model" "$work/result"
