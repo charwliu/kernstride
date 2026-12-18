@@ -6,7 +6,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from visual_edits import child, read_edits
+from visual_edits import boxes, child, read_edits
 from visual_reference import fixture_plan, verify_clip
 from visual_sampling import probe
 
@@ -44,6 +44,53 @@ def decoded_planes(clip, slots):
         for offset in (0, 1536):
             decoded.append(b"".join(data[k+offset:k+offset+1536] for k in range(0, 16*3072, 3072)))
     return decoded
+
+
+def check_fragment_offsets(base):
+    # Keep the encoded frames fixed and move either all fragments or just
+    # the last three. A signed trun removes B-frame preroll, not the tfdt gap.
+    for flags in ("frag_keyframe+empty_moov", "frag_keyframe+empty_moov+negative_cts_offsets",
+                  "delay_moov+negative_cts_offsets", "cmaf"):
+        original = base / f"original-{flags}.mp4"
+        run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=7",
+            "-frames:v", "30", "-c:v", "libx264", "-bf", "3", "-g", "6", "-sc_threshold", "0",
+            "-video_track_timescale", "14336", "-movflags", flags, original)
+        data = original.read_bytes()
+        fragments = [child(data, box, b"traf") for box in boxes(data, 0, len(data), b"moof")]
+        assert len(fragments) == 5
+        preroll = 2 if flags == "frag_keyframe+empty_moov" else 0
+        full = json.loads(run(exe, "--media-worker", "probe", original, "video", "0", "-1", "paired").stdout)
+        assert (full[4], full[2]) == probe(original, True)
+        assert full[2][0] == (285714 if preroll else 0)
+        assert full[8] == (4571429 if preroll else 4285714)
+
+        def frame(path, us, source):
+            args = [path, "video", str(us), str(us+1), "paired"]
+            plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+            assert (plan[4], plan[2]) == probe(path, True, us, us+1) == ([source], [us])
+            assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+            return decoded_planes(path, [source])[0]
+
+        for start in (0, 2):
+            raw = bytearray(data)
+            for traf in fragments[start:]:
+                pos, stop = child(raw, traf, b"tfdt")
+                assert raw[pos] == 1 and stop-pos == 12
+                tick, = struct.unpack_from(">Q", raw, pos+4)
+                struct.pack_into(">Q", raw, pos+4, tick+14336)
+            shifted = base / f"gap-{flags}-{start}.mp4"
+            shifted.write_bytes(raw)
+            plan = json.loads(run(exe, "--media-worker", "probe", shifted, "video", "0", "-1", "paired").stdout)
+            assert (plan[4], plan[2]) == probe(shifted, True) and plan[8] == full[8]+1000000
+            source = 6*start
+            us = ((source+preroll)*1000000+3)//7
+            for stage, grid in (("probe", []), ("decode", ["4", "4"])):
+                failed = subprocess.run([exe, "--media-worker", stage, shifted, "video", str(us),
+                                         str(us+1000000), "paired", *grid], capture_output=True, text=True, timeout=10)
+                assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), failed
+            control = base / f"control-{flags}-{start}.mp4"
+            control.write_bytes(data)
+            assert frame(control, us, source) == frame(shifted, us+1000000, source)
 
 
 def check_fragment_duration(base):
@@ -248,6 +295,7 @@ def check_edits(base):
 
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
+    check_fragment_offsets(base)
     check_fragment_duration(base)
     check_edits(base)
     source = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=4"]

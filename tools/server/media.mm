@@ -194,7 +194,71 @@ namespace {
             return int64_t(us);
         }
     };
+    struct MediaLimit {};
+    struct FragmentAnchor {
+        int64_t decode, shift;
+    };
+    int64_t media_tick(CMTime time, int32_t scale) {
+        auto tick = CMTimeConvertScale(time, scale, kCMTimeRoundingMethod_Default);
+        ensure(CMTIME_IS_NUMERIC(tick) && CMTimeCompare(tick, time) == 0, "Invalid media tick");
+        return tick.value;
+    }
+    // AVFoundation can concatenate fragments, removing tfdt gaps. Bind each
+    // base to its first decode sample, not its first B-frame in display order.
+    std::vector<FragmentAnchor> fragment_anchors(Bytes file, Bytes trak, AVAssetTrack* track) {
+        std::vector<FragmentAnchor> anchors;
+        auto table = child(child(child(trak, "mdia"), "minf"), "stbl");
+        auto sizes = child(table, "stsz", true);
+        if (!sizes.data())
+            sizes = child(table, "stz2", true);
+        uint64_t pending = sizes.data() ? field(sizes, 8) : 0;
+        uint64_t total = pending;
+        AVSampleCursor* cursor = nil;
+        boxes(file, "moof", [&](Bytes fragment) {
+            boxes(fragment, "traf", [&](Bytes traf) {
+                if (field(child(traf, "tfhd"), 4) != uint32_t(track.trackID))
+                    return;
+                uint64_t count = 0;
+                boxes(traf, "trun", [&](Bytes run) {
+                    count += field(run, 4);
+                    if (total + count > 72000)
+                        throw MediaLimit{};
+                });
+                if (!count)
+                    return;
+                auto base = child(traf, "tfdt", true);
+                if (base.data()) {
+                    auto version = field(base, 0, 1);
+                    ensure(version <= 1 && base.size() == (version ? 12 : 8), "Invalid fragment time");
+                    auto start = field(base, 4, version ? 8 : 4);
+                    if (!cursor)
+                        cursor = [track makeSampleCursorAtFirstSampleInDecodeOrder];
+                    ensure(cursor && (!pending || [cursor stepInDecodeOrderByCount:pending] == int64_t(pending)),
+                           "Missing fragment sample");
+                    pending = 0;
+                    auto dts = media_tick(cursor.decodeTimeStamp, track.naturalTimeScale);
+                    ensure(start <= INT64_MAX && dts >= 0 && (anchors.empty() || dts > anchors.back().decode),
+                           "Invalid fragment clock");
+                    anchors.push_back({dts, int64_t(start) - dts});
+                }
+                pending += count;
+                total += count;
+            });
+        });
+        return anchors;
+    }
     struct VideoClock {
+        std::vector<FragmentAnchor> anchors;
+
+        int64_t shift(AVSampleCursor* cursor, int32_t scale) const {
+            if (anchors.empty())
+                return 0;
+            auto dts = media_tick(cursor.decodeTimeStamp, scale);
+            auto next = std::upper_bound(anchors.begin(), anchors.end(), dts,
+                                         [](int64_t t, const FragmentAnchor& a) { return t < a.decode; });
+            return next == anchors.begin() ? 0 : std::prev(next)->shift;
+        }
+
         std::vector<EditClock> segments;
         std::optional<EditClock> eof;
     };
@@ -206,7 +270,9 @@ namespace {
         __attribute__((objc_precise_lifetime)) NSData* file =
             [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
         ensure(file.length, "Missing movie");
-        Bytes movie = child({static_cast<const char*>(file.bytes), file.length}, "moov");
+        Bytes data{static_cast<const char*>(file.bytes), file.length};
+        Bytes movie = child(data, "moov");
+        const bool fragmented = child(movie, "mvex", true).data();
         Bytes mvhd = child(movie, "mvhd");
         auto wide = field(mvhd, 0, 1);
         auto movieScale = field(mvhd, wide ? 20 : 12);
@@ -221,6 +287,8 @@ namespace {
                 return;
             ensure(!found, "Duplicate video track");
             found = true;
+            if (fragmented)
+                clocks.anchors = fragment_anchors(data, trak, track);
             Bytes edits = child(child(trak, "edts", true), "elst", true);
             version = edits.data() ? field(edits, 0, 1) : 0;
             const size_t width = version ? 8 : 4, stride = 2 * width + 4;
@@ -229,7 +297,7 @@ namespace {
             if (!count) {
                 // With no edit list, fragmented media plays from track time zero.
                 // asset.duration can truncate the final sample to whole movie ticks.
-                if (unknownDuration && child(movie, "mvex", true).data())
+                if (unknownDuration && fragmented)
                     clocks.eof = EditClock{0, 0, 0, int32_t(movieScale), mediaScale, 65536};
                 return;
             }
@@ -267,7 +335,6 @@ namespace {
         ensure(found, "Missing movie track");
         return clocks;
     }
-    struct MediaLimit {};
     void bounds(double width, double height) {
         ensure(std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0, "Invalid media dimensions");
         if (width * height > 16777216 || width > 8192 || height > 8192)
@@ -388,6 +455,7 @@ namespace {
         std::vector<Sample> samples;
         std::vector<CMTime> sourceTimes;
         CMTime tail = kCMTimeInvalid;
+        int64_t lastTick = 0;
         std::vector<CMTime> sync;
         do {
             auto t = cursor.presentationTimeStamp;
@@ -403,8 +471,14 @@ namespace {
                            uint64_t(range.length) <= bytes - uint64_t(range.offset),
                        "Truncated video sample");
             }
-            auto tick = CMTimeConvertScale(t, mediaScale, kCMTimeRoundingMethod_Default);
-            ensure(CMTIME_IS_NUMERIC(tick) && CMTimeCompare(tick, t) == 0, "Invalid media tick");
+            // Keep the decoder's local time for seeking and sync ranges.
+            // Apply the fragment displacement exactly once to the movie clock.
+            const auto shift = clocks.shift(cursor, mediaScale);
+            const auto adjusted = __int128(media_tick(t, mediaScale)) + shift;
+            ensure(adjusted >= INT64_MIN && adjusted <= INT64_MAX &&
+                       (clocks.anchors.empty() || sourceTimes.empty() || adjusted > lastTick),
+                   "Invalid fragment presentation order");
+            lastTick = int64_t(adjusted);
             sourceTimes.push_back(t);
             tail = cursor.currentSampleDuration;
             for (NSUInteger index = 0; index < segments.count; ++index) {
@@ -415,7 +489,7 @@ namespace {
                 const auto& clock = clocks.segments[index];
                 // AVFoundation rounds scaled durations and mapped PTS to nanoseconds.
                 // Use that mapping only for decoding when an exact edit is available.
-                auto us = clock.rate ? clock.presentation(tick.value) : -1;
+                auto us = clock.rate ? clock.presentation(lastTick) : -1;
                 if ((clock.rate && us < 0) || (!clock.rate && !CMTimeRangeContainsTime(mapping.source, t)))
                     continue;
                 auto pts = CMTimeMapTimeFromRangeToRange(t, mapping.source, mapping.target);
@@ -426,7 +500,7 @@ namespace {
                     sync.push_back(pts);
                 }
                 if (!clock.rate)
-                    us = micros(pts);
+                    us = micros(CMTimeAdd(pts, CMTimeMake(shift, mediaScale)));
                 if (us >= start && (end < 0 || us < end)) {
                     if (samples.size() >= 72000)
                         throw MediaLimit{};
@@ -439,11 +513,9 @@ namespace {
             // AVFoundation may expose an open edit at unit speed. Its mapping
             // still locates the pixels, but the declared rate sets movie time.
             ensure(CMTIME_IS_NUMERIC(tail) && tail.value > 0, "Missing final sample duration");
-            const auto stop = CMTimeAdd(sourceTimes.back(), tail);
-            const auto tick = CMTimeConvertScale(stop, mediaScale, kCMTimeRoundingMethod_Default);
-            ensure(CMTIME_IS_NUMERIC(tick) && CMTimeCompare(tick, stop) == 0 && tick.value > clocks.eof->source,
-                   "Invalid presentation end");
-            resolveInterval(clocks.eof->presentation(tick.value));
+            const auto stop = __int128(lastTick) + media_tick(tail, mediaScale);
+            ensure(stop <= INT64_MAX && stop > clocks.eof->source, "Invalid presentation end");
+            resolveInterval(clocks.eof->presentation(int64_t(stop)));
             std::erase_if(samples, [&](const Sample& sample) { return sample.us >= end; });
         }
         // The cursor already visits each segment's frames in presentation order.

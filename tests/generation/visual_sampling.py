@@ -3,7 +3,7 @@ from fractions import Fraction
 import json
 import subprocess
 
-from visual_edits import read_edits, timeline
+from visual_edits import fragment_ticks, read_edits, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -84,11 +84,13 @@ def probe_data(path):
     data = ffprobe(path, "frame=pts,duration:stream=id,time_base,width,height,sample_aspect_ratio"
                          ":stream_side_data=displaymatrix", "-ignore_editlist", "1")
     stream = data["streams"][0]
-    duration, edits = read_edits(path, int(stream["id"], 0))
+    track_id = int(stream["id"], 0)
+    duration, edits = read_edits(path, track_id)
     frames = data.get("frames", [])
     if not frames or any("pts" not in frame for frame in frames):
         raise ValueError("media_invalid: missing presentation clock")
     ticks = [int(frame["pts"]) for frame in frames]
+    ticks = fragment_ticks(path, track_id, ticks)
     tail = int(frames[-1].get("duration", 0))
     return stream, timeline(ticks, Fraction(stream["time_base"]), duration, edits, tail)
 

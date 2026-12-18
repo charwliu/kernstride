@@ -86,6 +86,7 @@ class VisualReferenceTests(unittest.TestCase):
         stream = dict(id="0x2", time_base="1/10")
         clock = dict(frames=[dict(pts=i) for i in range(6)], streams=[stream])
         with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]) as read,
+              patch("visual_sampling.fragment_ticks", side_effect=lambda path, track, ticks: ticks),
               patch("visual_sampling.read_edits", return_value=(Fraction(1, 5), [(Fraction(1, 5), 2, 1)])) as edits):
             self.assertEqual(probe_data("edited.mov"), (stream, ([2, 3], [0, 100000], 200000)))
             edits.assert_called_once_with("edited.mov", 2)
@@ -645,6 +646,30 @@ class VisualReferenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe("test", False, end=500000)
             self.assertEqual(probe("test", False, end=500001), ([1], [500000]))
+
+    def test_signed_fragment_clock(self):
+        from visual_edits import fragment_ticks
+
+        def box(kind, data):
+            return struct.pack(">I4s", len(data)+8, kind) + data
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "fragment.mp4"
+            trex = box(b"trex", struct.pack(">6I", 0, 3, 1, 5, 0, 0))
+            movie = box(b"moov", box(b"mvex", trex))
+            header = box(b"tfhd", struct.pack(">II", 0, 3))
+            # In decode order: 100, 110, 105. The second run inherits DTS.
+            first = box(b"trun", struct.pack(">IIII", 0x1000800, 2, 0, 5))
+            last = box(b"trun", struct.pack(">IIii", 0x1000900, 1, 5, -5))
+            for version in (0, 1):
+                base = box(b"tfdt", struct.pack(">IQ" if version else ">II", version << 24, 100))
+                path.write_bytes(movie + box(b"moof", box(b"traf", header+base+first+last)))
+                for shift in (0, 5):
+                    self.assertEqual(fragment_ticks(path, 3, [100+shift, 105+shift, 110+shift]), [100, 105, 110])
+                with self.assertRaisesRegex(ValueError, "fragment timestamps"):
+                    fragment_ticks(path, 3, [105, 110, 116])
+                with self.assertRaisesRegex(ValueError, "fragment sample table"):
+                    fragment_ticks(path, 3, [105, 110])
 
     def test_fragment_duration(self):
         from visual_edits import timeline

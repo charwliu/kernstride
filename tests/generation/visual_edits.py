@@ -78,6 +78,63 @@ def read_edits(path, track_id):
         return Fraction(duration, scale), segments
 
 
+def fragment_ticks(path, track_id, ticks):
+    """Undo FFmpeg's uniform composition shift only when signed runs prove it."""
+    with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
+        def number(box, offset, fmt=">I"):
+            start, end = box
+            if start+offset+struct.calcsize(fmt) > end:
+                raise ValueError("media_invalid: short fragment field")
+            return struct.unpack_from(fmt, data, start+offset)[0]
+
+        root = (0, len(data))
+        mvex = child(data, child(data, root, b"moov"), b"mvex", optional=True)
+        if not mvex:
+            return ticks
+        default = next((number(box, 12) for box in boxes(data, *mvex, b"trex")
+                        if number(box, 4) == track_id), 0)
+        raw = []
+        dts = 0
+        negative = False
+        for fragment in boxes(data, *root, b"moof"):
+            for traf in boxes(data, *fragment, b"traf"):
+                header = child(data, traf, b"tfhd")
+                if number(header, 4) != track_id:
+                    continue
+                flags = number(header, 0)
+                offset = 8 + (8 if flags & 1 else 0) + (4 if flags & 2 else 0)
+                step = number(header, offset) if flags & 8 else default
+                base = child(data, traf, b"tfdt", optional=True)
+                if base:
+                    version = number(base, 0, ">B")
+                    if version > 1:
+                        raise ValueError("media_invalid: fragment time version")
+                    dts = number(base, 4, ">Q" if version else ">I")
+                for run in boxes(data, *traf, b"trun"):
+                    flags, count = number(run, 0), number(run, 4)
+                    version = flags >> 24
+                    pos = 8 + (4 if flags & 1 else 0) + (4 if flags & 4 else 0)
+                    stride = 4 * ((flags >> 8) & 15).bit_count()
+                    if version > 1 or pos+count*stride != run[1]-run[0] or len(raw)+count > len(ticks):
+                        raise ValueError("media_invalid: fragment sample table")
+                    for _ in range(count):
+                        duration = number(run, pos) if flags & 0x100 else step
+                        pos += stride
+                        # Composition offset is the last optional field. Only v1 is signed.
+                        cts = number(run, pos-4, ">i" if version else ">I") if flags & 0x800 else 0
+                        negative |= cts < 0
+                        raw.append(dts+cts)
+                        dts += duration
+        if not negative:
+            return ticks
+        raw.sort()
+        # Retain genuine tfdt gaps and positive preroll. Never zero-base a
+        # clip or silently reorder decoded pixels to explain a clock mismatch.
+        if len(raw) != len(ticks) or len({a-b for a, b in zip(ticks, raw)}) != 1:
+            raise ValueError("media_invalid: inconsistent fragment timestamps")
+        return raw
+
+
 def micros(seconds):
     # CMTime rounds nonnegative half ticks away from zero.
     return int(seconds*1000000 + Fraction(1, 2))
