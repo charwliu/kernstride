@@ -13,6 +13,7 @@ import transformers as hf
 from transformers.video_utils import VideoMetadata
 
 from visual_reference import CASES, expected_codes, manifest as read_manifest, require, score, teacher_tokens
+from visual_reference import completion, verify_clip, visual_tensors, vocabulary
 from visual_sampling import probe
 
 VERSION = "5.27.1"
@@ -79,13 +80,7 @@ def vision_model(root, config):
     from safetensors import safe_open
     from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
     weights = read_manifest(root / "model.safetensors.index.json")["weight_map"]
-    prefix = "model.visual."
-    tensors = {}
-    for file in {file for key, file in weights.items() if key.startswith(prefix)}:
-        with safe_open(root / file, framework="pt") as shard:
-            for key in shard.keys():
-                if key.startswith(prefix):
-                    tensors[key[len(prefix):]] = shard.get_tensor(key)
+    tensors = visual_tensors(root, weights, safe_open)
     tower = Qwen4MoeVisionModel(config.vision_config)
     tower.load_state_dict(tensors, strict=True, assign=True)
     return tower.eval()
@@ -110,6 +105,9 @@ def extract(model, tower, batch, slots, times):
 @torch.inference_mode()
 def capture(args):
     root = args.model
+    codes = expected_codes(args.fixture / "expected.json", "video")
+    if args.ocr_case not in ("image", "frames"):
+        verify_clip(args.fixture, len(codes))
     proc = load_processor(root)
     config = hf.Qwen4MoeConfig.from_pretrained(root, local_files_only=True)
     args.output.mkdir(mode=0o700)
@@ -129,9 +127,9 @@ def capture(args):
         target = expected_codes(args.fixture / "expected.json", case)
         batch, _, _ = inputs(proc, case, args.fixture)
         generated = language.generate(**batch, do_sample=False, max_new_tokens=32)[0, batch.input_ids.size(1):]
-        text = proc.tokenizer.decode(generated.tolist(), skip_special_tokens=True)
+        text, stop = completion(generated.tolist(), vocabulary(root / "tiktoken.model"))
         result = score(text, target)
-        report = dict(case=case, snapshot=SNAPSHOT, tokens=generated.tolist(), output=text, **result)
+        report = dict(case=case, snapshot=SNAPSHOT, tokens=generated.tolist(), stop=stop, output=text, **result)
         (args.output / "ocr.json").write_text(json.dumps(report, indent=2))
         print(report, flush=True)
         require(result["passed"] and result["codes_only"], "upstream OCR failed")

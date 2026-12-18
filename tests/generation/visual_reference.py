@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 import numpy as np
 from visual_sampling import probe
@@ -62,6 +63,40 @@ def generate(root):
         (out / "expected.json").write_text(json.dumps(expected))
 
 
+def verify_clip(directory, count):
+    """Bind each presentation frame to the PNG used by both processors."""
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as temp:
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-i", directory / "clip.mp4",
+                        "-map", "0:v:0", "-fps_mode", "passthrough", "-frames:v", str(count+1),
+                        Path(temp) / "%d.png"], check=True)
+        require(len(list(Path(temp).glob("*.png"))) == count, "wrong decoded frame count")
+        for i in range(1, count+1):
+            with Image.open(Path(temp) / f"{i}.png") as frame, Image.open(directory / f"{i}.png") as png:
+                require(np.array_equal(frame.convert("RGB"), png.convert("RGB")), f"clip frame {i} differs")
+
+
+def visual_tensors(root, weights, opener):
+    """Inspect indexed shard headers, materializing only the vision tower."""
+    prefix = "model.visual."
+    require(isinstance(weights, dict), "weight map")
+    expected = {key for key in weights if key.startswith(prefix)}
+    require(expected, "missing vision index")
+    for name in weights.values():
+        require(isinstance(name, str) and name.endswith(".safetensors") and
+                "/" not in name and "\\" not in name, "invalid shard path")
+    tensors = {}
+    for name in sorted(set(weights.values())):
+        with opener(root / name, framework="pt") as shard:
+            for key in shard.keys():
+                if key.startswith(prefix):
+                    require(key in expected and weights[key] == name, f"unexpected vision tensor {key} in {name}")
+                    expected.remove(key)
+                    tensors[key[len(prefix):]] = shard.get_tensor(key)
+    require(not expected, f"missing vision tensors {sorted(expected)}")
+    return tensors
+
+
 def score(text, expected):
     actual = re.findall(r"[A-Za-z]+[0-9]+", text)
     missing = list((Counter(expected)-Counter(actual)).elements())
@@ -109,14 +144,19 @@ def vocabulary(path):
             for piece, rank in (line.split() for line in data.splitlines())}
 
 
-def answer(info, pieces):
-    tokens = teacher_tokens(info)
+def completion(tokens, pieces):
+    tokens = teacher_tokens({"tokens": tokens})
     stopped = tokens[-1] in CHAT_END
-    require(info["stop"] == ("stop" if stopped else "length") and (stopped or len(tokens) == 32),
-            "inconsistent OCR stop")
+    require(stopped or len(tokens) == 32, "inconsistent OCR stop")
     content = tokens[:-1] if stopped else tokens
     require(all(token in pieces for token in content), "control token inside OCR answer")
     text = b"".join(pieces[token] for token in content).decode("utf-8")
+    return text, "stop" if stopped else "length"
+
+
+def answer(info, pieces):
+    text, stop = completion(info["tokens"], pieces)
+    require(info["stop"] == stop, "inconsistent OCR stop")
     require(text == info["output"], "answer differs from generated tokens")
     return text
 
@@ -165,14 +205,28 @@ def arrays(root, info=None):
     tokens = teacher_tokens(info)
     logits = read_array(root / "output.f32", "<f4", len(tokens), 248320)
     require(np.isfinite(logits).all() and np.array_equal(logits.argmax(axis=1), tokens), "native logits")
+    require(ids[-7:].tolist() == [248046, 198, 248045, 74455, 198, 248068, 248069],
+            "wrong assistant prompt")
+    # Video has one additional outer pair around the timestamped groups.
+    video = bool(info["videos"])
+    markers = np.zeros(len(ids), dtype=np.uint32)
+    if video:
+        last, h, w = info["grid"][-1]
+        outer = last + h*w + 1
+        # The fixed system message and user header consume 16 IDs.
+        require(16 < info["grid"][0][0]-1 < outer < len(ids), "video envelope")
+        markers[16] = 248053
+        markers[outer] = 248054
     positions = np.zeros((len(ids), 3), dtype=np.int64)
     cursor = base = 0
     patches, features = [], []
     for i, (start, h, w) in enumerate(info["grid"]):
         end = start + h*w
-        require(cursor <= start < end < len(ids) and h > 0 and w > 0, "grid")
+        require(cursor < start < end < len(ids) and h > 0 and w > 0, "grid")
         pad = 248057 if info["videos"] else 248056
-        require(np.all(ids[start:end] == pad), "wrong placeholder")
+        require(not markers[start-1:end+1].any(), "overlapping media markers")
+        markers[start-1], markers[end] = 248053, 248054
+        markers[start:end] = pad
         positions[cursor:start] = np.arange(base, base+start-cursor)[:, None]
         base += start-cursor
         positions[start:end] = base
@@ -181,6 +235,8 @@ def arrays(root, info=None):
         raw = read_array(root / f"{i}.bf16", "<u2", h*w*4, 2, 16, 16, 3).astype("<u4")
         patches.append((raw << 16).view("<f4"))
         features.append(read_array(root / f"{i}.f32", "<f4", h*w, 2048))
+    require(np.array_equal(np.where((ids >= 248053) & (ids <= 248057), ids, 0), markers),
+            "wrong media markers")
     positions[cursor:] = np.arange(base, base+len(ids)-cursor)[:, None]
     require(base-cursor == info["delta"], "position offset")
     require(sum(len(group) for group in features) == info["visual_tokens"], "visual tokens")
@@ -232,8 +288,8 @@ def compare(actual, reference, limits, measure_vision=False):
     return metrics
 
 
-def check_weights(native, reference):
-    require(isinstance(native, list) and isinstance(reference, dict), "weight manifest")
+def weight_shards(native):
+    require(isinstance(native, list), "weight manifest")
     shards, seen = {}, set()
     for entry in native:
         require(isinstance(entry, list) and len(entry) == 3, "weight entry")
@@ -245,13 +301,35 @@ def check_weights(native, reference):
             require(type(size) is int and size > 0 and isinstance(digest, str) and
                     re.fullmatch("[0-9a-f]{64}", digest), "invalid shard metadata")
             shards[name] = digest
-    require(shards and shards == reference, "different checkpoint weights")
+    require(shards, "empty weight manifest")
+    return shards
 
 
-def check_archive(ref):
+def check_weights(native, reference):
+    require(weight_shards(native) == reference, "different checkpoint weights")
+
+
+def export_identity(info):
+    require(info["run"] == "export" and info["source"] == "cold", "wrong export origin")
+    config = info["config"]
+    require(isinstance(config, str) and re.fullmatch(
+        r"mode=native kv=(bf16|int8) rows=[1-9][0-9]* prefill=[1-9][0-9]* overlap=[01] "
+        r"ram=0 disk=0 feature_ram=0 feature_disk=0", config), "wrong export config")
+    return config, weight_shards(info["weights"])
+
+
+def check_archive(ref, fields=None):
     names = ref.zip.namelist()
     require(all(name.endswith(".npy") for name in names) and len(set(names)) == len(names),
             "invalid or duplicate NPZ member")
+    if fields is not None:
+        require(set(names) == {key+".npy" for key in fields}, "wrong NPZ fields")
+    arrays = {}
+    for name in names:
+        with ref.zip.open(name) as stream:
+            arrays[name[:-4]] = np.lib.format.read_array(stream, allow_pickle=False)
+            require(not stream.read(1), f"trailing bytes in {name}")
+    return arrays
 
 
 def audit(root, expected, reference=None, pins=None, measure_vision=False, tokenizer=None):
@@ -265,15 +343,20 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
         require(pins and meta["versions"] == pins and pins["dtype"] == "bfloat16" and
                 all(isinstance(pins[k], str) and pins[k].strip() for k in ("transformers", "processor", "snapshot")),
                 "unpinned upstream")
+    identity = None
     for case in CASES:
         path = root / case
         info = manifest(path / "manifest.json")
         actual = arrays(path, info)
-        target = expected_codes(expected, case)
-        result = score(answer(info, pieces), target)
+        result = score(answer(info, pieces), expected_codes(expected, case))
+        current = export_identity(info)
+        require(identity is None or current == identity, "inconsistent native exports")
+        identity = current
         print(case, result)
         passed &= result["passed"] and result["codes_only"]
         if case in ("video", "paired"):
+            if case == "video":
+                verify_clip(expected.parent, len(codes))
             slots, times = probe(expected.parent / "clip.mp4", case == "paired")
             require(info["frames"] == len(set(slots)) and len(info["videos"]) == 1, "frame count")
             require(actual["slots"] == slots and actual["times_us"] == times,
@@ -289,10 +372,11 @@ def audit(root, expected, reference=None, pins=None, measure_vision=False, token
             if not measure_vision:
                 check_weights(info["weights"], meta["weights"])
             with np.load(reference / f"{case}.npz", allow_pickle=False) as ref:
-                check_archive(ref)
+                fields = VISION + STAGES[:2] if measure_vision else DISCRETE + STAGES
+                data = check_archive(ref, fields)
                 limits = None if measure_vision else meta["limits"][case]
                 print(case, "vision measurements" if measure_vision else "acceptance",
-                      compare(actual, ref, limits, measure_vision))
+                      compare(actual, data, limits, measure_vision))
     require(passed, "OCR content failed independently of cache replay")
 
 

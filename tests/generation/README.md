@@ -200,11 +200,13 @@ done
 
 导出目录保留一份模型根目录的 `tiktoken.model`。旧导出或其他模型布局可给 `visual_reference.py` 传入 `--tokenizer /path/to/tiktoken.model`。审计只使用与固定 Qwen4 参考词表 SHA-256 一致的文件，无需加载模型或执行分词器代码。按逐行 logits 的贪心 ID 还原回答，并与清单正文逐字核对。两个结束 ID 为 248046 和 248044，只能出现在末尾。第 32 步产生结束 ID 仍计为 `stop`，没有结束 ID 时必须用完 32 步并标记为 `length`。
 
-独立比较要求原始文件字节数精确匹配，NPZ 中的数组名称唯一。清单中的计数、网格、时间槽、时间戳、位置偏移和分块边界均为整数。若提供 `prefill_ends`，必须为严格递增的正整数序列，终点为 P−1。Python 检查分块记录结构，C++ 固定历史回放负责按记录执行并逐位验证。
+独立内容审计检查四个用例来自同一套冷启动 Native 导出、缓存关闭、KV 格式和基座分片清单一致。允许 BF16 和 INT8 KV。只有完整验收要求与参考基座的权重摘要一致。对每段媒体检查起止标记、占位范围、视频外层标记和关闭推理的助手提示后缀。视频重新逐帧解码，与处理器使用的 PNG 逐像素比对。
+
+原始文件字节数必须精确匹配，NPZ 按验收范围检查数组集合、重名和每个 NPY 载荷的结束位置。清单中的计数、网格、时间槽、时间戳、位置偏移和分块边界均为整数。若提供 `prefill_ends`，必须为严格递增的正整数序列，终点为 P−1。Python 检查分块记录结构，C++ 固定历史回放负责按记录执行并逐位验证。
 
 每秒一帧。按顺序保存源文字，检查 FFmpeg 解码像素及原生 BF16 patch 的两个时间槽，包括尾帧补齐。三张图取各文字首次出现的帧。视频按完整源帧序列判分，重复帧也必须读出。逐项列出漏读、额外读出和错序，内容不符返回失败。独立运行 `video_worker.py` 验证 4×4 patch 网格的成对、重叠和仅改变时间戳的输入。
 
-使用 [固定版本](fixtures/qwen4_visual_versions.json) 的官方 BF16 快照、Transformers 5.27.1、PyTorch、torchvision 和 tiktoken。只从本机快照加载已核对哈希的处理器代码。下例仅测量视觉阶段，输出误差不具有阈值验收结论。检查输入词元、时间槽、时间戳、网格、三轴位置及偏移。原生三轴值由已校验的网格重建，设备实际输入由图内审计另外检查。
+使用 [固定版本](fixtures/qwen4_visual_versions.json) 的官方 BF16 快照、Transformers 5.27.1、PyTorch、torchvision 和 tiktoken。只从本机快照加载已核对哈希的处理器代码。独立视觉塔读取索引内所有分片头，核对视觉张量的唯一归属和完整性，只加载视觉张量。下例仅测量视觉阶段，输出误差不具有阈值验收结论。检查输入词元、时间槽、时间戳、网格、三轴位置及偏移。原生三轴值由已校验的网格重建，设备实际输入由图内审计另外检查。
 
 ```sh
 for f in "$WORK/ocr/ABC" "$WORK/ocr/AABBCC"; do
@@ -214,6 +216,6 @@ for f in "$WORK/ocr/ABC" "$WORK/ocr/AABBCC"; do
 done
 ```
 
-用 `visual_upstream.py BF16 FIXTURE OUT --ocr-case image` 可单独检查官方模型的贪心回答，其他可选项为 `frames`、`video`、`paired`。只生成 `ocr.json`。识别结果与仅输出代码的要求分开计分，两者都满足才通过。这项诊断不生成数值验收清单。
+用 `visual_upstream.py BF16 FIXTURE OUT --ocr-case image` 可单独检查官方模型的贪心回答，其他可选项为 `frames`、`video`、`paired`。只生成 `ocr.json`。与原生审计共用字节词表及结束条件，拒绝回答内部的控制词元。识别结果与仅输出代码的要求分开计分，两者都满足才通过。这项诊断不生成数值验收清单。
 
 完整参考使用 `visual_upstream.py BF16 FIXTURE OUT --native NATIVE --limits LIMITS.json`，再运行上述比较器并去掉 `--measure-vision`。先单独贪心生成，再用固定的原生续写历史计算提示末行及后续完整 logits。要求基座权重文件 SHA-256 一致。量化语言模型导出不可代替同权重 BF16 对照。阈值文件按 `image`、`video`、`paired`、`frames` 分组，每组为 `patches`、`features`、`logits` 分别给出 `max_abs` 和 `rmse` 的有限非负数值上限。缺失阈值、非有限值、离散项不一致均拒绝。不得据被测结果反推阈值。

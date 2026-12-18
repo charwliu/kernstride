@@ -144,9 +144,9 @@ class VisualReferenceTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name) / "image"
         root.mkdir()
-        info = dict(case="image", input=4, tokens=[42, 248046], stop="stop", output="KS1",
-                    frames=0, videos=[], grid=[[1, 1, 1]], delta=0, visual_tokens=1, prefill_ends=[2, 3])
-        np.array([1, 248056, 248068, 248069], "<u4").tofile(root / "prompt.u32")
+        info = dict(case="image", input=11, tokens=[42, 248046], stop="stop", output="KS1",
+                    frames=0, videos=[], grid=[[2, 1, 1]], delta=0, visual_tokens=1, prefill_ends=[9, 10])
+        np.array([1, 248053, 248056, 248054, 248046, 198, 248045, 74455, 198, 248068, 248069], "<u4").tofile(root / "prompt.u32")
         rows = np.zeros((2, 248320), "<f4")
         rows[[0, 1], info["tokens"]] = 1
         rows.tofile(root / "output.f32")
@@ -218,6 +218,144 @@ class VisualReferenceTests(unittest.TestCase):
             with zipfile.ZipFile(data, "a") as archive, warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
                 archive.writestr(key+".npy", archive.read(key+".npy"))
+            data.seek(0)
+            with self.subTest(key=key), np.load(data, allow_pickle=False) as ref, self.assertRaises(ValueError):
+                audit.check_archive(ref)
+
+    def test_vision_index(self):
+        from unittest.mock import MagicMock
+        a, b = "a.safetensors", "b.safetensors"
+        x, y = "model.visual.x", "model.visual.y"
+        weights = {x: a, y: b, "language": b}
+        contents = {a: [x], b: [y, "language"]}
+
+        def opener(path, framework):
+            shard = MagicMock()
+            shard.__enter__.return_value = shard
+            shard.keys.return_value = contents[path.name]
+            shard.get_tensor.side_effect = {x: 1, y: 2}.__getitem__
+            return shard
+
+        def load(index):
+            return audit.visual_tensors(Path("."), index, opener)
+
+        self.assertEqual(load(weights), {"x": 1, "y": 2})
+        for index in ({y: b, "language": a}, weights | {x: b}, weights | {"model.visual.z": b},
+                      weights | {x: "../a.safetensors"}, weights | {x: None}):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                load(index)
+        contents[b].append(x)
+        with self.assertRaises(ValueError):
+            load(weights)
+
+    def test_export_scope(self):
+        rows = [["a.safetensors", 1, "a"*64]]
+        config = "mode=native kv=bf16 rows=8 prefill=2048 overlap=0 ram=0 disk=0 feature_ram=0 feature_disk=0"
+        info = dict(run="export", source="cold", config=config, weights=rows)
+        self.assertEqual(audit.export_identity(info), (config, {"a.safetensors": "a"*64}))
+        audit.export_identity(info | dict(config=config.replace("bf16", "int8")))
+        for change in (dict(run="other"), dict(source="ssd"), dict(weights=[]),
+                       dict(config=config.replace("native", "mtp")), dict(config=config.replace("ram=0", "ram=1"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                audit.export_identity(info | change)
+        with self.assertRaises(ValueError):
+            audit.check_weights(rows, {"a.safetensors": "b"*64})
+
+    def test_content_measurement_and_acceptance(self):
+        root, info = self.image_export()
+        expected = root.parent / "expected.json"
+        expected.write_text(json.dumps(["KS1", "KS2", "KS3"]))
+        info.update(run="export", source="cold", weights=[["a.safetensors", 1, "a"*64]],
+                    config="mode=native kv=bf16 rows=8 prefill=2048 overlap=0 ram=0 disk=0 feature_ram=0 feature_disk=0")
+        (root / "manifest.json").write_text(json.dumps(info))
+        reference = root.parent / "reference"
+        reference.mkdir()
+        actual = audit.arrays(root, info)
+        pins = dict(dtype="bfloat16", transformers="1", processor="2", snapshot="3")
+        meta = dict(versions=pins, weights={"a.safetensors": "b"*64}, limits={"image": self.limits})
+        with (patch.object(audit, "CASES", ("image",)), patch.object(audit, "verify_pixels"),
+              patch.object(audit, "expected_codes", return_value=["KS1"]),
+              patch.object(audit, "vocabulary", return_value={42: b"KS1"}), patch("builtins.print")):
+            audit.audit(root.parent, expected)
+            for vision in (True, False):
+                fields = audit.VISION + audit.STAGES[:2] if vision else audit.DISCRETE + audit.STAGES
+                np.savez(reference / "image.npz", **{key: actual[key] for key in fields})
+                meta["vision_only"] = vision
+                (reference / "manifest.json").write_text(json.dumps(meta))
+                if not vision:
+                    with self.assertRaisesRegex(ValueError, "different checkpoint"):
+                        audit.audit(root.parent, expected, reference, pins)
+                    meta["weights"] = {"a.safetensors": "a"*64}
+                    (reference / "manifest.json").write_text(json.dumps(meta))
+                audit.audit(root.parent, expected, reference, pins, vision)
+
+    def test_media_and_assistant_markers(self):
+        root, info = self.image_export()
+        prompt = root / "prompt.u32"
+        ids = np.fromfile(prompt, "<u4")
+        audit.arrays(root, info)
+        for index, value in [(0, 248056), (0, 248057), (1, 42), (2, 248057), (3, 42)] + [
+                (i, 42) for i in range(-7, 0)]:
+            altered = ids.copy()
+            altered[index] = value
+            altered.tofile(prompt)
+            with self.subTest(index=index, value=value), self.assertRaises(ValueError):
+                audit.arrays(root, info)
+
+    def test_video_outer_markers(self):
+        root, info = self.image_export()
+        root = root.rename(root.parent / "video")
+        ids = [1]*16 + [248053, 27, 248053, 248057, 248054, 248054, 248046, 198, 248045, 74455, 198, 248068, 248069]
+        info.update(case="video", input=len(ids), frames=1, grid=[[19, 1, 1]],
+                    videos=[dict(slots=[0], times_us=[0])], prefill_ends=[len(ids)-1])
+        for index in (None, 16, 18, 19, 20, 21):
+            altered = ids.copy()
+            if index is not None:
+                altered[index] = 42
+            np.array(altered, "<u4").tofile(root / "prompt.u32")
+            if index is None:
+                audit.arrays(root, info)
+            else:
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, "media markers"):
+                    audit.arrays(root, info)
+
+    def test_ocr_controls(self):
+        pieces = {39111: b"KS", 16: b"1"}
+        self.assertEqual(audit.completion([39111, 16, 248046], pieces), ("KS1", "stop"))
+        for token in (248045, 248053, 248056, 248068, 248069, 248044, 248046):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                audit.completion([39111, token, 16, 248046], pieces)
+
+    def test_clip_pixels(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for i, color in enumerate(("black", "white"), 1):
+                Image.new("RGB", (32, 32), color).save(root / f"{i}.png")
+
+            frames = [(root / f"{i}.png").read_bytes() for i in (1, 2)]
+
+            def decode(args, check):
+                for i in (1, 2):
+                    (args[-1].parent / f"{i}.png").write_bytes(frames[i-1])
+
+            with patch("subprocess.run", decode):
+                audit.verify_clip(root, 2)
+                with self.assertRaisesRegex(ValueError, "frame count"):
+                    audit.verify_clip(root, 3)
+                (root / "2.png").write_bytes(frames[0])
+                with self.assertRaisesRegex(ValueError, "clip frame"):
+                    audit.verify_clip(root, 2)
+
+    def test_npy_extent(self):
+        import io
+        import zipfile
+        for key in audit.DISCRETE + audit.STAGES:
+            data = io.BytesIO()
+            payload = io.BytesIO()
+            np.save(payload, self.base[key])
+            with zipfile.ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(key+".npy", payload.getvalue()+b"X")
             data.seek(0)
             with self.subTest(key=key), np.load(data, allow_pickle=False) as ref, self.assertRaises(ValueError):
                 audit.check_archive(ref)
