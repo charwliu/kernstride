@@ -123,6 +123,23 @@ with tempfile.TemporaryDirectory() as tmp:
     start = movie.index(b"mdat") + 4
     if movie.index(b"moov") >= start:
         raise AssertionError("missing fast-start metadata")
+    packets = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                             "-show_entries", "packet=pos", "-of", "json", fast).stdout)["packets"]
+    for packet in packets[1:]:
+        boundary = base / "packet-boundary.mp4"
+        boundary.write_bytes(movie[:int(packet["pos"])])
+        try:
+            probe(boundary, False)
+        except ValueError as error:
+            assert "media_invalid" in str(error), error
+        else:
+            raise AssertionError("accepted incomplete packet table")
+        result = subprocess.run([exe, "--media-worker", "probe", boundary, "video", "0", "-1", "auto"],
+                                capture_output=True, timeout=10)
+        assert (result.returncode, result.stdout) == (2, b"media_invalid\n"), result
+    edited = base / "edited.mp4"
+    run("ffmpeg", "-loglevel", "error", "-ss", "0.25", "-i", fast, "-c", "copy", edited)
+    assert probe(edited, False)[0]
     for fraction in (1, 5, 9):
         broken = base / f"truncated-{fraction}.mp4"
         broken.write_bytes(movie[:start+(len(movie)-start)*fraction//10])

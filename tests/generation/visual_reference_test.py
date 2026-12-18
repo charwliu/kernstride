@@ -67,6 +67,18 @@ class VisualReferenceTests(unittest.TestCase):
             with patch("subprocess.run", return_value=partial), self.assertRaisesRegex(ValueError, "media_invalid"):
                 probe_data("broken.mp4")
 
+    def test_probe_counts_before_edits(self):
+        from visual_sampling import probe_data
+        packets = dict(streams=[dict(nb_frames="6", nb_read_packets="6")])
+        clock = dict(frames=[dict(pts_time="0")])
+        with patch("visual_sampling.ffprobe", side_effect=[packets, clock]) as read:
+            self.assertEqual(probe_data("edited.mov"), clock)
+            self.assertIn("-ignore_editlist", read.call_args_list[0].args)
+            self.assertNotIn("-ignore_editlist", read.call_args_list[1].args)
+        packets["streams"][0]["nb_read_packets"] = "5"
+        with patch("visual_sampling.ffprobe", return_value=packets), self.assertRaisesRegex(ValueError, "incomplete"):
+            probe_data("cut.mov")
+
     def test_video_modes_share_frames(self):
         from PIL import Image
         patches = np.ones((4, 2, 16, 16, 3), dtype=np.float32)

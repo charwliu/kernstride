@@ -55,15 +55,27 @@ def display_size(stream):
     return int(width + Fraction(1, 2)), int(height + Fraction(1, 2))
 
 
-def probe_data(path):
-    fields = ("frame=pts_time,duration_time:stream=duration,width,height,sample_aspect_ratio"
-              ":stream_side_data=displaymatrix")
-    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+def ffprobe(path, fields, *options):
+    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", *options,
                              "-show_entries", fields, "-of", "json", path], capture_output=True)
     # ffprobe can report truncated packets yet return success with a partial clock.
     if result.returncode or result.stderr.strip():
         raise ValueError("media_invalid: video probe failed")
     return json.loads(result.stdout)
+
+
+def probe_data(path):
+    # A cut exactly between packets can produce a clean EOF. Count physical
+    # samples before applying edits, which can hide or repeat displayed frames.
+    raw = ffprobe(path, "stream=nb_frames,nb_read_packets", "-ignore_editlist", "1", "-count_packets")
+    streams = raw.get("streams", [])
+    if not streams or not streams[0].get("nb_read_packets"):
+        raise ValueError("media_invalid: missing video packets")
+    track = streams[0]
+    if "nb_frames" in track and track["nb_frames"] != track["nb_read_packets"]:
+        raise ValueError("media_invalid: incomplete video packets")
+    return ffprobe(path, "frame=pts_time,duration_time:stream=duration,width,height,sample_aspect_ratio"
+                         ":stream_side_data=displaymatrix")
 
 
 def probe(path, paired, start=0, end=None):
