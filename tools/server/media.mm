@@ -2,7 +2,6 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
-#import <VideoToolbox/VideoToolbox.h>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -254,7 +253,7 @@ namespace {
     }
     struct VideoClock {
         std::vector<FragmentAnchor> anchors;
-        bool hybrid = false;
+        bool hybrid = false, hasDependencies = false;
 
         int64_t shift(AVSampleCursor* cursor, int32_t scale) const {
             if (anchors.empty())
@@ -293,6 +292,8 @@ namespace {
                 return;
             ensure(!found, "Duplicate video track");
             found = true;
+            auto table = child(child(child(trak, "mdia"), "minf"), "stbl");
+            clocks.hasDependencies = child(table, "sdtp", true).data();
             if (fragmented)
                 clocks.anchors = fragment_anchors(data, trak, track, clocks.hybrid);
             Bytes edits = child(child(trak, "edts", true), "elst", true);
@@ -342,46 +343,103 @@ namespace {
         ensure(found, "Missing movie track");
         return clocks;
     }
-    // AVFoundation can fail on the picture following a fragment sync sample
-    // marked independent after an initial sample table. Drop only that redundant
-    // dependency hint in a private decoder copy. Keep the non-sync bit, timing,
-    // coded bytes and original composition (including its HDR tone mapping).
-    struct HDRSource {
+    // Keep all workarounds private to the decoder. Never change source
+    // ordinals, timestamps, sample bytes or the identity of the input file.
+    struct DecoderSource {
         // AVAssetTrack does not retain its asset. Keep both the file and
         // the asset alive until all images have been generated.
         AVURLAsset* asset = nil;
         std::string path;
         int fd = -1;
 
-        ~HDRSource() {
+        ~DecoderSource() {
             if (fd >= 0) {
                 close(fd);
                 unlink(path.c_str());
             }
         }
 
-        AVAssetTrack* prepare(NSURL* url, AVAssetTrack* track) {
+        AVAssetTrack* prepare(NSURL* url, AVAssetTrack* track, const std::vector<bool>& open,
+                              bool hybrid, CGSize raster) {
             __attribute__((objc_precise_lifetime)) NSData* file =
                 [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
             require_resource(file != nil, "Video source read");
             Bytes data{static_cast<const char*>(file.bytes), file.length};
-            auto normalize = [&](Bytes box, size_t pos) {
-                // sample_depends_on=2 -> unknown, only on sync samples.
-                if ((field(box, pos) & 0x03010000) != 0x02000000)
+            auto write = [&](Bytes box, size_t pos, uint32_t value, size_t width = 4) {
+                if (field(box, pos, width) == value)
                     return;
                 if (fd < 0) {
                     path = url.URLByDeletingLastPathComponent.fileSystemRepresentation;
-                    path += "/ks-hdr-XXXXXX.mov";
+                    path += "/ks-video-XXXXXX.mov";
                     fd = mkstemps(path.data(), 4);
                     require_resource(fd >= 0, "Video scratch file");
                     auto handle = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
                     require_resource([handle writeData:file error:nil], "Video scratch copy");
                 }
-                const char value = box[pos] & ~0x02;
-                require_resource(pwrite(fd, &value, 1, box.data() - data.data() + pos) == 1, "Video sample flags");
+                const uint32_t be = CFSwapInt32HostToBig(value);
+                const auto bytes = reinterpret_cast<const char*>(&be) + 4 - width;
+                require_resource(pwrite(fd, bytes, width, box.data() - data.data() + pos) == ssize_t(width),
+                                 "Video sample flags");
             };
+            auto leading = [&](size_t index) { return index < open.size() && open[index]; };
             const auto trackID = uint32_t(track.trackID);
-            boxes(child(child(data, "moov"), "mvex"), "trex", [&](Bytes defaults) {
+            auto movie = child(data, "moov");
+            size_t index = 0;
+            boxes(movie, "trak", [&](Bytes trak) {
+                auto header = child(trak, "tkhd");
+                if (field(header, field(header, 0, 1) ? 20 : 12) != trackID)
+                    return;
+                if (raster.width) {
+                    // tkhd may contain the truncated display width instead of
+                    // the coded width. Leave pasp and the source plan intact.
+                    const size_t pos = field(header, 0, 1) ? 88 : 76;
+                    write(header, pos, uint32_t(raster.width) << 16);
+                    write(header, pos + 4, uint32_t(raster.height) << 16);
+                }
+                auto table = child(child(child(trak, "mdia"), "minf"), "stbl");
+                auto sizes = child(table, "stsz", true);
+                if (!sizes.data())
+                    sizes = child(table, "stz2", true);
+                index = sizes.data() ? field(sizes, 8) : 0;
+                auto deps = child(table, "sdtp", true);
+                auto sync = child(table, "stss", true);
+                if (!sync.data())
+                    return;
+                const auto count = field(sync, 4);
+                ensure(index <= 72000 && count <= index, "Invalid sync count");
+                std::vector<bool> independent(index);
+                uint32_t kept = 0;
+                size_t previous = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto sample = field(sync, 8 + 4 * i);
+                    ensure(sample > previous && sample <= index, "Invalid sync sample");
+                    previous = sample;
+                    if (!leading(sample - 1)) {
+                        independent[sample - 1] = true;
+                        write(sync, 8 + 4 * kept++, sample);
+                    }
+                }
+                // Compact in place so all chunk and fragment offsets stay valid.
+                write(sync, 4, kept);
+                // An exported MOV may mark a dependent sample independent in
+                // sdtp even though it is absent from the sync table (stss).
+                for (size_t i = 0; i < index && i + 4 < deps.size(); ++i) {
+                    const auto value = field(deps, i + 4, 1);
+                    if (!independent[i] && (value & 0x30) == 0x20)
+                        write(deps, i + 4, value & ~0x20, 1);
+                }
+            });
+            // AVFoundation can fail on the picture after a sync sample
+            // marked independent. Clear the redundant dependency hint.
+            auto normalize = [&](Bytes box, size_t pos, bool skip = false) {
+                auto flags = field(box, pos);
+                if ((flags & 0x03010000) == 0x02000000 && (hybrid || skip))
+                    flags &= ~0x02000000;
+                if (skip)
+                    flags |= 0x10000;
+                write(box, pos, flags);
+            };
+            boxes(child(movie, "mvex", true), "trex", [&](Bytes defaults) {
                 if (field(defaults, 4) == trackID)
                     normalize(defaults, 20);
             });
@@ -399,15 +457,16 @@ namespace {
                         const auto mask = field(run, 0), count = field(run, 4);
                         size_t pos = 8 + (mask & 1 ? 4 : 0);
                         if (mask & 4) { // first_sample_flags
-                            normalize(run, pos);
+                            normalize(run, pos, leading(index));
                             pos += 4;
                         }
                         if (mask & 0x400) { // per-sample flags after duration and size
                             pos += 4 * std::popcount(mask & 0x300);
                             const auto stride = 4 * std::popcount(mask & 0xf00);
                             for (size_t i = 0; i < count; ++i, pos += stride)
-                                normalize(run, pos);
+                                normalize(run, pos, leading(index + i));
                         }
+                        index += count;
                     });
                 });
             });
@@ -416,50 +475,9 @@ namespace {
             auto copy = [NSURL fileURLWithFileSystemRepresentation:path.c_str() isDirectory:NO relativeToURL:nil];
             asset = [AVURLAsset URLAssetWithURL:copy options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
             auto source = [asset trackWithTrackID:track.trackID];
-            ensure(source && [source.mediaType isEqual:AVMediaTypeVideo], "Missing HDR track");
+            ensure(source && [source.mediaType isEqual:AVMediaTypeVideo], "Missing video track");
             return source;
         }
-    };
-    // Random access can fail on dependent pictures after a hybrid MP4 switches
-    // from stbl to moof. Read each selected sync range once in presentation order.
-    struct RangeReader {
-        AVAssetReader* reader = nil;
-        AVAssetReaderTrackOutput* output = nil;
-        CMTimeRange active = kCMTimeRangeInvalid;
-
-        CGImageRef image(AVAssetTrack* track, const std::vector<CMTimeRange>& ranges, CMTime time)
-            CF_RETURNS_RETAINED {
-            if (!reader || !CMTimeRangeContainsTime(active, time)) {
-                auto range = std::find_if(ranges.begin(), ranges.end(),
-                                          [&](auto r) { return CMTimeRangeContainsTime(r, time); });
-                ensure(range != ranges.end(), "Frame outside sync ranges");
-                [reader cancelReading];
-                reader = [AVAssetReader assetReaderWithAsset:track.asset error:nil];
-                active = *range;
-                reader.timeRange = active;
-                NSDictionary* settings = @{(NSString*)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)};
-                output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:settings];
-                output.alwaysCopiesSampleData = NO;
-                ensure([reader canAddOutput:output], "Video reader output");
-                [reader addOutput:output];
-                ensure([reader startReading], "Video reader start");
-            }
-            while (auto buffer = [output copyNextSampleBuffer]) {
-                std::unique_ptr<const void, decltype(&CFRelease)> sample(buffer, CFRelease);
-                const auto pts = CMSampleBufferGetPresentationTimeStamp(buffer);
-                ensure(CMTIME_IS_NUMERIC(pts), "Invalid decoded time");
-                if (CMTimeCompare(pts, time) < 0)
-                    continue;
-                auto pixels = CMSampleBufferGetImageBuffer(buffer);
-                ensure(CMTimeCompare(pts, time) == 0 && pixels, "Missing video sample");
-                CGImageRef result = nullptr;
-                ensure(VTCreateCGImageFromCVPixelBuffer(pixels, nullptr, &result) == noErr && result,
-                       "Video pixel conversion");
-                return result;
-            }
-            throw InvalidMedia("Incomplete video range");
-        }
-        ~RangeReader() { [reader cancelReading]; }
     };
     void bounds(double width, double height) {
         ensure(std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0, "Invalid media dimensions");
@@ -525,6 +543,7 @@ namespace {
         // Match the generator's clean aperture and pixel aspect correction before rotation.
         ensure(track.formatDescriptions.count > 0, "Missing video format");
         CGSize display = CGSizeZero, unscaled = CGSizeZero;
+        bool fullAperture = true;
         for (id item in track.formatDescriptions) {
             auto format = (__bridge CMVideoFormatDescriptionRef)item;
             auto coded = CMVideoFormatDescriptionGetDimensions(format);
@@ -537,6 +556,8 @@ namespace {
             bounds(clean.width, clean.height);
             ensure(CGSizeEqualToSize(unscaled, CGSizeZero) || CGSizeEqualToSize(unscaled, clean),
                    "Variable video aperture");
+            fullAperture &= CGRectEqualToRect(CMVideoFormatDescriptionGetCleanAperture(format, true),
+                                              CGRectMake(0, 0, coded.width, coded.height));
             unscaled = clean;
             display = dimensions;
         }
@@ -554,10 +575,11 @@ namespace {
                               std::abs(t.b) * s.width + std::abs(t.d) * s.height);
         };
         const bool hdr = [track hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
-        const bool sequential = clocks.hybrid && clocks.eof && !hdr &&
-                                std::none_of(clocks.segments.begin(), clocks.segments.end(),
-                                             [](const auto& c) { return c.rate; });
-        if (orthogonal && !sequential)
+        // CleanAperture may scale MP4 but leave MOV at coded width. Where
+        // there is no crop, apply pixel aspect once in the same sRGB raster.
+        const bool encoded = fullAperture && !CGSizeEqualToSize(display, unscaled);
+        const bool applyTransform = orthogonal && !encoded;
+        if (applyTransform)
             unscaled = extent(unscaled);
         const auto size = extent(display);
         bounds(size.width, size.height);
@@ -586,6 +608,8 @@ namespace {
         CMTime tail = kCMTimeInvalid;
         int64_t lastTick = 0;
         std::vector<CMTime> sync;
+        std::vector<int64_t> leadingDTS;
+        int64_t latestDTS = INT64_MIN;
         do {
             auto t = cursor.presentationTimeStamp;
             if (sourceTimes.size() >= 72000)
@@ -610,6 +634,18 @@ namespace {
             lastTick = int64_t(adjusted);
             sourceTimes.push_back(t);
             tail = cursor.currentSampleDuration;
+            // A leading picture is presented before its random access point
+            // but decoded after it. Seeking at that point loses the picture.
+            bool key = cursor.currentSampleSyncInfo.sampleIsFullSync;
+            if (CMTIME_IS_NUMERIC(cursor.decodeTimeStamp)) {
+                auto dts = media_tick(cursor.decodeTimeStamp, mediaScale);
+                if (key && dts < latestDTS) {
+                    if (decode)
+                        leadingDTS.push_back(dts);
+                    key = false;
+                }
+                latestDTS = std::max(latestDTS, dts);
+            }
             for (NSUInteger index = 0; index < segments.count; ++index) {
                 AVAssetTrackSegment* segment = segments[index];
                 const auto mapping = segment.timeMapping;
@@ -623,7 +659,7 @@ namespace {
                     continue;
                 auto pts = CMTimeMapTimeFromRangeToRange(t, mapping.source, mapping.target);
                 ensure(CMTIME_IS_NUMERIC(pts), "Invalid mapped video time");
-                if (cursor.currentSampleSyncInfo.sampleIsFullSync) {
+                if (key) {
                     if (sync.size() >= 72000)
                         throw MediaLimit{};
                     sync.push_back(pts);
@@ -700,11 +736,24 @@ namespace {
                 ranges.back() = CMTimeRangeGetUnion(ranges.back(), CMTimeRangeFromTimeToTime(begin, stop));
             }
         }
-        HDRSource hdrSource;
+        DecoderSource decoder;
         AVAssetImageGenerator* gen = nil;
-        RangeReader reader;
-        if (decode && !sequential) {
-            auto source = hdr && clocks.hybrid ? hdrSource.prepare(url, track) : track;
+        if (decode) {
+            std::vector<bool> open;
+            if (!leadingDTS.empty()) {
+                std::sort(leadingDTS.begin(), leadingDTS.end());
+                auto scan = [track makeSampleCursorAtFirstSampleInDecodeOrder];
+                ensure(scan, "Missing decode cursor");
+                do {
+                    ensure(open.size() < sourceTimes.size(), "Invalid decode count");
+                    auto dts = media_tick(scan.decodeTimeStamp, mediaScale);
+                    open.push_back(std::binary_search(leadingDTS.begin(), leadingDTS.end(), dts));
+                } while ([scan stepInDecodeOrderByCount:1] == 1);
+                ensure(open.size() == sourceTimes.size(), "Incomplete decode order");
+            }
+            auto source = clocks.hybrid || clocks.hasDependencies || !open.empty() || encoded
+                              ? decoder.prepare(url, track, open, clocks.hybrid, encoded ? unscaled : CGSizeZero)
+                              : track;
             auto selection = [AVMutableComposition composition];
             auto videoTrack = [selection addMutableTrackWithMediaType:AVMediaTypeVideo
                                                      preferredTrackID:kCMPersistentTrackID_Invalid];
@@ -717,8 +766,9 @@ namespace {
             }
             videoTrack.preferredTransform = track.preferredTransform;
             gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:selection];
-            gen.appliesPreferredTrackTransform = orthogonal;
-            gen.apertureMode = AVAssetImageGeneratorApertureModeCleanAperture;
+            gen.appliesPreferredTrackTransform = applyTransform;
+            gen.apertureMode = encoded ? AVAssetImageGeneratorApertureModeEncodedPixels
+                                       : AVAssetImageGeneratorApertureModeCleanAperture;
             if (@available(macOS 15.0, *)) {
                 gen.dynamicRangePolicy = hdr ? AVAssetImageGeneratorDynamicRangePolicyForceSDR
                                              : AVAssetImageGeneratorDynamicRangePolicyMatchSource;
@@ -733,14 +783,14 @@ namespace {
                 if (!i || slots[i] != slots[i - 1]) {
                     CMTime actual = t;
                     std::unique_ptr<CGImage, decltype(&CGImageRelease)> img(
-                        sequential ? reader.image(track, ranges, t) : [gen copyCGImageAtTime:t actualTime:&actual error:nil],
+                        [gen copyCGImageAtTime:t actualTime:&actual error:nil],
                         CGImageRelease);
                     if (img && std::getenv("KS_VISION_AUDIT"))
                         fprintf(stderr, "video raster=%zux%zu pts_us=%lld seek_us=%lld\n", CGImageGetWidth(img.get()),
                                 CGImageGetHeight(img.get()), (long long)samples[slots[i]].us,
                                 (long long)micros(actual));
                     ensure(img && CMTimeCompare(actual, t) == 0, "Sample time mismatch");
-                    current = converter->raster(img.get(), w, h, unscaled, orthogonal && !sequential ? nullptr : &drawing);
+                    current = converter->raster(img.get(), w, h, unscaled, applyTransform ? nullptr : &drawing);
                 }
                 if (i % 2 == 0)
                     previous = current;

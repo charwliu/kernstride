@@ -170,12 +170,15 @@ def fragment_clock(path, track_id, ticks):
             return ticks, 0
         # FFprobe can normalize signed offsets differently in stbl and moof.
         # Verify each region independently without changing decoded frame order.
-        prefix.sort()
-        raw.sort()
-        for actual, expected in ((ticks[:initial], prefix), (ticks[initial:], raw)):
-            if len({a-b for a, b in zip(actual, expected)}) > 1:
+        # Decode order determines which clock a sample belongs to. A B-frame
+        # from the next run can precede an initial sample in presentation order.
+        ordered = sorted((tick, region) for region, samples in enumerate((prefix, raw)) for tick in samples)
+        shifts = {}
+        for actual, (expected, region) in zip(ticks, ordered):
+            shift = actual - expected
+            if shifts.setdefault(region, shift) != shift:
                 raise ValueError("media_invalid: inconsistent fragment timestamps")
-        return prefix+raw, initial
+        return [tick for tick, _ in ordered], initial
 
 
 def micros(seconds):

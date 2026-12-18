@@ -46,6 +46,85 @@ def decoded_planes(clip, slots):
     return decoded
 
 
+def check_video_dependencies(base):
+    def decode(path, start=0, end=-1):
+        args = [path, "video", str(start), str(end), "paired"]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert (plan[4], plan[2]) == probe(path, True, start, None if end == -1 else end)
+        result = run(exe, "--media-worker", "decode", *args, "4", "4")
+        assert json.loads(result.stdout) == plan
+        assert not list(base.glob("ks-video-*.mov"))
+        return plan, decoded_planes(path, plan[4])
+
+    source = ("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=7",
+              "-frames:v", "30")
+    # Reproduce the misplaced independence hints of a passthrough MOV export.
+    for ratio, width in (("3/2", 96), ("2/3", 43)):
+        flat = base / f"sar-{width}.mov"
+        mixed = base / f"sar-{width}.mp4"
+        run(*source, "-vf", f"setsar={ratio}", "-c:v", "libx264", "-bf", "0", "-g", "6",
+            "-sc_threshold", "0", flat)
+        run("ffmpeg", "-loglevel", "error", "-i", flat, "-c", "copy", "-movflags", "frag_keyframe", mixed)
+        plan, planes = decode(flat)
+        assert plan[:2] == [width, 64]
+        other, pixels = decode(mixed)
+        assert other[2:5] == plan[2:5] and pixels == planes
+
+        raw = bytearray(flat.read_bytes())
+        parents = []
+        box = (0, len(raw))
+        for kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+            box = child(raw, box, kind)
+            parents.append(box)
+        assert child(raw, (0, len(raw)), b"mdat")[1] <= parents[0][0]
+        assert not child(raw, box, b"sdtp", optional=True)
+        hints = bytearray(30)
+        for slot in (7, 13, 19, 25):
+            hints[slot] = 0x20
+        extra = struct.pack(">I4sI", 12+len(hints), b"sdtp", 0) + hints
+        for a, z in parents:
+            struct.pack_into(">I", raw, a-8, z-a+8+len(extra))
+        raw[box[1]:box[1]] = extra
+        exported = base / f"exported-{width}.mov"
+        exported.write_bytes(raw)
+        assert decode(exported) == (plan, planes)
+        assert exported.read_bytes() == raw
+
+    # Split inside a B-frame group. The first three packets are not
+    # contiguous in presentation order.
+    split = base / "split-b.mp4"
+    run(*source, "-c:v", "libx264", "-bf", "3", "-g", "6", "-sc_threshold", "0",
+        "-movflags", "frag_keyframe", "-frag_duration", "400000", split)
+    plan, _ = decode(split)
+    assert plan[10] == 30 and plan[4] == [0, 4, 7, 11, 14, 18, 22, 25, 29]
+
+    # An open GOP has pictures preceding its CRA in display order. Compare
+    # isolated seeks against a control that can only decode from the first IDR.
+    movie = base / "open-gop.mp4"
+    run(*source, "-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le",
+        "-x265-params", "keyint=6:scenecut=0:open-gop=1:bframes=3:colorprim=9:transfer=16:colormatrix=9", movie)
+    hybrid = base / "open-gop-hybrid.mp4"
+    run("ffmpeg", "-loglevel", "error", "-i", movie, "-c", "copy", "-tag:v", "hvc1",
+        "-movflags", "frag_keyframe", hybrid)
+    raw = bytearray(movie.read_bytes())
+    box = (0, len(raw))
+    for kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stss"):
+        box = child(raw, box, kind)
+    assert struct.unpack_from(">I", raw, box[0]+4)[0] > 1
+    struct.pack_into(">I", raw, box[0]+4, 1)
+    for slot in (5, 10, 11):
+        for label, data, offset in (("idr", raw, 0), ("flat", movie.read_bytes(), 0),
+                                    ("mixed", hybrid.read_bytes(), 2)):
+            clip = base / f"{label}-{slot}.mp4"
+            clip.write_bytes(data)
+            us = ((slot+offset)*1000000+3)//7
+            plan, pixels = decode(clip, us, us+1)
+            assert plan[4] == [slot] and plan[2] == [us]
+            if label == "idr":
+                expected = pixels
+            assert pixels == expected
+
+
 def check_hybrid(base):
     # The initial six samples are in stbl. Four truns supply the other 24.
     for bf, signed in ((0, False), (3, False), (3, True)):
@@ -108,7 +187,7 @@ def check_hybrid_hdr(base):
             plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
             assert plan[9] == "hdr-to-sdr-v1"
             assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
-            assert not list(base.glob("ks-hdr-*.mov"))
+            assert not list(base.glob("ks-video-*.mov"))
             return plan[4], plan[2], decoded_planes(path, plan[4])
 
         slots, times, planes = decode(hybrid, 0, -1)
@@ -120,7 +199,7 @@ def check_hybrid_hdr(base):
         failed = subprocess.run([exe, "--media-worker", "decode", hybrid, "video", "0", "-1", "paired", "4", "4"],
                                 capture_output=True, text=True, timeout=45)
         assert (failed.returncode, failed.stdout) == (3, "media_unavailable\n"), failed
-        assert not list(base.glob("ks-hdr-*.mov"))
+        assert not list(base.glob("ks-video-*.mov"))
         assert decoded_planes(hybrid, slots) == planes
         # Full sampling skips three of the four previously inaccessible frames.
         for source in (7, 13, 19, 25):
@@ -405,6 +484,7 @@ def check_edits(base):
 
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
+    check_video_dependencies(base)
     check_hybrid(base)
     check_hybrid_hdr(base)
     check_fragment_offsets(base)

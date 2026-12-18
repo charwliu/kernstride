@@ -703,6 +703,19 @@ class VisualReferenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete fragment samples"):
                     fragment_clock(path, 3, ticks+[120])
 
+            # The second prefix sample follows two run samples in display
+            # order. Only the latter samples get FFprobe's offset.
+            ctts = box(b"ctts", struct.pack(">IIIiIi", 1 << 24, 2, 1, 0, 1, 103))
+            stts = box(b"stts", struct.pack(">IIII", 0, 1, 2, 5))
+            table = box(b"stbl", sizes+stts+ctts)
+            track = box(b"trak", tkhd+box(b"mdia", box(b"minf", table)))
+            movie = box(b"moov", track+box(b"mvex", trex))
+            path.write_bytes(movie + box(b"moof", box(b"traf", header+base+first+last)))
+            self.assertEqual(fragment_clock(path, 3, [0, 101, 106, 108, 111]), ([0, 100, 105, 108, 110], 2))
+            for ticks in ([0, 101, 106, 109, 111], [0, 101, 107, 108, 111]):
+                with self.assertRaisesRegex(ValueError, "fragment timestamps"):
+                    fragment_clock(path, 3, ticks)
+
     def test_fragment_duration(self):
         from visual_edits import timeline
         ticks = [2, 3, 4, 5]

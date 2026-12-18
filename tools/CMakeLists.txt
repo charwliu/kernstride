@@ -57,7 +57,7 @@ if(ENGINE_ENABLE_METAL_MATVEC)
     target_sources(kernstride PRIVATE server/media.mm image.cpp)
     target_include_directories(kernstride PRIVATE "${PROJECT_SOURCE_DIR}/src/metal/qwen")
     set_source_files_properties(server/media.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc;-fblocks;-Wno-deprecated-declarations")
-    target_link_libraries(kernstride PRIVATE "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework Metal")
+    target_link_libraries(kernstride PRIVATE "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework Metal")
 endif()
 
 find_path(KS_BOOST_INCLUDE boost/json/src.hpp HINTS /opt/homebrew/include /usr/local/include REQUIRED)
@@ -91,7 +91,7 @@ if(ENGINE_ENABLE_METAL_MATVEC)
     target_include_directories(ks_chat PRIVATE "${PROJECT_SOURCE_DIR}/src/metal/qwen")
     target_link_libraries(ks_chat PRIVATE ks_generation_cli
         "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation"
-        "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox" "-framework Metal")
+        "-framework CoreMedia" "-framework CoreVideo" "-framework Metal")
     target_link_options(ks_chat PRIVATE
         "LINKER:SHELL:-sectcreate __TEXT __muser_metal \"${_cli_metallib}\""
         "LINKER:-sectalign,__TEXT,__muser_metal,10"
