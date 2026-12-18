@@ -35,7 +35,19 @@ class VisualReferenceTests(unittest.TestCase):
         self.assertEqual(sample([0, 500000, 1500000], 2000000, False)[0], [0, 1, 2])
         self.assertEqual(sample(list(range(8)), 2500000, True)[0], [0, 2, 4, 5, 7])
         with self.assertRaises(ValueError):
-            sample([0, 0, 10], 100, True)
+            sample([0, 10, 9], 100, True)
+
+    def test_quantized_clock_preserves_distinct_presentations(self):
+        from visual_edits import timeline
+        from visual_sampling import interval
+        for ticks in ([0, 0, 1], [0, 2, 1]):
+            with self.assertRaisesRegex(ValueError, "invalid presentation clock"):
+                timeline(ticks, Fraction(1, 3000000), 1, [])
+        ids, pts, duration = timeline([0, 1, 3], Fraction(1, 3000000), 1, [])
+        self.assertEqual((ids, pts), ([0, 1, 2], [0, 0, 1]))
+        for paired in (True, False):
+            self.assertEqual(interval(pts, duration, paired, 0, 1), ([0, 1], [0, 0]))
+            self.assertEqual(interval(pts, duration, paired, 1, 2), ([2], [1]))
 
     def test_display_budget(self):
         from visual_sampling import probe

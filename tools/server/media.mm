@@ -176,6 +176,8 @@ namespace {
         int64_t start = 0, length = 0, source = 0;
         int32_t movieScale = 0, mediaScale = 0, rate = 0;
 
+        bool open() const { return rate && !length; }
+
         // Compare movie ticks before rounding. Keep the two fractional remainders
         // separate until the last step so even 64-bit edit times fit in 128 bits.
         int64_t presentation(int64_t tick) const {
@@ -183,7 +185,7 @@ namespace {
                 return -1;
             const __int128 delta = __int128(tick - source) * 65536;
             const __int128 scale = __int128(mediaScale) * rate;
-            if (delta * movieScale >= __int128(length) * scale)
+            if (length && delta * movieScale >= __int128(length) * scale)
                 return -1;
             const __int128 a = __int128(start) * 1000000, b = delta * 1000000;
             const auto remainder = (a % movieScale) * scale + (b % scale) * movieScale;
@@ -205,6 +207,7 @@ namespace {
         auto wide = field(mvhd, 0, 1);
         auto movieScale = field(mvhd, wide ? 20 : 12);
         ensure(wide <= 1 && movieScale && movieScale <= INT32_MAX && mediaScale > 0, "Invalid movie clock");
+        const bool unknownDuration = field(mvhd, wide ? 24 : 16, wide ? 8 : 4) == 0;
         bool found = false;
         boxes(movie, "trak", [&](Bytes trak) {
             Bytes header = child(trak, "tkhd");
@@ -233,8 +236,10 @@ namespace {
                 auto rate = field(edits, i + 2 * width);
                 ensure(source <= uint64_t(version ? INT64_MAX : INT32_MAX) && rate && rate <= INT32_MAX,
                        "Unsupported video edit");
-                if (!length)
-                    continue; // A fragmented movie may leave the last edit open.
+                // A zero duration is open only for a final media edit in a movie
+                // whose duration is determined at EOF. Never extend a closed trim.
+                if (!length && !(unknownDuration && i + stride == edits.size()))
+                    continue;
                 while (index < segments.count && segments[index].empty)
                     ++index;
                 ensure(index < segments.count, "Missing video segment");
@@ -350,12 +355,16 @@ namespace {
         auto w = unsigned(std::round(size.width)), h = unsigned(std::round(size.height));
         ensure(w && h, "Empty video raster");
         auto micros = [](CMTime t) { return CMTimeConvertScale(t, 1000000, kCMTimeRoundingMethod_Default).value; };
-        int64_t duration = micros(asset.duration);
-        if (end < 0)
-            end = duration;
-        if (duration > 600000000)
-            throw MediaLimit{};
-        ensure(start >= 0 && start < end && end <= duration, "Video interval");
+        auto resolveInterval = [&](int64_t duration) {
+            if (duration > 600000000)
+                throw MediaLimit{};
+            if (end < 0)
+                end = duration;
+            ensure(start >= 0 && start < end && end <= duration, "Video interval");
+        };
+        const auto open = std::find_if(clocks.begin(), clocks.end(), [](const auto& c) { return c.open(); });
+        if (open == clocks.end())
+            resolveInterval(micros(asset.duration));
         auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
         ensure(cursor != nil, "Video has no sample cursor");
         const auto bytes = std::filesystem::file_size(path.fileSystemRepresentation);
@@ -406,7 +415,7 @@ namespace {
                 }
                 if (!clock.rate)
                     us = micros(pts);
-                if (us >= start && us < end) {
+                if (us >= start && (end < 0 || us < end)) {
                     if (samples.size() >= 72000)
                         throw MediaLimit{};
                     samples.push_back({pts, us, sourceTimes.size() - 1, index});
@@ -414,6 +423,17 @@ namespace {
             }
         }
         while ([cursor stepInPresentationOrderByCount:1] == 1);
+        if (open != clocks.end()) {
+            // AVFoundation may expose an open edit at unit speed. Its mapping
+            // still locates the pixels, but the declared rate sets movie time.
+            ensure(CMTIME_IS_NUMERIC(tail) && tail.value > 0, "Missing final sample duration");
+            const auto stop = CMTimeAdd(sourceTimes.back(), tail);
+            const auto tick = CMTimeConvertScale(stop, mediaScale, kCMTimeRoundingMethod_Default);
+            ensure(CMTIME_IS_NUMERIC(tick) && CMTimeCompare(tick, stop) == 0 && tick.value > open->source,
+                   "Invalid presentation end");
+            resolveInterval(open->presentation(tick.value));
+            std::erase_if(samples, [&](const Sample& sample) { return sample.us >= end; });
+        }
         // The cursor already visits each segment's frames in presentation order.
         std::stable_sort(samples.begin(), samples.end(),
                          [](const auto& a, const auto& b) { return a.segment < b.segment; });

@@ -57,7 +57,7 @@ def check_edits(base):
     track = child(data, movie, b"trak")
     container = child(data, track, b"edts")
     edits = child(data, container, b"elst")
-    start, end = edits
+    edit_start, edit_end = edits
     first = read_edits(original, 1)[1][0][1]
     clip = base / "clip.mp4"
     args = [clip, "video", "0", "-1", "paired"]
@@ -65,7 +65,7 @@ def check_edits(base):
     def write(version, entries, scale=1000):
         entry = struct.Struct(">Qqi" if version else ">Iii")
         raw = bytearray(data)
-        raw[start:end] = struct.pack(">II", version << 24, len(entries)) + b"".join(
+        raw[edit_start:edit_end] = struct.pack(">II", version << 24, len(entries)) + b"".join(
             entry.pack(length, source, rate) for length, source, rate in entries)
         for a, b in (movie, track, container, edits):
             struct.pack_into(">I", raw, a-8, b-a+8+len(raw)-len(data))
@@ -108,13 +108,16 @@ def check_edits(base):
         write(version, entries, scale)
         path = base / f"{name}.mp4"
         clip.rename(path)
+        return verify_pixels(path, begin, end, mode)
+
+    def verify_pixels(path, begin, end, mode):
         request = [path, "video", str(begin), str(end), mode]
         slots, times = probe(path, mode == "paired", begin, None if end == -1 else end)
         plan = json.loads(run(exe, "--media-worker", "probe", *request).stdout)
         assert (plan[4], plan[2]) == (slots, times)
         assert json.loads(run(exe, "--media-worker", "decode", *request, "4", "4").stdout) == plan
         expected = [planes[i] for i in slots + slots[-1:]*(len(slots) % 2)]
-        assert decoded_planes(path, slots) == expected, (name, slots, times)
+        assert decoded_planes(path, slots) == expected, (path, slots, times)
         return slots, times
 
     for rate in (1.5, 3, 6, 9, 24, 30, 60, 240):
@@ -145,6 +148,39 @@ def check_edits(base):
     assert check_pixels("shifted-clock", shifted, scale=1500)[1] == [
         333333, 666667, 1000000, 1333333, 1666667, 2000000]
     assert check_pixels("half", [(46, first, 64*65536), (2954, -1, 65536)])[1][1] == 7813
+    # The last nonempty edit has no declared duration. The decoder exposes
+    # the source at unit speed even when the movie presents it at another rate.
+    fragment = base / "open.mp4"
+    run("ffmpeg", "-loglevel", "error", "-i", original, "-c", "copy", "-movflags", "delay_moov", fragment)
+    raw = bytearray(fragment.read_bytes())
+    moov = child(raw, (0, len(raw)), b"moov")
+    trak = child(raw, moov, b"trak")
+    _, stop = child(raw, child(raw, trak, b"edts"), b"elst")
+    duration, entries = read_edits(fragment, 1)
+    assert duration == 0 and len(entries) == 1 and entries[0][0] == 0
+    for rate, total, begin, end in ((32768, 6000000, 4000000, -1), (98304, 2000000, 0, -1),
+                                    (131072, 1500000, 0, 1000000), (38412, 5118400, 1706133, 1706134)):
+        struct.pack_into(">i", raw, stop-4, rate)
+        path = base / f"open-{rate}.mp4"
+        path.write_bytes(raw)
+        full = json.loads(run(exe, "--media-worker", "probe", path, *args[1:]).stdout)
+        assert full[8] == total and (full[4], full[2]) == probe(path, True)
+        verify_pixels(path, begin, end, "paired")
+        failed = subprocess.run([exe, "--media-worker", "probe", path, "video", "0", str(total+1), "paired"],
+                                capture_output=True, text=True, timeout=10)
+        assert (failed.returncode, failed.stdout) == (2, "media_invalid\n")
+    struct.pack_into(">i", raw, stop-4, 128)
+    fragment.write_bytes(raw)
+    failed = subprocess.run([exe, "--media-worker", "probe", fragment, "video", "0", "1000", "paired"],
+                            capture_output=True, text=True, timeout=10)
+    assert (failed.returncode, failed.stdout) == (2, "media_limit\n")
+
+    # A 1/4096 s edit ends just after source frame 1. Its presentation
+    # and the following edit's first frame round to the same microsecond.
+    collision = [(1, first+1, 2048*65536), (12287, first+1000, 32768)]
+    for mode in ("auto", "paired"):
+        assert check_pixels(f"collision-{mode}", collision, 244, 245, mode, scale=4096) == (
+            [1, 2], [244, 244])
     # Slowing the first three raw frames produces a valid 1 Hz fixture.
     write(1, [(3000, first, 32768)])
     run("ffmpeg", "-loglevel", "error", "-i", original, "-frames:v", "3", "-fps_mode", "passthrough",

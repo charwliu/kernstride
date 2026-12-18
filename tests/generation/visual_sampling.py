@@ -7,7 +7,9 @@ from visual_edits import read_edits, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
-    if not pts or duration <= 0 or pts[0] < 0 or any(a >= b for a, b in zip(pts, pts[1:])):
+    # Raw ticks are strictly increasing in timeline(). Distinct presentations
+    # can share a rounded microsecond and still occupy separate slots.
+    if not pts or duration <= 0 or pts[0] < 0 or any(a > b for a, b in zip(pts, pts[1:])):
         raise ValueError("invalid presentation clock")
     count = min(len(pts), max(4, min(16, duration // 500000)))
     indices = [round(Fraction(i*(len(pts)-1), max(count-1, 1))) for i in range(count)]
