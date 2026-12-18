@@ -62,13 +62,19 @@ def check_edits(base):
     clip = base / "clip.mp4"
     args = [clip, "video", "0", "-1", "paired"]
 
-    def write(version, entries):
+    def write(version, entries, scale=1000):
         entry = struct.Struct(">Qqi" if version else ">Iii")
         raw = bytearray(data)
         raw[start:end] = struct.pack(">II", version << 24, len(entries)) + b"".join(
             entry.pack(length, source, rate) for length, source, rate in entries)
         for a, b in (movie, track, container, edits):
             struct.pack_into(">I", raw, a-8, b-a+8+len(raw)-len(data))
+        if scale != 1000:
+            mvhd = child(data, movie, b"mvhd")[0]
+            tkhd = child(data, track, b"tkhd")[0]
+            assert data[mvhd] == data[tkhd] == 0
+            struct.pack_into(">II", raw, mvhd+12, scale, 3*scale)
+            struct.pack_into(">I", raw, tkhd+20, 3*scale)
         clip.write_bytes(raw)
 
     play = (1500, first, 65536)
@@ -98,8 +104,8 @@ def check_edits(base):
     planes = decoded_planes(original, baseline[4])
     assert len(set(planes)) == 6
 
-    def check_pixels(name, entries, begin=0, end=-1, mode="paired"):
-        write(0, entries)
+    def check_pixels(name, entries, begin=0, end=-1, mode="paired", version=0, scale=1000):
+        write(version, entries, scale)
         path = base / f"{name}.mp4"
         clip.rename(path)
         request = [path, "video", str(begin), str(end), mode]
@@ -109,6 +115,7 @@ def check_edits(base):
         assert json.loads(run(exe, "--media-worker", "decode", *request, "4", "4").stdout) == plan
         expected = [planes[i] for i in slots + slots[-1:]*(len(slots) % 2)]
         assert decoded_planes(path, slots) == expected, (name, slots, times)
+        return slots, times
 
     for rate in (1.5, 3, 6, 9, 24, 30, 60, 240):
         length = int(3000 / rate)
@@ -116,6 +123,28 @@ def check_edits(base):
     check_pixels("single", [(1000, first, 3*65536), (2000, -1, 65536)], 333333, 333334)
     check_pixels("partial", [(334, first, 3*65536), (2666, first, 32768)], mode="auto")
     check_pixels("slow", [(3000, first, 49152)], mode="auto")
+    # 1 second divided by 38412/65536 is 1706133.499947... us.
+    # Rounding via nanoseconds moves it across both request boundaries.
+    for version in (0, 1):
+        slow = [(3000, first, 38412)]
+        assert check_pixels(f"end-{version}", slow, end=1706134, version=version) == (
+            [0, 1, 2], [0, 853067, 1706133])
+        assert check_pixels(f"start-{version}", slow, begin=1706134, version=version) == ([3], [2559200])
+        assert check_pixels(f"tick-{version}", slow, 1706133, 1706134, version=version) == ([2], [1706133])
+        # The first edit ends exactly at source frame 2. AVFoundation can
+        # report 1.000000001 seconds, which would include the excluded endpoint.
+        for scale in (1500, 3500):
+            head = (1000, first, scale*65536//1000)
+            for offset in (-1, first+1500):
+                edits_list = [head, (3*scale-1000, offset, 32768)]
+                slots, _ = check_pixels(f"boundary-{version}-{scale}-{offset}", edits_list,
+                                        version=version, scale=scale)
+                assert slots == ([0, 1] if offset == -1 else [0, 1, 3, 4, 5])
+    # Add 1/3 second of gap and 1/3 second of playback before rounding.
+    shifted = [(500, -1, 65536), (3000, first, 98304), (1000, -1, 65536)]
+    assert check_pixels("shifted-clock", shifted, scale=1500)[1] == [
+        333333, 666667, 1000000, 1333333, 1666667, 2000000]
+    assert check_pixels("half", [(46, first, 64*65536), (2954, -1, 65536)])[1][1] == 7813
     # Slowing the first three raw frames produces a valid 1 Hz fixture.
     write(1, [(3000, first, 32768)])
     run("ffmpeg", "-loglevel", "error", "-i", original, "-frames:v", "3", "-fps_mode", "passthrough",

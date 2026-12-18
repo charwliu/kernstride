@@ -172,36 +172,82 @@ namespace {
         ensure(optional || result.data(), "Missing movie box");
         return result;
     }
-    void validate_edits(NSURL* url, uint32_t track_id) {
+    struct EditClock {
+        int64_t start = 0, length = 0, source = 0;
+        int32_t movieScale = 0, mediaScale = 0, rate = 0;
+
+        // Compare movie ticks before rounding. Keep the two fractional remainders
+        // separate until the last step so even 64-bit edit times fit in 128 bits.
+        int64_t presentation(int64_t tick) const {
+            if (tick < source)
+                return -1;
+            const __int128 delta = __int128(tick - source) * 65536;
+            const __int128 scale = __int128(mediaScale) * rate;
+            if (delta * movieScale >= __int128(length) * scale)
+                return -1;
+            const __int128 a = __int128(start) * 1000000, b = delta * 1000000;
+            const auto remainder = (a % movieScale) * scale + (b % scale) * movieScale;
+            const auto denominator = scale * movieScale;
+            const auto us = a / movieScale + b / scale + (remainder + denominator / 2) / denominator;
+            ensure(us <= INT64_MAX, "Invalid presentation timestamp");
+            return int64_t(us);
+        }
+    };
+    std::vector<EditClock> edit_clocks(NSURL* url, AVAssetTrack* track, NSArray<AVAssetTrackSegment*>* segments) {
+        const auto track_id = uint32_t(track.trackID);
+        const auto mediaScale = track.naturalTimeScale;
+        std::vector<EditClock> clocks(segments.count);
         __attribute__((objc_precise_lifetime)) NSData* file =
             [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
         ensure(file.length, "Missing movie");
         Bytes movie = child({static_cast<const char*>(file.bytes), file.length}, "moov");
+        Bytes mvhd = child(movie, "mvhd");
+        auto wide = field(mvhd, 0, 1);
+        auto movieScale = field(mvhd, wide ? 20 : 12);
+        ensure(wide <= 1 && movieScale && movieScale <= INT32_MAX && mediaScale > 0, "Invalid movie clock");
         bool found = false;
-        boxes(movie, "trak", [&](Bytes track) {
-            Bytes header = child(track, "tkhd");
+        boxes(movie, "trak", [&](Bytes trak) {
+            Bytes header = child(trak, "tkhd");
             auto version = field(header, 0, 1);
             ensure(version <= 1, "Invalid track version");
             if (field(header, version ? 20 : 12) != track_id)
                 return;
             ensure(!found, "Duplicate video track");
             found = true;
-            Bytes edits = child(child(track, "edts", true), "elst", true);
+            Bytes edits = child(child(trak, "edts", true), "elst", true);
             if (!edits.data())
                 return;
             version = field(edits, 0, 1);
             const size_t width = version ? 8 : 4, stride = 2 * width + 4;
             ensure(version <= 1 && 8 + field(edits, 4) * stride == edits.size(), "Invalid edit list");
+            int64_t target = 0;
+            size_t index = 0;
             for (size_t i = 8; i < edits.size(); i += stride) {
+                auto length = field(edits, i, width);
+                ensure(length <= uint64_t(INT64_MAX - target), "Invalid edit duration");
+                auto start = target;
+                target += int64_t(length);
                 auto source = field(edits, i + width, width);
                 if (source == (version ? UINT64_MAX : UINT32_MAX))
                     continue; // Empty edit, no sample to play.
                 auto rate = field(edits, i + 2 * width);
                 ensure(source <= uint64_t(version ? INT64_MAX : INT32_MAX) && rate && rate <= INT32_MAX,
                        "Unsupported video edit");
+                if (!length)
+                    continue; // A fragmented movie may leave the last edit open.
+                while (index < segments.count && segments[index].empty)
+                    ++index;
+                ensure(index < segments.count, "Missing video segment");
+                auto mapping = segments[index].timeMapping;
+                ensure(CMTimeCompare(mapping.target.start, CMTimeMake(start, movieScale)) == 0 &&
+                           CMTimeCompare(mapping.source.start, CMTimeMake(source, mediaScale)) == 0,
+                       "Inconsistent video segment");
+                clocks[index++] = {start, int64_t(length), int64_t(source), int32_t(movieScale), mediaScale,
+                                   int32_t(rate)};
             }
         });
         ensure(found, "Missing movie track");
+        return clocks;
     }
     struct MediaLimit {};
     void bounds(double width, double height) {
@@ -262,7 +308,9 @@ namespace {
         auto asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
         AVAssetTrack* track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         ensure(track && !asset.hasProtectedContent, "Video track unavailable");
-        validate_edits(url, track.trackID);
+        auto segments = track.segments;
+        const auto clocks = edit_clocks(url, track, segments);
+        const auto mediaScale = track.naturalTimeScale;
         // Match the generator's clean aperture and pixel aspect correction before rotation.
         ensure(track.formatDescriptions.count > 0, "Missing video format");
         CGSize display = CGSizeZero, unscaled = CGSizeZero;
@@ -313,9 +361,9 @@ namespace {
         const auto bytes = std::filesystem::file_size(path.fileSystemRepresentation);
         struct Sample {
             CMTime pts;
+            int64_t us;
             size_t source, segment;
         };
-        auto segments = track.segments;
         std::vector<Sample> samples;
         std::vector<CMTime> sourceTimes;
         CMTime tail = kCMTimeInvalid;
@@ -334,12 +382,20 @@ namespace {
                            uint64_t(range.length) <= bytes - uint64_t(range.offset),
                        "Truncated video sample");
             }
+            auto tick = CMTimeConvertScale(t, mediaScale, kCMTimeRoundingMethod_Default);
+            ensure(CMTIME_IS_NUMERIC(tick) && CMTimeCompare(tick, t) == 0, "Invalid media tick");
             sourceTimes.push_back(t);
             tail = cursor.currentSampleDuration;
             for (NSUInteger index = 0; index < segments.count; ++index) {
                 AVAssetTrackSegment* segment = segments[index];
                 const auto mapping = segment.timeMapping;
-                if (segment.empty || !CMTimeRangeContainsTime(mapping.source, t))
+                if (segment.empty)
+                    continue;
+                const auto& clock = clocks[index];
+                // AVFoundation rounds scaled durations and mapped PTS to nanoseconds.
+                // Use that mapping only for decoding when an exact edit is available.
+                auto us = clock.rate ? clock.presentation(tick.value) : -1;
+                if ((clock.rate && us < 0) || (!clock.rate && !CMTimeRangeContainsTime(mapping.source, t)))
                     continue;
                 auto pts = CMTimeMapTimeFromRangeToRange(t, mapping.source, mapping.target);
                 ensure(CMTIME_IS_NUMERIC(pts), "Invalid mapped video time");
@@ -348,20 +404,23 @@ namespace {
                         throw MediaLimit{};
                     sync.push_back(pts);
                 }
-                if (micros(pts) >= start && micros(pts) < end) {
+                if (!clock.rate)
+                    us = micros(pts);
+                if (us >= start && us < end) {
                     if (samples.size() >= 72000)
                         throw MediaLimit{};
-                    samples.push_back({pts, sourceTimes.size() - 1, index});
+                    samples.push_back({pts, us, sourceTimes.size() - 1, index});
                 }
             }
         }
         while ([cursor stepInPresentationOrderByCount:1] == 1);
+        // The cursor already visits each segment's frames in presentation order.
         std::stable_sort(samples.begin(), samples.end(),
-                         [](auto a, auto b) { return CMTimeCompare(a.pts, b.pts) < 0; });
+                         [](const auto& a, const auto& b) { return a.segment < b.segment; });
         ensure(!samples.empty(), "Empty video interval");
         std::vector<int64_t> pts;
         for (auto& sample : samples)
-            pts.push_back(micros(sample.pts));
+            pts.push_back(sample.us);
         const auto slots = ks::video_slots(pts, end - start, paired, 33554432ull / (uint64_t(w) * h));
         const unsigned frames = unsigned(slots.size());
         if (uint64_t(w) * h * ((frames + 1) & ~1u) > 67108864)
@@ -441,7 +500,7 @@ namespace {
                         [gen copyCGImageAtTime:t actualTime:&actual error:nil], CGImageRelease);
                     if (img && std::getenv("KS_VISION_AUDIT"))
                         fprintf(stderr, "video raster=%zux%zu pts_us=%lld seek_us=%lld\n", CGImageGetWidth(img.get()),
-                                CGImageGetHeight(img.get()), (long long)micros(samples[slots[i]].pts),
+                                CGImageGetHeight(img.get()), (long long)samples[slots[i]].us,
                                 (long long)micros(actual));
                     ensure(img && CMTimeCompare(actual, t) == 0, "Sample time mismatch");
                     current = converter->raster(img.get(), w, h, unscaled, orthogonal ? nullptr : &drawing);
@@ -456,7 +515,7 @@ namespace {
         }
         printf("[%u,%u,[", w, h);
         for (unsigned i = 0; i < frames; ++i)
-            printf("%s%lld", i ? "," : "", static_cast<long long>(micros(samples[slots[i]].pts)));
+            printf("%s%lld", i ? "," : "", static_cast<long long>(samples[slots[i]].us));
         printf("],%s,[", slots.size() > samples.size() ? "true" : "false");
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].source);
