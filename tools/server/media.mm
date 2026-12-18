@@ -185,7 +185,7 @@ namespace {
             else if (!size)
                 size = data.size();
             ensure(size >= header && size <= data.size(), "Invalid movie box");
-            if (data.substr(4, 4) == kind)
+            if (kind.empty() || data.substr(4, 4) == kind)
                 visit(data.substr(header, size - header));
             data.remove_prefix(size);
         }
@@ -198,6 +198,40 @@ namespace {
         });
         ensure(optional || result.data(), "Missing movie box");
         return result;
+    }
+    // AVFoundation may silently discard an invalid clap and report the full
+    // coded frame. Validate the selected track before trusting that fallback.
+    void validate_apertures(Bytes table) {
+        auto descriptions = child(table, "stsd");
+        const auto count = field(descriptions, 4);
+        size_t seen = 0;
+        boxes(descriptions.substr(8), {}, [&](Bytes entry) {
+            ++seen;
+            // VisualSampleEntry starts with 78 fixed bytes. Legacy QuickTime
+            // entries can append a private colour table instead of extensions.
+            ensure(entry.size() >= 78, "Short video sample entry");
+            auto extensions = entry.substr(78);
+            if (field(entry, 74, 2) <= 8 && field(entry, 76, 2) == 0) {
+                const auto length = 8 + 8 * (field(extensions, 6, 2) + 1);
+                ensure(length <= extensions.size(), "Short video colour table");
+                extensions.remove_prefix(length);
+            }
+            auto clap = child(extensions, "clap", true);
+            if (!clap.data())
+                return;
+            ensure(clap.size() == 32, "Invalid clean aperture size");
+            for (size_t axis = 0; axis < 2; ++axis) {
+                const auto extent = field(entry, 24 + 2 * axis, 2);
+                const auto n = field(clap, 8 * axis), d = field(clap, 8 * axis + 4);
+                const auto offset = int64_t(int32_t(field(clap, 16 + 8 * axis)));
+                const auto scale = field(clap, 20 + 8 * axis);
+                // Both edges fit iff size + 2*abs(centerOffset) <= extent.
+                ensure(n && d && scale &&
+                           __int128(n) * scale + 2 * __int128(std::abs(offset)) * d <= __int128(extent) * d * scale,
+                       "Invalid clean aperture");
+            }
+        });
+        ensure(seen == count, "Invalid video sample description count");
     }
     struct EditClock {
         int64_t start = 0, length = 0, source = 0;
@@ -317,6 +351,7 @@ namespace {
             ensure(!found, "Duplicate video track");
             found = true;
             auto table = child(child(child(trak, "mdia"), "minf"), "stbl");
+            validate_apertures(table);
             clocks.hasDependencies = child(table, "sdtp", true).data();
             if (fragmented)
                 clocks.anchors = fragment_anchors(data, trak, track, clocks.hybrid);

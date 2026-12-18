@@ -35,16 +35,19 @@ def check_dimensions(width, height):
         raise ValueError("media_invalid: raster aspect ratio")
 
 
-def display_size(stream):
+def display_geometry(stream):
     """Enclose all four corners using the MOV/MP4 16.16 linear transform."""
     width, height = stream["width"], stream["height"]
     check_dimensions(width, height)
     # The coded size has its own limit. The temporal budget uses the
     # clean display size after pixel aspect and track rotation.
+    left = top = 0
     if "clean_aperture" in stream:
         w, h, dx, dy = stream["clean_aperture"]
         if w + 2*abs(dx) > width or h + 2*abs(dy) > height:
             raise ValueError("media_invalid: clean aperture outside frame")
+        left = Fraction(width-w, 2) + dx
+        top = Fraction(height-h, 2) + dy
         width, height = w, h
     else:
         margins = ("crop_left", "crop_right", "crop_top", "crop_bottom")
@@ -52,13 +55,16 @@ def display_size(stream):
             if any(k in side for k in margins):
                 if not all(type(side.get(k)) is int and side[k] >= 0 for k in margins):
                     raise ValueError("media_invalid: crop margins")
+                left, top = side["crop_left"], side["crop_top"]
                 width -= side["crop_left"] + side["crop_right"]
                 height -= side["crop_top"] + side["crop_bottom"]
                 break
     check_dimensions(width, height)
+    aperture = left, top, width, height
+    a, b, c, d = 1, 0, 0, 1
     sar = stream.get("sample_aspect_ratio", "N/A")
-    if sar not in ("N/A", "0:1"):
-        width *= Fraction(sar.replace(":", "/"))
+    aspect = Fraction(1) if sar in ("N/A", "0:1") else Fraction(sar.replace(":", "/"))
+    width *= aspect
     check_dimensions(width, height)
     for side in stream.get("side_data_list", []):
         if "displaymatrix" not in side:
@@ -72,7 +78,12 @@ def display_size(stream):
         width, height = abs(a)*width + abs(c)*height, abs(b)*width + abs(d)*height
         check_dimensions(width, height)
         break
-    return int(width + Fraction(1, 2)), int(height + Fraction(1, 2))
+    size = int(width + Fraction(1, 2)), int(height + Fraction(1, 2))
+    return size, aperture, (a*aspect, b*aspect, c, d)
+
+
+def display_size(stream):
+    return display_geometry(stream)[0]
 
 
 def ffprobe(path, fields, *options):

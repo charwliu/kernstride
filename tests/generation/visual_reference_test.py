@@ -28,6 +28,25 @@ class VisualReferenceTests(unittest.TestCase):
             self.assertEqual(result["reordered"], reversed_order)
         self.assertTrue(audit.score("KS1 KS2 KS1", ["KS1", "KS1", "KS2"])["reordered"])
 
+    def test_display_pixels(self):
+        from PIL import Image
+        pixels = np.arange(24, dtype=np.uint8).reshape(4, 6)*10
+        image = Image.fromarray(pixels).convert("RGB")
+        stream = dict(width=6, height=4, clean_aperture=(4, 2, 0, 0))
+
+        def render():
+            return np.asarray(audit.display_frame(image, audit.display_geometry(stream)))[:, :, 0]
+
+        crop = pixels[1:3, 1:5]
+        np.testing.assert_array_equal(render(), crop)
+        stream["clean_aperture"] = (4, 2, Fraction(1, 2), Fraction(-1, 2))
+        np.testing.assert_array_equal(render(), crop-25)
+        stream.update(clean_aperture=(4, 2, 0, 0), sample_aspect_ratio="2:1")
+        wide = render()
+        np.testing.assert_array_equal(wide[0], [70, 72, 77, 82, 87, 92, 97, 100])
+        stream["side_data_list"] = [dict(displaymatrix="0 -65536 0\n65536 0 0\n0 0 1073741824")]
+        np.testing.assert_array_equal(render(), np.rot90(wide))
+
     def test_presentation_sampling(self):
         from visual_sampling import sample
         self.assertEqual(sample([0, 600000, 1500000], 2000000, False),
@@ -513,19 +532,22 @@ class VisualReferenceTests(unittest.TestCase):
                 for i in (1, 2):
                     (args[-1].parent / f"{i}.png").write_bytes(frames[i-1])
 
+            stream = dict(width=32, height=32)
             with (patch("subprocess.run", decode),
-                  patch.object(audit, "probe_data", return_value=({}, ([1, 4], [], 0))) as clock):
+                  patch.object(audit, "probe_data", return_value=(stream, ([1, 4], [], 0))) as clock):
                 audit.verify_clip(root, 2)
+                with patch.dict(stream, width=33), self.assertRaisesRegex(ValueError, "wrong decoded raster"):
+                    audit.verify_clip(root, 2)
                 with self.assertRaisesRegex(ValueError, "frame count"):
                     audit.verify_clip(root, 3)
                 (root / "2.png").write_bytes(frames[0])
                 with self.assertRaisesRegex(ValueError, "clip frame"):
                     audit.verify_clip(root, 2)
-                clock.return_value = ({}, ([4, 1, 4], [], 0))
+                clock.return_value = (stream, ([4, 1, 4], [], 0))
                 for i, source in enumerate((1, 0, 1), 1):
                     (root / f"{i}.png").write_bytes(frames[source])
                 audit.verify_clip(root, 3)
-                clock.return_value = ({}, ([4, 1, 2], [], 0))
+                clock.return_value = (stream, ([4, 1, 2], [], 0))
                 with self.assertRaisesRegex(ValueError, "decoded frame count"):
                     audit.verify_clip(root, 3)
 

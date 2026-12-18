@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 import numpy as np
-from visual_sampling import probe_data, probe_plan
+from visual_sampling import display_geometry, probe_data, probe_plan
 
 CASES = ("image", "video", "paired", "frames")
 STAGES = ("patches", "features", "logits")
@@ -87,18 +87,50 @@ def fixture_plan(directory, count, paired):
     return sources, times, indexes
 
 
+def display_frame(image, geometry):
+    """Map coded RGB pixels to the planned display, independently of native patches."""
+    from PIL import Image
+    size, (left, top, width, height), (a, b, c, d) = geometry
+    # Clip the filter footprint before interpolation. Keep subpixel offsets
+    # relative to the first whole pixel in the enclosing rectangle.
+    x, y = math.floor(left), math.floor(top)
+    region = image.crop((x, y, math.ceil(left+width), math.ceil(top+height)))
+    # Invert the centered track transform, including pixel aspect, for Pillow.
+    det = a*d - b*c
+    xx, xy, yx, yy = d/det, -c/det, -b/det, a/det
+    cx = left-x + (width-xx*size[0]-xy*size[1])/2
+    cy = top-y + (height-yx*size[0]-yy*size[1])/2
+    matrix = tuple(map(float, (xx, xy, cx, yx, yy, cy)))
+    return region.transform(size, Image.Transform.AFFINE, matrix, Image.Resampling.BILINEAR, fillcolor="white")
+
+
 def clip_frames(directory, count, temp):
     """Decode each required source once, then follow the full unsampled movie clock."""
     clip = directory / "clip.mp4"
-    _, (sources, _, _) = probe_data(clip)
+    from PIL import Image
+    stream, (sources, _, _) = probe_data(clip)
+    geometry = display_geometry(stream)
+    require(min(geometry[0]) > 0, "empty display raster")
+    coded = stream["width"], stream["height"]
+    transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
+    # Do not let FFmpeg align a container crop to the chroma grid or rotate
+    # before cropping. Codec-level padding is still removed by the decoder.
+    options = ["-apply_cropping", "codec", "-noautorotate"] if transform else []
     require(len(sources) == count and count > 0, "wrong presentation frame count")
     ordered = sorted(set(sources))
     select = "+".join(f"eq(n\\,{i})" for i in ordered)
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1", "-i", clip,
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1", *options, "-i", clip,
                     "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough",
                     "-frames:v", str(len(ordered)+1), temp / "%d.png"], check=True)
     require(len(list(temp.glob("*.png"))) == len(ordered), "wrong decoded frame count")
     decoded = {source: temp / f"{i}.png" for i, source in enumerate(ordered, 1)}
+    for path in decoded.values():
+        with Image.open(path) as image:
+            require(image.size == coded, "wrong decoded raster")
+            if transform:
+                rendered = display_frame(image.convert("RGB"), geometry)
+        if transform:
+            rendered.save(path)
     return [decoded[source] for source in sources]
 
 

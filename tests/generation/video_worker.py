@@ -67,6 +67,7 @@ def check_clean_aperture(base):
             struct.pack_into(">I", data, start-8, stop-start+8+len(extra))
         data[stop:stop] = extra
         path.write_bytes(data)
+        return stop + 8
 
     def decode(path, dimensions):
         args = [path, "video", "0", "-1", "paired"]
@@ -98,18 +99,46 @@ def check_clean_aperture(base):
                 assert clip.read_bytes() == original
         assert len(seen) == 4
 
-    invalid = base / "outside-aperture.mp4"
-    aperture(full, invalid, 128, 96, 18, 0)
-    for stage, grid in (("probe", []), ("decode", ["4", "4"])):
-        failed = subprocess.run([exe, "--media-worker", stage, invalid, "video", "0", "-1", "paired", *grid],
-                                capture_output=True, text=True, timeout=10)
-        assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), failed
+    # A one-pixel shift must not pass the original PNG audit just because
+    # FFmpeg's YUV420 crop rounds both origins to the same chroma boundary.
+    fixture = base / "crop-reference"
+    fixture.mkdir()
+    clip = fixture / "clip.mp4"
+    run("ffmpeg", "-loglevel", "error", "-i", base / "physical-128-0-0.mp4", "-fps_mode", "passthrough",
+        fixture / "%d.png")
+    square = base / "coded-128.mp4"
+    aperture(square, clip, 128, 96, 0, 0)
+    verify_clip(fixture, 12)
+    payload = aperture(square, clip, 128, 96, 1, 0)
     try:
-        probe(invalid, True)
+        verify_clip(fixture, 12)
     except ValueError as error:
-        assert "media_invalid" in str(error)
+        assert "clip frame" in str(error)
     else:
-        raise AssertionError("out-of-frame clean aperture accepted")
+        raise AssertionError("accepted a shifted source crop")
+
+    # The platform may discard malformed clap and substitute the full raster.
+    # Exercise both axes, every denominator and signed offset extremes.
+    invalid = base / "outside-aperture.mp4"
+    valid = (128, 1, 96, 1, 0, 1, 0, 1)
+    cases = [(i, 0) for i in (0, 1, 2, 3, 5, 7)]
+    cases += [(0, 161), (2, 129), (4, 17), (6, -17), (4, -2**31), (6, 2**31-1)]
+    for index, value in cases:
+        raw = bytearray(clip.read_bytes())
+        fields = list(valid)
+        fields[index] = value
+        struct.pack_into(">4IiIiI", raw, payload, *fields)
+        invalid.write_bytes(raw)
+        for stage, grid in (("probe", []), ("decode", ["4", "4"])):
+            failed = subprocess.run([exe, "--media-worker", stage, invalid, "video", "0", "-1", "paired", *grid],
+                                    capture_output=True, text=True, timeout=10)
+            assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), (fields, failed)
+        try:
+            probe(invalid, True)
+        except ValueError as error:
+            assert "media_invalid" in str(error)
+        else:
+            raise AssertionError(f"invalid clean aperture accepted: {fields}")
 
     large = base / "large-coded.mp4"
     run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",
@@ -119,6 +148,26 @@ def check_clean_aperture(base):
     plan = json.loads(run(exe, "--media-worker", "probe", small, "video", "0", "-1", "paired").stdout)
     assert plan[:2] == [1280, 720] and plan[4] == list(range(12))
     assert (plan[4], plan[2]) == probe(small, True)
+
+
+def check_small_avc(base):
+    # Lossless AVC support depends on the platform decoder. A valid clock
+    # does not guarantee pixel support. Never exclude all short rasters.
+    for qp in (18, 0):
+        path = base / f"small-{qp}.mp4"
+        run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=80x48:rate=7",
+            "-frames:v", "12", "-c:v", "libx264", "-qp", str(qp), "-g", "6", path)
+        args = [path, "video", "0", "-1", "paired"]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert plan[:2] == [80, 48] and (plan[4], plan[2]) == probe(path, True)
+        result = subprocess.run([exe, "--media-worker", "decode", *args, "4", "4"],
+                                capture_output=True, text=True, timeout=45)
+        if qp == 0 and result.returncode:
+            assert (result.returncode, result.stdout) == (2, "media_invalid\n"), result
+            assert not list(base.glob(f"{path.name}.patches.*"))
+        else:
+            assert result.returncode == 0 and json.loads(result.stdout) == plan, result
+            assert len(set(decoded_planes(path, plan[4]))) == len(plan[4])
 
 
 def check_video_dependencies(base):
@@ -560,6 +609,7 @@ def check_edits(base):
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     check_clean_aperture(base)
+    check_small_avc(base)
     check_video_dependencies(base)
     check_hybrid(base)
     check_hybrid_hdr(base)
