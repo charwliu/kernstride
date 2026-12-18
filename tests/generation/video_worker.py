@@ -46,6 +46,49 @@ def decoded_planes(clip, slots):
     return decoded
 
 
+def check_fragment_duration(base):
+    # B-frame preroll puts the last presentation end at (30+2)/7 seconds.
+    # Change only mvhd, keeping every coded sample and track tick identical.
+    source = base / "fragment-source.mp4"
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=7",
+        "-frames:v", "30", "-c:v", "libx264", "-bf", "3", "-g", "6", "-movie_timescale", "7000",
+        "-movflags", "frag_keyframe+empty_moov", source)
+    raw = bytearray(source.read_bytes())
+    movie = child(raw, (0, len(raw)), b"moov")
+    mvhd = child(raw, movie, b"mvhd")[0]
+    assert raw[mvhd] == 0 and read_edits(source, 1) == (0, [])
+    duration = 4571429
+    slots = [0, 4, 7, 11, 14, 18, 22, 25, 29]
+    for scale in (7000, 1000, 3):
+        struct.pack_into(">I", raw, mvhd+12, scale)
+        clip = base / f"fragment-{scale}.mp4"
+        clip.write_bytes(raw)
+        args = [clip, "video", "0", "-1", "paired"]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert plan[8] == duration and plan[10] == 30 and plan[4] == slots, plan
+        assert (plan[4], plan[2]) == probe(clip, True, end=duration)
+        args[3] = str(duration)
+        assert json.loads(run(exe, "--media-worker", "decode", *args, "4", "4").stdout) == plan
+        planes = decoded_planes(clip, slots)
+        if scale == 7000:
+            baseline = planes
+            assert len(set(planes)) == len(slots) and planes[-2] == planes[-1]
+        assert planes == baseline
+        args[3] = str(duration+1)
+        failed = subprocess.run([exe, "--media-worker", "probe", *args], capture_output=True, text=True, timeout=10)
+        assert (failed.returncode, failed.stdout) == (2, "media_invalid\n")
+
+    # The movie clock drops 0.2 s at scale 1. A tiny requested interval must
+    # still be subject to the full 600 s presentation budget.
+    long_clip = base / "fragment-limit.mp4"
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=10/3001",
+        "-frames:v", "2", "-c:v", "libx264", "-bf", "0", "-movie_timescale", "1",
+        "-movflags", "frag_keyframe+empty_moov", long_clip)
+    failed = subprocess.run([exe, "--media-worker", "probe", long_clip, "video", "0", "1", "paired"],
+                            capture_output=True, text=True, timeout=10)
+    assert (failed.returncode, failed.stdout) == (2, "media_limit\n")
+
+
 def check_edits(base):
     # Keep mdat and sample offsets untouched. Only resize the trailing movie boxes.
     original = base / "original.mp4"
@@ -205,6 +248,7 @@ def check_edits(base):
 
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
+    check_fragment_duration(base)
     check_edits(base)
     source = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=4"]
     raster = base / "frame.png"

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include "image_grid.hpp"
@@ -176,8 +177,6 @@ namespace {
         int64_t start = 0, length = 0, source = 0;
         int32_t movieScale = 0, mediaScale = 0, rate = 0;
 
-        bool open() const { return rate && !length; }
-
         // Compare movie ticks before rounding. Keep the two fractional remainders
         // separate until the last step so even 64-bit edit times fit in 128 bits.
         int64_t presentation(int64_t tick) const {
@@ -195,10 +194,15 @@ namespace {
             return int64_t(us);
         }
     };
-    std::vector<EditClock> edit_clocks(NSURL* url, AVAssetTrack* track, NSArray<AVAssetTrackSegment*>* segments) {
+    struct VideoClock {
+        std::vector<EditClock> segments;
+        std::optional<EditClock> eof;
+    };
+    VideoClock edit_clocks(NSURL* url, AVAssetTrack* track, NSArray<AVAssetTrackSegment*>* segments) {
         const auto track_id = uint32_t(track.trackID);
         const auto mediaScale = track.naturalTimeScale;
-        std::vector<EditClock> clocks(segments.count);
+        VideoClock clocks;
+        clocks.segments.resize(segments.count);
         __attribute__((objc_precise_lifetime)) NSData* file =
             [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
         ensure(file.length, "Missing movie");
@@ -218,11 +222,17 @@ namespace {
             ensure(!found, "Duplicate video track");
             found = true;
             Bytes edits = child(child(trak, "edts", true), "elst", true);
-            if (!edits.data())
-                return;
-            version = field(edits, 0, 1);
+            version = edits.data() ? field(edits, 0, 1) : 0;
             const size_t width = version ? 8 : 4, stride = 2 * width + 4;
-            ensure(version <= 1 && 8 + field(edits, 4) * stride == edits.size(), "Invalid edit list");
+            const auto count = edits.data() ? field(edits, 4) : 0;
+            ensure(!edits.data() || (version <= 1 && 8 + count * stride == edits.size()), "Invalid edit list");
+            if (!count) {
+                // With no edit list, fragmented media plays from track time zero.
+                // asset.duration can truncate the final sample to whole movie ticks.
+                if (unknownDuration && child(movie, "mvex", true).data())
+                    clocks.eof = EditClock{0, 0, 0, int32_t(movieScale), mediaScale, 65536};
+                return;
+            }
             int64_t target = 0;
             size_t index = 0;
             for (size_t i = 8; i < edits.size(); i += stride) {
@@ -247,8 +257,11 @@ namespace {
                 ensure(CMTimeCompare(mapping.target.start, CMTimeMake(start, movieScale)) == 0 &&
                            CMTimeCompare(mapping.source.start, CMTimeMake(source, mediaScale)) == 0,
                        "Inconsistent video segment");
-                clocks[index++] = {start, int64_t(length), int64_t(source), int32_t(movieScale), mediaScale,
-                                   int32_t(rate)};
+                const EditClock clock{start, int64_t(length), int64_t(source), int32_t(movieScale), mediaScale,
+                                      int32_t(rate)};
+                clocks.segments[index++] = clock;
+                if (!length)
+                    clocks.eof = clock;
             }
         });
         ensure(found, "Missing movie track");
@@ -362,8 +375,7 @@ namespace {
                 end = duration;
             ensure(start >= 0 && start < end && end <= duration, "Video interval");
         };
-        const auto open = std::find_if(clocks.begin(), clocks.end(), [](const auto& c) { return c.open(); });
-        if (open == clocks.end())
+        if (!clocks.eof)
             resolveInterval(micros(asset.duration));
         auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
         ensure(cursor != nil, "Video has no sample cursor");
@@ -400,7 +412,7 @@ namespace {
                 const auto mapping = segment.timeMapping;
                 if (segment.empty)
                     continue;
-                const auto& clock = clocks[index];
+                const auto& clock = clocks.segments[index];
                 // AVFoundation rounds scaled durations and mapped PTS to nanoseconds.
                 // Use that mapping only for decoding when an exact edit is available.
                 auto us = clock.rate ? clock.presentation(tick.value) : -1;
@@ -423,15 +435,15 @@ namespace {
             }
         }
         while ([cursor stepInPresentationOrderByCount:1] == 1);
-        if (open != clocks.end()) {
+        if (clocks.eof) {
             // AVFoundation may expose an open edit at unit speed. Its mapping
             // still locates the pixels, but the declared rate sets movie time.
             ensure(CMTIME_IS_NUMERIC(tail) && tail.value > 0, "Missing final sample duration");
             const auto stop = CMTimeAdd(sourceTimes.back(), tail);
             const auto tick = CMTimeConvertScale(stop, mediaScale, kCMTimeRoundingMethod_Default);
-            ensure(CMTIME_IS_NUMERIC(tick) && CMTimeCompare(tick, stop) == 0 && tick.value > open->source,
+            ensure(CMTIME_IS_NUMERIC(tick) && CMTimeCompare(tick, stop) == 0 && tick.value > clocks.eof->source,
                    "Invalid presentation end");
-            resolveInterval(open->presentation(tick.value));
+            resolveInterval(clocks.eof->presentation(tick.value));
             std::erase_if(samples, [&](const Sample& sample) { return sample.us >= end; });
         }
         // The cursor already visits each segment's frames in presentation order.
