@@ -661,6 +661,80 @@ class VisualReferenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "frame 4"):
                     audit.verify_codes(root, codes)
 
+    def test_ocr_png_container_and_metadata(self):
+        from PIL import Image, ImageCms, PngImagePlugin
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "1.png"
+            image = audit.render_code("KS1")
+
+            def reject():
+                with self.assertRaisesRegex(ValueError, "frame 1"):
+                    audit.verify_codes(root, ["KS1"], "image")
+
+            for fmt in ("BMP", "TIFF", "PPM", "WEBP"):
+                image.save(path, format=fmt, lossless=True)
+                reject()
+            image.save(path, save_all=True, append_images=[Image.new("RGB", image.size, "black")], duration=100)
+            reject()
+            for orientation in range(1, 9):
+                exif = Image.Exif()
+                exif[274] = orientation
+                image.save(path, exif=exif)
+                if orientation == 1:
+                    audit.verify_codes(root, ["KS1"], "image")
+                else:
+                    reject()
+            # A later identity tag must not hide an earlier rotation.
+            rotated = path.read_bytes()
+            exif[274] = 1
+            image.save(path, exif=exif)
+            identity = path.read_bytes()
+            start = rotated.index(b"eXIf")-4
+            end = start+12+int.from_bytes(rotated[start:start+4], "big")
+            path.write_bytes(identity[:start]+rotated[start:end]+identity[start:])
+            reject()
+            # Pillow skips the IDAT checksum during normal pixel loading.
+            corrupt = bytearray(identity)
+            corrupt[-13] ^= 1
+            path.write_bytes(corrupt)
+            reject()
+            image.save(path, icc_profile=ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+            reject()
+            for kind, payload in ((b"gAMA", struct.pack(">I", 100000)), (b"cHRM", bytes(32)),
+                                  (b"cICP", bytes([1, 8, 0, 1]))):
+                info = PngImagePlugin.PngInfo()
+                info.add(kind, payload)
+                image.save(path, pnginfo=info)
+                reject()
+            info = PngImagePlugin.PngInfo()
+            info.add_text("Comment", "gAMA and iCCP are text here")
+            image.save(path, pnginfo=info)
+            audit.verify_codes(root, ["KS1"], "image")
+
+    def test_strict_video_mean_after_color_conversion(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.new("RGB", (32, 32), (253,)*3).save(root / "1.png")
+            ramp = np.zeros((256, 3), dtype=np.uint8)
+            ramp[233] = (252, 253, 252)
+            patches = np.empty((4, 2, 16, 16, 3), dtype=np.float32)
+            patches[:] = audit.normalized_bytes()[ramp[233]]
+            actual = dict(grid=[[0, 1, 1]], patches=patches, slots=[0])
+
+            def check():
+                audit.verify_pixels(actual, root, iter([0, 0]), profiles=[(None, ramp)])
+
+            check()
+            # Alter just under 1/4 of each temporal plane by one code value.
+            patches[0, :] = audit.normalized_bytes()[ramp[233]+1]
+            patches[0, :, 0, 0, 0] = audit.normalized_bytes()[252]
+            check()
+            patches[0, :, 0, 0, 0] = audit.normalized_bytes()[253]
+            with self.assertRaisesRegex(ValueError, "wrong decoded frame"):
+                check()
+
     def test_case_errors(self):
         expected = ["KS1", "KS1", "KS2"]
         for text, count, only in (("KS1 Ks1 ks2", 2, True), ("ks1 ks1 KS2", 2, True),

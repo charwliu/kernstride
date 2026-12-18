@@ -98,7 +98,7 @@ def probe_data(path, *, check_rasters=False):
         raise ValueError("media_limit: frame count")
     # FFmpeg's edited clock may discard preroll, renumber frames and snap
     # the first visible PTS to zero. Map raw presentation ticks independently.
-    fields = "pts,duration,width,height" if check_rasters else "pts,duration"
+    fields = "pts,duration,width,height,pix_fmt,color_range,color_space" if check_rasters else "pts,duration"
     data = ffprobe(path, f"frame={fields}:stream=id,time_base,sample_aspect_ratio"
                          ":stream_side_data=crop_left,crop_right,crop_top,crop_bottom", "-ignore_editlist", "1")
     stream = data["streams"][0]
@@ -129,8 +129,10 @@ def probe_data(path, *, check_rasters=False):
     if check_rasters:
         # Check decoder output before FFmpeg's PNG encoder can silently
         # scale a changed frame back to the dimensions of the first one.
+        stream["source_formats"] = {}
         for index in set(clock[0]):
             frame = frames[index]
+            stream["source_formats"][index] = (frame.get("pix_fmt"), frame.get("color_range"), frame.get("color_space"))
             if (frame.get("width"), frame.get("height")) != coded:
                 raise ValueError(f"wrong decoded raster at source frame {index}")
     return stream, clock

@@ -394,6 +394,30 @@ def check_reference_rasters(base):
             else:
                 raise AssertionError("accepted an auto-scaled resolution change")
 
+    # Exercise the entire luma ramp, including neutral codes that decode to
+    # different R/G/B integers. The independent PNG still uses FFmpeg RGB.
+    ramp = np.tile(np.arange(256, dtype=np.uint8), (64, 1))
+    raw_yuv = folder / "ramp.yuv"
+    raw_yuv.write_bytes((ramp.tobytes()+bytes([128])*(ramp.size//2))*2)
+    for matrix in (1, 6):
+        path = folder / f"ramp-{matrix}.mp4"
+        run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", "256x64",
+            "-framerate", "1", "-colorspace", str(matrix), "-i", raw_yuv, "-c:v", "libx264", "-qp", "0", "-g", "1",
+            "-colorspace", str(matrix), path)
+        clip.write_bytes(path.read_bytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            for frame in clip_frames(folder, 2, Path(tmp)):
+                (folder / frame.name).write_bytes(frame.read_bytes())
+        verify_clip(folder, 2)
+        result = run(exe, "--media-worker", "decode", path, "video", "0", "-1", "paired", "16", "4")
+        plan = json.loads(result.stdout)
+        raw = np.fromfile(f"{path}.patches.0", dtype="<u2")
+        patches = (raw.astype("<u4") << 16).view("<f4").reshape(64, 2, 16, 16, 3)
+        actual = dict(grid=[[0, 2, 8]], slots=plan[4], patches=patches)
+        profiles = video_profiles(path, plan[2])
+        assert all(table is not None for _, table in profiles)
+        verify_pixels(actual, folder, iter([0, 1]), profiles=profiles)
+
     # Reuse the same AVC samples. Only the transfer characteristic differs.
     gray = folder / "gray.mp4"
     Image.new("RGB", (64, 64), (128, 128, 128)).save(folder / "gray.png")

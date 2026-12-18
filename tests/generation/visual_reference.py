@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import zlib
 
 import numpy as np
 from visual_sampling import display_geometry, probe_data, probe_plan
@@ -44,9 +45,45 @@ def render_code(code):
     return image
 
 
+def fixture_png(path, code):
+    """Read a single untransformed RGB8 PNG with the generated fixture's color semantics."""
+    from PIL import Image
+    data = path.read_bytes()
+    error = f"frame {path.stem} does not show {code}"
+    require(data.startswith(b"\x89PNG\r\n\x1a\n"), error)
+    # Pillow can expose 16-bit RGB as RGB8 and omit unsupported or late
+    # metadata. Check the chunk headers too, without scanning compressed data.
+    pos = 8
+    seen_exif = False
+    while pos < len(data):
+        size = int.from_bytes(data[pos:pos+4], "big")
+        kind = data[pos+4:pos+8]
+        require(pos+12+size <= len(data), error)
+        crc = int.from_bytes(data[pos+8+size:pos+12+size], "big")
+        require(zlib.crc32(data[pos+4:pos+8+size]) == crc, error)
+        if kind == b"eXIf":
+            require(not seen_exif, error)
+            seen_exif = True
+        if pos == 8:
+            require(kind == b"IHDR" and size == 13 and data[pos+16:pos+18] == b"\x08\x02", error)
+        else:
+            require(kind not in (b"IHDR", b"acTL", b"fcTL", b"fdAT", b"tRNS", b"iCCP", b"gAMA", b"cHRM",
+                                 b"cICP", b"mDCV", b"cLLI"), error)
+        pos += size+12
+        if kind == b"IEND":
+            require(size == 0, error)
+            break
+    require(pos > 8 and pos == len(data) and kind == b"IEND", error)
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        require(image.format == "PNG" and image.n_frames == 1 and image.mode == "RGB" and
+                image.size == (448, 192), error)
+        image.load()
+        require(image.getexif().get(274, 1) == 1 and "transparency" not in image.info, error)
+        return np.asarray(image, dtype=int)
+
+
 def verify_codes(directory, codes, case=None):
     """Regenerate the labeled source independently of all files under audit."""
-    from PIL import Image
     indexes = range(len(codes))
     if case == "image":
         indexes = (0,)
@@ -54,11 +91,8 @@ def verify_codes(directory, codes, case=None):
         indexes = indexes[::len(codes)//3]
     for i in indexes:
         code = codes[i]
-        with Image.open(directory / f"{i+1}.png") as frame:
-            source = render_code(code)
-            require(frame.mode == "RGB" and "transparency" not in frame.info and frame.size == source.size and
-                    np.max(np.abs(np.asarray(frame, dtype=int)-np.asarray(source))) <= 4,
-                    f"frame {i+1} does not show {code}")
+        pixels = fixture_png(directory / f"{i+1}.png", code)
+        require(np.max(np.abs(pixels-np.asarray(render_code(code)))) <= 4, f"frame {i+1} does not show {code}")
 
 
 def generate(root):
@@ -114,6 +148,14 @@ def display_frame(image, geometry):
     return region.transform(size, Image.Transform.AFFINE, matrix, Image.Resampling.BILINEAR, fillcolor="white")
 
 
+def decode_command(clip, ordered):
+    # Keep the coded raster and raw source order for both PNG and YUV reads.
+    select = "+".join(f"eq(n\\,{i})" for i in ordered)
+    return ["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1", "-apply_cropping", "codec",
+            "-noautorotate", "-i", clip, "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough",
+            "-noautoscale", "-frames:v", str(len(ordered)+1)]
+
+
 def clip_frames(directory, count, temp):
     """Decode each required source once, then follow the full unsampled movie clock."""
     clip = directory / "clip.mp4"
@@ -123,15 +165,9 @@ def clip_frames(directory, count, temp):
     require(min(geometry[0]) > 0, "empty display raster")
     coded = stream["width"], stream["height"]
     transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
-    # Do not let FFmpeg align a container crop to the chroma grid or rotate
-    # before cropping. Codec-level padding is still removed by the decoder.
-    options = ["-apply_cropping", "codec", "-noautorotate"]
     require(len(sources) == count and count > 0, "wrong presentation frame count")
     ordered = sorted(set(sources))
-    select = "+".join(f"eq(n\\,{i})" for i in ordered)
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1", *options, "-i", clip,
-                    "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough", "-noautoscale",
-                    "-frames:v", str(len(ordered)+1), temp / "%d.png"], check=True)
+    subprocess.run([*decode_command(clip, ordered), temp / "%d.png"], check=True)
     require(len(list(temp.glob("*.png"))) == len(ordered), "wrong decoded frame count")
     decoded = {source: temp / f"{i}.png" for i, source in enumerate(ordered, 1)}
     for path in decoded.values():
@@ -355,6 +391,40 @@ def normalized_bytes():
     return ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
 
 
+def neutral_matrices(clip, count):
+    """Identify limited-range, neutral YUV420 sources without inferring chroma from RGB."""
+    stream, (sources, _, _) = probe_data(clip, check_rasters=True)
+    require(len(sources) == count, "wrong color profile count")
+    width, height = stream["width"], stream["height"]
+    _, crop, matrix = display_geometry(stream)
+    # Only whole-pixel extraction is invertible. Keep the ICC path for
+    # interpolation, other pixel formats, full range and unknown matrices.
+    if (width % 2 or height % 2 or any(int(x) != x for x in crop) or
+            sorted(map(abs, matrix)) != [0, 0, 1, 1]):
+        return [None]*count
+    formats = stream["source_formats"]
+    ordered = sorted(set(sources))
+    if any(formats[i][0] != "yuv420p" or formats[i][1] not in (None, "tv") for i in ordered):
+        return [None]*count
+    plane = width*height
+    tables = {}
+    with tempfile.TemporaryFile() as output:
+        subprocess.run([*decode_command(clip, ordered), "-pix_fmt", "+yuv420p", "-f", "rawvideo", "-"],
+                       stdout=output, check=True)
+        require(output.tell() == len(ordered)*plane*3//2, "wrong YUV raster count")
+        output.seek(0)
+        for i in ordered:
+            output.seek(plane, 1)
+            chroma = np.frombuffer(output.read(plane//2), np.uint8)
+            if np.all(chroma == 128):
+                space = formats[i][2]
+                if space == "bt709":
+                    tables[i] = 1
+                elif space in ("smpte170m", "bt470bg") or (space is None and width <= 720 and height <= 576):
+                    tables[i] = 0
+    return [tables.get(i) for i in sources]
+
+
 def video_profiles(clip, times):
     """Build source-to-sRGB transforms without reading native patch data."""
     from PIL import ImageCms
@@ -364,10 +434,32 @@ def video_profiles(clip, times):
     require(len(profiles) == len(times), "missing video color profile")
     srgb = ImageCms.createProfile("sRGB")
     transforms = {}
-    for profile in set(profiles):
-        source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
-        transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
-    return [transforms[p] for p in profiles]
+    result = []
+    for line, matrix in zip(profiles, neutral_matrices(clip, len(times))):
+        profile, sd, hd = line.split()
+        if profile not in transforms:
+            source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
+            transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
+        ramp = None
+        if matrix is not None:
+            raw = base64.b64decode((sd, hd)[matrix], validate=True)
+            ramp = np.frombuffer(raw, np.uint8).reshape(256, 4)[:, :3]
+        result.append((transforms[profile], ramp))
+    return result
+
+
+def srgb_pixels(image, profile):
+    from PIL import ImageCms
+    transform, ramp = profile
+    if ramp is not None:
+        rgb = np.asarray(image)
+        gray = rgb[:, :, 0].astype(np.int32)
+        # Exact inverse on the limited-range neutral codes emitted by
+        # FFmpeg. Do not snap unrelated RGB values onto the ramp.
+        y = 16 + (gray*219 + 127)//255
+        if np.all(rgb == (((y-16)*255 + 109)//219)[:, :, None]):
+            return ramp[y]
+    return np.asarray(ImageCms.applyTransform(image, transform))
 
 
 def verify_pixels(actual, directory, indexes, seen=None, profiles=None):
@@ -402,8 +494,7 @@ def verify_pixels(actual, directory, indexes, seen=None, profiles=None):
                 if profiles is not None:
                     # Processor PNGs preserve FFmpeg RGB codes. The native
                     # patch input is rendered to an sRGB bitmap by Core Graphics.
-                    from PIL import ImageCms
-                    expected = ImageCms.applyTransform(expected, profiles[frame])
+                    expected = srgb_pixels(expected, profiles[frame])
                 error = np.abs(pixels.astype(np.int16) - np.asarray(expected))
                 if actual["slots"]:
                     require(error.max() <= 16 and error.mean() < .25, f"wrong decoded frame {frame}")
