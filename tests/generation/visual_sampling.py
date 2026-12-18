@@ -54,23 +54,16 @@ def display_geometry(stream):
                 break
     check_dimensions(width, height)
     aperture = left, top, width, height
-    a, b, c, d = 1, 0, 0, 1
     sar = stream.get("sample_aspect_ratio", "N/A")
     aspect = Fraction(1) if sar in ("N/A", "0:1") else Fraction(sar.replace(":", "/"))
     width *= aspect
     check_dimensions(width, height)
-    for side in stream.get("side_data_list", []):
-        if "displaymatrix" not in side:
-            continue
-        rows = [line.split(":", 1)[-1].split() for line in side["displaymatrix"].strip().splitlines()]
-        if len(rows) != 3 or any(len(row) != 3 for row in rows):
-            raise ValueError("media_invalid: malformed display matrix")
-        a, b, c, d = [Fraction(int(x), 65536) for row in rows[:2] for x in row[:2]]
-        if a*d == b*c:
-            raise ValueError("media_invalid: singular display matrix")
-        width, height = abs(a)*width + abs(c)*height, abs(b)*width + abs(d)*height
-        check_dimensions(width, height)
-        break
+    matrix = stream.get("track_transform", (65536, 0, 0, 65536))
+    a, b, c, d = (Fraction(x, 65536) for x in matrix)
+    if a*d == b*c:
+        raise ValueError("media_invalid: singular display matrix")
+    width, height = abs(a)*width + abs(c)*height, abs(b)*width + abs(d)*height
+    check_dimensions(width, height)
     size = int(width + Fraction(1, 2)), int(height + Fraction(1, 2))
     check_dimensions(*size)
     return size, aperture, (a*aspect, b*aspect, c, d)
@@ -105,12 +98,16 @@ def probe_data(path):
         raise ValueError("media_limit: frame count")
     # FFmpeg's edited clock may discard preroll, renumber frames and snap
     # the first visible PTS to zero. Map raw presentation ticks independently.
-    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,width,height,sample_aspect_ratio"
-                         ":stream_side_data=displaymatrix,crop_left,crop_right,crop_top,crop_bottom", "-ignore_editlist", "1")
+    data = ffprobe(path, "frame=pts,duration:stream=id,time_base,sample_aspect_ratio"
+                         ":stream_side_data=crop_left,crop_right,crop_top,crop_bottom", "-ignore_editlist", "1")
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
     duration, edits = read_edits(path, track_id)
-    aperture, aspect = sample_geometry(path, track_id, (stream["width"], stream["height"]))
+    # Probe plans use the track declaration. The pixel audit separately
+    # requires the decoder to produce this raster without rescaling.
+    coded, aperture, aspect, transform = sample_geometry(path, track_id)
+    stream["width"], stream["height"] = coded
+    stream["track_transform"] = transform
     if aperture:
         stream["clean_aperture"] = aperture
     if aspect:

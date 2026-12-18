@@ -44,7 +44,7 @@ class VisualReferenceTests(unittest.TestCase):
         stream.update(clean_aperture=(4, 2, 0, 0), sample_aspect_ratio="2:1")
         wide = render()
         np.testing.assert_array_equal(wide[0], [70, 72, 77, 82, 87, 92, 97, 100])
-        stream["side_data_list"] = [dict(displaymatrix="0 -65536 0\n65536 0 0\n0 0 1073741824")]
+        stream["track_transform"] = (0, -65536, 65536, 0)
         np.testing.assert_array_equal(render(), np.rot90(wide))
 
     def test_presentation_sampling(self):
@@ -80,8 +80,8 @@ class VisualReferenceTests(unittest.TestCase):
     def test_clean_aperture_budget(self):
         from visual_sampling import display_size, probe
         crop = dict(crop_top=8, crop_bottom=8, crop_left=14, crop_right=2)
-        rotate = dict(displaymatrix="0: 0 65536 0\n1: -65536 0 0\n2: 0 0 1073741824")
-        stream = dict(width=96, height=64, sample_aspect_ratio="3:2", side_data_list=[rotate, crop])
+        rotate = (0, 65536, -65536, 0)
+        stream = dict(width=96, height=64, sample_aspect_ratio="3:2", track_transform=rotate, side_data_list=[crop])
         self.assertEqual(display_size(stream), (48, 120))
         # FFprobe's integral margins cannot preserve fractional clap edges.
         stream["clean_aperture"] = (Fraction(159, 2), 48, 6, 0)
@@ -103,7 +103,7 @@ class VisualReferenceTests(unittest.TestCase):
         for factor in (1, 3, 6, 10000000):
             stream["sample_aspect_ratio"] = f"{265*factor}:{267*factor}"
             self.assertEqual(display_size(stream), (80, 96))
-        stream["side_data_list"] = [dict(displaymatrix="0 65536 0\n-65536 0 0\n0 0 1073741824")]
+        stream["track_transform"] = (0, 65536, -65536, 0)
         self.assertEqual(display_size(stream), (96, 80))
         stream["sample_aspect_ratio"] = "2649999999:2670000000"
         self.assertEqual(display_size(stream), (96, 79))
@@ -113,9 +113,9 @@ class VisualReferenceTests(unittest.TestCase):
         # The exact display fits, but rounding either axis can exceed a limit.
         for w, h, code in ((1.45, 90, "media_invalid"), (90, 1.45, "media_invalid"),
                            (4159.6, 4032.6, "media_limit"), (4032.6, 4159.6, "media_limit")):
-            matrix = f"{round(w*512)} 0 0\n0 {round(h*512)} 0\n0 0 1073741824"
+            matrix = (round(w*512), 0, 0, round(h*512))
             with self.assertRaisesRegex(ValueError, code):
-                display_size(dict(width=128, height=128, side_data_list=[dict(displaymatrix=matrix)]))
+                display_size(dict(width=128, height=128, track_transform=matrix))
         self.assertEqual(display_size(dict(width=4096, height=4096)), (4096, 4096))
         self.assertEqual(display_size(dict(width=64, height=1)), (64, 1))
 
@@ -123,9 +123,8 @@ class VisualReferenceTests(unittest.TestCase):
         from visual_sampling import display_size
 
         def size(matrix, sar="1:1"):
-            raw = f"0: {matrix[0]} {matrix[1]} 0\n1: {matrix[2]} {matrix[3]} 0\n2: 0 0 1073741824"
             return display_size(dict(width=128, height=64, sample_aspect_ratio=sar,
-                                     side_data_list=[dict(displaymatrix=raw)]))
+                                     track_transform=matrix))
 
         self.assertEqual(size((46340, -46340, 46340, 46340)), (136, 136))
         self.assertEqual(size((0, 65536, -65536, 0), "3:2"), (64, 192))
@@ -141,7 +140,7 @@ class VisualReferenceTests(unittest.TestCase):
             with patch("subprocess.run", return_value=partial), self.assertRaisesRegex(ValueError, "media_invalid"):
                 probe_data("broken.mp4")
 
-    @patch("visual_sampling.sample_geometry", return_value=(None, None))
+    @patch("visual_sampling.sample_geometry", return_value=((160, 128), None, None, (65536, 0, 0, 65536)))
     def test_probe_counts_before_edits(self, geometry):
         from visual_sampling import probe_data
         packets = dict(streams=[dict(nb_frames="6", nb_read_packets="6")])
@@ -152,7 +151,7 @@ class VisualReferenceTests(unittest.TestCase):
               patch("visual_sampling.read_edits", return_value=(Fraction(1, 5), [(Fraction(1, 5), 2, 1)])) as edits):
             self.assertEqual(probe_data("edited.mov"), (stream, ([2, 3], [0, 100000], 200000)))
             edits.assert_called_once_with("edited.mov", 2)
-            geometry.assert_called_once_with("edited.mov", 2, (160, 128))
+            geometry.assert_called_once_with("edited.mov", 2)
             for call in read.call_args_list:
                 self.assertIn("-ignore_editlist", call.args)
         packets["streams"][0]["nb_read_packets"] = "5"
@@ -543,6 +542,35 @@ class VisualReferenceTests(unittest.TestCase):
             with self.subTest(token=token), self.assertRaises(ValueError):
                 audit.completion([39111, token, 16, 248046], pieces)
 
+    def test_alpha_audit_layers(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            png = root / "1.png"
+            stream = dict(width=32, height=32)
+            patches = np.ones((4, 2, 16, 16, 3), dtype=np.float32)
+            actual = dict(grid=[[0, 1, 1]], patches=patches, slots=[0])
+
+            def decode(args, check):
+                Image.new("RGBA", (32, 32), (0, 0, 0, 0)).save(args[-1].parent / "1.png")
+
+            with (patch("subprocess.run", decode),
+                  patch.object(audit, "probe_data", return_value=(stream, ([0], [], 0)))):
+                Image.new("RGB", (32, 32), "black").save(png)
+                with self.assertRaisesRegex(ValueError, "clip frame"):
+                    audit.verify_clip(root, 1)
+                with self.assertRaisesRegex(ValueError, "wrong decoded frame"):
+                    audit.verify_pixels(actual, root, iter([0, 0]))
+                Image.new("RGB", (32, 32), "white").save(png)
+                audit.verify_clip(root, 1)
+                audit.verify_pixels(actual, root, iter([0, 0]))
+                patches.fill(-1)
+                with self.assertRaisesRegex(ValueError, "wrong decoded frame"):
+                    audit.verify_pixels(actual, root, iter([0, 0]))
+        for alpha in (0, 128, 255):
+            image = Image.new("RGBA", (1, 1), (255, 0, 0, alpha))
+            self.assertEqual(audit.visible_rgb(image).getpixel((0, 0)), (255, 255-alpha, 255-alpha))
+
     def test_clip_pixels(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as temp:
@@ -691,8 +719,10 @@ class VisualReferenceTests(unittest.TestCase):
         def box(kind, payload):
             return struct.pack(">I4s", len(payload)+8, kind) + payload
 
-        def track(number, count, entries):
-            tkhd = box(b"tkhd", bytes(12) + struct.pack(">I", number))
+        def track(number, count, entries, version=0):
+            prefix = bytes([version]) + bytes(11+version*8) + struct.pack(">I", number) + bytes(24+version*4)
+            matrix = struct.pack(">9i", 0, 65536, 0, -65536, 0, 0, 0, 0, 1 << 30)
+            tkhd = box(b"tkhd", prefix+matrix+bytes(8))
             stsd = box(b"stsd", struct.pack(">II", 0, count) + entries)
             return box(b"trak", tkhd + box(b"mdia", box(b"minf", box(b"stbl", stsd))))
 
@@ -707,11 +737,13 @@ class VisualReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "sample.mov"
 
-            def read(count, entries):
-                path.write_bytes(box(b"moov", track(1, 0, b"") + track(2, count, entries)))
-                return sample_geometry(path, 2, (160, 128))
+            def read(count, entries, version=0):
+                path.write_bytes(box(b"moov", track(1, 0, b"") + track(2, count, entries, version)))
+                return sample_geometry(path, 2)
 
-            self.assertEqual(read(2, first+second), ((40, 96, Fraction(-1, 2), 0), 2))
+            for version in (0, 1):
+                self.assertEqual(read(2, first+second, version),
+                                 ((160, 128), (40, 96, Fraction(-1, 2), 0), 2, (0, 65536, -65536, 0)))
             with self.assertRaisesRegex(ValueError, "description count"):
                 read(1, first+second)
             for dimension in (24, 26):

@@ -105,11 +105,19 @@ def entry_geometry(data, start, end):
     return (width, height), aperture, aspect
 
 
-def sample_geometry(path, track_id, coded):
-    """Read all descriptions of the selected video track regardless of codec tag."""
+def sample_geometry(path, track_id):
+    """Read the selected track transform and common sample description geometry."""
     with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
         movie = child(data, (0, len(data)), b"moov")
         track = video_track(data, movie, track_id)
+        # FFprobe composes the movie and track matrices. The worker extracts
+        # one track into a fresh composition and uses only its linear transform.
+        header, stop = child(data, track, b"tkhd")
+        offset = header + (52 if data[header] else 40)
+        if offset + 36 > stop:
+            raise ValueError("media_invalid: short track matrix")
+        matrix = struct.unpack_from(">9i", data, offset)
+        transform = matrix[0], matrix[1], matrix[3], matrix[4]
         table = child(data, child(data, child(data, track, b"mdia"), b"minf"), b"stbl")
         start, end = child(data, table, b"stsd")
         if end-start < 8:
@@ -118,17 +126,14 @@ def sample_geometry(path, track_id, coded):
         geometry = None
         seen = 0
         for a, z in boxes(data, start+8, end, None):
-            dimensions, aperture, aspect = entry_geometry(data, a, z)
-            if dimensions != coded:
-                raise ValueError("media_invalid: inconsistent coded dimensions")
-            current = aperture, aspect
+            current = entry_geometry(data, a, z)
             if geometry is not None and current != geometry:
                 raise ValueError("media_invalid: variable sample geometry")
             geometry = current
             seen += 1
         if not seen or seen != count:
             raise ValueError("media_invalid: sample description count")
-        return geometry
+        return (*geometry, transform)
 
 
 def read_edits(path, track_id):

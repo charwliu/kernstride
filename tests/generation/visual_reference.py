@@ -87,6 +87,15 @@ def fixture_plan(directory, count, paired):
     return sources, times, indexes
 
 
+def visible_rgb(image):
+    """Match the native white backing before comparing visible pixel values."""
+    from PIL import Image
+    if "A" not in image.getbands() and "transparency" not in image.info:
+        return image.convert("RGB")
+    rgba = image.convert("RGBA")
+    return Image.alpha_composite(Image.new("RGBA", image.size, "white"), rgba).convert("RGB")
+
+
 def display_frame(image, geometry):
     """Map coded RGB pixels to the planned display, independently of native patches."""
     from PIL import Image
@@ -115,7 +124,7 @@ def clip_frames(directory, count, temp):
     transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
     # Do not let FFmpeg align a container crop to the chroma grid or rotate
     # before cropping. Codec-level padding is still removed by the decoder.
-    options = ["-apply_cropping", "codec", "-noautorotate"] if transform else []
+    options = ["-apply_cropping", "codec", "-noautorotate"]
     require(len(sources) == count and count > 0, "wrong presentation frame count")
     ordered = sorted(set(sources))
     select = "+".join(f"eq(n\\,{i})" for i in ordered)
@@ -127,10 +136,10 @@ def clip_frames(directory, count, temp):
     for path in decoded.values():
         with Image.open(path) as image:
             require(image.size == coded, "wrong decoded raster")
+            rendered = visible_rgb(image)
             if transform:
-                rendered = display_frame(image.convert("RGB"), geometry)
-        if transform:
-            rendered.save(path)
+                rendered = display_frame(rendered, geometry)
+        rendered.save(path)
     return [decoded[source] for source in sources]
 
 
@@ -140,7 +149,7 @@ def verify_clip(directory, count):
     with tempfile.TemporaryDirectory() as temp:
         for i, path in enumerate(clip_frames(directory, count, Path(temp)), 1):
             with Image.open(path) as frame, Image.open(directory / f"{i}.png") as png:
-                require(np.array_equal(frame.convert("RGB"), png.convert("RGB")), f"clip frame {i} differs")
+                require(np.array_equal(visible_rgb(frame), visible_rgb(png)), f"clip frame {i} differs")
 
 
 def visual_tensors(root, weights, opener, dtype):
@@ -373,7 +382,7 @@ def verify_pixels(actual, directory, indexes, seen=None):
                 seen[identity] = plane.tobytes()
             with Image.open(directory / f"{frame+1}.png") as source:
                 require(source.size == (w*32, h*32), "expected original-size frame")
-                error = np.abs(pixels.astype(np.int16) - np.asarray(source.convert("RGB")))
+                error = np.abs(pixels.astype(np.int16) - np.asarray(visible_rgb(source)))
                 if actual["slots"]:
                     require(error.max() <= 16 and error.mean() < .25, f"wrong decoded frame {frame}")
                 else:

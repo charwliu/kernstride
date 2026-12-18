@@ -277,6 +277,96 @@ def check_clean_aperture(base):
     assert (plan[4], plan[2]) == probe(small, True)
 
 
+def check_track_display(base):
+    from PIL import Image
+    from visual_sampling import display_size, probe_data
+
+    folder = base / "track-display"
+    folder.mkdir()
+    clip = folder / "clip.mp4"
+    original = (base / "coded-128.mp4").read_bytes()
+    movie = child(original, (0, len(original)), b"moov")
+    track = child(original, movie, b"trak")
+    mv, _ = child(original, movie, b"mvhd")
+    tk, _ = child(original, track, b"tkhd")
+    assert original[mv] == original[tk] == 0
+    unit = 65536
+    identity = (unit, 0, 0, unit)
+    rotate = (0, unit, -unit, 0)
+
+    def write_matrix(data, offset, matrix):
+        a, b, c, d = matrix
+        struct.pack_into(">9i", data, offset, a, b, 0, c, d, 0, 0, 0, 1 << 30)
+
+    def plan(dimensions):
+        args = [clip, "video", "0", "-1", "paired"]
+        native = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert tuple(native[:2]) == display_size(probe_data(clip)[0]) == dimensions
+        return native
+
+    for linear, size in ((identity, (160, 128)), (rotate, (128, 160))):
+        for index, movie_matrix in enumerate((identity, rotate, (-unit, 0, 0, unit), (0, 0, 0, 0))):
+            data = bytearray(original)
+            write_matrix(data, mv+36, movie_matrix)
+            write_matrix(data, tk+40, linear)
+            clip.write_bytes(data)
+            native = plan(size)
+            path = folder / f"track-{size[0]}-{index}.mp4"
+            path.write_bytes(data)
+            actual = run(exe, "--media-worker", "decode", path, "video", "0", "-1", "paired", "4", "4")
+            assert json.loads(actual.stdout) == native
+            planes = decoded_planes(path, native[4])
+            if not index:
+                baseline = planes
+                with tempfile.TemporaryDirectory() as tmp:
+                    for frame in clip_frames(folder, 12, Path(tmp)):
+                        (folder / frame.name).write_bytes(frame.read_bytes())
+            else:
+                assert planes == baseline
+            verify_clip(folder, 12)
+
+    # A single declared raster can be supported by VideoToolbox even if
+    # FFmpeg emits another size. Do not fit those pixels to the probe plan.
+    table = track
+    for kind in (b"mdia", b"minf", b"stbl", b"stsd"):
+        table = child(original, table, kind)
+    entry, _ = child(original, (table[0]+8, table[1]), b"avc1")
+    for size in ((192, 128), (144, 112)):
+        data = bytearray(original)
+        struct.pack_into(">HH", data, entry+24, *size)
+        clip.write_bytes(data)
+        plan(size)
+        try:
+            verify_clip(folder, 12)
+        except ValueError as error:
+            assert "wrong decoded raster" in str(error)
+        else:
+            raise AssertionError("accepted a mismatched decoded raster")
+
+    # A transparent ProRes frame is white on the worker's backing. The
+    # invisible black samples must not pass the independent PNG audit.
+    source = folder / "transparent.png"
+    Image.new("RGBA", (64, 64), (0, 0, 0, 0)).save(source)
+    run("ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-framerate", "2", "-i", source,
+        "-frames:v", "4", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le",
+        "-f", "mov", clip)
+    for i in range(1, 5):
+        Image.new("RGB", (64, 64), "white").save(folder / f"{i}.png")
+    verify_clip(folder, 4)
+    native = plan((64, 64))
+    result = run(exe, "--media-worker", "decode", clip, "video", "0", "-1", "paired", "4", "4")
+    assert json.loads(result.stdout) == native
+    for plane in decoded_planes(clip, native[4]):
+        assert plane == struct.pack("<H", 0x3f80)*(len(plane)//2)
+    Image.new("RGB", (64, 64), "black").save(folder / "1.png")
+    try:
+        verify_clip(folder, 4)
+    except ValueError as error:
+        assert "clip frame" in str(error)
+    else:
+        raise AssertionError("accepted hidden RGB")
+
+
 def check_small_avc(base):
     # Lossless AVC support depends on the platform decoder. A valid clock
     # does not guarantee pixel support. Never exclude all short rasters.
@@ -736,6 +826,7 @@ def check_edits(base):
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     check_clean_aperture(base)
+    check_track_display(base)
     check_small_avc(base)
     check_video_dependencies(base)
     check_hybrid(base)
