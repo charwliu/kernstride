@@ -3693,6 +3693,83 @@ void check_bf16_kv_tail(const std::filesystem::path& library) {
     }
 }
 
+// The same logical continuation must select the same words after swapping
+// siblings. Rejected slots must stay out of the GDN mask and returned rows.
+void check_tree_choices(const std::filesystem::path& library) {
+    using Kind = graph::ResourceKind;
+    auto device = take(gpu::MetalMatvec::create(library, 8u << 20));
+    for (uint32_t width : {4u, 8u, 16u}) {
+        for (bool swap : {false, true}) {
+            for (uint32_t stop : {1u, 2u, 3u}) {
+                gpu::detail::MetalTensorGraphBuilder b;
+                b.description.key = {"tree-choices",
+                                     "bf16",
+                                     "cpu-dispatch-v1",
+                                     device.graph_device_generation(),
+                                     width,
+                                     1,
+                                     graph::OutputMode::full_logits};
+                uint32_t child = swap ? 2u : 1u, length = 4;
+                std::vector<uint32_t> words(width), selected(width, 99), nodes(width * 4);
+                words[0] = 7;
+                words[child] = 8;
+                words[3 - child] = 9;
+                words[3] = 10;
+                selected[0] = stop == 1 ? 11 : 8;
+                selected[child] = stop == 2 ? 12 : 10;
+                selected[3] = 13;
+                for (uint32_t i = 0; i < length; ++i) {
+                    nodes[4 * i] = 1u | (1u << i) | (i == 3 ? 1u << child : 0u);
+                    nodes[4 * i + 1] = i == 3 ? child : 0u;
+                    nodes[4 * i + 2] = i == 3 ? 2u : uint32_t(i > 0);
+                }
+                auto constant = [&](auto data) { return b.constant("tree input", std::as_bytes(std::span(data))); };
+                auto count = constant(std::array{length}), cap = constant(std::array{width});
+                auto committed = b.resource("count", 4, Kind::output),
+                     path = b.resource("path", 4 * width, Kind::output);
+                auto output = b.resource("tokens", 4 * width, Kind::output),
+                     decision = b.resource("mask", 4, Kind::output);
+                b.zero(decision);
+                b.kernel("qwen4_accept_verify_tree",
+                         {1, 1, 1},
+                         32,
+                         {b.read(constant(selected)),
+                          b.read(constant(words)),
+                          b.read(constant(nodes)),
+                          b.read(count),
+                          b.write(committed),
+                          b.write(path),
+                          b.write(output),
+                          b.read(cap),
+                          b.update(decision)},
+                         {b.arg(9, width)});
+                b.description.observables = {committed, path, output, decision};
+                auto plan = b.compile(device, std::move(b.description), 1u << 20);
+                const std::array reads{gpu::MetalGraphRead{committed, 0, 4},
+                                       gpu::MetalGraphRead{path, 0, width * 4},
+                                       gpu::MetalGraphRead{output, 0, width * 4},
+                                       gpu::MetalGraphRead{decision, 0, 4}};
+                auto rows = take(plan.execute(plan.plan().key(), {}, reads));
+                auto word = [&](size_t index, size_t at = 0) {
+                    uint32_t x;
+                    std::memcpy(&x, rows[index].data() + 4 * at, 4);
+                    return x;
+                };
+                const std::array expected{0u, child, 3u};
+                require(word(0) == stop && word(3) == (0x80000000u | nodes[4 * expected[stop - 1]]),
+                        ErrorCode::numerical,
+                        "Tree commit mask");
+                for (uint32_t i = 0; i < width; ++i) {
+                    require(word(1, i) == (i < stop ? expected[i] : 0u) &&
+                                word(2, i) == (i < stop ? selected[expected[i]] : 0u),
+                            ErrorCode::numerical,
+                            "Tree sibling order or rejected suffix");
+                }
+            }
+        }
+    }
+}
+
 // Replay all proposal widths using exactly the live score buffer. Each
 // successor has a distinct dot product so swapped edges cannot pass.
 void check_dflash_edges(const std::filesystem::path& library) {
@@ -5342,6 +5419,7 @@ int main(int argc, char** argv) {
         check_tiled_qsa_slot_commit(argv[1], true);
         check_qsa_rotary_rounding(argv[1]);
         check_dflash_edges(argv[1]);
+        check_tree_choices(argv[1]);
         // Dense eight-row trees: the deepest sibling crosses a split boundary
         // at 1022, while at 1040 the paths share sixteen full history splits.
         check_qsa_sibling_partition<8>(argv[1], false, 1022, 32);

@@ -577,7 +577,13 @@ namespace {
         if (r.media.jobs.empty()) {
             child.send("go");
         } else {
+            const auto media_start = AdmissionClock::now();
             auto patches = r.media.resolve(scope, nullptr, {child.deadline, child.cancelled});
+            if (std::getenv("KS_VISION_AUDIT_DIR")) {
+                std::fprintf(stderr,
+                             "audit media_ms=%.3f\n",
+                             std::chrono::duration<double, std::milli>(AdmissionClock::now() - media_start).count());
+            }
             // Cold inputs acquire their verified patch digests during the first decode.
             // Keep the original scope and previously pinned digests for activate() to verify.
             for (size_t i = 0; i < permit.media.digests.size(); ++i) {
@@ -623,7 +629,13 @@ namespace {
                 next = i + 1;
             }
             child.await_command();
+            const auto media_start = AdmissionClock::now();
             r.media.resolve(scope, &needed->as_array(), {child.deadline, child.cancelled});
+            if (std::getenv("KS_VISION_AUDIT_DIR")) {
+                std::fprintf(stderr,
+                             "audit media_ms=%.3f\n",
+                             std::chrono::duration<double, std::milli>(AdmissionClock::now() - media_start).count());
+            }
             child.send("go");
             prefix = child.receive();
         }

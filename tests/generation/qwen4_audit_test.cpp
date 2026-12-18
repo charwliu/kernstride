@@ -1,4 +1,5 @@
 #include "../../src/runtime/verification_trace.hpp"
+#include "../../src/runtime/visual_position_audit.hpp"
 #include "../../tools/server/native.hpp"
 #include "qwen4_audit_checks.hpp"
 #include "visual_rounds.hpp"
@@ -51,6 +52,7 @@ decode=mtp verified=1 rounds=1
     reject([&] { audit::visual_rounds(pair, "mtp", 2, 2, false); });
 
     const std::string log = R"(worker_first_token_ms 2.000
+audit tree physical=4 valid=3 committed=2
 audit round=1 valid=3 parents=0,0,0, accepted=0,2, physical=4 depth=1
 worker_decode_ms 1.000 tokens=2
 audit verification_gpu_ns=200 unavailable=0 peak_bytes=300 matched_pair_end=0
@@ -58,7 +60,21 @@ proposed=2 accepted=1 tree_rows=4
 verification max_physical_rows=4 max_valid_rows=3 max_depth=1
 decode=dflash2 verified=2 rounds=1
 )";
-    auto summary = audit::visual_rounds(log, "dflash2", 4, 3, false);
+    auto details = audit::j::parse(R"({"draft_tokens":2,"accepted_draft_tokens":1,"rejected_draft_tokens":1,
+        "verification_batches":1,"max_physical_rows":4,"max_valid_rows":3,"max_draft_depth":1})");
+    auto summary = audit::visual_rounds(log, "dflash2", 4, 3, false, &details);
+    for (auto& entry : details.as_object()) {
+        auto bad = details;
+        bad.at(entry.key()) = 9;
+        reject([&] { audit::visual_rounds(log, "dflash2", 4, 3, false, &bad); });
+    }
+    reject([&] { audit::visual_rounds(log + "decode=native verified=0 rounds=0\n", "dflash2", 4, 3, false); });
+    reject([&] { audit::visual_rounds(pair + "audit tree physical=4 valid=3 committed=2\n", "mtp", 2, 2, true); });
+    reject([&] {
+        auto bad = log;
+        bad.replace(bad.find("committed=2"), 11, "committed=1");
+        audit::visual_rounds(bad, "dflash2", 4, 3, false);
+    });
     ks::check(summary.contains("acceptance=0.500000") && summary.contains("hit_rate=1.000000"), "visual ratios");
     for (auto [key, replacement] :
          std::initializer_list<std::pair<std::string, std::string>>{{"0,0,0,", "0,1,0,"},
@@ -78,7 +94,55 @@ decode=dflash2 verified=2 rounds=1
         reject([&] { audit::visual_rounds(copy, "dflash2", 4, 3, false); });
     }
 }
+void state_mutations() {
+    const engine::Qwen4VisualSpan span{5, 2, 3, {}};
+    std::vector<float> coords, phases, scalar;
+    for (unsigned i = 0; i < 12; ++i) {
+        for (unsigned j = 0; j < 64; ++j) {
+            scalar.push_back(float(64 * i + j));
+        }
+    }
+    for (auto row : std::array<std::array<unsigned, 3>, 12>{{{0, 0, 0},
+                                                             {1, 1, 1},
+                                                             {2, 2, 2},
+                                                             {3, 3, 3},
+                                                             {4, 4, 4},
+                                                             {5, 5, 5},
+                                                             {5, 5, 6},
+                                                             {5, 5, 7},
+                                                             {5, 6, 5},
+                                                             {5, 6, 6},
+                                                             {5, 6, 7},
+                                                             {8, 8, 8}}}) {
+        for (auto x : row) {
+            coords.push_back(float(x));
+        }
+        for (unsigned j = 0; j < 64; ++j) {
+            phases.push_back(scalar[row[j / 2 % 3] * 64 + j]);
+        }
+    }
+    auto check = [&] { engine::runtime::check_visual_positions({&span, 1}, coords, phases, scalar); };
+    check();
+    for (auto i : {30, 31, 32, 33}) {
+        ++coords[i];
+        reject(check);
+        --coords[i];
+    }
+    ++phases[6 * 64 + 5];
+    reject(check);
+    for (auto key : {"DFlash2 BF16 key cache 1", "DFlash2 BF16 value cache 1"}) {
+        audit::DraftRings rings;
+        std::vector<std::byte> ring(2048 * 256 * 2);
+        rings.observe(key, ring, 32, 32);
+        size_t stride = std::string_view(key).contains("key") ? 256 : 2;
+        ring[32 * stride] = std::byte{1};
+        rings.observe(key, ring, 32, 33);
+        ring[34 * stride] = std::byte{2};
+        reject([&] { rings.observe(key, ring, 33, 34); });
+    }
+}
 int main() try {
+    state_mutations();
     verification_checks();
     for (auto value : {"0", "", "1"}) {
         for (bool verification : {false, true}) {
@@ -132,7 +196,7 @@ int main() try {
 
     Fixture fixture;
     fixture.capacity = 8192;
-    fixture.execution_profile = "mtp/bf16/2/test";
+    fixture.execution_profile = "mtp/bf16/2/" + std::string(64, 'a') + "/" + std::string(64, 'b');
     fixture.input_ids = {1, 2};
     auto add = [&](CheckKind kind, std::optional<uint32_t> layer = {}) {
         auto& point = fixture.checkpoints.emplace_back();
@@ -145,7 +209,7 @@ int main() try {
         }
     };
     add(CheckKind::verification);
-    fixture.checkpoints.front().metadata = engine::json::parse(R"({"accepted":[0]})").value();
+    fixture.checkpoints.front().metadata = engine::json::parse(R"({"accepted":[0],"valid_rows":2})").value();
     add(CheckKind::logits);
     add(CheckKind::ple, 1);
     for (uint32_t layer = 0; layer < 40; ++layer) {
@@ -159,6 +223,15 @@ int main() try {
     }
     auto check = [&] { audit::check_coverage(fixture, "mtp"); };
     check();
+    auto correct = fixture.execution_profile;
+    for (auto width : {"1", "4", "02", "99"}) {
+        fixture.execution_profile = correct;
+        fixture.execution_profile.replace(9, 1, width);
+        reject(check);
+    }
+    fixture.execution_profile = correct + "x";
+    reject(check);
+    fixture.execution_profile = correct;
     auto& last = fixture.checkpoints.back();
     last.position = 1;
     reject(check);

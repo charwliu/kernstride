@@ -63,7 +63,7 @@ struct Responses {
         tool_done
     };
     unsigned sequence = 0;
-    j::value id, model, created, current;
+    j::value id, model, created, current, accounting;
     j::array output;
     std::string text, status, arguments;
     std::optional<uint64_t> expected_tokens;
@@ -96,6 +96,7 @@ struct Responses {
             }
             const auto end = type == "response.completed" ? "completed" : "incomplete";
             terminal(r, end, expected_tokens);
+            accounting = r.at("usage");
             require(phase == Phase::idle && r.at("output") == output);
             for (const auto& item : output) {
                 require(item.at("status") == end);

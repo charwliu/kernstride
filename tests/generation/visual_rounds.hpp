@@ -1,13 +1,15 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
+#include "response_audit.hpp"
 
 namespace audit {
-inline std::string
-visual_rounds(const std::string& log, const std::string& mode, int width, size_t tokens, bool stopped) {
+inline std::string visual_rounds(const std::string& log, const std::string& mode, int width, size_t tokens,
+                                 bool stopped, const j::value* details = nullptr) {
     auto check = [](bool ok) {
         if (!ok) {
             throw std::runtime_error("Inconsistent visual verification trace");
@@ -35,7 +37,18 @@ visual_rounds(const std::string& log, const std::string& mode, int width, size_t
     const std::regex round(
         "audit round=([0-9]+) valid=([0-9]+) parents=([0-9,]+) accepted=([0-9,]+) physical=([0-9]+) depth=([0-9]+)");
     std::istringstream lines(log);
+    int decoders = 0;
+    std::vector<std::array<int, 3>> trees;
+    const std::regex tree("audit tree physical=([0-9]+) valid=([0-9]+) committed=([0-9]+)");
     for (std::string line; std::getline(lines, line);) {
+        if (line.starts_with("decode=")) {
+            ++decoders;
+        }
+        if (line.starts_with("audit tree ")) {
+            std::smatch t;
+            check(mode == "dflash2" && std::regex_match(line, t, tree));
+            trees.push_back({std::stoi(t[1]), std::stoi(t[2]), std::stoi(t[3])});
+        }
         if (!line.contains("audit round=")) {
             continue;
         }
@@ -61,12 +74,16 @@ visual_rounds(const std::string& log, const std::string& mode, int width, size_t
         depth = std::max(depth, d);
         proposed += n - 1;
         last_path = int(path.size());
+        if (mode == "dflash2") {
+            check(trees.size() == size_t(rounds + 1) && trees.back() == std::array{rows, n, last_path});
+        }
         verified += last_path;
         accepted += last_path - 1;
         hits += last_path > 1;
         ++rounds;
     }
-    check(previous <= int(tokens - 1) && accepted <= proposed);
+    check(decoders == 1 && (mode != "dflash2" || trees.size() == size_t(rounds)) && previous <= int(tokens - 1) &&
+          accepted <= proposed);
     auto gpu = one("audit verification_gpu_ns=([0-9]+) unavailable=([01]) peak_bytes=([0-9]+) matched_pair_end=([01])");
     if (gpu[4] == "1") {
         check(stopped && mode == "mtp" && last_path == 1 && accepted < proposed);
@@ -80,6 +97,16 @@ visual_rounds(const std::string& log, const std::string& mode, int width, size_t
           proposed == std::stoi(stats[1]) && accepted == std::stoi(stats[2]) && physical == std::stoi(stats[3]) &&
           verified == std::stoi(decode[1]) && rounds == std::stoi(decode[2]) && size_t(verified) < tokens &&
           (!width || tokens < 3 || (physical == width && proposed > 0)));
+    if (details) {
+        auto matches = [&](const char* name, int value) { check(count(details->at(name)) == uint64_t(value)); };
+        matches("draft_tokens", proposed);
+        matches("accepted_draft_tokens", accepted);
+        matches("rejected_draft_tokens", proposed - accepted);
+        matches("verification_batches", rounds);
+        matches("max_physical_rows", physical);
+        matches("max_valid_rows", valid);
+        matches("max_draft_depth", depth);
+    }
     auto first = one("worker_first_token_ms ([0-9]+[.][0-9]+)");
     auto timing = one("worker_decode_ms ([0-9]+[.][0-9]+) tokens=([0-9]+)");
     check(std::stoull(timing[2]) == tokens - 1);

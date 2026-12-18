@@ -1,15 +1,15 @@
 // Explicit local GPU acceptance. The service, registry and snapshots live under a private directory.
-#include <curl/curl.h>
 #include <cmath>
 #include <cstring>
+#include <curl/curl.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <thread>
 #include "../../tools/server/native.hpp"
-#include "visual_stream.hpp"
-#include "visual_rounds.hpp"
 #include "qwen4_audit_checks.hpp"
+#include "visual_contract.hpp"
+#include "visual_rounds.hpp"
 using namespace ks;
 namespace {
 S host, exe, mode;
@@ -90,7 +90,13 @@ size_t gather(char* data, size_t a, size_t b, void* out) {
     static_cast<S*>(out)->append(data, a * b);
     return a * b;
 }
-V post(const S& url, const S& body, long expected = 200, bool stream = false) {
+S request_header(const S& headers) {
+    std::smatch m;
+    check(std::regex_search(headers, m, std::regex("\r\nX-Request-ID: (req_[0-9a-f]{32})\r\n")), "missing request ID");
+    return m[1].str();
+}
+V post(const S& url, const S& body, long expected = 200, bool stream = false, S* request_id = nullptr) {
+    S headers;
     S reply;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     auto h = handle.get();
@@ -101,9 +107,14 @@ V post(const S& url, const S& body, long expected = 200, bool stream = false) {
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, gather);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &reply);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, gather);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
     check(curl_easy_perform(h) == CURLE_OK, "request");
     long code = 0;
     check(curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK && code == expected, "HTTP status " + reply);
+    if (request_id) {
+        *request_id = request_header(headers);
+    }
     return stream ? V(reply) : j::parse(reply);
 }
 Record ask(S sample, S origin, S feature = {}) {
@@ -194,9 +205,27 @@ int main(int argc, char** argv) {
             Server server(0, rows);
             const auto request =
                 serialize(O{{"model", "audit"}, {"input", a}, {"max_output_tokens", 36}, {"temperature", 0}});
-            S reference;
+            const auto manifest = sha(serialize(j::parse(read(root / "model-audit.json")).at("manifest")));
+            S reference, profile;
+            size_t position = 0;
             for (int i = 0; i < 2; ++i) {
-                auto result = post(url, request);
+                auto offset = fs::file_size(logfile);
+                S id;
+                auto result = post(url, request, 200, false, &id);
+                const auto log = read(logfile).substr(offset);
+                std::smatch m;
+                check(
+                    std::regex_search(
+                        log,
+                        m,
+                        std::regex("audit captured round=3 position=([0-9]+) profile=([^ ]+) request_id=" + id + "\n")),
+                    "missing third round");
+                if (!i) {
+                    profile = m[2].str();
+                    position = std::stoull(m[1]);
+                    check(profile.ends_with("/" + manifest + "/" + sha("")), "wrong model or media identity");
+                }
+                check(profile == m[2].str() && position == std::stoull(m[1]), "capture position changed");
                 check(result.at("usage").at("input_tokens_details").at("cached_tokens").to_number<int>() == 0,
                       "cold capture");
                 auto output = serialize(result.at("output").at(0).at("content"));
@@ -207,7 +236,7 @@ int main(int argc, char** argv) {
             }
             std::vector<S> samples;
             for (auto& file : fs::directory_iterator(root / "samples")) {
-                samples.push_back(audit::check_capture(file.path() / "fixture.json", mode));
+                samples.push_back(audit::check_capture(file.path() / "fixture.json", mode, profile, position));
             }
             check(samples.size() == 2 && samples.front() == samples.back(), "verification samples differ");
             std::cout << mode << " round 3 passed all 83 checkpoints\n";

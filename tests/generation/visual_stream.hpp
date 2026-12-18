@@ -5,10 +5,12 @@ namespace audit {
 inline Responses visual_result(const j::object& obj, bool chat) {
     identity(obj, chat);
     Responses result;
+    result.accounting = obj.at("usage");
     result.id = obj.at("id");
     result.model = obj.at("model");
     if (chat) {
-        require(obj.at("object") == "chat.completion" && obj.at("choices").as_array().size() == 1);
+        require(!obj.contains("error") && obj.at("object") == "chat.completion" &&
+                obj.at("choices").as_array().size() == 1);
         const auto& choice = obj.at("choices").at(0);
         const auto& msg = choice.at("message").as_object();
         require(count(choice.at("index")) == 0 && msg.at("role") == "assistant" && !msg.contains("tool_calls"));

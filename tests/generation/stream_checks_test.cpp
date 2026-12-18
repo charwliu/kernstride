@@ -1,5 +1,5 @@
 #include <iostream>
-#include "visual_stream.hpp"
+#include "visual_contract.hpp"
 
 using namespace audit;
 using namespace std::string_literals;
@@ -15,7 +15,52 @@ void reject(F test) {
     throw std::runtime_error("Invalid stream accepted");
 }
 
+void visual_mutations() {
+    const std::string grid = "audit visual start=5 height=2 width=3 base=5\n";
+    const std::string plan = "audit input=12 delta=-3\n";
+    VisualPlan valid(grid + plan);
+    VisualPlan rotated("audit visual start=5 height=3 width=2 base=5\n" + plan);
+    require(valid.spans != rotated.spans && valid.delta == rotated.delta);
+    require(valid.offset(5) == 0 && valid.offset(11) == -3 && valid.input == 12);
+    for (int i = 6; i < 11; ++i) {
+        reject([&] { valid.offset(i); });
+    }
+    for (auto text : {"audit input=12 delta=0\n"s,
+                      "audit visual start=5 height=0 width=0 base=5\naudit input=12 delta=0\n"s,
+                      grid + "audit visual start=6 height=1 width=1 base=3\n" + plan,
+                      grid + plan + plan,
+                      grid + "audit input=12 delta=0\n",
+                      "audit visual start=5 height=65536 width=65536 base=5\n" + plan}) {
+        reject([&] { VisualPlan bad(text); });
+    }
+    const std::string log = "prefix cold 0 restore_ms 1 request_id=req_A\naudit input 12 cached 0 output 2 "
+                            "response_id=x request_id=req_A\n";
+    Responses response;
+    response.id = "x";
+    response.accounting =
+        j::parse(R"({"input_tokens":12,"output_tokens":2,"input_tokens_details":{"cached_tokens":0}})");
+    auto validate = [&](const std::string& record, bool stop = true) {
+        visual_accounting(response, false, record, 12, 0, 2, 32, stop, "req_A");
+    };
+    validate(log);
+    reject([&] { validate(log, false); });
+    reject([&] { validate(log + log); });
+    auto changed = log;
+    changed.replace(changed.rfind("req_A"), 5, "req_B");
+    reject([&] { validate(changed); });
+    reject([&] { visual_accounting(response, false, log, 12, 0, 2, 32, true, "req_B"); });
+    for (auto field : {"input_tokens", "output_tokens"}) {
+        auto old = response.accounting.at(field);
+        response.accounting.at(field) = 1;
+        reject([&] { validate(log); });
+        response.accounting.at(field) = old;
+    }
+    response.accounting.at("input_tokens_details").at("cached_tokens") = 1;
+    reject([&] { validate(log); });
+}
+
 int main() try {
+    visual_mutations();
     j::object response{{"id", "r"},
                        {"model", "m"},
                        {"object", "response"},
@@ -182,6 +227,9 @@ int main() try {
         "prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},
         "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]})");
     require(visual_result(chat.as_object(), true).text.empty());
+    auto error = chat;
+    error.as_object()["error"] = j::object{{"message", "failed"}};
+    reject([&] { visual_result(error.as_object(), true); });
     for (auto key : {"role", "content", "finish_reason"}) {
         auto bad = chat;
         auto& choice = bad.at("choices").at(0);

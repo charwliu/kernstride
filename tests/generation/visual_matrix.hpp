@@ -5,6 +5,7 @@ struct VisualRun {
     std::vector<int> ids;
     P logits;
     int input = 0;
+    std::vector<audit::VisualPlan::Span> spans;
     std::vector<S> positions;
 };
 struct VisualInput {
@@ -32,6 +33,9 @@ void cancel_visual(const VisualInput& item) {
     curl_easy_setopt(h, CURLOPT_PROXY, "");
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 600L);
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body.c_str());
+    S headers;
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, gather);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &received);
     auto interrupt = +[](char* data, size_t size, size_t count, void* target) -> size_t {
         auto& stream = *static_cast<audit::VisualStream*>(target);
@@ -45,9 +49,10 @@ void cancel_visual(const VisualInput& item) {
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, interrupt);
     check(curl_easy_perform(h) == CURLE_WRITE_ERROR && !received.response.text.empty(),
           "missing cancellation point");
+    const std::regex release("execution_ms [^ ]+ request_id=" + request_header(headers) + "\n");
     for (int i = 0; i < 300; ++i) {
         auto log = read(logfile).substr(offset);
-        if (log.contains("execution_ms ")) {
+        if (std::regex_search(log, release)) {
             check(!log.contains("audit input ") && log.contains("audit token="), "cancellation after completion");
             fs::remove(root / "output.f32");
             std::cout << mode << " cancelled during generation" << std::endl;
@@ -57,7 +62,8 @@ void cancel_visual(const VisualInput& item) {
     }
     throw Error("cancel did not release permit");
 }
-VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool chat, const S& expected, int width) {
+VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool chat, const S& expected, int width,
+                     bool sample = false) {
     const S endpoint = item.video ? "/kernstride/v1/responses" : chat ? "/v1/chat/completions" : "/v1/responses";
     A content;
     for (const auto& part : item.parts) {
@@ -74,13 +80,15 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
         history.emplace_back(O{{"role", "assistant"}, {"content", "Acknowledged."}});
         history.emplace_back(O{{"role", "user"}, {"content", item.follow}});
     }
+    const int budget = sample ? 6 : 32;
     O body{{"model", "audit"},
-           {"temperature", 0},
+           {"temperature", sample ? 0.7 : 0.0},
            {"stream", stream},
-           {chat ? "max_tokens" : "max_output_tokens", 32},
+           {chat ? "max_tokens" : "max_output_tokens", budget},
            {chat ? "messages" : "input", history}};
     auto offset = fs::file_size(logfile);
-    auto response = post("http://" + host + endpoint, serialize(body), 200, stream);
+    S request_id;
+    auto response = post("http://" + host + endpoint, serialize(body), 200, stream, &request_id);
     auto log = read(logfile).substr(offset);
     VisualRun r;
     audit::VisualStream events(chat);
@@ -90,7 +98,12 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     } else {
         events.response = audit::visual_result(response.as_object(), chat);
     }
-    const auto response_id = str(events.response.id);
+    if (stream) {
+        for (int i = 0; i < 100 && !log.contains(" response_id="); ++i) {
+            usleep(10000);
+            log = read(logfile).substr(offset);
+        }
+    }
     check(events.response.model == "audit", "wrong response model");
     r.output = events.response.text;
     r.stop = events.response.status;
@@ -106,9 +119,9 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     auto source = match[1].str();
     auto cached = std::stoi(match[2]);
     check(expected.empty() || source == expected, "unexpected " + source + " cache: " + item.name);
-    check(std::regex_search(log, match, std::regex("audit input=([0-9]+) delta=(-?[0-9]+)")), "input plan");
-    r.input = std::stoi(match[1]);
-    const int delta = std::stoi(match[2]);
+    const audit::VisualPlan plan(log);
+    r.input = plan.input;
+    const int delta = plan.delta;
     check(!item.target || item.target == r.input, "long input token count");
     if (expected == "ram" || expected == "ssd") {
         check(cached == r.input - 1, "snapshot cursor");
@@ -119,38 +132,36 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     if (!item.follow.empty()) {
         check(cached > 0, "append/fork prefix not reused");
     }
-    int shift = 0;
-    const std::regex segment("audit visual start=([0-9]+) height=([0-9]+) width=([0-9]+) base=([0-9]+)");
     bool crossed = false;
-    for (std::sregex_iterator it(log.begin(), log.end(), segment), end; it != end; ++it) {
-        const auto& m = *it;
-        int start = std::stoi(m[1]), h = std::stoi(m[2]), w = std::stoi(m[3]);
-        check(std::stoi(m[4]) == start + shift && start + h * w <= r.input, "visual position");
-        shift += std::max(h, w) - h * w;
-        if (start < 16384 && start + h * w > 16384) {
+    r.spans = plan.spans;
+    for (auto span : plan.spans) {
+        if (span.start < 16384 && span.end > 16384) {
             crossed = true;
             if (item.name == "cut16k" && expected == "cold") {
-                check(log.contains("prefix published tokens=" + std::to_string(start) + " ") &&
+                check(log.contains("prefix published tokens=" + std::to_string(span.start) + " ") &&
                           !log.contains("prefix published tokens=16384 "),
-                      "periodic snapshot inside the visual segment or missing safe snapshot");
+                      "unsafe periodic snapshot");
             }
         }
-        r.positions.push_back(m.str());
     }
-    check(shift == delta && (item.name != "cut16k" || crossed), "visual boundary or RoPE delta");
+    check(item.name != "cut16k" || crossed, "missing visual crossing");
     const std::regex row("fp32 ([0-9a-f]{64}) top1=([0-9]+)");
     for (std::sregex_iterator i(log.begin(), log.end(), row), end; i != end; ++i) {
         r.hashes.push_back((*i)[1].str());
         r.ids.push_back(std::stoi((*i)[2].str()));
     }
-    check(!r.ids.empty() && log.contains(" output " + std::to_string(r.ids.size()) +
-                                         " response_id=" + response_id + " request_id="), "visual row count");
+    audit::visual_accounting(
+        events.response, chat, log, r.input, cached, int(r.ids.size()), budget, r.stop == "stop", request_id);
+    check(
+        log.contains("audit stopped=" + std::to_string(r.stop == "stop") + " budget=" + std::to_string(budget) + "\n"),
+        "worker stop reason");
     const std::regex token("audit token=([0-9]+) cursor=([0-9]+) rope=([0-9]+)");
     size_t pos = 0;
     for (std::sregex_iterator it(log.begin(), log.end(), token), end; it != end; ++it, ++pos) {
         const auto& m = *it;
         const int cursor = r.input + int(pos);
-        check(std::stoi(m[1]) == r.ids.at(pos) && std::stoi(m[2]) == cursor && std::stoi(m[3]) == cursor + delta,
+        check(std::stoi(m[1]) < int(audit::vocabulary) && (sample || std::stoi(m[1]) == r.ids.at(pos)) &&
+                  std::stoi(m[2]) == cursor && std::stoi(m[3]) == cursor + delta,
               "committed cursor or text M-RoPE");
         r.positions.push_back(m.str());
     }
@@ -160,18 +171,22 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     for (std::sregex_iterator it(log.begin(), log.end(), boundary), end; it != end; ++it) {
         const int cursor = std::stoi((*it)[1]);
         check(last < 0 ? cursor == cached : cursor > last, "nonmonotone commit");
-        int expectedDelta = 0;
-        for (std::sregex_iterator span(log.begin(), log.end(), segment); span != end; ++span) {
-            const int start = std::stoi((*span)[1]), h = std::stoi((*span)[2]), w = std::stoi((*span)[3]);
-            if (start + h * w <= cursor) {
-                expectedDelta += std::max(h, w) - h * w;
-            }
-        }
-        check(std::stoi((*it)[2]) == expectedDelta, "boundary delta");
+        check(std::stoi((*it)[2]) == plan.offset(cursor), "boundary delta");
         last = cursor;
     }
     check(last == r.input + int(pos) - 1, "final commit");
-    auto summary = audit::visual_rounds(log, mode, width, r.ids.size(), r.stop == "stop");
+    auto& usage = events.response.accounting;
+    auto details = usage.is_null() ? nullptr : &usage.at(chat ? "completion_tokens_details" : "output_tokens_details");
+    auto summary = audit::visual_rounds(
+        log, sample ? "sample" : mode, sample ? 0 : width, r.ids.size(), r.stop == "stop", details);
+    for (auto key : {"media_ms", "vit_ms", "suffix_prefill_ms"}) {
+        std::regex timing(S(key) + "=([0-9]+[.][0-9]+)");
+        double total = 0;
+        for (std::sregex_iterator it(log.begin(), log.end(), timing), end; it != end; ++it) {
+            total += std::stod((*it)[1]);
+        }
+        summary += " " + S(key) + "=" + std::to_string(total);
+    }
     if (log.contains("vision encoded rows=")) summary += " feature=encoded";
     if (log.contains("vision hit rows=")) summary += " feature=ram";
     if (log.contains("vision ssd rows=")) summary += " feature=ssd";
@@ -182,16 +197,20 @@ VisualRun run_visual(const VisualInput& item, const S& label, bool stream, bool 
     r.logits = root / (label + "-" + item.name + ".f32");
     fs::rename(root / "output.f32", r.logits);
     check(fs::file_size(r.logits) == r.ids.size() * audit::vocabulary * sizeof(float), "logit extent");
-    if (r.ids.size() >= 3 && width >= 4) {
+    if (!sample && r.ids.size() >= 3 && width >= 4) {
         check(log.contains("audit tree physical=" + std::to_string(width) + " "),
               "requested DFlash2 width was not exercised");
-    } else if (r.ids.size() >= 3 && width == 2) {
+    } else if (!sample && r.ids.size() >= 3 && width == 2) {
         check(log.contains(" valid=2 parents=0,0, "), "missing MTP pair");
     }
     std::cout << label << " " << item.name << " " << source << " input=" << r.input << " restored=" << cached
               << " tokens=" << r.ids.size() << " " << summary
               << std::endl;
     return r;
+}
+void read_visual_row(std::ifstream& file, std::vector<float>& row, const VisualRun& run, size_t i) {
+    check(bool(file.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(float))), "missing FP32 row");
+    audit::check_row(row, run.ids.at(i), run.hashes.at(i));
 }
 bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool exact) {
     const size_t rows = std::min(a.ids.size(), b.ids.size());
@@ -204,14 +223,14 @@ bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool 
     bool identical = true;
     std::ifstream left(a.logits, std::ios::binary), right(b.logits, std::ios::binary);
     std::vector<float> x(audit::vocabulary), y(audit::vocabulary);
-    auto read_row = [](std::ifstream& file, std::vector<float>& row, const VisualRun& run, size_t i) {
-        check(bool(file.read(reinterpret_cast<char*>(row.data()), row.size() * sizeof(float))), "missing FP32 row");
-        audit::check_row(row, run.ids.at(i), run.hashes.at(i));
-    };
     // Validate even the divergent suffix, but compare only rows with identical history.
     for (size_t i = 0; i < std::max(a.ids.size(), b.ids.size()); ++i) {
-        if (i < a.ids.size()) read_row(left, x, a, i);
-        if (i < b.ids.size()) read_row(right, y, b, i);
+        if (i < a.ids.size()) {
+            read_visual_row(left, x, a, i);
+        }
+        if (i < b.ids.size()) {
+            read_visual_row(right, y, b, i);
+        }
         if (i >= comparable) continue;
         identical &= std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
         for (size_t j = 0; j < x.size(); ++j) {
@@ -222,6 +241,7 @@ bool compare_visual(const VisualRun& a, const VisualRun& b, const S& name, bool 
     }
     const bool tokens = a.ids == b.ids && a.output == b.output && a.stop == b.stop;
     const bool bits = identical && a.hashes == b.hashes;
+    check(a.input == b.input && a.spans == b.spans, "visual plan differs: " + name);
     if (tokens) {
         check(a.positions == b.positions, "state positions differ: " + name);
     }
@@ -290,7 +310,20 @@ void visual_matrix(const char* const* argv, bool full) {
                 fs::remove(replay.logits);
             }
             if (full && !long_matrix) {
-                cancel_visual(samples.front());
+                const auto& image = samples.front();
+                auto streamed = run_visual(image, label + "-responses", true, false, "", width);
+                compare_visual(cold.at(image.name), streamed, label + "/responses", true);
+                auto sampled = run_visual(image, label + "-sample", false, true, "", width, true);
+                // A sampled token need not be the argmax. Check the complete
+                // finite row and logged argmax independently of the chosen ID.
+                std::ifstream rows(sampled.logits, std::ios::binary);
+                std::vector<float> row(audit::vocabulary);
+                for (size_t i = 0; i < sampled.ids.size(); ++i) {
+                    read_visual_row(rows, row, sampled, i);
+                }
+                cancel_visual(image);
+                auto recovered = run_visual(image, label + "-cancel", false, false, "", width);
+                compare_visual(cold.at(image.name), recovered, label + "/cancel", true);
             }
         }
         if (full) {

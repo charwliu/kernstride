@@ -1,6 +1,7 @@
 /** @file @brief Qwen4 text model lowered onto the Metal Tensor graph executor. */
 #include "qwen4_graph.hpp"
 #include "../../runtime/verification_trace.hpp"
+#include "../../runtime/visual_position_audit.hpp"
 #include "../../runtime/worker_memory.hpp"
 #include "qwen4_dflash2.hpp"
 
@@ -4235,6 +4236,10 @@ namespace {
                 base += std::max(v.h, v.w);
             }
             text_until(capacity_);
+            if (!spans.empty() && std::getenv("KS_VISION_AUDIT")) {
+                runtime::check_visual_positions(
+                    spans, {freq + 32, size_t(capacity_) * 3}, {phases, size_t(capacity_) * 64}, scalar_phases_);
+            }
         }
 
         auto state_views(uint32_t cursor, bool anchor = false) {

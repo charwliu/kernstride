@@ -165,10 +165,203 @@ std::vector<uint32_t> free_generation(Qwen4Session& session, const Sequence& seq
     }
     return output;
 }
+// Compare logical committed rows only. Inactive recurrent banks and speculative
+// tape slots may contain rejected rows. The capture graph folds delayed updates
+// into private shadows before the next dispatch consumes them.
+using Fingerprints = std::map<std::string, std::string>;
+Fingerprints
+committed_state(Qwen4Session& session, const runtime::VerificationTrace& trace, audit::DraftRings* rings = nullptr) {
+    Fingerprints result;
+    const auto cursor = session.prefill_position();
+    std::map<std::string, std::vector<std::byte>> banks;
+    take(session.trace_state(cursor, [&](std::string_view key, std::span<const std::byte> bytes) {
+        std::string name(key);
+        if (name.ends_with("GDN active bank")) {
+            banks[name] = std::vector<std::byte>(bytes.begin(), bytes.end());
+            return;
+        }
+        if (auto i = trace.shadow.find(name); i != trace.shadow.end()) {
+            if (name.ends_with("GDN recurrent state")) {
+                return;
+            }
+            bytes = i->second;
+        }
+        if (rings && name.starts_with("DFlash2 BF16 ")) {
+            rings->observe(name, bytes, cursor - trace.accepted.size(), cursor);
+        }
+        if (name.ends_with("QSA index cache") || name.ends_with("QSA index keys") || name.ends_with("QSA key cache") ||
+            name.ends_with("QSA value cache") || name.ends_with("GDN recurrent state") ||
+            name.ends_with("GDN convolution history") || name.ends_with("PLE ring") ||
+            name.starts_with("DFlash2 BF16 ") || name == "MTP previous residual") {
+            result.emplace(name, take(validation::content_sha256(bytes)));
+        }
+    }));
+    for (const auto& [name, bytes] : trace.shadow) {
+        if (!name.ends_with("GDN recurrent state")) {
+            continue;
+        }
+        auto flags = name.substr(0, name.size() - std::string_view("GDN recurrent state").size()) + "GDN active bank";
+        const auto& active = banks.at(flags);
+        constexpr size_t head = 128 * 128 * 4;
+        require(active.size() == 32 * 4 && bytes.size() == 64 * head, ErrorCode::numerical, "GDN bank extent");
+        std::vector<std::byte> logical(32 * head);
+        for (size_t i = 0; i < 32; ++i) {
+            uint32_t bank;
+            std::memcpy(&bank, active.data() + i * 4, 4);
+            require(bank < 2, ErrorCode::numerical, "Invalid GDN bank");
+            std::memcpy(logical.data() + i * head, bytes.data() + (32 * bank + i) * head, head);
+        }
+        result.emplace(name, take(validation::content_sha256(logical)));
+    }
+    return result;
+}
+
+runtime::VerificationTrace verified_round(Qwen4Session& session, uint32_t token, uint32_t budget, uint32_t width) {
+    runtime::VerificationTrace trace;
+    trace.tokens.push_back(token);
+    runtime::VerificationTrace::Scope capture(&trace);
+    auto batch = take(session.verify_adaptive(token, {}, budget, false, width));
+    trace.validate(token, budget, {});
+    require(batch.valid_rows == trace.tokens.size() && batch.steps.size() == trace.accepted.size() &&
+                batch.next_position == session.prefill_position(),
+            ErrorCode::numerical,
+            "Verification trace mismatch");
+    for (size_t i = 0; i < batch.steps.size(); ++i) {
+        auto* first = trace.logits.data() + trace.accepted[i] * vocabulary;
+        const auto& step = batch.steps[i];
+        require(step.logits.size() == vocabulary && !std::memcmp(step.logits.data(), first, vocabulary * 4) &&
+                    step.selected == std::max_element(first, first + vocabulary) - first,
+                ErrorCode::numerical,
+                "Committed row mismatch");
+    }
+    return trace;
+}
+
+void compare_round(const runtime::VerificationTrace& a, const runtime::VerificationTrace& b) {
+    require(a.tokens == b.tokens && a.parents == b.parents && a.accepted == b.accepted &&
+                a.logits.size() == b.logits.size() &&
+                !std::memcmp(a.logits.data(), b.logits.data(), a.logits.size() * 4),
+            ErrorCode::numerical,
+            "Restored draft tree or verification logits changed");
+}
+
+void visual_state(const std::filesystem::path& model, uint32_t width) {
+    require(::setenv("KS_VISION_AUDIT", "1", 1) == 0 && ::setenv("KS_WORKER_CAPTURE", "1", 1) == 0,
+            ErrorCode::io,
+            "Enable visual state audit");
+    const bool mtp = width == 2;
+    auto session = take(Qwen4Session::create(
+        model,
+        4096,
+        {},
+        mtp,
+        gpu::detail::create_qwen4_graph(mtp ? std::filesystem::path{} : model / "dflash2", Qwen4KvFormat::bf16)));
+    Qwen4VisualSpan span{5, 2, 3, std::vector<float>(6 * 2048)};
+    for (size_t i = 0; i < span.features.size(); ++i) {
+        span.features[i] = float(int(i % 257) - 128) / 1024;
+    }
+    take(session.set_visual_inputs({span}));
+    std::vector<uint32_t> history(32);
+    for (uint32_t i = 0; i < history.size(); ++i) {
+        history[i] = 100 + i % 7;
+    }
+    take(session.consume_prefix(history));
+    uint32_t token = 123;
+    const auto state = take(session.checkpoint());
+    struct Round {
+        runtime::VerificationTrace tree;
+        Fingerprints expected;
+    };
+    std::vector<Round> rounds;
+    audit::DraftRings rings;
+    committed_state(session, {}, &rings);
+    size_t rejected = 0;
+    for (unsigned round = 0; round < 8; ++round) {
+        auto tree = verified_round(session, token, width, width);
+        auto expected = committed_state(session, tree, &rings);
+        for (unsigned layer = 0; layer < 40; ++layer) {
+            const auto prefix = "blk." + std::to_string(layer) + ".";
+            require(expected.contains(prefix + (layer % 4 == 3 ? "QSA key cache" : "GDN recurrent state")) &&
+                        expected.contains(prefix + (layer % 4 == 3 ? "QSA value cache" : "GDN convolution history")),
+                    ErrorCode::numerical,
+                    "Missing visual layer state");
+        }
+        require(expected.contains("blk.1.PLE ring") &&
+                    (mtp ? expected.contains("MTP previous residual") : rings.data.size() == 10),
+                ErrorCode::numerical,
+                "Missing logical state");
+        rejected += tree.accepted.size() < tree.tokens.size();
+        auto last = tree.logits.data() + tree.accepted.back() * vocabulary;
+        token = uint32_t(std::max_element(last, last + vocabulary) - last);
+        tree.shadow.clear();
+        rounds.push_back({std::move(tree), std::move(expected)});
+    }
+    std::vector<std::vector<float>> tail;
+    for (unsigned i = 0; i < 2; ++i) {
+        tail.push_back(take(session.consume(token, true)).logits);
+        require(tail.back().size() == vocabulary &&
+                    std::ranges::all_of(tail.back(), [](float x) { return std::isfinite(x); }),
+                ErrorCode::numerical,
+                "Invalid rejection suffix logits");
+        token = uint32_t(std::ranges::max_element(tail.back()) - tail.back().begin());
+    }
+    take(session.reset());
+    take(session.restore(history, state));
+    // Require the entire draft cache and selected tree to match with identical
+    // dispatch. A scalar projection uses a different reduction from a tree.
+    for (auto& [tree, expected] : rounds) {
+        auto replay = verified_round(session, tree.tokens.front(), width, width);
+        compare_round(tree, replay);
+        require(committed_state(session, replay) == expected, ErrorCode::numerical, "Restored visual state changed");
+    }
+    take(session.reset());
+    take(session.restore(history, state));
+    size_t draft_differences = 0;
+    for (auto& [tree, expected] : rounds) {
+        for (auto row : tree.accepted) {
+            auto actual = take(session.consume(tree.tokens[row], true));
+            const auto* reference = tree.logits.data() + row * vocabulary;
+            require(actual.logits.size() == vocabulary && !std::memcmp(reference, actual.logits.data(), vocabulary * 4),
+                    ErrorCode::numerical,
+                    "Fixed visual history logits mismatch at " + std::to_string(history.size()));
+            history.push_back(tree.tokens[row]);
+            token = uint32_t(std::max_element(reference, reference + vocabulary) - reference);
+        }
+        const auto scalar = committed_state(session, {});
+        require(scalar.size() == expected.size(), ErrorCode::numerical, "Visual state inventory mismatch");
+        for (auto& [name, digest] : expected) {
+            require(scalar.contains(name), ErrorCode::numerical, "Missing visual state: " + name);
+            if (name.starts_with("DFlash2 BF16 ")) {
+                draft_differences += scalar.at(name) != digest;
+            } else {
+                require(scalar.at(name) == digest,
+                        ErrorCode::numerical,
+                        "Visual state differs: " + name + " at " + std::to_string(history.size()));
+            }
+        }
+    }
+    for (auto& logits : tail) {
+        auto actual = take(session.consume(token, true)).logits;
+        require(actual.size() == vocabulary && logits.size() == vocabulary &&
+                    !std::memcmp(actual.data(), logits.data(), vocabulary * 4),
+                ErrorCode::numerical,
+                "Two-step rejection suffix differs");
+        token = uint32_t(std::ranges::max_element(logits) - logits.begin());
+    }
+    require(rejected, ErrorCode::numerical, "Missing visual rejection");
+    std::println("visual width={} fixed history={} rejected rounds={} backbone and restore bitwise OK, "
+                 "cross-width draft block differences={}",
+                 width,
+                 history.size(),
+                 rejected,
+                 draft_differences);
+}
+
 // Compare complete, finite FP32 distributions across a destructive reset, not just top-1.
 // Identical teacher-forced tokens also probe the state carried into the next step.
 void checkpoint_audit(const std::filesystem::path& model, std::string_view mode, uint32_t end) {
     require(mode == "native" || mode == "mtp" || mode == "dflash2", ErrorCode::invalid_argument, "audit mode");
+    require(::setenv("KS_VISION_AUDIT", "1", 1) == 0, ErrorCode::io, "Enable verification logits");
     auto session = take(Qwen4Session::create(model, capacity, {}, mode == "mtp",
         gpu::detail::create_qwen4_graph(mode == "dflash2" ? model / "dflash2" : std::filesystem::path{})));
     std::vector<uint32_t> history(end);
@@ -218,6 +411,17 @@ void checkpoint_audit(const std::filesystem::path& model, std::string_view mode,
                     std::ranges::all_of(actual.logits, [](float v) { return std::isfinite(v); }) &&
                     !std::memcmp(actual.logits.data(), expected->logits.data(), vocabulary * sizeof(float)),
                     ErrorCode::numerical, "checkpoint FP32 mismatch at " + std::to_string(actual.next_position));
+        }
+        if (mode != "native" && boundary < capacity) {
+            auto resume = take(session.checkpoint());
+            const auto current = std::span(history).first(boundary);
+            const auto anchor = history[boundary - 1];
+            auto live = verified_round(session, anchor, 8, 8);
+            take(session.reset());
+            take(session.restore(current, resume));
+            compare_round(live, verified_round(session, anchor, 8, 8));
+            take(session.reset());
+            take(session.restore(current, resume));
         }
         cursor = boundary;
         std::println("{} {} blocks={} logits={}x2 bitwise OK", mode, boundary, state.size(), vocabulary);
@@ -420,7 +624,11 @@ void trace_lifetime(const std::filesystem::path& model, const std::string& promp
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::println(stderr, "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --trace-lifetime PROMPT | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL --reference PROMPT_IDS LOGITS_F32 [4|8|16] | MODEL --dflash-parity PROMPT_IDS 4|8|16 | MODEL --mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
+        std::println(stderr,
+                     "usage: ks_qwen4_prefix_audit MODEL FREE_LIMIT TOKEN_FILE ... | MODEL --trace-lifetime PROMPT | "
+                     "MODEL --visual-state 2|4|8|16 | MODEL --checkpoint native|mtp|dflash2 [--short] | MODEL "
+                     "--reference PROMPT_IDS LOGITS_F32 [4|8|16] | MODEL --dflash-parity PROMPT_IDS 4|8|16 | MODEL "
+                     "--mtp-parity PROMPT_IDS [--require-sibling|--require-lookup]");
         return 2;
     }
     try {
@@ -443,6 +651,14 @@ int main(int argc, char** argv) {
             std::string_view w = external && argc == 5 ? "8" : argv[argc - 1];
             require(w == "4" || w == "8" || w == "16", ErrorCode::invalid_argument, "Invalid verification width");
             reference_audit(argv[1], argv[3], external ? argv[4] : "", false, {}, w == "4" ? 4 : w == "8" ? 8 : 16);
+            return 0;
+        }
+        if (std::string_view(argv[2]) == "--visual-state") {
+            auto width = audit::decimal(argv[3]);
+            require(argc == 4 && (width == 2 || width == 4 || width == 8 || width == 16),
+                    ErrorCode::invalid_argument,
+                    "Visual width");
+            visual_state(argv[1], width);
             return 0;
         }
         if (std::string_view(argv[2]) == "--checkpoint") {

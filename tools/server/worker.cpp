@@ -360,10 +360,14 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
             if (!encoder) {
                 encoder = std::make_unique<gpu::VisionEncoder>(path);
             }
+            const auto vit_start = Clock::now();
             auto encoded = [&] {
                 runtime::DeviceTurn turn;
                 return encoder->encode(missing);
             }();
+            if (audit_root) {
+                std::fprintf(stderr, "audit vit_ms=%.3f\n", elapsed_ms(vit_start));
+            }
             for (size_t j = 0; j < encoded.size(); ++j) {
                 auto i = destinations[j];
                 const auto& v = media[i];
@@ -669,6 +673,12 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                                    std::getenv("KS_WORKER_PROFILE") + "/" +
                                    capture::hash(std::as_bytes(std::span(active_media)));
                     capture::save(session, trace, committed, chunks, request.capacity, profile, next);
+                    std::fprintf(stderr,
+                                 "audit captured round=%zu position=%zu profile=%s request_id=%s\n",
+                                 round,
+                                 committed.size(),
+                                 profile.c_str(),
+                                 request_id.c_str());
                 }
             } else {
                 runtime::memory.executing(Command::decode, 1);
@@ -688,6 +698,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                      static_cast<unsigned long long>(count - 1),
                      request_id.c_str());
         if (audit_root) {
+            std::fprintf(
+                stderr, "audit stopped=%d budget=%llu\n", int(stopped), static_cast<unsigned long long>(budget));
             auto& m = runtime::memory;
             uint64_t peak = 0;
             if (m.data) {

@@ -4,13 +4,39 @@
 #include <cmath>
 #include <cstdlib>
 #include <istream>
+#include <map>
 #include <optional>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include "kernstride/comparison_fixture.hpp"
 
 namespace audit {
 inline constexpr uint32_t vocabulary = 248320;
+
+// For this short, non-wrapping fixture K is [head, slot, dim], V is
+// [head, dim, slot]. No rejected row may overwrite even an unused slot.
+struct DraftRings {
+    std::map<std::string, std::vector<std::byte>> data;
+    void observe(const std::string& name, std::span<const std::byte> bytes, size_t start, size_t end) {
+        constexpr size_t window = 2048, dim = 128;
+        engine::require(start <= end && end <= window && bytes.size() == 2 * window * dim * 2,
+                        engine::ErrorCode::numerical,
+                        "Draft ring extent");
+        auto& prior = data[name];
+        if (!prior.empty()) {
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                if (bytes[i] != prior[i]) {
+                    const auto slot = name.starts_with("DFlash2 BF16 key") ? (i / 2 / dim) % window : (i / 2) % window;
+                    engine::require(start <= slot && slot < end,
+                                    engine::ErrorCode::numerical,
+                                    "Uncommitted draft write: " + name + " slot=" + std::to_string(slot));
+                }
+            }
+        }
+        prior.assign(bytes.begin(), bytes.end());
+    }
+};
 
 inline uint32_t decimal(const std::string& word) {
     uint32_t value{};
@@ -61,7 +87,11 @@ inline void check_row(std::span<const float> row, int token, const std::string& 
 inline void check_coverage(const engine::validation::Fixture& fixture, const std::string& mode) {
     using namespace engine::validation;
     using enum CheckKind;
-    if (fixture.capacity != 8192 || !fixture.execution_profile.starts_with(mode + "/bf16/")) {
+    std::smatch profile;
+    if (fixture.capacity != 8192 ||
+        !std::regex_match(
+            fixture.execution_profile, profile, std::regex("(mtp|dflash2)/bf16/([2-8])/[0-9a-f]{64}/[0-9a-f]{64}")) ||
+        profile[1] != mode || (mode == "mtp" && std::stoi(profile[2]) > 3)) {
         throw std::runtime_error("Wrong verification capture profile");
     }
     std::set<std::pair<CheckKind, std::optional<uint32_t>>> expected{{verification, {}}, {logits, {}}, {ple, 1}};
@@ -70,6 +100,9 @@ inline void check_coverage(const engine::validation::Fixture& fixture, const std
         expected.emplace(i % 4 == 3 ? value : recurrent, i);
     }
     for (auto& point : fixture.checkpoints) {
+        if (point.kind == verification && point.metadata.at("valid_rows").u64() > uint64_t(std::stoi(profile[2]))) {
+            throw std::runtime_error("Verification tree exceeds capture width");
+        }
         const auto committed =
             point.position + (point.kind == verification ? point.metadata.at("accepted").array().size() - 1 : 0);
         if (!expected.erase({point.kind, point.layer}) || committed != fixture.input_ids.size() ||
@@ -94,7 +127,8 @@ inline void check_tensor(const engine::validation::Checkpoint& point) {
     }
 }
 
-inline std::string check_capture(const std::filesystem::path& path, const std::string& mode) {
+inline std::string
+check_capture(const std::filesystem::path& path, const std::string& mode, const std::string& profile, size_t position) {
     auto doc = engine::read_json_file(path);
     if (!doc) {
         engine::fail_owned(std::move(doc).error());
@@ -104,6 +138,9 @@ inline std::string check_capture(const std::filesystem::path& path, const std::s
         engine::fail_owned(std::move(fixture).error());
     }
     check_coverage(*fixture, mode);
+    if (fixture->execution_profile != profile || fixture->input_ids.size() != position) {
+        throw std::runtime_error("Wrong verification round or execution profile");
+    }
     for (auto& point : fixture->checkpoints) {
         check_tensor(point);
     }
