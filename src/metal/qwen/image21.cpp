@@ -47,6 +47,10 @@ namespace {
     void check(bool ok, string msg) {
         require(ok, ErrorCode::invalid_argument, msg);
     }
+    bool enabled(const char* name) {
+        const auto value = std::getenv(name);
+        return value && string_view(value) == "1";
+    }
     struct ImageGenerationRequest : kernstride::ImageEditingRequest, image::Callbacks {};
     using ImageResult = image::Result;
     void cancel(const ImageGenerationRequest& q) {
@@ -288,7 +292,7 @@ namespace {
         const Container* component = nullptr;
         map<string, View> weights;
         map<string, ProjectionWeight> projections;
-        bool calibrate = std::getenv("KS_IMAGE_CALIBRATE") != nullptr;
+        bool calibrate = enabled("KS_IMAGE_CALIBRATE");
         struct Moments {
             View sum;
             uint64_t rows = 0;
@@ -307,20 +311,27 @@ namespace {
             m.rows += rows;
         }
         void write_moments(const fs::path& path) {
-            ofstream f;
-            f.exceptions(ios::failbit | ios::badbit);
-            f.open(path);
-            f.imbue(locale::classic());
-            f << "# kernstride-image-moments-v1 " << model.identity << '\n' << setprecision(9);
+            ostringstream records;
+            records.exceptions(ios::failbit | ios::badbit);
+            records.imbue(locale::classic());
+            records << setprecision(9);
             for (const auto& [key, m] : moments) {
-                f << key << ' ' << m.rows;
+                records << key << ' ' << m.rows;
                 auto data = static_cast<const float*>(m.sum->contents());
                 for (size_t i = 0; i < m.sum->length() / 4; ++i) {
                     check(isfinite(data[i]) && data[i] >= 0, "Invalid calibration sum " + key);
-                    f << ' ' << data[i];
+                    records << ' ' << data[i];
                 }
-                f << '\n';
+                records << '\n';
             }
+            const auto payload = records.view();
+            const auto digest = take(validation::content_sha256(as_bytes(span(payload))));
+            ofstream f;
+            f.exceptions(ios::failbit | ios::badbit);
+            f.open(path, ios::binary);
+            f.imbue(locale::classic());
+            f << "# kernstride-image-moments-v2 " << model.identity << ' ' << moments.size() << ' ' << digest << '\n'
+              << payload;
             f.close();
         }
         View stats;
@@ -1105,7 +1116,7 @@ namespace {
                 prepare_mma();
             }
             const bool ordered_edges = reduce || calibrated_q4();
-            const bool planned = !calibrate && !std::getenv("KS_IMAGE_DIRECT");
+            const bool planned = !calibrate && !enabled("KS_IMAGE_DIRECT");
             gpu::detail::TensorDispatchPlan::Invocation invocation(model.dit_plan, device.get());
             digest("noise", noise);
             for (U i = 1; i < steps.size(); i++) {

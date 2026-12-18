@@ -1,4 +1,5 @@
 """CPU regression for the offline Qwen-Image-2.1 quantizer."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -14,7 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from quantize_image21 import component, fit, main, rename, statistics
 
 SNAPSHOT = "a" * 64
-HEADER = f"# kernstride-image-moments-v1 {SNAPSHOT}\n"
+
+
+def document(body):
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    return f"# kernstride-image-moments-v2 {SNAPSHOT} {len(body.splitlines())} {digest}\n{body}"
 
 
 class ImageQuantization(unittest.TestCase):
@@ -45,9 +50,9 @@ class ImageQuantization(unittest.TestCase):
     def test_moments(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "moments.tsv"
-            path.write_text(HEADER + "proj 1 1 4\nproj 3 15 32\n")
+            path.write_text(document("proj 1 1 4\nproj 3 15 32\n"))
             self.assertEqual(statistics([path], SNAPSHOT)["proj"].tolist(), [2., 3.])
-            path.write_text(HEADER + "proj 3 nan 0\n")
+            path.write_text(document("proj 3 nan 0\n"))
             with self.assertRaises(ValueError):
                 statistics([path], SNAPSHOT)
 
@@ -59,21 +64,35 @@ class ImageQuantization(unittest.TestCase):
                          "a 0 1", "a 18446744073709551616 1", "a 1 1 2\na 1 3",
                          "a 1 3\na 1 1 2", "a 1 3e38\na 1 3e38"):
                 with self.subTest(line=line), self.assertRaises(ValueError):
-                    p.write_text(HEADER + line)
+                    p.write_text(document(line))
                     statistics([p], SNAPSHOT)
 
     def test_snapshot_identity(self):
         with tempfile.TemporaryDirectory() as root:
             a, b = Path(root) / "a", Path(root) / "b"
-            a.write_text(HEADER + "proj 1 4")
-            b.write_text(HEADER + "proj 1 14")
+            a.write_text(document("proj 1 4"))
+            valid = document("proj 1 14")
+            b.write_text(valid)
             self.assertEqual(statistics([a, b], SNAPSHOT)["proj"].item(), 3)
-            for header in ("", HEADER.replace(SNAPSHOT, "b" * 64), HEADER.replace("v1", "v2")):
-                b.write_text(header + "proj 1 14")
+            for bad in ("proj 1 14", valid.replace(SNAPSHOT, "b" * 64), valid.replace("v2", "v1")):
+                b.write_text(bad)
                 with self.assertRaisesRegex(ValueError, "snapshot"):
                     statistics([a, b], SNAPSHOT)
             with self.assertRaisesRegex(ValueError, "snapshot"):
                 statistics([a], "b" * 64)
+
+    def test_integrity_per_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b = Path(root) / "gen", Path(root) / "edit"
+            body = "a 1 1\nb 1 4\n"
+            valid = document(body)
+            b.write_text(valid)
+            for damaged in (valid[:-6], valid[:-1], valid.replace("b 1 4", "b 1 5"),
+                            valid.replace(" 2 ", " 1 "), valid + "c 1 1\n"):
+                a.write_text(damaged)
+                for files in ([a, b], [b, a]):
+                    with self.subTest(files=files, damaged=damaged), self.assertRaisesRegex(ValueError, "corrupt"):
+                        statistics(files, SNAPSHOT)
 
     def test_prefix_only(self):
         for src, dst in (("model.language_model.", "language_model.model."),
@@ -172,10 +191,10 @@ class Checkpoint(unittest.TestCase):
             (self.src / folder).mkdir(parents=True)
         (self.src / "model_index.json").write_text("{}")
         moments = self.root / "m"
-        moments.write_text(HEADER + "a 1 1")
+        moments.write_text(document("a 1 1"))
         output = self.root / "new"
         failure = subprocess.CalledProcessError(1, "validator")
-        success = subprocess.CompletedProcess([], 0, stdout=SNAPSHOT + "\n")
+        success = subprocess.CompletedProcess([], 0, stdout=SNAPSHOT + " stamp\n")
         for results in ([failure], [success, failure]):
             with patch.object(sys, "argv", ["quantize", str(self.src), str(output), str(moments),
                                             "--validator", "validator"]), \
@@ -185,6 +204,8 @@ class Checkpoint(unittest.TestCase):
                     main()
                 self.assertEqual([c.args[0][1] for c in run.call_args_list], ["--check-bf16", "--publish-mlx"][:len(results)])
                 self.assertEqual(convert.call_count, 3 if len(results) == 2 else 0)
+                if len(results) == 2:
+                    self.assertEqual(run.call_args.args[0][-3:], [self.src, SNAPSHOT, "stamp"])
                 self.assertFalse(output.exists())
 
 

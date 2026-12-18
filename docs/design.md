@@ -487,7 +487,7 @@ kernstride image edit /path/to/Qwen-Image-2.1 \
 - 准备时要求父目录可写且可进入，输出路径必须不存在，悬空符号链接也会被拒绝。执行时在创建 GPU 管线前先在同一父目录创建私有临时目录，失败或取消时清理。`image.png` 为 sRGB RGB8，`--rgba` 保留模型生成的非预乘透明通道。原子发布的 `manifest.json` 记录快照内容身份、参考尺寸、条件长度、实际日程、耗时及内存估计。打开模型时按相对路径、文件长度与 SHA-256 建立组件清单，覆盖处理器、编码器、调度器、DiT 和 VAE。准备、接纳、执行和发布时复核文件身份，变化后拒绝使用旧句柄。接纳复核位于排队和空闲资源回收之后、写入预留之前。发布前完成最后一次复核，再以原子操作决定取消或发布。取消先发生时不发布，发布先开始时后续取消等待其结束。转换后的权重拥有独立身份。
 - [C++ 入口](../include/kernstride/inference.hpp) 使用 `InferenceRequest`，图像请求类型见 [image.hpp](../include/kernstride/image.hpp)。[Swift 请求](../swift/Image.swift) 和 [事件流](../swift/Inference.swift) 一起编译，链接自带 Metal 库的 `ks_inference`。图像模型上下文为 0，原生推理不使用聊天会话 ID。模型持有检查点与分词器，`prepare` 固定条件图、噪声、日程、词元和输出尺寸。`resources()` 返回输入词元数、估计峰值字节、去噪步数、潜变量词元数和参考图数。许可持有预算，过期或重复使用被拒绝。
 - `Generation::next()` 与 Swift 的 `events` 按需拉取事件。`image.progress` 含 completed 和 total。生产者在去噪步完成后等待下一次拉取，等待期间让出设备。取消或释放未完成的流会排空执行。成功时唯一终态 `image.completed` 给出 png、manifest、width、height、rgba 和 input_tokens。CLI 在去噪过程中和最后一次进度事件之后均响应 Ctrl-C。中断先于发布时返回 130，移除未发布的临时目录。
-- [Metal Tensor 派发计划](../src/metal/tensor_dispatch_plan.hpp) 复用通用图执行器的连续槽位绑定。首步记录内核、参数、线程布局和资源偏移，后续步更新时刻嵌入和 Euler 参数，用一个计算编码器重放。每个常驻模型缓存最近一个计划。新请求逐项核对内核与形状，重新绑定私有缓冲区和条件 KV。形状或参数变化时更新计划，跨请求不保留上一请求的激活。清单以 `dit_plan_hit` 和 `dit_replays` 区分跨请求复用与请求内重放。校准或设置 `KS_IMAGE_DIRECT=1` 时逐项直接编码。
+- [Metal Tensor 派发计划](../src/metal/tensor_dispatch_plan.hpp) 复用通用图执行器的连续槽位绑定。首步记录内核、参数、线程布局和资源偏移，后续步更新时刻嵌入和 Euler 参数，用一个计算编码器重放。每个常驻模型缓存最近一个计划。新请求逐项核对内核与形状，重新绑定私有缓冲区和条件 KV。形状或参数变化时更新计划，跨请求不保留上一请求的激活。清单以 `dit_plan_hit` 和 `dit_replays` 区分跨请求复用与请求内重放。校准或设置 `KS_IMAGE_DIRECT=1` 时逐项直接编码。`KS_IMAGE_CALIBRATE` 和 `KS_IMAGE_DIRECT` 仅在值恰为 `1` 时开启，未设置或设为 `0` 时关闭。
 - [图像执行器](../src/metal/qwen/image21.cpp) 负责权重、模板、轴坐标、日程与模型拓扑。[Metal Tensor](../src/metal/tensor_image.hpp) 复用已有 BF16 投影和视觉算子，补充带前缀的分块注意力、归一化和调制、旋转、残差重采样、FP32 二维卷积与空间注意力。正负条件各自只预填充一次，去噪步之间保留设备上的潜变量和条件 KV。
 - 条件预填充在最后一层写完 KV 后结束。每个去噪步只计算一次时间步调制，CFG 正负分支共享调制向量，各自更新隐藏状态。默认 BF16 投影路径下，行数为 256 的倍数时，DiT 将注意力和 MLP 的输出投影分别与门控残差相加融合，保留投影、门值和乘积的 BF16 舍入。其余行数沿用分步计算。
 
@@ -501,7 +501,7 @@ kernstride image edit /path/to/Qwen-Image-2.1 \
 
 可用 `cmake --build build --target ks_image21_checkpoint_audit` 构建[检查点回归](../tests/generation/image21_checkpoint.cpp)，再运行 `build/ks_image21_checkpoint_audit "$MODEL"`。可连续传入多个本地快照目录。测试只修改内存中的张量描述。
 
-可选的 C++ 转换器 `ks_pack_image21 SOURCE NEW_DIRECTORY` 在离线阶段为 32 层 DiT 生成 `panel32-v1` 快照。输出目录必须不存在。新目录保存完整的 transformer，其他推理组件通过绝对符号链接复用源快照，使用期间需保留源目录。生成或编辑时直接传入新目录。运行时校验布局标记、形状、类型及原权重是否已替换，生成清单记录 `mlp_layout`。
+可选的 C++ 转换器 `ks_pack_image21 SOURCE NEW_DIRECTORY` 在离线阶段为 32 层 DiT 生成 `panel32-v1` 快照。输出目录必须不存在。Panel32 和有序 MMA 转换均在创建目录前和写入后加载处理器词表校验。新目录保存完整的 transformer，其他推理组件通过绝对符号链接复用源快照，使用期间需保留源目录。生成或编辑时直接传入新目录。运行时校验布局标记、形状、类型及原权重是否已替换，生成清单记录 `mlp_layout`。
 
 BF16 的 Gate、Up、Down 按 `[N/32,K,32]` 存储。Q4 G64 仅转换 Gate 和 Up，按 `[N/32,K/128,64,9]` 存储 U32，每组前 8 个字保存原始编码，末字低、高半字分别保存 BF16 尺度和偏置。Down 保持原布局。两种快照都不增加权重字节数。短前缀和非整块输入从相同的权重面板加载，完整块由 MPP 计算，无需常驻另一份权重。
 
@@ -511,7 +511,9 @@ DiT 去噪的默认密集注意力内核 `dense4` 每组处理 4 条查询，按
 
 [离线量化工具](../tools/quantize_image21.py) 从官方 BF16 分片生成混合精度快照。先用真实文生图和编辑请求采集输入通道平方和。至少包含一次编辑以覆盖视觉编码器。下例假设 `MODEL` 是官方模型目录，输出目录均不存在。量化工具依赖 Python、PyTorch、NumPy、safetensors 和同版本的 `ks_pack_image21`。省略 `--validator` 时依次查找仓库的 `build`、`cmake-build-release` 和 PATH。推理本身不需要这些依赖。
 
-量化前用 `--check-bf16` 检查未打包的官方快照，在同一父目录中完成临时写入后用 `--publish-mlx` 复核目标快照并独占发布。若其他进程已创建目标目录，发布失败且保留该目录。可单独用 `--check-mlx` 检查转换结果。源和目标均检查配置、权重和处理器词表。分片必须与指定索引逐键一致，重命名及生成量化系数时不得覆盖其他张量。文本、视觉和 DiT 源张量要求 BF16，VAE 要求 FP32。校准文件以 `# kernstride-image-moments-v1 <snapshot_id>` 开头，身份与生成清单及 `--check-bf16` 输出一致。每个文件须匹配量化源快照，旧版无头文件需要重新采集。其余每行依次为矩阵名、正十进制行数和非空的逐通道平方和。同名记录必须等宽，各项及累计值均须有限。词嵌入、视觉位置表及语言输出头固定使用均匀权重。
+量化前用 `--check-bf16 SOURCE --with-stamp` 检查未打包的官方快照，取得内容身份和文件清单摘要。源快照须保持只读。在目标的同一父目录中完成临时写入后，用 `--publish-mlx TEMP NEW SOURCE SNAPSHOT_ID STAMP` 复核目标快照并独占发布。发布前比对源文件身份、大小和修改及状态变更时间，并重读源快照核对内容身份。若其他进程已创建目标目录，发布失败且保留该目录。可单独用 `--check-mlx` 检查转换结果。源和目标均检查配置、权重和处理器词表。分片必须与指定索引逐键一致，重命名及生成量化系数时不得覆盖其他张量。文本、视觉和 DiT 源张量要求 BF16，VAE 要求 FP32。
+
+校准文件以 `# kernstride-image-moments-v2 <snapshot_id> <record_count> <sha256>` 开头，身份与生成清单及 `--check-bf16` 输出一致。每个文件独立校验源身份、记录数和头行之后全部原始字节的 SHA-256（包括末尾换行）。无头和 v1 文件需要重新采集。其余每行依次为矩阵名、正十进制行数和非空的逐通道平方和。同名记录必须等宽，各项及累计值均须有限。词嵌入、视觉位置表及语言输出头固定使用均匀权重。
 
 ```sh
 KS_IMAGE_CALIBRATE=1 kernstride image generate "$MODEL" --prompt "窗台上的橘猫" \
@@ -1147,7 +1149,7 @@ build/ks_multimodal_audit build/kernstride "$MODEL" results-mixed "$QWEN4" reque
 
 最后两项参数可同时省略。传入时，使用包含内联图片的本地 Responses 请求与出图并发运行。
 
-使用本地权重逐个运行。第一项使用 Python 标准库，分别传入官方 BF16 和 MLX 4bit 模型目录。第二项是只针对官方 BF16 快照的可选外部参考。第三项通过 Swift 验证进度、取消和再次生成。第四项使用离线量化环境验证打包顺序、常量组和校准加权误差。第五项用未打包的官方 BF16 和 MLX Q4 快照验证采样次数、审计一致性、来源身份和并发发布。
+使用本地权重逐个运行。第一项使用 Python 标准库，分别传入官方 BF16 和 MLX 4bit 模型目录。第二项是只针对官方 BF16 快照的可选外部参考。第三项通过 Swift 验证进度、取消和再次生成。第四项使用离线量化环境验证打包顺序、常量组和校准加权误差。第五项用未打包的官方 BF16 和 MLX Q4 快照验证采样次数、审计一致性、来源身份和并发发布。第五项可追加 `--race-moments cal-edit/moments.tsv`，使用离线量化环境依次执行两次完整转换，验证源文件修改和修改后恢复均阻止发布。需预留一份转换产物的临时空间。
 
 ```sh
 python3 tests/generation/image21.py build/kernstride "$MODEL"

@@ -1,5 +1,6 @@
 """Build a calibrated mixed BF16 / affine Q4 image checkpoint from official BF16 shards."""
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -20,12 +21,16 @@ def statistics(files, snapshot_id):
     sums, counts = {}, {}
     number = re.compile(r"[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?")
     for filename in files:
-        with filename.open() as f:
-            if f.readline().rstrip("\n") != f"# kernstride-image-moments-v1 {snapshot_id}":
+        with filename.open("rb") as f:
+            header = f.readline().decode("ascii").rstrip("\n").split(" ")
+            if len(header) != 5 or header[:3] != ["#", "kernstride-image-moments-v2", snapshot_id]:
                 raise ValueError(f"Missing or mismatched calibration snapshot: {filename}")
-            if not (line := f.readline()):
-                raise ValueError(f"Empty calibration: {filename}")
-            while line:
+            digest = hashlib.sha256()
+            records = 0
+            for raw in f:
+                digest.update(raw)
+                records += 1
+                line = raw.decode("utf-8")
                 key, count, *values = line.split()
                 if (not re.fullmatch(r"[1-9][0-9]*", count) or not values
                         or not all(map(number.fullmatch, values))):
@@ -39,7 +44,8 @@ def statistics(files, snapshot_id):
                 if rows >= 2**64 or not torch.isfinite(v).all():
                     raise ValueError(f"Calibration overflow for {key}")
                 sums[key], counts[key] = v, rows
-                line = f.readline()
+            if not records or header[3:] != [str(records), digest.hexdigest()]:
+                raise ValueError(f"Incomplete or corrupt calibration: {filename}")
     if not sums:
         raise ValueError("Empty calibration")
     # Regularize channels underrepresented in a short calibration run.
@@ -225,10 +231,11 @@ def main():
     args.validator = Path(args.validator).resolve()
     if args.output.exists() or args.output.is_symlink():
         parser.error("Output must be a new directory")
-    source = subprocess.run([args.validator, "--check-bf16", args.source], check=True, stdout=subprocess.PIPE,
+    source = subprocess.run([args.validator, "--check-bf16", args.source, "--with-stamp"], check=True, stdout=subprocess.PIPE,
                             text=True)
     torch.set_num_threads(8)
-    stats = statistics(args.moments, source.stdout.strip())
+    snapshot_id, stamp = source.stdout.split()
+    stats = statistics(args.moments, snapshot_id)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         dest = Path(tmp) / "model"
@@ -240,7 +247,8 @@ def main():
             shutil.copyfile(args.source / "LICENSE", dest / "LICENSE")
         report = {name: component(args.source, dest, name, stats) for name in ("text_encoder", "transformer", "vae")}
         (dest / "quantization_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
-        subprocess.run([args.validator, "--publish-mlx", dest, args.output], check=True)
+        subprocess.run([args.validator, "--publish-mlx", dest, args.output, args.source, snapshot_id, stamp],
+                       check=True)
 
 
 if __name__ == "__main__":

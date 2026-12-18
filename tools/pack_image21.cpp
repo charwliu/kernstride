@@ -108,8 +108,18 @@ void check_relocation(const fs::path& root, const fs::path& dest) {
         check(internal == link.is_relative(), "non-relocatable link " + entry.path().string());
     }
 }
+std::string inventory_id(const ks::Files& files) {
+    return ks::sha(serialize(ks::j::value_from(files)));
+}
+void check_tokenizer(const fs::path& root) {
+    auto tokenizer = QwenTokenizer::load_qwen3_vl(root / "processor");
+    if (!tokenizer) {
+        fail_owned(std::move(tokenizer).error());
+    }
+}
 void convert(const fs::path& root, const fs::path& dest, bool mma) {
     image21::Weights weights_in(root);
+    check_tokenizer(root);
     auto& config = weights_in.transformer;
     auto& obj = std::get<V::Object>(config.data);
     check(!config.find(image21::layout_key) && !config.find(image21::mma_key), "already packed");
@@ -193,6 +203,7 @@ void convert(const fs::path& root, const fs::path& dest, bool mma) {
             }
         }
         check(image21::Weights(dest).dit.tensors.size() == entries.size(), "output");
+        check_tokenizer(dest);
     }
     catch (...) {
         std::error_code ec;
@@ -207,10 +218,12 @@ int main(int argc, char** argv) {
     const bool publish = mode == "--publish-mlx";
     const bool validate = mode == "--check-bf16" || mode == "--check-mlx";
     const bool mma = argc == 4 && std::string_view(argv[3]) == "--ordered-mma";
-    if (publish ? argc != 4 : argc != 3 && (validate || !mma)) {
+    const bool stamped = argc == 4 && mode == "--check-bf16" && std::string_view(argv[3]) == "--with-stamp";
+    if (publish ? (argc != 4 && argc != 7) : argc != 3 && !stamped && (validate || !mma)) {
         std::cerr << "Usage: ks_pack_image21 SOURCE NEW_DIRECTORY [--ordered-mma]\n"
-                     "       ks_pack_image21 --check-bf16|--check-mlx DIRECTORY\n"
-                     "       ks_pack_image21 --publish-mlx TEMP_DIRECTORY NEW_DIRECTORY\n";
+                     "       ks_pack_image21 --check-bf16 DIRECTORY [--with-stamp]\n"
+                     "       ks_pack_image21 --check-mlx DIRECTORY\n"
+                     "       ks_pack_image21 --publish-mlx TEMP_DIRECTORY NEW_DIRECTORY [SOURCE SNAPSHOT_ID STAMP]\n";
         return 2;
     }
     try {
@@ -221,14 +234,24 @@ int main(int argc, char** argv) {
             const image21::Weights weights(root);
             check(!weights.panels && !weights.direct_mma && weights.mlx == (mode != "--check-bf16"),
                   "expected unpacked " + std::string(mode == "--check-bf16" ? "BF16" : "MLX") + " snapshot");
-            auto tokenizer = QwenTokenizer::load_qwen3_vl(root / "processor");
-            if (!tokenizer) {
-                fail_owned(std::move(tokenizer).error());
-            }
+            check_tokenizer(root);
             if (mode == "--check-bf16") {
-                std::cout << ks::sha(serialize(ks::seal(root, files))) << '\n';
+                std::cout << ks::sha(serialize(ks::seal(root, files)));
+                if (stamped) {
+                    std::cout << ' ' << inventory_id(files);
+                }
+                std::cout << '\n';
             } else if (publish) {
                 check_relocation(root, argv[3]);
+                if (argc == 7) {
+                    // Seal again after the long Python conversion. seal also
+                    // checks that the source inventory stayed stable while hashing.
+                    const fs::path source = argv[4];
+                    const auto current = ks::inventory(source);
+                    // Detect in-place edits even if the original bytes were restored.
+                    check(inventory_id(current) == argv[6] && ks::sha(serialize(ks::seal(source, current))) == argv[5],
+                          "source snapshot changed during quantization");
+                }
                 check(ks::inventory(root) == files, "changed during validation");
                 if (renamex_np(root.c_str(), argv[3], RENAME_EXCL)) {
                     throw std::system_error(errno, std::generic_category(), "Cannot publish new snapshot");
