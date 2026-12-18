@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from image21_checks import SYSTEM_TOKENS, manifest, png_bytes
+from image21_checks import SYSTEM_TOKENS, check_measurements, manifest, png_bytes
 from image21_layers import checkpoints
 
 
@@ -62,14 +62,14 @@ def check_moments(path, snapshot, expected):
 
 def check_rows(folder, q4):
     info = json.loads((folder / "manifest.json").read_text())
-    snapshot, prefix = manifest(info, q4=q4, noise="mt19937_64")
+    snapshot, prefix = manifest(info, q4=q4, noise="mt19937_64", direct=True)
     png_bytes(folder, 128, 128)
     check_moments(folder / "moments.tsv", snapshot, expected_moments(prefix, q4))
     return info
 
 
 def calibration(build, bf16, mlx, root):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
     env["KS_IMAGE_CALIBRATE"] = "1"
     snapshots = {}
     for name, model, flags in [
@@ -112,8 +112,18 @@ def calibration(build, bf16, mlx, root):
         assert filecmp.cmp(root / "baseline" / filename, root / "reference" / filename, shallow=False), filename
 
 
+def q4_run(folder, size=128, *, direct=False, prefetch=True):
+    info = json.loads((folder / "manifest.json").read_text())
+    identity = manifest(info, q4=True, size=size, noise="mt19937_64", direct=direct, prefetch=prefetch)
+    check_measurements(info, 2)
+    short = size == 128
+    if info["dit_short_q4"] != short or info["dit_ordered"] != short:
+        raise ValueError(f"Unexpected Q4 path in {folder}")
+    return (identity, info["dit_ordered_mma"], png_bytes(folder, size, size)), info["vae_prefetched_weights"]
+
+
 def switches(build, mlx, root):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
     for value in (None, "0", "1", "10"):
         folder = root / f"switch-{value}"
         flags = {} if value is None else {"KS_IMAGE_CALIBRATE": "0", "KS_IMAGE_DIRECT": value}
@@ -121,12 +131,17 @@ def switches(build, mlx, root):
                         "--width", "128", "--height", "128", "--steps", "2", "--output", folder],
                        env=env | flags, check=True, timeout=600)
         assert not (folder / "moments.tsv").exists()
-        info = json.loads((folder / "manifest.json").read_text())
-        assert info["dit_replays"] == (0 if value == "1" else 1), (value, info)
+        result, _ = q4_run(folder, direct=value == "1")
+        if result[1]:
+            raise ValueError("Unexpected automatic MMA for two steps")
+        if value is None:
+            baseline = result
+        elif result != baseline:
+            raise ValueError(f"Direct switch changed the fixture in {folder}")
 
 
 def invalid_selectors(build, mlx, root):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
     for key, value in (("KS_IMAGE_DOT32", "junk"), ("KS_IMAGE_BF16_EXP", "10"), ("KS_IMAGE_ORDERED_MMA", "10")):
         folder = root / key
         result = subprocess.run([build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat",
@@ -137,33 +152,54 @@ def invalid_selectors(build, mlx, root):
 
 
 def dispatch(build, mlx, root):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("KS_IMAGE_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
     env["KS_IMAGE_ORDERED_MMA"] = "1"
-    for name, flags in (("auto", {}), ("vae-only", {"KS_IMAGE_VAE_AUDIT": "ordered"}),
+
+    def run(name, flags, size=128):
+        folder = root / name
+        subprocess.run([build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat",
+                        "--width", str(size), "--height", str(size), "--steps", "2", "--output", folder],
+                       env=env | flags, check=True, timeout=600)
+        allowed = flags.get("KS_IMAGE_COPY_WEIGHTS") != "1" and flags.get("KS_IMAGE_VAE_PREFETCH") != "0"
+        result, count = q4_run(folder, size, prefetch=allowed)
+        return result, count if allowed else None
+
+    baseline, prefetched = run("auto", {})
+    for name, flags in (("vae-only", {"KS_IMAGE_VAE_AUDIT": "ordered"}),
                         *((mode, {"KS_IMAGE_DOT32": mode}) for mode in
                           ("all", "dit", "dit_input", "dit_proj", "dit_mlp")),
                         ("copy", {"KS_IMAGE_COPY_WEIGHTS": "0"}),
-                        ("fast", {"KS_IMAGE_FAST_MPP": "0"}), ("mma", {"KS_IMAGE_MMA": "10"})):
-        size = "256" if name == "mma" else "128"
+                        ("fast", {"KS_IMAGE_FAST_MPP": "0"}),
+                        ("no-prefetch", {"KS_IMAGE_VAE_PREFETCH": "0"}),
+                        ("force-copy", {"KS_IMAGE_COPY_WEIGHTS": "1"}),
+                        ("copy-no-prefetch", {"KS_IMAGE_COPY_WEIGHTS": "1", "KS_IMAGE_VAE_PREFETCH": "0"})):
+        result, count = run(name, flags)
+        if result != baseline or (count is not None and count != prefetched):
+            raise ValueError(f"Q4 dispatch, identity or PNG changed for {name}")
+    dense, _ = run("dense", {}, 256)
+    experimental, _ = run("mma", {"KS_IMAGE_MMA": "10"}, 256)
+    if dense[0] != baseline[0] or experimental != dense:
+        raise ValueError("Unexpected dense attention result")
+
+
+def cpu_vae(build, bf16, root):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
+    env.update(KS_IMAGE_LAYER_AUDIT="reference", KS_IMAGE_VAE_AUDIT="ordered",
+               KS_IMAGE_DOT32="dit_reduce", KS_IMAGE_BF16_EXP="1")
+    for name, flags in (("cpu-vae", {}), ("cpu-no-prefetch", {"KS_IMAGE_VAE_PREFETCH": "0"})):
         folder = root / name
-        subprocess.run([build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat",
-                        "--width", size, "--height", size, "--steps", "2", "--output", folder],
+        subprocess.run([build / "kernstride", "image", "generate", bf16, "--prompt", "orange cat",
+                        "--width", "128", "--height", "128", "--steps", "2", "--output", folder],
                        env=env | flags, check=True, timeout=600)
         info = json.loads((folder / "manifest.json").read_text())
-        if name == "auto":
-            baseline = info
-        elif name == "mma":
-            # 256 rows use dense attention, where the experimental kernel
-            # changes reduction order. Compare to the default at the same size.
-            reference = root / "dense"
-            subprocess.run([build / "kernstride", "image", "generate", mlx, "--prompt", "orange cat",
-                            "--width", size, "--height", size, "--steps", "2", "--output", reference],
-                           env=env, check=True, timeout=600)
-            assert filecmp.cmp(reference / "image.png", folder / "image.png", shallow=False)
-        else:
-            assert filecmp.cmp(root / "auto/image.png", folder / "image.png", shallow=False), name
-            for key in ("dit_ordered_mma", "dit_short_q4", "vae_prefetched_weights"):
-                assert info[key] == baseline[key], (name, key, info[key], baseline[key])
+        identity = manifest(info, q4=False, noise="mt19937_64", cpu_vae=True)
+        if not info["dit_ordered"]:
+            raise ValueError("CPU VAE audit requires ordered DiT")
+        result = identity, info["dit_ordered_mma"], png_bytes(folder, 128, 128)
+        if name == "cpu-vae":
+            baseline = result
+        elif result != baseline:
+            raise ValueError("VAE prefetch changed CPU audit")
 
 
 def layer_audits(build, mlx, root):
@@ -195,13 +231,11 @@ def layer_audits(build, mlx, root):
         folder = run("cfg-" + direct, dict(KS_IMAGE_LAYER_AUDIT="1", KS_IMAGE_DIRECT=direct),
                      "--guidance", "4", "--negative-prompt", "dog")
         info = json.loads((folder / "manifest.json").read_text())
-        identity = manifest(info, q4=True, noise="mt19937_64", guidance=4)
+        identity = manifest(info, q4=True, noise="mt19937_64", guidance=4, direct=direct == "1")
         if direct == "0":
             cfg_snapshot = identity[0]
         elif identity[0] != cfg_snapshot:
             raise ValueError("CFG snapshot changed")
-        if type(info["dit_replays"]) is not int or info["dit_replays"] != int(direct == "0"):
-            raise ValueError("Unexpected CFG replay count")
         checkpoints(folder, 128, info["prefix_tokens"])
         png_bytes(folder, 128, 128)
         if direct == "1":
@@ -352,6 +386,7 @@ if __name__ == "__main__":
         switches(args.build, args.mlx, Path(tmp))
         invalid_selectors(args.build, args.mlx, Path(tmp))
         dispatch(args.build, args.mlx, Path(tmp))
+        cpu_vae(args.build, args.bf16, Path(tmp))
         layer_audits(args.build, args.mlx, Path(tmp))
         calibration(args.build, args.bf16, args.mlx, Path(tmp))
         if args.race_moments:

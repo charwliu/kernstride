@@ -650,6 +650,31 @@ def default_image(cli, model, directory, output, packed_model, size):
         raise ValueError("Default prediction differs from Diffusers")
 
 
+def comparison_order(checkpoints, layer_count, attention_layers, mlp_layers):
+    # Select the CPU hooks, preserving the validated native execution order.
+    selected = set(keys(None))
+    selected.update("prefix." + name for name in PREFIX_STAGES + MLP5)
+    selected.update("text.layer.0." + name for name in LAYER0)
+    for i in range(1, layer_count):
+        ops = ["attention", "attention_residual"]
+        if i < attention_layers:
+            ops.extend(("input_norm", "q_proj", "k_proj", "v_proj", "o_proj"))
+        ops.extend(MLP_STAGES if i in mlp_layers else ("swiglu",))
+        selected.update(f"text.layer.{i}.{op}" for op in ops)
+    missing = selected.difference(checkpoints)
+    if missing:
+        raise ValueError(f"Missing checkpoints {missing}")
+    return [key for key in checkpoints if key in selected]
+
+
+def reference_options(packed, dot32, bf16_exp, mma):
+    if packed:
+        if dot32 not in (None, "dit_reduce") or mma is False:
+            raise ValueError("Prepacked BF16 requires ordered MMA and dit_reduce")
+        return "dit_reduce", True, True
+    return dot32 or "off", bf16_exp, mma
+
+
 def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=False, metal_vae=False, mma=None, packed_model=None):
     audit_vae = ordered_vae or metal_vae
     noise = torch.randn(1, 64, 64, generator=torch.Generator().manual_seed(42)).bfloat16()
@@ -688,7 +713,7 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
     else:
         manifest(report, q4=False, cpu_vae=ordered_vae)
     png_bytes(out, 128, 128)
-    checkpoints = {key for key, _ in reference_records(out, q4=False, dot32=dot32)}
+    checkpoints = [key for key, _ in reference_records(out, q4=False, dot32=dot32)]
     pipe = diffusers.QwenImage21Pipeline.from_pretrained(
         model, dtype={"default": torch.bfloat16, "vae": torch.float32}, local_files_only=True)
     if (pipe.vae.dtype != torch.float32 or pipe.text_encoder.dtype != torch.bfloat16
@@ -703,19 +728,7 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
     np.testing.assert_array_equal(pipe.scheduler.sigmas.numpy(), np.float32(report["sigmas"]))
     stages = {}
     structural = ("ids", "causal_ends", "prefix_ends", "target_ends")
-    ordered = list(keys(None))
-    start = ordered.index("prefix.transformer_blocks.0.attention")
-    ordered[start:start] = ["prefix." + name for name in PREFIX_STAGES]
-    start = ordered.index("prefix.transformer_blocks.5.mlp")
-    ordered[start:start] = ["prefix." + name for name in MLP5]
-    ordered[1:1] = ["text.layer.0." + op for op in LAYER0]
-    for i in range(1, len(layers)):
-        name = f"text.layer.{i}"
-        at = ordered.index(name)
-        stages_mlp = MLP_STAGES if i in mlp_layers else ("swiglu",)
-        projections = ("input_norm", "q_proj", "k_proj", "v_proj") if i < attention_layers else ()
-        attention = ("attention", "o_proj") if i < attention_layers else ("attention",)
-        ordered[at:at] = [name + "." + k for k in (*projections, *attention, "attention_residual", *stages_mlp)]
+    ordered = comparison_order(checkpoints, len(layers), attention_layers, mlp_layers)
     for key in [*structural, *ordered, "vae.rgb", "vae.alpha", "png", "png.uint8"]:
         if key in ("vae.rgb", "vae.alpha"):
             channels = slice(0, 3) if key == "vae.rgb" else slice(3, 4)
@@ -733,8 +746,6 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
             if key in structural:
                 actual = np.frombuffer(raw, "<u4")
             else:
-                if key not in checkpoints:
-                    raise ValueError(f"Missing checkpoint {key}")
                 if key == "vae.pixels":
                     actual = np.frombuffer(raw, "<f4")
                 else:
@@ -822,7 +833,7 @@ if __name__ == "__main__":
     parser.add_argument("--bf16-exp", action="store_true", help="Use BF16 exponential weights for short text SDPA")
     parser.add_argument("--packed-model", type=Path, help="Use prepacked BF16 only for Metal, keep Diffusers on the original")
     parser.add_argument("--mma", action=argparse.BooleanOptionalAction, help="Require ordered MMA or scalar dot32")
-    parser.add_argument("--dot32", choices=("off", "k", "kq", "qkv", "qkvo", "mlp0", "down0", "mlp", "all", "dit", "dit_input", "dit_proj", "dit_mlp", "dit_reduce"), default="off",
+    parser.add_argument("--dot32", choices=("off", "k", "kq", "qkv", "qkvo", "mlp0", "down0", "mlp", "all", "dit", "dit_input", "dit_proj", "dit_mlp", "dit_reduce"),
                         help="all extends ordered attention and 4096-wide RMSNorm to all text layers")
     vae = parser.add_mutually_exclusive_group()
     vae.add_argument("--metal-vae", action="store_true",
@@ -830,6 +841,12 @@ if __name__ == "__main__":
     vae.add_argument("--ordered-vae", action="store_true",
                         help="Audit the CPU Accelerate FP32 decoder and require exact RGB bytes")
     args = parser.parse_args()
+    if not args.default_size:
+        try:
+            args.dot32, args.bf16_exp, args.mma = reference_options(
+                args.packed_model, args.dot32, args.bf16_exp, args.mma)
+        except ValueError as error:
+            parser.error(str(error))
     if args.mma is not None and args.dot32 != "dit_reduce":
         parser.error("MMA comparison requires --dot32 dit_reduce")
     if (args.ordered_vae or args.metal_vae) and (args.dot32 != "dit_reduce" or not args.bf16_exp):
@@ -843,7 +860,7 @@ if __name__ == "__main__":
         if args.default_size:
             if args.default_size == 512 and not args.packed_model:
                 parser.error("--default-512 requires --packed-model with prepacked BF16 weights")
-            if (args.mma is not None or args.dot32 != "off" or args.bf16_exp or args.ordered_vae or
+            if (args.mma is not None or args.dot32 not in (None, "off") or args.bf16_exp or args.ordered_vae or
                     args.metal_vae or args.rmse_limits):
                 parser.error("Default image audit checks unforced selection and exact checkpoint hashes")
             default_image(args.executable.resolve(), args.model, Path(tmp), args.report, args.packed_model, args.default_size)

@@ -487,7 +487,7 @@ kernstride image edit /path/to/Qwen-Image-2.1 \
 - 准备时要求父目录可写且可进入，输出路径必须不存在，悬空符号链接也会被拒绝。执行时在创建 GPU 管线前先在同一父目录创建私有临时目录，失败或取消时清理。`image.png` 为 sRGB RGB8，`--rgba` 保留模型生成的非预乘透明通道。原子发布的 `manifest.json` 记录快照内容身份、参考尺寸、条件长度、实际日程、耗时及内存估计。打开模型时按相对路径、文件长度与 SHA-256 建立组件清单，覆盖处理器、编码器、调度器、DiT 和 VAE。准备、接纳、执行和发布时复核文件身份，变化后拒绝使用旧句柄。接纳复核位于排队和空闲资源回收之后、写入预留之前。发布前完成最后一次复核，再以原子操作决定取消或发布。取消先发生时不发布，发布先开始时后续取消等待其结束。转换后的权重拥有独立身份。
 - [C++ 入口](../include/kernstride/inference.hpp) 使用 `InferenceRequest`，图像请求类型见 [image.hpp](../include/kernstride/image.hpp)。[Swift 请求](../swift/Image.swift) 和 [事件流](../swift/Inference.swift) 一起编译，链接自带 Metal 库的 `ks_inference`。图像模型上下文为 0，原生推理不使用聊天会话 ID。模型持有检查点与分词器，`prepare` 固定条件图、噪声、日程、词元和输出尺寸。`resources()` 返回输入词元数、估计峰值字节、去噪步数、潜变量词元数和参考图数。许可持有预算，过期或重复使用被拒绝。
 - `Generation::next()` 与 Swift 的 `events` 按需拉取事件。`image.progress` 含 completed 和 total。生产者在去噪步完成后等待下一次拉取，等待期间让出设备。取消或释放未完成的流会排空执行。成功时唯一终态 `image.completed` 给出 png、manifest、width、height、rgba 和 input_tokens。CLI 在去噪过程中和最后一次进度事件之后均响应 Ctrl-C。中断先于发布时返回 130，移除未发布的临时目录。
-- [Metal Tensor 派发计划](../src/metal/tensor_dispatch_plan.hpp) 复用通用图执行器的连续槽位绑定。首步记录内核、参数、线程布局和资源偏移，后续步更新时刻嵌入和 Euler 参数，用一个计算编码器重放。每个常驻模型缓存最近一个计划。新请求逐项核对内核与形状，重新绑定私有缓冲区和条件 KV。形状或参数变化时更新计划，跨请求不保留上一请求的激活。清单以 `dit_plan_hit` 和 `dit_replays` 区分跨请求复用与请求内重放。校准或设置 `KS_IMAGE_DIRECT=1` 时逐项直接编码。`KS_IMAGE_CALIBRATE` 和 `KS_IMAGE_DIRECT` 仅在值恰为 `1` 时开启，未设置或设为 `0` 时关闭。
+- [Metal Tensor 派发计划](../src/metal/tensor_dispatch_plan.hpp) 复用通用图执行器的连续槽位绑定。首步记录内核、参数、线程布局和资源偏移，后续步更新时刻嵌入和 Euler 参数，用一个计算编码器重放。每个常驻模型缓存最近一个计划。新请求逐项核对内核与形状，重新绑定私有缓冲区和条件 KV。形状或参数变化时更新计划，跨请求不保留上一请求的激活。清单以 `dit_plan_hit` 和 `dit_replays` 区分跨请求复用与请求内重放。独立进程中的首个请求不会命中已有计划。正常执行重放次数为步数减一，直接编码或校准时为零。校准或设置 `KS_IMAGE_DIRECT=1` 时逐项直接编码。`KS_IMAGE_CALIBRATE` 和 `KS_IMAGE_DIRECT` 仅在值恰为 `1` 时开启，未设置或设为 `0` 时关闭。
 - [图像执行器](../src/metal/qwen/image21.cpp) 负责权重、模板、轴坐标、日程与模型拓扑。[Metal Tensor](../src/metal/tensor_image.hpp) 复用已有 BF16 投影和视觉算子，补充带前缀的分块注意力、归一化和调制、旋转、残差重采样、FP32 二维卷积与空间注意力。正负条件各自只预填充一次，去噪步之间保留设备上的潜变量和条件 KV。
 - 条件预填充在最后一层写完 KV 后结束。每个去噪步只计算一次时间步调制，CFG 正负分支共享调制向量，各自更新隐藏状态。默认 BF16 投影路径下，行数为 256 的倍数时，DiT 将注意力和 MLP 的输出投影分别与门控残差相加融合，保留投影、门值和乘积的 BF16 舍入。其余行数沿用分步计算。
 
@@ -1189,7 +1189,7 @@ python3 tests/generation/image21_q4_reference.py build "$BF16" "$KS_Q4" q4-refer
 
 BF16 和 Q4 参考脚本在同一原生模型上配对运行生产与审计路径时，核对快照标识、单分支条件长度、选核和实际日程。原始模型、预打包模型和独立量化模型各自使用自己的快照标识。128×128 两步参考审计按执行顺序验证全部记录及原始数据摘要，包含未参与数值对比的辅助投影。可用 `python3 tests/generation/image21_checks_test.py` 离线检查这些规则。在外部参考环境运行 `python3 tests/generation/image21_reference_test.py`，验证读取原始数据时拒绝不完整的元素，并在误差计算前拒绝形状不一致的张量。
 
-A 为官方 BF16 Diffusers，B 复用其模型结构和处理器，严格替换全部组件权重。Python 独立解包 334 个文本及视觉矩阵和 225 个 DiT 矩阵，按 G64 做 FP32 仿射变换后舍入 BF16，逐矩阵对照 Metal 解码结果的 SHA-256。未量化张量和恢复为原布局的 VAE 权重须与 A 相同。B 组按 A 的实际步幅重建 OIHW 卷积权重。1×1 卷积的单元素维度可能让转置后的 OHWI 张量仍被视为连续，保留其步幅会改变 CPU 卷积的计算顺序。C 分别运行原生默认路径、设置 `KS_IMAGE_FAST_MPP=1` 的 MPP 对照路径和显式设置 `KS_IMAGE_DOT32=dit_reduce KS_IMAGE_BF16_EXP=1` 的有序路径。后者从 Q4 权重按需解码到 BF16，与 BF16 共用短投影的 32 路 FP32 点积和残差写回。仅 Python 参考端需要存储整套解码权重。
+A 为官方 BF16 Diffusers，B 复用其模型结构和处理器，严格替换全部组件权重。Python 独立解包 334 个文本及视觉矩阵和 225 个 DiT 矩阵，按 G64 做 FP32 仿射变换后舍入 BF16，逐矩阵对照 Metal 解码结果的 SHA-256。按各组件的索引分别查找权重、尺度和偏置，三者可以位于不同分片。未量化张量和恢复为原布局的 VAE 权重须与 A 的类型、形状和位型一致，包括正负零。B 组按 A 的实际步幅重建 OIHW 卷积权重。1×1 卷积的单元素维度可能让转置后的 OHWI 张量仍被视为连续，保留其步幅会改变 CPU 卷积的计算顺序。C 分别运行原生默认路径、设置 `KS_IMAGE_FAST_MPP=1` 的 MPP 对照路径和显式设置 `KS_IMAGE_DOT32=dit_reduce KS_IMAGE_BF16_EXP=1` 的有序路径。后者从 Q4 权重按需解码到 BF16，与 BF16 共用短投影的 32 路 FP32 点积和残差写回。仅 Python 参考端需要存储整套解码权重。
 
 报告中 `quantization` 比较 B 与 A，`implementation` 比较 C 与 B，`combined` 比较 C 与 A。三者的 RMSE 不可直接相加。`same_input` 用 C 的激活在 B 中重放文本各层和部分 DiT 前缀算子。默认与有序路径的同输入投影和文本 Attention 须逐位一致。固定样本还要求这两条路径与 B 组的 693 个整图检查点及 PNG 的 RGB 字节逐位一致。有序路径另比对 107 个 VAE 检查点（含最终像素）。三种原生模式分别比较开启和关闭审计的输出。自然前向单独记录首处偏差及各阶段误差，RGB 使用裁剪至 [-1, 1] 后的三通道。固定文生图不执行视觉编码器，权重解包校验覆盖该组件。
 
@@ -1203,7 +1203,7 @@ A 为官方 BF16 Diffusers，B 复用其模型结构和处理器，严格替换�
 
 `KS_IMAGE_BF16_EXP` 和 `KS_IMAGE_ORDERED_MMA` 仅接受 `0`、`1` 或未设置。`KS_IMAGE_DOT32` 接受参考脚本的 `--dot32` 枚举值，包括显式关闭有序点积的 `off`。Q4 仅响应显式 `off` 和完整的 `dit_reduce` 对照，其他 BF16 专用模式保留 Q4 默认选核。`KS_IMAGE_VAE_AUDIT` 接受 `ordered` 和 `metal`。未知值在请求准备阶段报错。仅在 `KS_IMAGE_LAYER_AUDIT=reference` 时执行 VAE 审计，准备阶段要求使用有序 DiT，CPU 的 `ordered` 模式还要求 BF16 权重并关闭 VAE 权重预取。
 
-有序 MMA 在提交 DiT 权重重排后、等待该批完成前，使用独立的 Metal 驻留集合提前准备 VAE 解码器的映射权重。只选取静态图像解码路径中至少 1 MiB 的可直接映射卷积权重，跳过视频时间卷积和无关扩展，受现有分配预算限制。解码时复用这些映射，未命中时仍按需加载。设置 `KS_IMAGE_VAE_PREFETCH=0` 可关闭提前准备。清单的 `vae_prefetched_weights` 为实际请求驻留的张量数，`vae_prepare_seconds` 是主机准备耗时，已包含在 `mma_prepare_seconds` 和去噪总耗时中。比较首次 VAE 时，每个样本应在新进程内完成生成，同时记录含加载的总时间、去噪总时间、单步 GPU 时间和首次解码墙钟时间。
+有序 MMA 在提交 DiT 权重重排后、等待该批完成前，使用独立的 Metal 驻留集合提前准备 VAE 解码器的映射权重。只选取静态图像解码路径中至少 1 MiB 的可直接映射卷积权重，跳过视频时间卷积和无关扩展，受现有分配预算限制。解码时复用这些映射，未命中时仍按需加载。设置 `KS_IMAGE_VAE_PREFETCH=0` 可关闭提前准备。清单的 `vae_prefetched_weights` 为实际请求驻留的张量数，`vae_prepare_seconds` 是主机准备耗时。在线重排时，预取计入 `mma_prepare_seconds` 和去噪总耗时。预打包时计入条件编码。关闭预取、强制复制权重或使用 CPU VAE 审计时，预取数量与耗时都为零。比较首次 VAE 时，每个样本应在新进程内完成生成，同时记录含加载的总时间、去噪总时间、单步 GPU 时间和首次解码墙钟时间。
 
 官方 BF16 文生图使用 `KS_IMAGE_DOT32=dit_reduce KS_IMAGE_BF16_EXP=1` 对齐官方参考。单分支、64 行目标、至多 64 行前缀时，有序路径从两步起优先采用 MMA。选核仍要求 Apple9 及以上，含重排权重的估算峰值不得超过推荐工作集的一半。不满足条件时沿用有序点积。256×256 的自动选择见上方性能验收。下列命令同时核对生产与审计路径的选核、BF16 检查点、FP32 VAE 和 PNG。将 `--mma` 换成 `--no-mma` 可对照原有序点积。
 
@@ -1213,7 +1213,7 @@ python3 tests/generation/image21_reference.py build/kernstride "$BF16" --dot32 d
 
 可用 `ks_pack_image21 "$BF16" "$PACKED" --ordered-mma` 离线生成 BF16 有序 MMA 快照。目录创建与其他组件的符号链接规则同 Panel32。转换器将每块的 Q、K、V、输出和三个 MLP 矩阵替换为 `.dot32`，按 `[N/8, K/256, 32, 8, 8]` 存储原始 BF16 位型。共 224 个矩阵，重排不改变权重字节数。原目录和新目录同时保留时会额外占用约 13.25 GiB 磁盘空间。
 
-直接传入新快照会自动选择有序计算。要求 Apple9 及以上、单分支文生图、条件至多 64 行、目标至多 4096 行。运行时校验 `kernstride_dit_layout`、全部矩阵形状和类型，并拒绝重复原权重。条件编码和去噪共用映射，非整八行的输入在打包时补零，输出只写有效行。VAE 提前准备与条件编码重叠，耗时计入 `condition`。清单应有 `dit_layout=dot32-mma-v1`、`dit_ordered_mma=true` 和 `mma_prepare_seconds=0`。在上方参考命令末尾添加 `--packed-model "$PACKED"`，保留原始 `"$BF16"` 供 Diffusers 独立加载。
+直接传入新快照会自动选择有序计算。要求 Apple9 及以上、单分支文生图、条件至多 64 行、目标至多 4096 行。运行时校验 `kernstride_dit_layout`、全部矩阵形状和类型，并拒绝重复原权重。条件编码和去噪共用映射，非整八行的输入在打包时补零，输出只写有效行。VAE 提前准备与条件编码重叠，耗时计入 `condition`。清单应有 `dit_layout=dot32-mma-v1`、`dit_ordered_mma=true` 和 `mma_prepare_seconds=0`。在上方参考命令末尾添加 `--packed-model "$PACKED"`，保留原始 `"$BF16"` 供 Diffusers 独立加载。128×128 参考脚本单独指定 `--packed-model` 时自动采用 `dit_reduce`、BF16 指数和有序 MMA，拒绝冲突的 `--dot32` 和 `--no-mma`。
 
 同一 Q4 样本还对两步各 32 个块做 [MLP 重放](../tests/generation/image21_mlp.py)。报告的 `mlp.local` 用各算子的实际输入比较 LayerNorm 调制、gate、up、SwiGLU、down 和门控残差。MPP 路径的 `natural` 对比两条路径独立前向的中间张量。`propagation` 固定 MPP 路径的 MLP 输入、残差和调制，分别只保留 gate、up 或两者的投影偏差，再用参考 down 和门控残差测输出误差。`down_only` 固定实际 SwiGLU 结果，只切换 down。`total` 比较整个 MLP 和相同输入下的参考 MLP。各项经过 BF16 舍入，不能将其 RMSE 相加。
 
@@ -1223,7 +1223,7 @@ python3 tests/generation/image21_reference.py build/kernstride "$BF16" --dot32 d
 
 长序列注意力将条件 KV 置于目标 KV 之前。物理宽度超过 128 时，每个 SIMD 按 512 键分块，跨块按新的行最大值重缩放 FP32 分母和 PV 累加值。块内保留 BF16 概率舍入和四路 PV 归约，每组只需 512 个 FP32 分数。1024×1024 仍使用分块 VAE。上述 693 项逐位验收仅覆盖 128×128 固定样本，大图可用 `KS_IMAGE_LAYER_AUDIT=shard0` 至 `shard4` 分片记录各层摘要。
 
-[外部逐层对照](../tests/generation/image21_reference.py) 在这个样本上设置 `KS_IMAGE_LAYER_AUDIT=reference`，把词元、可见范围及原始张量写入临时生成目录。原始数据包含提示内容，脚本退出时删除该目录。先完成原生生成并退出进程，再在 CPU 加载同一份官方 BF16 快照。参考端首步联合计算前缀和目标，第二步复用条件 KV。按逻辑行分开比较，最后一层前缀只生成 KV，不比较该层的前缀残差。脚本核对输入、掩码、噪声与实际日程，记录软件版本、快照、234 个检查点和 RGB 的形状、MAE、RMSE、最大绝对差及首个不同的检查点。VAE 原始四通道在两端都取自裁剪前的解码器输出，另行比较限制到 `[-1, 1]` 后的 RGB 与 alpha。各阶段误差包含上游累计误差。可用 `--rmse-limits limits.json` 按检查点名称指定 RMSE 上限，报告首个超限位置并返回失败。未指定上限的中间层只报告误差。
+[外部逐层对照](../tests/generation/image21_reference.py) 在这个样本上设置 `KS_IMAGE_LAYER_AUDIT=reference`，把词元、可见范围及原始张量写入临时生成目录。原始数据包含提示内容，脚本退出时删除该目录。先完成原生生成并退出进程，再在 CPU 加载同一份官方 BF16 快照。参考端首步联合计算前缀和目标，第二步复用条件 KV。按逻辑行分开比较，最后一层前缀只生成 KV，不比较该层的前缀残差。脚本核对输入、掩码、噪声与实际日程，记录软件版本、快照、234 个检查点和 RGB 的形状、MAE、RMSE、最大绝对差及首个不同的检查点。首个数值偏差、BF16 位差及 RMSE 超限位置均按原生审计记录的执行顺序确定。VAE 原始四通道在两端都取自裁剪前的解码器输出，另行比较限制到 `[-1, 1]` 后的 RGB 与 alpha。各阶段误差包含上游累计误差。可用 `--rmse-limits limits.json` 按检查点名称指定 RMSE 上限，报告首个超限位置并返回失败。未指定上限的中间层只报告误差。
 
 外部对照在常规 234 个检查点之外，增加文本编码器第 0 层的 14 个中间检查点。报告中的 `stages` 比较两端独立前向结果，`same_input` 将 KernStride 的实际输入送入参考算子重放。注意力重放直接采用旋转后的 Q、K 和原始 V。输出投影与残差按融合边界比较。Q/K/V 投影校验权重摘要，对不同的元素以 FP64 重算点积，统计各端与高精度结果舍入到 BF16 后相同的数量。文本编码器的 RoPE 以 FP32 求幂再取倒数，在原旋转内核中将正余弦系数和各乘积分别舍入到 BF16，再加减并写回 BF16。DiT 继续使用原有 FP32 旋转。重放按相位来源和乘积舍入方式分别记录差异数，使用原生相位和 BF16 中间舍入的结果必须与原生旋转输出一致。
 

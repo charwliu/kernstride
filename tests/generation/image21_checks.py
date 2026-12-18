@@ -28,7 +28,7 @@ def schedule(size, steps, height=None):
 
 
 def manifest(info, *, q4, size=128, steps=2, seed=0, noise="f32", cpu_vae=False,
-             height=None, guidance=1, rgba=False, references=None):
+             height=None, guidance=1, rgba=False, references=None, direct=False, prefetch=True):
     height = height or size
     references = references or []
     expected = dict(model="Qwen-Image-2.1", backend="Metal", precision="bf16", vae="fp32",
@@ -64,15 +64,38 @@ def manifest(info, *, q4, size=128, steps=2, seed=0, noise="f32", cpu_vae=False,
             or sigmas[0] != 1 or sigmas[-1] != 0
             or list(map(f32, sigmas)) != schedule(size, steps, height)):
         raise ValueError("Unexpected FlowMatch schedule")
+    check_execution(info, steps, q4=q4, direct=direct, prefetch=prefetch and not cpu_vae)
     return snapshot, info["condition_tokens"][0]
+
+
+def check_execution(info, steps, *, q4, direct=False, prefetch=True):
+    # These fixtures launch a fresh CLI process. A resident model may have a plan hit.
+    replays = info["dit_replays"]
+    if (info["dit_plan_hit"] is not False or type(replays) is not int
+            or replays != (0 if direct else steps - 1)):
+        raise ValueError("Unexpected DiT plan reuse or replay count")
+    ordered, short, mma = (info[k] for k in ("dit_ordered", "dit_short_q4", "dit_ordered_mma"))
+    packed = info.get("dit_layout") == "dot32-mma-v1"
+    if (any(type(x) is not bool for x in (ordered, short, mma))
+            or (short and (not q4 or not ordered)) or (mma and (not ordered or (q4 and not short)))
+            or (packed and (q4 or not mma))):
+        raise ValueError("Inconsistent DiT dispatch")
+    count = info["vae_prefetched_weights"]
+    vae, prepare = info["vae_prepare_seconds"], info["mma_prepare_seconds"]
+    if (type(count) is not int or count < 0 or (count and not (prefetch and mma))
+            or any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in (vae, prepare))
+            or (count == 0 and vae != 0) or ((packed or not mma) and prepare != 0)):
+        raise ValueError("Inconsistent MMA or VAE preparation")
+    if vae > (info["seconds"]["condition"] if packed else prepare) * (1 + 1e-8):
+        raise ValueError("VAE preparation exceeds its enclosing stage")
 
 
 def paired_run(audit, production, *, q4):
     identity = manifest(audit, q4=q4)
     if manifest(production, q4=q4) != identity:
         raise ValueError("Production and audit runs differ")
-    for field in ("dit_ordered", "dit_short_q4", "dit_ordered_mma"):
-        if type(audit[field]) is not bool or audit[field] is not production[field]:
+    for field in ("dit_ordered", "dit_short_q4", "dit_ordered_mma", "dit_layout", "mlp_layout"):
+        if audit.get(field) != production.get(field):
             raise ValueError(f"Production and audit disagree on {field}")
     return identity
 

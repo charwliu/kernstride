@@ -1,5 +1,6 @@
 """Compare official Diffusers (A), decoded KS-Q4 Diffusers (B) and native Metal (C)."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -52,6 +53,41 @@ def digest(x):
     return hashlib.sha256(x.contiguous().view(torch.uint8).numpy()).hexdigest()
 
 
+@contextmanager
+def indexed_tensors(folder):
+    files = json.loads((folder / "model.safetensors.index.json").read_text())["weight_map"]
+    with ExitStack() as stack:
+        tensors = {}
+        for file in sorted(set(files.values())):
+            if Path(file).name != file or not file.endswith(".safetensors"):
+                raise ValueError(f"Invalid shard name {file}")
+            shard = stack.enter_context(safe_open(folder / file, framework="pt"))
+            keys = set(shard.keys())
+            if keys != {k for k, v in files.items() if v == file}:
+                raise ValueError(f"Inconsistent tensor index in {file}")
+            tensors.update(dict.fromkeys(keys, shard))
+        yield tensors
+
+
+def restore_unquantized(part, key, value, source):
+    if value.dtype != source.dtype:
+        raise ValueError(f"Wrong unquantized dtype: {part}/{key}")
+    if part == "vae" and key.endswith(".gamma"):
+        if value.shape != (source.numel(),):
+            raise ValueError(f"Expected flattened VAE parameter: {key}")
+        value = value.reshape_as(source)
+    elif part == "vae" and source.ndim == 4:
+        if value.shape != source.permute(0, 2, 3, 1).shape:
+            raise ValueError(f"Expected OHWI kernel: {key}")
+        # Preserve the CPU convolution order even for 1x1 kernels.
+        value = torch.empty_strided(source.shape, source.stride(), dtype=source.dtype).copy_(
+            value.permute(0, 3, 1, 2))
+    if value.shape != source.shape or not torch.equal(value.contiguous().view(torch.uint8),
+                                                       source.contiguous().view(torch.uint8)):
+        raise ValueError(f"Unquantized tensor differs: {part}/{key}")
+    return value
+
+
 def load_q4(pipe, root, hashes):
     matrices = {}
     for part, expected in (("text_encoder", 334), ("transformer", 225), ("vae", 0)):
@@ -60,61 +96,50 @@ def load_q4(pipe, root, hashes):
         original = module.state_dict()
         names = {packed_name(k): k for k in original}
         state = {}
-        files = json.loads((folder / "model.safetensors.index.json").read_text())["weight_map"]
         config = json.loads((folder / "config.json").read_text()).get("quantization", {})
         if expected and (config["bits"], config["group_size"], config["mode"]) != (4, 64, "affine"):
             raise ValueError(f"Unsupported format in {part}")
         count = 0
-        for file in sorted(set(files.values())):
-            with safe_open(folder / file, framework="pt") as shard:
-                unused = set(shard.keys())
-                if unused != {k for k, v in files.items() if v == file}:
-                    raise ValueError(f"Inconsistent tensor index in {file}")
-                for key in sorted(unused & names.keys()):
-                    name = names[key]
-                    source = original[name]
-                    value = shard.get_tensor(key)
-                    unused.remove(key)
-                    if value.dtype == torch.uint32:
-                        stem = key.removesuffix(".weight")
-                        if not key.endswith(".weight") or config.get(stem) is False:
-                            raise ValueError(key)
-                        scale, bias = stem + ".scales", stem + ".biases"
-                        value = decode(value, shard.get_tensor(scale), shard.get_tensor(bias))
-                        unused.remove(scale)
-                        unused.remove(bias)
-                        path = part + "/" + key
-                        sha = digest(value)
-                        if sha != hashes.get(path):
-                            raise ValueError(f"Metal / Python dequantization mismatch at {path}: {sha}")
-                        # Limit scratch for the 151936-row embedding and output head.
-                        error = energy = 0.
-                        peak = 0.
-                        for x, y in zip(source.split(256), value.split(256)):
-                            delta = x.float() - y.float()
-                            peak = max(peak, delta.abs().max().item())
-                            error += delta.square_().sum(dtype=torch.float64).item()
-                            energy += x.float().square_().sum(dtype=torch.float64).item()
-                        matrices[path] = dict(shape=list(value.shape), sha256=sha, maximum=peak,
-                                              rmse=(error / value.numel()) ** .5,
-                                              relative_l2=(error / max(energy, 1e-30)) ** .5)
-                        count += 1
-                    else:
-                        if part == "vae":
-                            if key.endswith(".gamma"):
-                                value = value.reshape_as(source)
-                            elif value.ndim == 4:
-                                # For 1x1 kernels contiguous() can retain OHWI strides.
-                                # Match the official CPU convolution layout, including singleton axes.
-                                value = torch.empty_strided(source.shape, source.stride(), dtype=source.dtype).copy_(
-                                    value.permute(0, 3, 1, 2))
-                        if not torch.equal(value, source):
-                            raise ValueError(f"Unquantized tensor differs: {part}/{key}")
-                    if value.shape != source.shape or value.dtype != source.dtype:
-                        raise ValueError(f"Shape or dtype mismatch: {part}/{key}")
-                    state[name] = value
-                if unused:
-                    raise ValueError(f"Unused tensors: {unused}")
+        with indexed_tensors(folder) as tensors:
+            unused = set(tensors)
+            for key in sorted(unused & names.keys()):
+                name = names[key]
+                source = original[name]
+                value = tensors[key].get_tensor(key)
+                unused.remove(key)
+                if value.dtype == torch.uint32:
+                    stem = key.removesuffix(".weight")
+                    if not key.endswith(".weight") or config.get(stem) is False:
+                        raise ValueError(key)
+                    scale, bias = stem + ".scales", stem + ".biases"
+                    if scale not in unused or bias not in unused:
+                        raise ValueError(f"Missing coefficients for {key}")
+                    value = decode(value, tensors[scale].get_tensor(scale), tensors[bias].get_tensor(bias))
+                    unused.remove(scale)
+                    unused.remove(bias)
+                    path = part + "/" + key
+                    sha = digest(value)
+                    if sha != hashes.get(path):
+                        raise ValueError(f"Metal / Python dequantization mismatch at {path}: {sha}")
+                    # Limit scratch for the 151936-row embedding and output head.
+                    error = energy = 0.
+                    peak = 0.
+                    for x, y in zip(source.split(256), value.split(256)):
+                        delta = x.float() - y.float()
+                        peak = max(peak, delta.abs().max().item())
+                        error += delta.square_().sum(dtype=torch.float64).item()
+                        energy += x.float().square_().sum(dtype=torch.float64).item()
+                    matrices[path] = dict(shape=list(value.shape), sha256=sha, maximum=peak,
+                                          rmse=(error / value.numel()) ** .5,
+                                          relative_l2=(error / max(energy, 1e-30)) ** .5)
+                    count += 1
+                else:
+                    value = restore_unquantized(part, key, value, source)
+                if value.shape != source.shape or value.dtype != source.dtype:
+                    raise ValueError(f"Shape or dtype mismatch: {part}/{key}")
+                state[name] = value
+            if unused:
+                raise ValueError(f"Unused tensors: {unused}")
         if count != expected:
             raise ValueError(f"{part}: decoded {count}, expected {expected}")
         module.load_state_dict(state, strict=True, assign=True)
@@ -255,6 +280,8 @@ def run(args, tmp):
                         "--output", plain], check=True, env=env | plain_flags, timeout=600)
         production = json.loads((plain / "manifest.json").read_text())
         identity = paired_run(info, production, q4=True)
+        if info["dit_short_q4"] != (mode in ("default", "mma")) or info["dit_ordered"] != (mode != "mpp"):
+            raise ValueError(f"Unexpected Q4 dispatch for {mode}")
         png_bytes(out, 128, 128)
         png_bytes(plain, 128, 128)
         if mode == "default":
@@ -311,9 +338,6 @@ def run(args, tmp):
         }
     vae["pixels"] = dict(fp32_bit_differences=ordered["stages"]["vae.pixels"]["bit_differences"])
     args.report.write_text(json.dumps(result, indent=2, allow_nan=False))
-    if (not manifests["default"]["dit_short_q4"] or manifests["ordered"]["dit_short_q4"]
-            or manifests["mpp"]["dit_ordered"] or manifests["mpp"]["dit_short_q4"]):
-        raise ValueError("Expected distinct vector, reference and MPP target plans")
     for mode in exact_modes:
         measured = result[mode]["implementation"]
         if (not manifests[mode]["dit_ordered"] or len(measured["stages"]) != 693

@@ -12,7 +12,7 @@ import zlib
 
 from image21 import replay
 from image21_benchmark import benchmark, measurements
-from image21_calibration import check_moments, expected_moments
+from image21_calibration import check_moments, dispatch, expected_moments, switches
 from image21_checks import manifest, paired_run, png_bytes, reference_keys, reference_records, schedule
 from image21_layers import checkpoints, keys, run
 
@@ -31,7 +31,9 @@ def fixture():
                 vae_backend="Metal-ordered", width=128, height=128, seed=0, noise="f32",
                 guidance=1, condition_kv="per-branch", color="sRGB", alpha="none", references=[],
                 snapshot_id="a" * 64, sigmas=[1, 0.0199999809, 0], prefix_tokens=[10],
-                condition_tokens=[10], dit_ordered=True, dit_short_q4=False, dit_ordered_mma=False)
+                condition_tokens=[10], dit_ordered=True, dit_short_q4=False, dit_ordered_mma=False,
+                dit_plan_hit=False, dit_replays=1, vae_prefetched_weights=0, vae_prepare_seconds=0,
+                mma_prepare_seconds=0)
 
 
 class ImageChecks(unittest.TestCase):
@@ -72,6 +74,70 @@ class ImageChecks(unittest.TestCase):
                            dict(condition_tokens=[11], prefix_tokens=[11]), dict(bits=8)):
                 with self.subTest(q4=q4, change=change), self.assertRaises(ValueError):
                     paired_run(audit, dict(audit, **change), q4=q4)
+
+    def test_cli_plan_boundaries(self):
+        manifest(dict(fixture(), dit_replays=0), q4=False, direct=True)
+        for change in (dict(dit_plan_hit=True), dict(dit_plan_hit=0), dict(dit_replays=True),
+                       dict(dit_replays=1.0), dict(dit_replays=500), dict(dit_replays=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                manifest(dict(fixture(), **change), q4=False)
+        with self.assertRaises(ValueError):
+            manifest(fixture(), q4=False, direct=True)
+
+    def test_prefetch_and_dispatch(self):
+        info = dict(fixture(), vae_prefetched_weights=37, vae_prepare_seconds=.1,
+                    mma_prepare_seconds=.3, dit_ordered_mma=True)
+        manifest(info, q4=False)
+        manifest(dict(info, dit_layout="dot32-mma-v1", mma_prepare_seconds=0, seconds={"condition": .2}), q4=False)
+        for change in (dict(vae_prefetched_weights=-1), dict(vae_prefetched_weights=0),
+                       dict(vae_prefetched_weights=True), dict(vae_prefetched_weights=1.5),
+                       dict(dit_ordered_mma=False), dict(dit_ordered=False), dict(vae_prepare_seconds=.4)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                manifest(dict(info, **change), q4=False)
+        with self.assertRaises(ValueError):
+            manifest(info, q4=False, prefetch=False)
+        with self.assertRaises(ValueError):
+            manifest(dict(info, vae_backend="CPU-Accelerate-audit"), q4=False, cpu_vae=True)
+        q4 = dict(info, bits=4, group_size=64, weight_format="mlx-affine", dit_short_q4=True)
+        paired_run(q4, q4, q4=True)
+        with self.assertRaises(ValueError):
+            malformed = dict(q4, dit_short_q4=False)
+            paired_run(malformed, malformed, q4=True)
+
+    def test_switch_and_dispatch_mutations(self):
+        def generate(cmd, *, env, **kwargs):
+            folder = cmd[cmd.index("--output") + 1]
+            folder.mkdir()
+            size = int(cmd[cmd.index("--width") + 1])
+            short = size == 128
+            mma = short and env.get("KS_IMAGE_ORDERED_MMA") == "1"
+            prefetch = mma and env.get("KS_IMAGE_COPY_WEIGHTS") != "1" and env.get("KS_IMAGE_VAE_PREFETCH") != "0"
+            info = dict(fixture(), width=size, height=size, sigmas=schedule(size, 2), noise="mt19937_64",
+                        weight_format="mlx-affine", bits=4, group_size=64, dit_ordered=short,
+                        dit_short_q4=short, dit_ordered_mma=mma, vae_prefetched_weights=int(prefetch),
+                        dit_replays=int(env.get("KS_IMAGE_DIRECT") != "1"), step_seconds=[1, 1],
+                        seconds=dict(load=1, condition=1, denoise=3, vae=1, png=0),
+                        metal_sampled_peak_bytes=50, process_footprint_peak_bytes=None,
+                        process_resident_peak_bytes=None)
+            if folder.name == target:
+                info.update(change)
+            (folder / "manifest.json").write_text(json.dumps(info))
+            (folder / "image.png").write_bytes(b"" if target == "empty" else png(size, size))
+
+        with patch("image21_calibration.subprocess.run", generate):
+            for run in (switches, dispatch):
+                target = None
+                with tempfile.TemporaryDirectory() as tmp:
+                    run(Path(tmp), Path(tmp), Path(tmp))
+            for target, change in (("switch-1", dict(dit_replays=False)), ("switch-0", dict(dit_plan_hit=True)),
+                                   ("switch-10", dict(snapshot_id="b"*64)), ("empty", {}),
+                                   ("auto", dict(dit_short_q4=False)), ("dense", dict(seed=2)),
+                                   ("mma", dict(snapshot_id="b"*64)), ("copy", dict(vae_prefetched_weights=0)),
+                                   *((name, dict(vae_prefetched_weights=1))
+                                     for name in ("force-copy", "no-prefetch", "copy-no-prefetch"))):
+                run = switches if target.startswith("switch") else dispatch
+                with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                    run(Path(tmp), Path(tmp), Path(tmp))
 
     def test_first_and_subsequent_steps(self):
         info = dict(seconds=dict(load=0, condition=1, denoise=15, vae=1, png=0), step_seconds=[12, 1, 2],
@@ -172,6 +238,7 @@ class ImageChecks(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         checkpoints(folder, 128, tokens, shard)
 
+    @patch.dict("os.environ", KS_IMAGE_DIRECT="0", KS_IMAGE_CALIBRATE="0")
     def test_replay_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -187,6 +254,11 @@ class ImageChecks(unittest.TestCase):
                 (folder / "manifest.json").write_text(json.dumps(info))
                 replay(original, folder, False)
             check()
+            for flag in ("KS_IMAGE_CALIBRATE", "KS_IMAGE_DIRECT"):
+                with patch.dict("os.environ", {flag: "1"}):
+                    check(dit_replays=0)
+                    with self.assertRaises(ValueError):
+                        check()
             for change in (dict(seed=0), dict(noise="mt19937_64"), dict(sigmas=[1, .5, 0]),
                            dict(snapshot_id="b"*64), dict(condition_tokens=[11], prefix_tokens=[11]),
                            dict(step_seconds=[-1, 1]), dict(vae_tiles=True)):
@@ -212,7 +284,7 @@ class ImageChecks(unittest.TestCase):
             def generate(cmd, **kwargs):
                 dest = Path(cmd[-1])
                 dest.mkdir()
-                info = dict(fixture(), width=1024, height=1024, seed=2026, noise="mt19937_64", sigmas=[1, 0],
+                info = dict(fixture(), width=1024, height=1024, seed=2026, dit_replays=0, noise="mt19937_64", sigmas=[1, 0],
                             snapshot_id=("b" if dest.name in ("after", "ks-q4") else "a") * 64,
                             seconds=dict(load=1, condition=1, denoise=2, vae=1, png=0), step_seconds=[2],
                             metal_sampled_peak_bytes=100, process_footprint_peak_bytes=None,

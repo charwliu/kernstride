@@ -68,7 +68,7 @@ def compare(root, size, snapshots=None):
             report = json.loads((path / "manifest.json").read_text())
             layout = "packed" if mode == "packed" else "original"
             q4 = "weight_format" in report
-            snapshot, prefix = manifest(report, q4=q4, size=size, noise="mt19937_64")
+            snapshot, prefix = manifest(report, q4=q4, size=size, noise="mt19937_64", direct=mode == "direct")
             if snapshots.setdefault(layout, snapshot) != snapshot:
                 raise ValueError(f"Snapshot changed in {path}")
             if layout == "packed" and snapshot == snapshots["original"]:
@@ -79,7 +79,6 @@ def compare(root, size, snapshots=None):
             if common != identity:
                 raise ValueError(f"Different run parameters in {path}")
             if (any(report[k] is not False for k in ("dit_ordered", "dit_ordered_mma", "dit_short_q4"))
-                    or type(report["dit_replays"]) is not int or report["dit_replays"] != int(mode != "direct")
                     or report.get("mlp_layout") != ("panel32-v1" if mode == "packed" else None)):
                 raise ValueError(f"Unexpected execution path in {path}")
             for name, line in checkpoints(path, size, [prefix], shard).items():

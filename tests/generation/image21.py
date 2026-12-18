@@ -1,6 +1,7 @@
 """Run serially against a local Qwen-Image-2.1 snapshot. No Python ML dependencies."""
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import struct
@@ -13,7 +14,10 @@ from image21_checks import check_measurements, manifest, png_bytes
 
 def validate(directory, width, height, channels, steps, *, q4, snapshot=None, **request):
     report = json.loads((directory / "manifest.json").read_text())
-    identity, _ = manifest(report, q4=q4, size=width, height=height, steps=steps,
+    # Unlike the isolated benchmark, this CLI smoke test inherits user switches.
+    direct = any(os.getenv(k) == "1" for k in ("KS_IMAGE_DIRECT", "KS_IMAGE_CALIBRATE"))
+    prefetch = os.getenv("KS_IMAGE_COPY_WEIGHTS") != "1" and os.getenv("KS_IMAGE_VAE_PREFETCH") != "0"
+    identity, _ = manifest(report, q4=q4, size=width, height=height, steps=steps, direct=direct, prefetch=prefetch,
                            rgba=channels == 4, **request)
     if snapshot is not None and identity != snapshot:
         raise ValueError("Snapshot changed during generation")
