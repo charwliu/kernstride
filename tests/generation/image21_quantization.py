@@ -81,6 +81,17 @@ class ImageQuantization(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "snapshot"):
                 statistics([a], "b" * 64)
 
+    def test_final_newline_is_part_of_digest(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "moments.tsv"
+            for ending in ("", "\n"):
+                data = document("proj 1 4" + ending)
+                path.write_text(data)
+                self.assertEqual(statistics([path], SNAPSHOT)["proj"].item(), 2)
+                path.write_text(data[:-1] if ending else data + "\n")
+                with self.assertRaisesRegex(ValueError, "corrupt"):
+                    statistics([path], SNAPSHOT)
+
     def test_integrity_per_file(self):
         with tempfile.TemporaryDirectory() as root:
             a, b = Path(root) / "gen", Path(root) / "edit"

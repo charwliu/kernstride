@@ -26,12 +26,20 @@ def check_stream(text, steps=1, size=128):
                 if type(obj.get(key)) is not int or obj[key] != value:
                     raise ValueError(f"Invalid progress {key}")
         else:
-            images = obj.get("data")
-            if (type(obj.get("created")) is not int or obj["created"] <= 0
-                    or not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict)
-                    or not isinstance(images[0].get("b64_json"), str)):
-                raise ValueError("Invalid image completion")
-            validate_png(base64.b64decode(images[0]["b64_json"], validate=True), size, size)
+            check_image(obj, size)
+
+
+def check_image(obj, size):
+    images = obj.get("data")
+    if (type(obj.get("created")) is not int or obj["created"] <= 0
+            or not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict)
+            or not isinstance(images[0].get("b64_json"), str)):
+        raise ValueError("Invalid image completion")
+    encoded = images[0]["b64_json"]
+    data = base64.b64decode(encoded, validate=True)
+    if base64.b64encode(data).decode() != encoded:
+        raise ValueError("Noncanonical image Base64")
+    validate_png(data, size, size)
 
 
 if __name__ == "__main__":

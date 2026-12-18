@@ -10,6 +10,8 @@ import sys
 import tempfile
 import wave
 
+from speech_checks import records, synthesis, transcript
+
 
 build, base, *custom = (Path(arg).resolve() for arg in sys.argv[1:])
 exe = build / "kernstride"
@@ -70,12 +72,13 @@ def check_speech_cli():
         for speed in ("0.499999999999999999", "2.00000000000000001", "nan", "inf"):
             run("synthesize", "--text", "你好", "--speed", speed, ok=False)
         for speed in ("50e-2", "2.00", "1.999999999999999999", ".50000000000000001"):
-            assert "speech.completed" in run("synthesize", "--text", "你好", "--speed", speed)
+            synthesis(records(run("synthesize", "--text", "你好", "--speed", speed)))
         phrase = "你好，今天的天气很好，我们一起去公园。"
         # --help is a real filename in both option-value positions.
-        run("synthesize", "--text", phrase, "--voice", "", "--reference-text", "", "--output", "--help")
-        assert (Path(directory) / "--help").read_bytes().startswith(b"RIFF")
-        assert "speech.completed" in run("transcribe", "--input", "--help")
+        output = Path(directory) / "--help"
+        result = run("synthesize", "--text", phrase, "--voice", "", "--reference-text", "", "--output", "--help")
+        synthesis(records(result), output=output)
+        transcript(records(run("transcribe", "--input", "--help")), output)
         run("synthesize", "--output", "--help", "--text", "--help", ok=False)  # existing output
         for snapshot in (base, *custom):
             reference = ["--reference-audio", "--help"] if snapshot == base else []
@@ -84,7 +87,7 @@ def check_speech_cli():
                 run("synthesize", "--model", snapshot, "--text", "你好", *reference, "--speed", speed, ok=False)
         result = run("synthesize", "--model", base, "--speed", "0.10e1", "--text", "你好", "--reference-audio", "--help",
                      "--output", "clone.wav", "--reference-text", "")
-        assert json.loads(result)["mode"] == "icl-auto", result
+        synthesis(records(result), output=Path(directory) / "clone.wav", mode="icl-auto", voice="clone")
 
 
 def check_worker_modes(snapshot):

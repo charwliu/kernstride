@@ -554,7 +554,7 @@ add_test(NAME inference-api-unit COMMAND ks_inference_audit)
 
 # Requires an installed zh-CN SpeechTranscriber asset and a local voice.
 add_executable(ks_speech_audit EXCLUDE_FROM_ALL generation/speech.cpp)
-target_link_libraries(ks_speech_audit PRIVATE ks_inference)
+target_link_libraries(ks_speech_audit PRIVATE ks_inference ks_artifact)
 
 add_executable(ks_image21_checkpoint_audit EXCLUDE_FROM_ALL generation/image21_checkpoint.cpp)
 target_link_libraries(ks_image21_checkpoint_audit PRIVATE ks_core)

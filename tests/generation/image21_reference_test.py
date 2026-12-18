@@ -10,10 +10,24 @@ import torch
 
 from image21_checks import read_raw, reference_keys
 from image21_q4_reference import decode, indexed_tensors, restore_unquantized
-from image21_reference import comparison_order, metrics, read_prefix_phase, reference_options
+from image21_reference import check_bf16_dispatch, comparison_order, metrics, read_prefix_phase, reference_options
 
 
 class ReferenceChecks(unittest.TestCase):
+    def test_dispatch_matches_requested_mode(self):
+        for mode in ("off", "all", "dit", "dit_input", "dit_proj", "dit_mlp", "dit_reduce"):
+            ordered = mode == "dit_reduce"
+            info = dict(dit_ordered=ordered, dit_ordered_mma=False)
+            check_bf16_dispatch(info, mode, None, None)
+            for change in (dict(dit_ordered=not ordered), dict(mlp_layout="panel32-v1"),
+                           dict(dit_layout="dot32-mma-v1")):
+                with self.assertRaises(ValueError):
+                    check_bf16_dispatch(dict(info, **change), mode, None, None)
+        with self.assertRaises(ValueError):
+            check_bf16_dispatch(info, "dit_reduce", True, None)
+        with self.assertRaises(ValueError):
+            check_bf16_dispatch(info, "dit_reduce", False, Path("packed"))
+
     def test_ordered_phase(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

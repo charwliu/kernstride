@@ -686,6 +686,15 @@ def reference_options(packed, dot32, bf16_exp, mma):
     return dot32 or "off", bf16_exp, mma
 
 
+def check_bf16_dispatch(info, dot32, mma, packed_model):
+    if info["dit_ordered"] is not (dot32 == "dit_reduce"):
+        raise ValueError("Unexpected BF16 ordered dispatch")
+    if mma is not None and info["dit_ordered_mma"] is not mma:
+        raise ValueError("Unexpected BF16 MMA selection")
+    if "mlp_layout" in info or bool(packed_model) != ("dit_layout" in info):
+        raise ValueError("Unexpected BF16 reference layout")
+
+
 def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=False, metal_vae=False, mma=None, packed_model=None):
     audit_vae = ordered_vae or metal_vae
     noise = torch.randn(1, 64, 64, generator=torch.Generator().manual_seed(42)).bfloat16()
@@ -705,19 +714,13 @@ def compare(cli, model, directory, output, limits, bf16_exp, dot32, ordered_vae=
         plain = {k: v for k, v in env.items() if k not in ("KS_IMAGE_LAYER_AUDIT", "KS_IMAGE_VAE_AUDIT")}
         subprocess.run([*command, "--output", production], check=True, timeout=600, env=plain)
         plain_info = json.loads((production / "manifest.json").read_text())
-        if mma is not None and plain_info["dit_ordered_mma"] != mma:
-            raise ValueError("Unexpected production MMA selection")
-        if packed_model and plain_info.get("dit_layout") != "dot32-mma-v1":
-            raise ValueError("Expected prepacked production weights")
+        check_bf16_dispatch(plain_info, dot32, mma, packed_model)
         backend = plain_info["vae_backend"]
         if backend != "Metal-ordered" or {f.name for f in production.iterdir()} != {"image.png", "manifest.json"}:
             raise ValueError("Expected exact Metal decoding without audit files")
     subprocess.run([*command, "--output", out], check=True, timeout=600, env=env)
     report = json.loads((out / "manifest.json").read_text())
-    if packed_model and (report.get("dit_layout") != "dot32-mma-v1" or report["mma_prepare_seconds"] != 0):
-        raise ValueError("Expected direct mapping of ordered weights")
-    if mma is not None and report["dit_ordered_mma"] != mma:
-        raise ValueError("Unexpected audit MMA selection")
+    check_bf16_dispatch(report, dot32, mma, packed_model)
     if metal_vae:
         paired_run(report, plain_info, q4=False)
         png_bytes(production, 128, 128)

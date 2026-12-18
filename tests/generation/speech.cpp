@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <boost/beast/core/detail/base64.hpp>
+#include <boost/json.hpp>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -16,12 +19,61 @@ T take(Result<T> r) {
     return std::move(*r);
 }
 
+namespace json = boost::json;
+
+uint64_t integer(const json::object& obj, const char* key) {
+    const auto& value = obj.at(key);
+    if (value.is_uint64()) return value.as_uint64();
+    if (value.is_int64() && value.as_int64() >= 0) return value.as_int64();
+    throw std::runtime_error(key);
+}
+
+bool first_audio(const json::object& obj) {
+    if (obj.at("type") != "speech.audio" || obj.at("format") != "pcm_s16le" ||
+        integer(obj, "channels") != 1 || integer(obj, "start_frame") != 0) return false;
+    auto count = integer(obj, "frames"), rate = integer(obj, "sample_rate");
+    const auto& audio = obj.at("audio").as_string();
+    if (!count || count > 4096 || rate < 8000 || rate > 96000 || audio.size() != 4 * ((count * 2 + 2) / 3))
+        return false;
+    namespace b64 = boost::beast::detail::base64;
+    std::string pcm(b64::decoded_size(audio.size()), 0);
+    auto size = b64::decode(pcm.data(), audio.data(), audio.size()).first;
+    if (size != count * 2) return false;
+    std::string encoded(audio.size(), 0);
+    b64::encode(encoded.data(), pcm.data(), size);
+    return encoded == audio;
+}
+
+bool completed_file(const json::object& obj, const fs::path& output, KSAudioFormat format) {
+    return obj.at("type") == "speech.completed" && obj.at("wav").as_string() == output.string() &&
+           !obj.at("voice").as_string().empty() && integer(obj, "channels") == 1 && format.channels == 1 &&
+           integer(obj, "frames") == format.audio_frames && integer(obj, "sample_rate") == format.sample_rate &&
+           fs::file_size(output) == 44 + 2 * format.audio_frames;
+}
+
+void test_records() {
+    json::object obj{{"type", "speech.audio"}, {"format", "pcm_s16le"}, {"channels", 1}, {"frames", 1},
+                     {"start_frame", 0}, {"sample_rate", 24000}, {"audio", "AAA="}};
+    if (!first_audio(obj)) throw std::runtime_error("valid PCM rejected");
+    obj["audio"] = "AAAA";
+    if (first_audio(obj)) throw std::runtime_error("odd PCM accepted");
+    obj["audio"] = "AAA=";
+    obj["type"] = "other";
+    obj["note"] = "speech.audio";
+    if (first_audio(obj) || completed_file({{"type", "other"}, {"note", "speech.completed"}}, {}, {}))
+        throw std::runtime_error("misleading type accepted");
+}
+
 int main(int argc, char** argv) try {
+    test_records();
+    if (argc == 2 && std::string_view(argv[1]) == "--check-records") return 0;
     if (argc != 2) {
         return 2;
     }
     auto model = take(Model::openSpeech(argv[1]));
-    if (!model.descriptor().json.contains("speech.recognize") || model.prepare(ChatRequest::text("test")) ||
+    auto description = json::parse(model.descriptor().json);
+    auto& tasks = description.at("tasks").as_array();
+    if (std::ranges::find(tasks, "speech.recognize") == tasks.end() || model.prepare(ChatRequest::text("test")) ||
         model.prepare(SpeechSynthesisRequest{""}) || model.prepare(SpeechSynthesisRequest{"test", "en-US", "", 3}) ||
         model.prepare(SpeechRecognitionRequest{"/dev/null"})) {
         return 3;
@@ -96,7 +148,7 @@ int main(int argc, char** argv) try {
         return 8;
     }
     auto stream = take(Runtime::begin(q, take(Runtime::admit(q))));
-    if (!take(stream.next()).contains("speech.audio")) {
+    if (!first_audio(json::parse(take(stream.next())).as_object())) {
         return 9;
     }
     stream.cancel();
@@ -131,11 +183,14 @@ int main(int argc, char** argv) try {
         return 16;
     }
     auto gen = take(Runtime::begin(p, take(Runtime::admit(p))));
-    if (!take(gen.next()).contains("speech.completed") || gen.next()) {
+    auto terminal = json::parse(take(gen.next()));
+    auto end = gen.next();
+    if (end || end.error().code != 410) {
         return 11;
     }
     auto locked = take(model.prepare(SpeechRecognitionRequest{output}));
-    if (!locked.audioFormat().audio_frames || locked.estimatedBytes() <= p.estimatedBytes()) {
+    if (!completed_file(terminal.as_object(), output, locked.audioFormat()) ||
+        !locked.audioFormat().audio_frames || locked.estimatedBytes() <= p.estimatedBytes()) {
         return 12;
     }
     std::ofstream(output) << "corrupt";
@@ -143,13 +198,23 @@ int main(int argc, char** argv) try {
         return 13;
     }
     auto asr = take(Runtime::begin(locked, take(Runtime::admit(locked))));
-    std::string line;
-    do {
-        line = take(asr.next());
-    }
-    while (line.contains("speech.segment"));
-    if (!line.contains("speech.completed") || !line.contains("语音识别")) {
-        return 14;
+    auto format = locked.audioFormat();
+    auto duration = (format.audio_frames * 1000000 + format.sample_rate / 2) / format.sample_rate;
+    uint64_t last = 0;
+    json::string transcript;
+    for (;;) {
+        auto record = json::parse(take(asr.next()));
+        auto& obj = record.as_object();
+        if (obj.at("type") == "speech.completed") {
+            auto next = asr.next();
+            if (obj.at("text") != transcript || transcript.find("语音识别") == json::string::npos ||
+                next || next.error().code != 410) return 14;
+            break;
+        }
+        auto start = integer(obj, "start_us"), stop = integer(obj, "end_us");
+        if (obj.at("type") != "speech.segment" || start < last || start > stop || stop > duration) return 14;
+        last = start;
+        transcript += obj.at("text").as_string();
     }
     auto race = take(Runtime::begin(p, take(Runtime::admit(p))));
     auto conflict = race.next();

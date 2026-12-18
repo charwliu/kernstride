@@ -3,14 +3,16 @@ import argparse
 import filecmp
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 
-from image21_checks import SYSTEM_TOKENS, manifest, png_bytes, unique_object
+from image21_checks import SYSTEM_TOKENS, manifest, png_bytes, reference_records, unique_object
 from image21_layers import checkpoints
 
 
@@ -258,6 +260,19 @@ def cpu_vae(build, bf16, root):
             raise ValueError("VAE prefetch changed CPU audit")
 
 
+def check_metal_reference(folder):
+    info = json.loads((folder / "manifest.json").read_text(), object_pairs_hook=unique_object)
+    manifest(info, q4=True, noise="mt19937_64")
+    if not info["dit_ordered"] or info["dit_short_q4"] or info["dit_ordered_mma"] or "mlp_layout" in info:
+        raise ValueError("Expected explicit Q4 ordered reference")
+    png_bytes(folder, 128, 128)
+    raw = (folder / "vae.input.raw").read_bytes()
+    if len(raw) != 8 * 8 * 64 * 4 or not all(math.isfinite(x) for x, in struct.iter_unpack("<f", raw)):
+        raise ValueError("Invalid VAE input")
+    for _ in reference_records(folder, q4=True):
+        pass
+
+
 def layer_audits(build, mlx, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KS_IMAGE_", "KS_VISION_"))}
 
@@ -280,8 +295,7 @@ def layer_audits(build, mlx, root):
                                     KS_IMAGE_DOT32=dot), error=b"KS_IMAGE_VAE_AUDIT")
     metal = run("metal-reference", dict(KS_IMAGE_LAYER_AUDIT="reference", KS_IMAGE_VAE_AUDIT="metal",
                                         KS_IMAGE_DOT32="dit_reduce", KS_IMAGE_BF16_EXP="1"))
-    assert (metal / "vae.input.raw").is_file()
-    assert json.loads((metal / "manifest.json").read_text())["dit_ordered"]
+    check_metal_reference(metal)
 
     for direct in ("0", "1"):
         folder = run("cfg-" + direct, dict(KS_IMAGE_LAYER_AUDIT="1", KS_IMAGE_DIRECT=direct),

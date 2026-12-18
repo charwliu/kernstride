@@ -15,8 +15,10 @@ for i in $(seq 1 1200); do
     kill -0 "$server"
     sleep .1
 done
-python3 - "$KERNSTRIDE_HOST" <<'PYTHON'
+PYTHONPATH="$(dirname "$0")" python3 -B - "$KERNSTRIDE_HOST" <<'PYTHON'
 import base64, http.client, json, struct, sys, zlib
+from image21_checks import unique_object
+from image21_stream import check_image
 def chunk(tag, data):
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) +
@@ -26,7 +28,7 @@ def request(path, data=None, content_type="application/json", timeout=60, header
     body = json.dumps(data) if isinstance(data, dict) else data
     conn.request("GET" if data is None else "POST", "/v1/" + path, body, {"Content-Type": content_type, **(headers or {})})
     response = conn.getresponse()
-    result = response.status, json.load(response)
+    result = response.status, json.load(response, object_pairs_hook=unique_object)
     conn.close()
     return result
 status, models = request("models")
@@ -67,14 +69,11 @@ edit = (field("model", b"qwen-image-2.1") + field("prompt", b"black and white sq
         field("size", b"128x128") + field("steps", b"1") + field("image[]", png) + field("image[]", white))
 status, result = request("images/edits", edit + b"--ks--\r\n", "multipart/form-data; boundary=ks", timeout=300)
 assert status == 200, (status, result)
-output = base64.b64decode(result["data"][0]["b64_json"], validate=True)
-assert output.startswith(png[:8]) and struct.unpack(">II", output[16:24]) == (128, 128)
+check_image(result, 128)
 PYTHON
 phrase=你好，欢迎使用语音识别。
 curl -fsS -F model=apple-speech -F language=zh-cn -F input="$phrase" "$url/audio/speech" >"$work/ref.wav"
 curl -fsS -F model=apple-speech -F language=ZH-cn -F stream=true -F file=@"$work/ref.wav" "$url/audio/transcriptions" >"$work/asr"
-grep -qx 'event: speech.segment' "$work/asr"
-grep -qx 'event: speech.completed' "$work/asr"
 curl -fsS -F model=clone -F input=今天的天气很好。 -F stream=true -F reference_audio=@"$work/ref.wav" \
     -F reference_text="$phrase" "$url/audio/speech" >"$work/clone"
 curl -fsSN -H 'Content-Type: application/json' --data '{"model":"qwen3-tts","input":"你好，欢迎使用本地语音识别与合成服务，今天的天气很好。","voice":"Vivian","stream":true,"response_format":"pcm"}' "$url/audio/speech" >"$work/tts" &
@@ -87,10 +86,7 @@ done
 curl -sS -w '%{http_code}' -o "$work/busy" -H 'X-KernStride-Queue-Ms: 1' -F model=apple-speech -F input="$phrase" "$url/audio/speech" | grep -qx 429
 grep -q 'queue_timeout' "$work/busy"
 wait "$client"
-for mode in clone tts; do
-    grep -qx 'event: speech.audio' "$work/$mode"
-    grep -qx 'event: speech.completed' "$work/$mode"
-done
+python3 -B "$(dirname "$0")/speech_checks.py" "$work"
 "$bin" stop clone
 "$bin" ps --json | plutil -extract media_models.clone.loaded raw - | grep -qx false
 "$bin" load clone

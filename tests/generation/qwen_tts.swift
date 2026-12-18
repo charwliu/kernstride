@@ -36,18 +36,15 @@ struct QwenSpeechAudit {
             _ = try model.resources(.synthesize(text: "hello", locale: "en-US", voice: "Vivian"))
             fatalError("Accepted missing language")
         } catch is InferenceError {}
-        var completed = false
+        var check = SynthesisCheck(mode: "custom_voice", voice: "Vivian")
         for try await event in model.events(.synthesize(text: "你好", locale: "zh-CN", voice: "VIVIAN")) {
-            let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
-            if item["type"] as? String == "speech.completed" {
-                precondition(item["voice"] as? String == "Vivian")
-                completed = true
-            }
+            try check.accept(speechRecord(event))
         }
-        precondition(completed)
+        precondition(check.done)
     }
 
     static func main() async throws {
+        try checkSpeechMutations()
         let argv = CommandLine.arguments
         precondition(argv.count == 4)
         let exe = URL(fileURLWithPath: argv[1])
@@ -65,7 +62,11 @@ struct QwenSpeechAudit {
         let reference = dir.appendingPathComponent("voice.wav")
         let phrase = "你好，欢迎使用语音识别。"
         let target = "今天的天气很好，我们一起去公园。"
-        for try await _ in system.events(.synthesize(text: phrase, output: reference)) {}
+        var referenceCheck = SynthesisCheck(output: reference)
+        for try await event in system.events(.synthesize(text: phrase, output: reference)) {
+            try referenceCheck.accept(speechRecord(event))
+        }
+        precondition(referenceCheck.done)
         let clone = InferenceRequest.cloneVoice(text: target, referenceAudio: reference, referenceText: phrase)
         let invalid: [(KernstrideRuntime, InferenceRequest)] = [
             (system, clone), (custom, clone), (base, .synthesize(text: target)),
@@ -83,32 +84,20 @@ struct QwenSpeechAudit {
         }
         let audio = try base.audioFormat(clone)
         precondition(audio.audio_frames > audio.sample_rate && audio.channels == 1)
-        var frames = 0
-        var ends = 0
+        var pcm = SynthesisCheck(mode: "custom_voice", voice: "vivian", generation: 1)
         for try await event in custom.events(.synthesize(text: target, locale: "ZH-CN", voice: "Vivian")) {
-            let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
-            precondition(item["sample_rate"] as? Int == 24000 && item["channels"] as? Int == 1)
-            if item["type"] as? String == "speech.completed" {
-                precondition(item["frames"] as? Int == frames && item["voice"] as? String == "vivian")
-                ends += 1
-            } else {
-                precondition(item["start_frame"] as? Int == frames && ends == 0)
-                let pcm = Data(base64Encoded: item["audio"] as! String)!
-                precondition(pcm.count / 2 == item["frames"] as? Int)
-                frames += pcm.count / 2
-            }
+            try pcm.accept(speechRecord(event))
         }
-        precondition(ends == 1 && frames > 0)
-        print("CustomVoice PCM frames", frames)
+        precondition(pcm.done)
+        print("CustomVoice PCM frames", pcm.samples.count / 2)
         var repeated = [Data]()
         for n in 2...3 {
             let output = dir.appendingPathComponent("repeat-\(n).wav")
+            var file = SynthesisCheck(mode: "custom_voice", voice: "vivian", output: output, generation: n)
             for try await event in custom.events(.synthesize(text: target, voice: "Vivian", output: output)) {
-                let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
-                precondition(item["worker_generation"] as? Int == n)
-                let bytes = item["device_bytes"] as! Int
-                precondition(bytes > 0 && (item["device_peak_bytes"] as! Int) >= bytes)
+                try file.accept(speechRecord(event))
             }
+            precondition(file.done)
             repeated.append(try Data(contentsOf: output))
         }
         precondition(repeated[0] == repeated[1])
@@ -117,16 +106,13 @@ struct QwenSpeechAudit {
                                            ("icl-auto", "", "zh"), ("icl-auto", "", "zh_CN"),
                                            ("icl-auto", "", "zh-Hans-CN")] {
             let out = dir.appendingPathComponent(mode + "-" + locale + ".wav")
-            var completed = 0
+            var file = SynthesisCheck(mode: mode, voice: "clone", output: out)
             let request = InferenceRequest.cloneVoice(text: target, referenceAudio: reference,
                                                        referenceText: transcript, locale: locale, output: out)
             for try await event in base.events(request) {
-                let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
-                precondition(item["type"] as? String == "speech.completed" && item["mode"] as? String == mode)
-                precondition(item["sample_rate"] as? Int == 24000)
-                completed += 1
+                try file.accept(speechRecord(event))
             }
-            precondition(completed == 1)
+            precondition(file.done)
             if mode == "icl-auto" {
                 let bytes = try Data(contentsOf: out)
                 if let automatic {
@@ -135,13 +121,12 @@ struct QwenSpeechAudit {
                 }
                 automatic = bytes
             }
-            var result = ""
+            var result = TranscriptCheck(duration: (file.samples.count / 2 * 1000000 + file.rate / 2) / file.rate)
             for try await event in system.events(.recognize(audio: out)) {
-                let item = try JSONSerialization.jsonObject(with: event) as! [String:Any]
-                if item["type"] as? String == "speech.completed" { result = item["text"] as! String }
+                try result.accept(speechRecord(event))
             }
-            print(mode, result)
-            precondition(result.filter(\.isLetter) == target.filter(\.isLetter))
+            print(mode, result.text)
+            precondition(result.done && result.text.filter(\.isLetter) == target.filter(\.isLetter))
         }
     }
 }

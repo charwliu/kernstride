@@ -13,9 +13,10 @@ import zlib
 
 from image21 import replay
 from image21_benchmark import benchmark, measurements
-from image21_calibration import check_moments, check_plan, dispatch, expected_moments, expected_plan, switches
+from image21_calibration import (check_metal_reference, check_moments, check_plan, dispatch, expected_moments,
+                                 expected_plan, switches)
 from image21_checks import manifest, paired_run, png_bytes, reference_keys, reference_records, schedule
-from image21_stream import check_stream
+from image21_stream import check_image, check_stream
 from image21_layers import checkpoints, keys, run
 
 
@@ -144,6 +145,43 @@ class ImageChecks(unittest.TestCase):
                 changed[key] = replacement
             with self.assertRaises(ValueError):
                 check(dict(plan, **{part: changed}))
+
+    def test_http_edit(self):
+        raw = png(128, 128)
+        def response(data):
+            return dict(created=1, data=[dict(b64_json=base64.b64encode(data).decode())])
+        check_image(response(raw), 128)
+        extra_padding = response(raw)
+        extra_padding["data"][0]["b64_json"] += "===="
+        with self.assertRaises(ValueError):
+            check_image(extra_padding, 128)
+        for data in (raw[:24], raw[:-1], raw + b"x", png(64, 128)):
+            with self.assertRaises(ValueError):
+                check_image(response(data), 128)
+        with self.assertRaises(ValueError):
+            check_image(dict(response(raw), data=response(raw)["data"] * 2), 128)
+
+    @patch("image21_calibration.reference_records", return_value=())
+    def test_metal_reference(self, records):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            info = dict(fixture(), noise="mt19937_64", weight_format="mlx-affine", bits=4,
+                        group_size=64, dit_ordered=True)
+            (folder / "image.png").write_bytes(png(128, 128))
+            def check(data, **change):
+                (folder / "manifest.json").write_text(json.dumps(dict(info, **change)))
+                (folder / "vae.input.raw").write_bytes(data)
+                check_metal_reference(folder)
+            raw = bytes(8 * 8 * 64 * 4)
+            check(raw)
+            records.assert_called_once_with(folder, q4=True)
+            for data in (b"", raw[:-4], raw + b"x", struct.pack("<f", float("inf")) + raw[4:]):
+                with self.assertRaises(ValueError):
+                    check(data)
+            for change in (dict(dit_ordered="false"), dict(dit_ordered=False), dict(dit_short_q4=True),
+                           dict(vae_tiles=1), dict(dit_replays=0)):
+                with self.assertRaises(ValueError):
+                    check(raw, **change)
 
     def test_http_events(self):
         image = base64.b64encode(png(128, 128)).decode()

@@ -10,6 +10,6 @@ case $# in
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/ks-speech-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-swiftc -I swift swift/Inference.swift swift/Image.swift "tests/generation/$audit.swift" \
+swiftc -I swift swift/Inference.swift swift/Image.swift tests/generation/SpeechChecks.swift "tests/generation/$audit.swift" \
     -L"$build" -lks_inference -Xlinker -rpath -Xlinker "$build" -o "$work/audit"
 "$work/audit" "$build/kernstride" "$@"
