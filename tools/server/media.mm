@@ -311,12 +311,18 @@ namespace {
         auto cursor = [track makeSampleCursorWithPresentationTimeStamp:kCMTimeZero];
         ensure(cursor != nil, "Video has no sample cursor");
         const auto bytes = std::filesystem::file_size(path.fileSystemRepresentation);
-        std::vector<std::pair<CMTime, size_t>> samples;
+        struct Sample {
+            CMTime pts;
+            size_t source, segment;
+        };
+        auto segments = track.segments;
+        std::vector<Sample> samples;
+        std::vector<CMTime> sourceTimes;
+        CMTime tail = kCMTimeInvalid;
         std::vector<CMTime> sync;
-        size_t count = 0;
         do {
             auto t = cursor.presentationTimeStamp;
-            if (++count > 72000)
+            if (sourceTimes.size() >= 72000)
                 throw MediaLimit{};
             ensure(CMTIME_IS_NUMERIC(t), "Invalid video time");
             // A fast-start movie can retain a complete sample table after
@@ -328,7 +334,10 @@ namespace {
                            uint64_t(range.length) <= bytes - uint64_t(range.offset),
                        "Truncated video sample");
             }
-            for (AVAssetTrackSegment* segment in track.segments) {
+            sourceTimes.push_back(t);
+            tail = cursor.currentSampleDuration;
+            for (NSUInteger index = 0; index < segments.count; ++index) {
+                AVAssetTrackSegment* segment = segments[index];
                 const auto mapping = segment.timeMapping;
                 if (segment.empty || !CMTimeRangeContainsTime(mapping.source, t))
                     continue;
@@ -342,32 +351,57 @@ namespace {
                 if (micros(pts) >= start && micros(pts) < end) {
                     if (samples.size() >= 72000)
                         throw MediaLimit{};
-                    samples.emplace_back(pts, count - 1);
+                    samples.push_back({pts, sourceTimes.size() - 1, index});
                 }
             }
         }
         while ([cursor stepInPresentationOrderByCount:1] == 1);
         std::stable_sort(samples.begin(), samples.end(),
-                         [](auto a, auto b) { return CMTimeCompare(a.first, b.first) < 0; });
+                         [](auto a, auto b) { return CMTimeCompare(a.pts, b.pts) < 0; });
         ensure(!samples.empty(), "Empty video interval");
         std::vector<int64_t> pts;
         for (auto& sample : samples)
-            pts.push_back(micros(sample.first));
+            pts.push_back(micros(sample.pts));
         const auto slots = ks::video_slots(pts, end - start, paired, 33554432ull / (uint64_t(w) * h));
         const unsigned frames = unsigned(slots.size());
         if (uint64_t(w) * h * ((frames + 1) & ~1u) > 67108864)
             throw MediaLimit{};
+        // A retimed boundary can round down to the preceding source frame.
+        // Composition generators can still report the requested time in that case.
+        // Seek inside the sample, independently of interval and slot selection.
+        auto seekTime = [&](const Sample& sample) {
+            auto mapping = segments[sample.segment].timeMapping;
+            if (CMTimeCompare(mapping.source.duration, mapping.target.duration) == 0)
+                return sample.pts;
+            auto first = sourceTimes[sample.source];
+            auto stop = CMTimeRangeGetEnd(mapping.source);
+            if (sample.source + 1 < sourceTimes.size())
+                stop = CMTimeMinimum(stop, sourceTimes[sample.source + 1]);
+            else if (CMTIME_IS_NUMERIC(tail) && tail.value > 0)
+                stop = CMTimeMinimum(stop, CMTimeAdd(first, tail));
+            ensure(CMTimeCompare(first, stop) < 0, "Empty video sample");
+            auto mid = CMTimeAdd(first, CMTimeMultiplyByRatio(CMTimeSubtract(stop, first), 1, 2));
+            auto seek = CMTimeMapTimeFromRangeToRange(mid, mapping.source, mapping.target);
+            auto back = CMTimeMapTimeFromRangeToRange(seek, mapping.target, mapping.source);
+            ensure(CMTimeRangeContainsTime(mapping.target, seek) && CMTIME_IS_NUMERIC(back) &&
+                       CMTimeCompare(first, back) <= 0 && CMTimeCompare(back, stop) < 0,
+                   "Invalid video sample mapping");
+            return seek;
+        };
+        std::vector<CMTime> seeks;
         // Select only the sync intervals containing requested frames. Preserve
         // presentation times across gaps so the exact-time check remains valid.
         const auto earlier = [](CMTime a, CMTime b) { return CMTimeCompare(a, b) < 0; };
         std::sort(sync.begin(), sync.end(), earlier);
         std::vector<CMTimeRange> ranges;
         for (auto slot : slots) {
-            auto t = samples[slot].first;
+            auto t = samples[slot].pts;
             auto next = std::upper_bound(sync.begin(), sync.end(), t, earlier);
             auto begin = next == sync.begin() ? track.timeRange.start : *std::prev(next);
             auto stop = next == sync.end() ? CMTimeRangeGetEnd(track.timeRange) : *next;
-            ensure(!earlier(t, begin) && earlier(t, stop), "Invalid sync interval");
+            auto seek = seekTime(samples[slot]);
+            ensure(!earlier(t, begin) && !earlier(seek, t) && earlier(seek, stop), "Invalid sync interval");
+            seeks.push_back(seek);
             if (ranges.empty() || earlier(CMTimeRangeGetEnd(ranges.back()), begin)) {
                 ranges.push_back(CMTimeRangeFromTimeToTime(begin, stop));
             } else {
@@ -399,15 +433,16 @@ namespace {
         auto converter = decode ? std::make_unique<Converter>() : nullptr;
         std::shared_ptr<Frame> previous, current;
         for (unsigned i = 0; i < frames; ++i) {
-            auto t = samples[slots[i]].first;
+            auto t = seeks[i];
             if (decode) {
                 if (!i || slots[i] != slots[i - 1]) {
                     CMTime actual;
                     std::unique_ptr<CGImage, decltype(&CGImageRelease)> img(
                         [gen copyCGImageAtTime:t actualTime:&actual error:nil], CGImageRelease);
                     if (img && std::getenv("KS_VISION_AUDIT"))
-                        fprintf(stderr, "video raster=%zux%zu pts_us=%lld\n", CGImageGetWidth(img.get()),
-                                CGImageGetHeight(img.get()), (long long)micros(actual));
+                        fprintf(stderr, "video raster=%zux%zu pts_us=%lld seek_us=%lld\n", CGImageGetWidth(img.get()),
+                                CGImageGetHeight(img.get()), (long long)micros(samples[slots[i]].pts),
+                                (long long)micros(actual));
                     ensure(img && CMTimeCompare(actual, t) == 0, "Sample time mismatch");
                     current = converter->raster(img.get(), w, h, unscaled, orthogonal ? nullptr : &drawing);
                 }
@@ -421,10 +456,10 @@ namespace {
         }
         printf("[%u,%u,[", w, h);
         for (unsigned i = 0; i < frames; ++i)
-            printf("%s%lld", i ? "," : "", static_cast<long long>(micros(samples[slots[i]].first)));
+            printf("%s%lld", i ? "," : "", static_cast<long long>(micros(samples[slots[i]].pts)));
         printf("],%s,[", slots.size() > samples.size() ? "true" : "false");
         for (unsigned i = 0; i < frames; ++i)
-            printf("%s%zu", i ? "," : "", samples[slots[i]].second);
+            printf("%s%zu", i ? "," : "", samples[slots[i]].source);
         printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\",%zu]\n", track.trackID, t.a, t.b, t.c, t.d,
                t.tx, t.ty, static_cast<long long>(start), static_cast<long long>(end),
                hdr ? "hdr-to-sdr-v1" : "sdr-v1", samples.size());

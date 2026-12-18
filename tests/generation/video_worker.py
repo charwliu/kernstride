@@ -91,6 +91,31 @@ def check_edits(base):
         write(version, [(1500, -1, 0), play])
         plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
         assert (plan[4], plan[2]) == probe(clip, True) == ([0, 1, 2], [1500000, 2000000, 2500000])
+    # The generator may echo an exact request time yet return the preceding
+    # picture. Compare every BF16 plane with the same unedited coded sample.
+    baseline = json.loads(run(exe, "--media-worker", "decode", original, *args[1:], "4", "4").stdout)
+    assert baseline[4] == list(range(6))
+    planes = decoded_planes(original, baseline[4])
+    assert len(set(planes)) == 6
+
+    def check_pixels(name, entries, begin=0, end=-1, mode="paired"):
+        write(0, entries)
+        path = base / f"{name}.mp4"
+        clip.rename(path)
+        request = [path, "video", str(begin), str(end), mode]
+        slots, times = probe(path, mode == "paired", begin, None if end == -1 else end)
+        plan = json.loads(run(exe, "--media-worker", "probe", *request).stdout)
+        assert (plan[4], plan[2]) == (slots, times)
+        assert json.loads(run(exe, "--media-worker", "decode", *request, "4", "4").stdout) == plan
+        expected = [planes[i] for i in slots + slots[-1:]*(len(slots) % 2)]
+        assert decoded_planes(path, slots) == expected, (name, slots, times)
+
+    for rate in (1.5, 3, 6, 9, 24, 30, 60, 240):
+        length = int(3000 / rate)
+        check_pixels(f"rate-{rate}", [(length, first, int(rate*65536)), (3000-length, -1, 65536)])
+    check_pixels("single", [(1000, first, 3*65536), (2000, -1, 65536)], 333333, 333334)
+    check_pixels("partial", [(334, first, 3*65536), (2666, first, 32768)], mode="auto")
+    check_pixels("slow", [(3000, first, 49152)], mode="auto")
     # Slowing the first three raw frames produces a valid 1 Hz fixture.
     write(1, [(3000, first, 32768)])
     run("ffmpeg", "-loglevel", "error", "-i", original, "-frames:v", "3", "-fps_mode", "passthrough",

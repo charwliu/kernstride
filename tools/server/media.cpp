@@ -239,6 +239,7 @@ namespace {
         }
         PreviewLease(const PreviewLease&) = delete;
     };
+    constexpr auto video_version = "patch-v5";
     const S& decoder_identity() {
         static const S value = [] {
             struct utsname info{};
@@ -444,7 +445,7 @@ void Media::Job::render(A& segments) const {
     const auto& file = args[2];
     const bool video = args[3] == "video";
     const auto start = std::stoll(args[4]), end = std::stoll(args[5]);
-    const auto decoder = video ? sha(serialize(A{decoder_identity(), plan.at(9)})) : decoder_identity();
+    const auto decoder = video ? sha(serialize(A{video_version, decoder_identity(), plan.at(9)})) : decoder_identity();
     // The Qwen4 template wraps a single video pad. The processor replaces
     // only that pad with timestamped, individually wrapped temporal groups.
     if (video) {
@@ -526,7 +527,7 @@ void Media::clear() {
 namespace {
     S mapping_key(const Media::Job& job, const S& scope) {
         const bool video = job.args[3] == "video";
-        const S version = video ? "patch-v4" : image_grid::version;
+        const S version = video ? video_version : image_grid::version;
         auto raster = job.plan;
         // Keep actual sample times, frame indices, track and transform. Only the
         // requested interval and its total frame count are redundant after selection.
