@@ -217,6 +217,15 @@ inline bool foundation_bound_supported(const engine::json::Number& number, bool 
     return same_json_value(Json(number), Json(engine::json::Number{serialize(V(decimal))}));
 }
 
+inline bool foundation_length_supported(const engine::json::Value& value) {
+    const auto* number = std::get_if<engine::json::Number>(&value.data);
+    if (!number) return false;
+    const auto begin = number->text.data(), end = begin + number->text.size();
+    int64_t length;
+    const auto parsed = std::from_chars(begin, end, length);
+    return parsed.ec == std::errc{} && parsed.ptr == end && length >= 0;
+}
+
 inline void project_foundation_types(engine::json::Value::Object& schema) {
     using Json = engine::json::Value;
     auto type = schema.find("type");
@@ -340,6 +349,15 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
                 object->erase(bound);
                 needs_inline = true;
             }
+        }
+    }
+
+    for (auto key : {"minItems", "maxItems"}) {
+        if (auto bound = object->find(key); bound != object->end() && !foundation_length_supported(bound->second)) {
+            // The SDK uses a signed length and may coerce decimal spellings
+            // to integers. Only native validation can see the original literal.
+            object->erase(bound);
+            needs_inline = true;
         }
     }
 

@@ -285,7 +285,13 @@ func foundationProjectionConstraints() throws {
         #"{"type":"number","maximum":9007199254740993}"#,
         #"{"type":"number","minimum":1.000000000000000000001}"#
     ]
-    for rule in rules {
+    let lengths = ["minItems","maxItems"].flatMap { key in
+        ["9223372036854775808","18446744073709551615","18446744073709551616",
+         "2.0","2e0","-1","-0.0","null"].map { literal in
+            #"{"type":"array","items":{"type":"integer"},""# + key + #"":"# + literal + "}"
+        }
+    }
+    for rule in rules + lengths {
         let original = #"{"type":"object","properties":{"x":"# + rule + #"},"required":["x"],"additionalProperties":false}"#
         let bytes = Data(original.utf8)
         let parameters = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:bytes)
@@ -309,6 +315,12 @@ func foundationProjectionConstraints() throws {
         if rule.contains("enum") && !wire.contains("\"enum\"") {
             throw InferenceError("Original enum not passed to the native request")
         }
+        for key in ["minItems","maxItems"] where rule.contains(key) {
+            guard let originalBound = rule.split(separator:":").last?.dropLast(),
+                  wire.contains("\"\(key)\":\(originalBound)") else {
+                throw InferenceError("Original array length spelling lost")
+            }
+        }
     }
     let data = Data(#"{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","enum":["a","b"]}}}"#.utf8)
     let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data)
@@ -324,6 +336,9 @@ func foundationProjectionConstraints() throws {
         (#"{"type":"object","properties":{},"additionalProperties":{"type":"string"}}"#, #""additionalProperties":{"type":"string"}"#),
         (#"{"type":"string","const":"yes"}"#, #""const":"yes""#),
         (#"{"anyOf":[{"type":"integer"},{"type":"string"}]}"#, #""anyOf""#),
+        (#"{"type":"array","items":{"type":"integer"},"minItems":9007199254740993}"#, #""minItems":9007199254740993"#),
+        (#"{"type":"array","items":{"type":"integer"},"maxItems":9223372036854775807}"#, #""maxItems":9223372036854775807"#),
+        (#"{"type":"array","items":{"type":"integer"},"minItems":-0}"#, #""minItems":0"#),
     ] {
         let source = Data((#"{"type":"object","additionalProperties":false,"properties":{"x":"# + rule + #"}}"#).utf8)
         let parameters = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:source)

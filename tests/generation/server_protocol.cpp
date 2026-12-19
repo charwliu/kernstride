@@ -2959,6 +2959,46 @@ int main(int argc, char** argv) {
                   "reject conflicting type and const at original schema preparation");
         }
     }
+    {
+        auto prepare = [](const S& bounds) {
+            const S schema = R"({"type":"object","properties":{"x":{"type":"array","items":{"type":"integer"},)"s +
+                             bounds + R"(}},"required":["x"],"additionalProperties":false})";
+            O input{{"model", "fixture"}, {"input", "hi"},
+                    {"tools", A{O{{"type", "function"}, {"name", "f"}, {"strict", false}, {"parameters", schema}}}}};
+            const auto* wire = ks_foundation_request_json(serialize(input).c_str(), "kernstrideDispatchCredential");
+            check(bool(wire), "encode original array length schema");
+            return Request(Request::parse_body(wire, "original schema"), false, false);
+        };
+        auto valid_array = [](const Request& request, S value) {
+            return request.calls("<tool_call><function=f><parameter=x>" + value + "</parameter></function></tool_call>").size() == 1;
+        };
+        for (const S key : {"minItems", "maxItems"}) {
+            const S prefix = "\"" + key + "\":";
+            auto zero = prepare(prefix + "-0");
+            check(valid_array(zero, "[]"), "negative zero length is zero");
+            for (const S literal : {"9223372036854775808", "18446744073709551615"}) {
+                auto request = prepare(prefix + literal);
+                if (key == "minItems") {
+                    rejects([&] { valid_array(request, "[1]"); });
+                } else {
+                    check(valid_array(request, "[1]"), "unsigned maximum must admit a short array");
+                }
+            }
+            for (const S invalid : {"2.0", "2e0", "-1", "-0.0", "null", "18446744073709551616"}) {
+                try {
+                    prepare(prefix + invalid);
+                    check(false, "Accepted invalid length literal");
+                } catch (const Error& e) {
+                    check(e.status == 400 && e.param == "tools[0].parameters.properties.x." + key,
+                          "array length error must identify the original bound");
+                }
+            }
+        }
+        rejects([&] { prepare(R"("minItems":18446744073709551615,"maxItems":9223372036854775808)"); });
+        auto exact = prepare(R"("maxItems":2)");
+        check(valid_array(exact, "[1,2]"), "maximum array length is inclusive");
+        rejects([&] { valid_array(exact, "[1,2,3]"); });
+    }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
     auto repaired = collect(r, missing).at("output").at(0).as_object();
