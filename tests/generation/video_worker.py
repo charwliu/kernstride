@@ -335,6 +335,18 @@ def check_scaled_prores(base, codes, gray, clean):
           ((936, 4, -4, -4, 1, 4), (937, 1, 1, 1, 8, 4), (933, 4, 4, 4, 2, 1)),
           ((940, 4, -4, -4, 1, 2), (936, 4, -4, -4, 2, 1), (940, 4, -4, -4, 1, 8)))
     fixtures.extend(("prores_aw", 1, scale, patterns, None, True) for scale in (4, 8) for patterns in lt)
+    # Set only the output matrix. FFmpeg converts the input to BT.709
+    # before encoding, creating half-code means on near-white tiles.
+    tagged_start = len(fixtures)
+    stripes = ((937, 4, -4, -4, 2, 8), (937, 4, -4, -4, 2, 1), (940, 2, -2, -2, 1, 1))
+    chroma = tuple((933, 0, 4, 0, 1, h) for h in (1, 2, 4))
+    for encoder in ("prores_aw", "prores_videotoolbox"):
+        for profile in (1, 2):
+            for scale in (4, 8):
+                fixtures.append((encoder, profile, scale, stripes, None, True))
+                fixtures.append((encoder, profile, scale, chroma, None, False))
+    fixtures.append(("prores_videotoolbox", 1, 8,
+                     ((938, 4, 4, 4, 8, 1), (938, 4, -4, -4, 2, 2), (937, 4, -4, -4, 2, 8)), None, True))
     for case, (encoder, profile, scale, patterns, opacity, constant_tint) in enumerate(fixtures):
         sx = 2 if profile < 4 else 1
         fmt = "yuv422p10le" if sx == 2 else "yuv444p10le" if opacity is None else "yuva444p10le"
@@ -359,6 +371,8 @@ def check_scaled_prores(base, codes, gray, clean):
                     np.where(mask, opacity, 1023).astype("<u2").tofile(raw)
             raw.seek(0)
             options = ["-qscale:v", "1", "-quant_mat", "default"] if encoder == "prores_ks" else []
+            if case >= tagged_start:
+                options.extend(["-colorspace", "bt709", "-movflags", "write_colr"])
             if sx == 1:
                 options.extend(["-alpha_bits", "0" if opacity is None else "16"])
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}",

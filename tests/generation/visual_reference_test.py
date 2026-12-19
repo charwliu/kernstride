@@ -1234,6 +1234,74 @@ class VisualReferenceTests(unittest.TestCase):
                     self.assertNotIn("-colorspace", args)
                     self.assertNotIn("-movflags", args)
 
+    def test_prores_dc_prefix_sign_reset_chroma_weights_and_partial_row(self):
+        from visual_prores import DC_UNIT, block_means, dc_values
+
+        # First DC is +1, followed by -1, zero (resets sign), then -1.
+        y = int("100010" "1001" "10" "010" "0", 2).to_bytes(2, "big")
+        cb = int("100011" "1010" "000000", 2).to_bytes(2, "big")
+        self.assertEqual(dc_values(y, 4), [1, 0, 0, -1])
+        self.assertEqual(dc_values(cb, 2), [-2, -1])
+        header = bytearray(156)
+        struct.pack_into(">4sH", header, 4, b"icpf", 148)
+        struct.pack_into(">HH", header, 16, 16, 12)
+        header[20], header[27], header[28], header[92] = 128, 3, 4, 5
+        payload = struct.pack(">BBHH", 48, 3, len(y), len(cb))+y+cb
+        pic = struct.pack(">BIHBH", 64, 10+len(payload), 1, 48, len(payload))
+        packet = header+pic+payload
+        struct.pack_into(">I", packet, 0, len(packet))
+        dc = block_means(packet, 16, 12)
+        np.testing.assert_array_equal(dc[:, 0].astype(int)-512*DC_UNIT, [[12, 0, -30, 0], [0, -12, -15, 0]])
+        for damaged in (packet[:-1], packet[:164], packet[:168]+bytes([255, 255])+packet[170:]):
+            with self.assertRaises(ValueError):
+                block_means(damaged, 16, 12)
+        for prefix in (bytes(1), bytes(5)+b"\x80", b"\x01"):
+            with self.assertRaises(ValueError):
+                dc_values(prefix, 1)
+
+    def test_prores_dc_keeps_distinct_swatches_and_chroma_guards(self):
+        # Identical rounded samples can originate from different DC values.
+        raw = np.full(48*8*2, 512, dtype="<u2")
+        dc = np.arange(12, dtype="<u2").reshape(1, 3, 4)
+        values, _, _ = next(audit.prores_blocks(raw, 48, 8, 2, (0, 0, 48, 8), dc))
+        self.assertEqual(len(np.unique(values[:, :512], axis=0)), 1)
+        self.assertEqual(len(np.unique(values, axis=0)), 3)
+        np.testing.assert_array_equal(values[:, 512:], [[0, 1, 2, 2, 6, 3, 3, 7],
+                                                        [4, 5, 2, 6, 10, 3, 7, 11],
+                                                        [8, 9, 6, 10, 10, 7, 11, 11]])
+        page = np.resize(values[:, 512:], (24, 9, 8))
+        means = audit.page_means(page)
+        np.testing.assert_array_equal(means[2:4], [0, 1])
+        np.testing.assert_array_equal(means[24*56:24*56+6], [2, 2, 6, 2, 6, 10])
+        np.testing.assert_array_equal(means[24*84:24*84+6], [3, 3, 7, 3, 7, 11])
+
+    def test_prores_flat_half_code_requires_matching_dc_and_samples(self):
+        blocks = np.full((24*56*2, 64), 934, dtype="<u2")
+        means = np.full(len(blocks), 934*audit.DC_UNIT, dtype="<u2")
+        means[:3] -= audit.DC_UNIT//2
+        proposed, rows = audit.prores_lt_candidates(blocks, means)
+        np.testing.assert_array_equal(rows, [0, 1, 2])
+        self.assertEqual(proposed[0][0].mean(), 933.5)
+        wrong = means.copy()
+        wrong[1] += 1
+        pixels = blocks.copy()
+        pixels[2, 0] -= 1
+        with (patch.object(audit.subprocess, "run"),
+              patch.object(audit.subprocess, "check_output", return_value=audit.prores_bytes(pixels, 2)*4),
+              patch.object(audit, "decoded_means", return_value=[wrong]*4)):
+            data = audit.verified_prores_page(blocks.copy(), 2, [], Path("."), means=means)
+        tiles = audit.prores_tiles(np.frombuffer(data, "<u2"), 2)
+        np.testing.assert_array_equal(tiles[0], proposed[0][0])
+        np.testing.assert_array_equal(tiles[1:], blocks[1:])
+
+    def test_prores_quarter_code_keeps_integer_and_half_code_candidates(self):
+        samples = np.array([[936, 930]*32], dtype="<u2")
+        means = np.array([int(932.75*audit.DC_UNIT)], dtype="<u2")
+        pages, rows = audit.prores_lt_candidates(samples, means)
+        np.testing.assert_array_equal(rows, [0])
+        np.testing.assert_array_equal(pages[3][0], [937, 929]*32)
+        np.testing.assert_array_equal(pages[7][0], [936, 929]*32)
+
     def test_prores_lt_reconstructs_attenuated_and_inverted_samples(self):
         row, col = np.indices((8, 8))
         sign = 1-2*((row+col//2) % 2)

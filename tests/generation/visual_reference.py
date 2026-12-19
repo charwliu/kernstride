@@ -16,7 +16,8 @@ import zlib
 
 import numpy as np
 from visual_edits import prores_matrix
-from visual_sampling import display_geometry, probe_data, probe_plan
+from visual_prores import DC_UNIT, block_means
+from visual_sampling import display_geometry, ffprobe, probe_data, probe_plan
 
 CASES = ("image", "video", "paired", "frames")
 STAGES = ("patches", "features", "logits")
@@ -539,7 +540,7 @@ def chroma_tiles(page, sx, sy):
         yield component[:, :, rows, :][:, :, :, cols].transpose(0, 2, 1, 3).tobytes()
 
 
-def prores_blocks(raw, width, height, sx, bounds):
+def prores_blocks(raw, width, height, sx, bounds, means=None):
     """Keep complete coded DCT blocks, including positions outside the crop."""
     x0, y0, cols, rows = bounds
     span = 8*sx
@@ -553,6 +554,9 @@ def prores_blocks(raw, width, height, sx, bounds):
     window = np.lib.stride_tricks.sliding_window_view
     y_blocks = window(luma, (8, span))[::8, ::span]
     c_blocks = window(chroma, (8, 8+2*guard), axis=(1, 2))[:, ::8, ::8].transpose(1, 2, 0, 3, 4)
+    if means is not None:
+        uv = np.pad(means[..., 2:], ((0, 0), (1, 1), (0, 0)), mode="edge")
+        means = np.concatenate((means[..., :2], window(uv, 3, axis=1).reshape(*means.shape[:2], 6)), axis=2)
     x = np.arange(x0, x0+cols)
     left, right = x0//span, (x0+cols-1)//span+1
     stride = max(1, 131072//cols)
@@ -562,6 +566,8 @@ def prores_blocks(raw, width, height, sx, bounds):
         count = (end-top)*(right-left)
         values = np.column_stack([blocks[top:end, left:right].reshape(count, -1)
                                   for blocks in (y_blocks, c_blocks)])
+        if means is not None:
+            values = np.column_stack((values, means[top:end, left:right].reshape(count, 8)))
         y = np.arange(start, stop)[:, None]
         inverse = (y//8-top)*(right-left) + x//span-left
         yield values, inverse, (y % 8)*span + x % span
@@ -701,6 +707,8 @@ def calibration_data(clip, count, temp, *, probe=None):
     if len(formats) != 1 and not jpeg:
         return fallback
     sx, sy = (2, 2) if jpeg else layouts[fmt]
+    encoder = prores_encoder(clip, stream, sources) if prores else None
+    recover_dc = encoder and encoder[1] in ("1", "2") and "prores_packets" in stream
     block_width = 8*sx if prores else 0
     phases = 8*block_width if prores else 4
     ten_bit = fmt.endswith("10le")
@@ -742,7 +750,13 @@ def calibration_data(clip, count, temp, *, probe=None):
                 plane = np.empty((rows, cols), dtype=index_dtype)
                 row = 0
                 bounds = x0, y0, cols, rows
-                strips = (prores_blocks(raw, width, height, sx, bounds) if prores else
+                means = None
+                if recover_dc:
+                    pos, size = stream["prores_packets"][i]
+                    with Path(clip).open("rb") as file:
+                        file.seek(pos)
+                        means = block_means(file.read(size), width, height)
+                strips = (prores_blocks(raw, width, height, sx, bounds, means) if prores else
                           calibration_blocks(raw, width, height, sx, sy, bounds))
                 for values, inverse, phase in strips:
                     blocks.append(values)
@@ -776,19 +790,18 @@ def calibration_data(clip, count, temp, *, probe=None):
     tags.extend(color_tags(space, transfer, primaries, location))
     if prores:
         ramp = temp / "ramp.mov"
-        encoder = prores_encoder(clip, stream, sources)
         prores_ramp(ramp, codes, sx, tags, alpha is not None, encoder=encoder)
         if encoder and encoder[0] == "prores_aw" and encoder[1] in ("0", "1", "2"):
             # Low-rate re-encoding can discard an entire alternating block.
             # Keep the matching encoder on ties, including exact round trips.
-            error = prores_422_error(ramp, codes)
+            error = prores_422_error(ramp, codes[..., :512])
             if error.any():
                 alternate = temp / "alternate.mov"
                 # Standard already preserves fine detail. If a block changes,
                 # avoid a second rate-controlled quantization of its texture.
                 fallback_encoder = None if encoder[1] == "2" else ("prores_videotoolbox", encoder[1])
-                prores_ramp(alternate, codes, sx, tags, False, encoder=fallback_encoder)
-                better = prores_422_error(alternate, codes) < error
+                prores_ramp(alternate, codes[..., :512], sx, tags, False, encoder=fallback_encoder)
+                better = prores_422_error(alternate, codes[..., :512]) < error
                 if better.any():
                     ramp = ProResRamps(ramp, alternate, better)
         return (ramp, pages+int(alpha is not None), [(planes[i], local) for i in sources],
@@ -924,10 +937,13 @@ def prores_patterns():
     return (axis[:, None, :, None]*axis[None, :, None, :]).reshape(16, 64)[1:]
 
 
-def prores_lt_candidates(samples):
-    """LT quantization can reverse signs or collapse two levels to a smaller pair."""
+def prores_lt_candidates(samples, means=None):
+    """Quantization can erase the alternating pattern or reverse some signs."""
     span = np.ptp(samples, axis=1)
-    rows = np.flatnonzero((span > 0) & (span <= 16))
+    half = np.zeros(len(samples), bool)
+    if means is not None:
+        half = abs(means.astype(int) % DC_UNIT-DC_UNIT//2) <= DC_UNIT//4
+    rows = np.flatnonzero(((span > 0) | half) & (span <= 16))
     if not len(rows):
         return (), rows
     blocks = samples[rows].astype(np.int32)
@@ -935,18 +951,30 @@ def prores_lt_candidates(samples):
     scores = blocks @ patterns.T
     best = np.argmax(abs(scores), axis=1)
     peak = scores[np.arange(len(rows)), best]
-    keep = peak != 0
+    keep = (peak != 0) | half[rows]
     rows = rows[keep]
     if not len(rows):
         return (), rows
     blocks = blocks[keep]
-    pattern = np.sign(peak[keep, None])*patterns[best[keep]]
-    center = np.rint(blocks.mean(axis=1, keepdims=True)).astype(np.int32)
+    peak = peak[keep]
+    pattern = np.sign(peak[:, None])*patterns[best[keep]]
+    # For a fully flattened half-code block try the finest checkerboard.
+    # The sign of this test pattern is immaterial if all AC terms vanish.
+    pattern[peak == 0] = patterns[-1]
     pages = []
-    for amplitude in range(1, 5):
-        page = samples.copy()
-        page[rows] = (center+amplitude*pattern).clip(0, 1023)
-        pages.append(page)
+    # Quantization can move either an integer or a half-integer mean by
+    # a quarter code. Keep both hypotheses and verify before accepting.
+    for fractional in (False, True):
+        use = half[rows] if fractional else peak != 0
+        if not use.any():
+            continue
+        indexes = rows[use]
+        center = (means[indexes, None]//DC_UNIT+0.5 if fractional else
+                  np.rint(blocks[use].mean(axis=1, keepdims=True)))
+        for amplitude in range(1, 5):
+            page = samples.copy()
+            page[indexes] = (center+(amplitude-0.5*fractional)*pattern[use]).clip(0, 1023)
+            pages.append(page)
     return tuple(pages), rows
 
 
@@ -1018,20 +1046,38 @@ def prores_422_page(raw, codec, folder, *, lt=False):
     y = raw[..., :128].reshape(24, 9, 8, 16).transpose(0, 2, 1, 3)
     y = np.pad(y.reshape(192, 9, 16), ((0, 0), (0, 0), (16, 16)), mode="edge")
     y = np.pad(y.reshape(192, 432), ((0, 0), (0, 16)), mode="edge")
-    uv = raw[..., 128:].reshape(24, 9, 2, 8, 24).transpose(2, 0, 3, 1, 4)
+    uv = raw[..., 128:512].reshape(24, 9, 2, 8, 24).transpose(2, 0, 3, 1, 4)
     uv = np.pad(uv.reshape(2, 192, 216), ((0, 0), (0, 0), (0, 8)), mode="edge")
     blocks = prores_tiles(np.concatenate((y.ravel(), uv.ravel())), 2)
-    return verified_prores_page(blocks, 2, codec, folder, lt=lt)
+    means = page_means(raw[..., 512:]) if raw.shape[-1] > 512 else None
+    return verified_prores_page(blocks, 2, codec, folder, lt=lt, means=means)
 
 
-def verified_prores_page(blocks, sx, codec, folder, *, lt=False):
+def page_means(dc):
+    """Use the same guard positions and plane order as prores_422_page."""
+    y = np.pad(dc[..., :2], ((0, 0), (0, 0), (2, 2)), mode="edge").reshape(24, 54)
+    uv = dc[..., 2:].reshape(24, 9, 2, 3).transpose(2, 0, 1, 3).reshape(2, 24, 27)
+    return np.concatenate((np.pad(y, ((0, 0), (0, 2)), mode="edge").ravel(),
+                           np.pad(uv, ((0, 0), (0, 0), (0, 1)), mode="edge").ravel()))
+
+
+def decoded_means(path):
+    packets = ffprobe(path, "packet=pos,size")["packets"]
+    with path.open("rb") as file:
+        for packet in packets:
+            file.seek(int(packet["pos"]))
+            dc = block_means(file.read(int(packet["size"])), 448, 192)
+            yield np.concatenate((dc[..., :2].ravel(), dc[..., 2:].transpose(2, 0, 1).ravel()))
+
+
+def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None):
     """Keep a candidate only if all 64 decoded codes match at source precision."""
     samples = prores_input(blocks, sx)
     candidates, rows = prores_candidates(samples)
-    if lt:
-        extra, lt_rows = prores_lt_candidates(samples)
+    if lt or means is not None:
+        extra, extra_rows = prores_lt_candidates(samples, means)
         candidates += extra
-        rows = np.union1d(rows, lt_rows)
+        rows = np.union1d(rows, extra_rows)
     if not len(rows):
         return prores_bytes(samples, sx)
     fmt = "yuv422p10le" if sx == 2 else "yuv444p10le"
@@ -1043,10 +1089,13 @@ def verified_prores_page(blocks, sx, codec, folder, *, lt=False):
                        input=b"".join(prores_bytes(page, sx) for page in candidates), check=True)
         decoded = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-xerror", "-i", ramp,
                                            "-pix_fmt", "+"+decoded_fmt, "-f", "rawvideo", "-"])
+        dc = list(decoded_means(ramp)) if means is not None else [None]*len(candidates)
     frames = np.frombuffer(decoded, "<u2").reshape(len(candidates), blocks.size)
-    for page, frame in zip(candidates, frames, strict=True):
+    for page, frame, recovered in zip(candidates, frames, dc, strict=True):
         verified = prores_tiles(frame, sx)
         exact = np.all(verified[rows] == blocks[rows], axis=1)
+        if means is not None:
+            exact &= recovered[rows] == means[rows]
         samples[rows[exact]] = page[rows[exact]]
         rows = rows[~exact]
     return prores_bytes(samples, sx)
