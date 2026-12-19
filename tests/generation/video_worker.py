@@ -873,8 +873,10 @@ def check_changing_formats(base):
                 if i == selected:
                     # Compare with this source in isolation, including the
                     # local FFmpeg build's limited-range RGB rounding.
-                    expected = subprocess.check_output([*source, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
-                                                       input=raw, timeout=45)
+                    png = subprocess.check_output([*source, "-c:v", "png", "-f", "image2pipe", "-"],
+                                                  input=raw, timeout=45)
+                    with Image.open(BytesIO(png)) as image:
+                        expected = image.convert("RGB").tobytes()
                     luma = raw[:2 if layout == "T" else 1]*(448*192)
                 packets.extend(subprocess.check_output([*source, *encoder, "-g", "1", "-f", codec, "-"],
                                                        input=raw, timeout=45))
@@ -892,6 +894,21 @@ def check_changing_formats(base):
                 yuv = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-i", ramp,
                                                "-f", "rawvideo", "-"], timeout=45)
                 assert yuv[:len(luma)] == luma, (codec, layouts)
+
+    # Mixing output depths must not change source order or quantize the
+    # 16-bit samples differently from a single-depth PNG decode.
+    packets = BytesIO()
+    for mode, value in (("RGB", 0), ("I;16", 33281), ("RGB", 0), ("I;16", 257)):
+        Image.new(mode, (64, 64), value).save(packets, "PNG")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "image2pipe", "-framerate", "1",
+                    "-c:v", "png", "-i", "-", "-c:v", "copy", "-f", "mov", clip],
+                   input=packets.getvalue(), check=True, timeout=45)
+    with tempfile.TemporaryDirectory() as tmp:
+        frames = clip_frames(folder, 4, Path(tmp))
+        for i, (frame, gray) in enumerate(zip(frames, (0, 130, 0, 1), strict=True), 1):
+            assert frame.name == f"{i}.png"
+            with Image.open(frame) as image:
+                assert image.getextrema() == ((gray, gray),)*3
 
 
 def mixed_png_fixtures(base):

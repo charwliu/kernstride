@@ -750,6 +750,13 @@ class VisualReferenceTests(unittest.TestCase):
             image = Image.new("RGBA", (1, 1), (255, 0, 0, alpha))
             self.assertEqual(audit.visible_rgb(image).getpixel((0, 0)), (255, 255-alpha, 255-alpha))
 
+    def test_visible_gray16_keeps_color_key_precision(self):
+        from PIL import Image
+        image = Image.fromarray(np.array([[0, 257, 33280, 33281, 65535]], dtype=np.uint16))
+        image.info["transparency"] = 33281
+        rgb = np.asarray(audit.visible_rgb(image))
+        np.testing.assert_array_equal(rgb[0, :, 0], [0, 1, 130, 255, 255])
+
     def test_clip_pixels(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as temp:

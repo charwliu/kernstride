@@ -164,6 +164,14 @@ def fixture_plan(directory, count, paired):
 def visible_rgb(image):
     """Match the native white backing before comparing visible pixel values."""
     from PIL import Image
+    if image.mode == "I;16":
+        # Pillow clamps integer grayscale on conversion to RGB. Match its
+        # high-byte read of RGB16, testing any color key at full precision.
+        pixels = np.asarray(image)
+        gray = (pixels >> 8).astype(np.uint8)
+        if "transparency" in image.info:
+            gray[pixels == image.info["transparency"]] = 255
+        return Image.fromarray(gray).convert("RGB")
     if "A" not in image.getbands() and "transparency" not in image.info:
         return image.convert("RGB")
     rgba = image.convert("RGBA")
@@ -234,11 +242,26 @@ def clip_frames(directory, count, temp):
     transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
     require(len(sources) == count and count > 0, "wrong presentation frame count")
     ordered = sorted(set(sources))
-    # An RGB first frame must not discard alpha from later frames.
-    options = ["-pix_fmt", "rgba"] if stream.get("changing_rasters") else []
-    decode_sources(clip, stream, ordered, [*options, temp / "%d.png"])
-    require(len(list(temp.glob("*.png"))) == len(ordered), "wrong decoded frame count")
+    if stream.get("changing_rasters"):
+        # Preserve later alpha without quantizing high-depth sources through
+        # RGBA8. A single PNG encoder has one output depth for its whole run.
+        groups = {}
+        for source in ordered:
+            fmt = stream["source_formats"][source][0] or ""
+            high = re.search(r"(?:9|10|12|14|16|48|64)(?:be|le)$", fmt)
+            groups.setdefault("rgba64be" if high else "rgba", []).append(source)
+    else:
+        groups = {None: ordered}
     decoded = {source: temp / f"{i}.png" for i, source in enumerate(ordered, 1)}
+    for fmt, indexes in groups.items():
+        options = ["-pix_fmt", fmt] if fmt else []
+        folder = temp if len(groups) == 1 else temp / fmt
+        folder.mkdir(exist_ok=True)
+        decode_sources(clip, stream, indexes, [*options, folder / "%d.png"])
+        require(len(list(folder.glob("*.png"))) == len(indexes), "wrong decoded frame count")
+        if folder != temp:
+            for i, source in enumerate(indexes, 1):
+                (folder / f"{i}.png").rename(decoded[source])
     for path in decoded.values():
         with Image.open(path) as image:
             require(image.size == coded, "wrong decoded raster")
