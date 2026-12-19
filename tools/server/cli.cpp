@@ -1148,9 +1148,9 @@ stream_idle_timeout_ms = 600000
         bool matches_failed_output(const V& output, const engine::json::Value& raw) const {
             auto items = output.if_array();
             if (text.empty()) {
-                return items && items->empty() && phase == Phase::empty;
+                return items && items->empty();
             }
-            if (phase != Phase::content || !items || items->size() != 1 || !items->front().is_object()) {
+            if (!items || items->size() != 1 || !items->front().is_object()) {
                 return false;
             }
             const auto& item = items->front().as_object();
@@ -1165,7 +1165,12 @@ stream_idle_timeout_ms = 600000
             if (!value || get(*part, "type") != "output_text" || *value != V(text)) return false;
             try {
                 validate_message_fields(item, "item");
-                validate_output_part(*part, raw.array().front().at("content").array().front());
+                const auto& raw_part = raw.array().front().at("content").array().front();
+                validate_output_part(*part, raw_part);
+                if (phase == Phase::part_done) return same_json_value(raw_part, completed);
+                if (phase == Phase::item_done) {
+                    return same_json_value(raw_part, completed.at("content").array().front());
+                }
                 return true;
             }
             catch (const Error&) {
@@ -1184,10 +1189,11 @@ stream_idle_timeout_ms = 600000
                   "unexpected response fields");
             event.clear();
             check(get(frame, "sequence_number") == sequence, "invalid response sequence");
+            // A timeout may replace either start frame before it reaches the wire.
             if (sequence == 0) {
-                check(type == "response.created", "missing response.created");
+                check(type == "response.created" || type == "response.failed", "missing response.created");
             } else if (sequence == 1) {
-                check(type == "response.in_progress", "missing response.in_progress");
+                check(type == "response.in_progress" || type == "response.failed", "missing response.in_progress");
             } else {
                 check(type != "response.created" && type != "response.in_progress", "duplicate response start");
             }
@@ -1195,7 +1201,7 @@ stream_idle_timeout_ms = 600000
             if (auto value = frame.if_contains("response")) {
                 const auto& result = value->as_object();
                 check(response_envelope(result, model), "invalid response envelope");
-                if (type == "response.created") {
+                if (sequence == 1) {
                     response_id = field(result, "id");
                 }
                 check(field(result, "id") == response_id, "changed response identity");

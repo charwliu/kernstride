@@ -64,6 +64,13 @@ struct Lease {
     std::deque<S> events;
     std::unique_ptr<Output> output;
     S current;
+    void start_output(int cached) {
+        auto probe = [this] { check(!cancelled, "cancelled", 499); };
+        auto emit = [this, probe](O event) { events.push_back(serialize_checked(event, probe)); };
+        output.reset(new Output{input->request, emit, input->prepared.tokens, cached, &input->model->tokenizer});
+        output->probe = probe;
+        output->start();
+    }
     void release() {
         output.reset();
         if (cancelled && permit && permit->activated != ks::AdmissionClock::time_point{} &&
@@ -704,10 +711,7 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
         auto prefix = prepare_prefix(*lease->permit, p.request, *p.model);
         check(!*input->cancelled && !lease->cancelled, "cancelled", 499);
         lease->permit->slot.child.cancelled = [l = lease.get()] { return l->cancelled.load(); };
-        auto emit = [l = lease.get()](O event) { l->events.push_back(serialize(event)); };
-        const int cached = Output::cached_count(prefix, p.prepared.tokens);
-        lease->output.reset(new Output{p.request, emit, p.prepared.tokens, cached, &p.model->tokenizer});
-        lease->output->start();
+        lease->start_output(Output::cached_count(prefix, p.prepared.tokens));
         return generation.release();
     });
 }
@@ -741,6 +745,7 @@ const char* ks_next(KSGeneration* g) {
                 }
                 if (part.is_array()) {
                     l.output->finish_worker(part.as_array(), l.input->prepared.budget, l.permit->next);
+                    check(!l.cancelled, "cancelled", 499);
                     l.permit->healthy = true;
                     // Remaining events own their serialized bytes. Neither the
                     // output adapter nor the prepared input is needed to drain them.

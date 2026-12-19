@@ -129,7 +129,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 event(dict(type="response." + kind, sequence_number=seq, **data), complete)
                 seq += 1
 
+            def timeout_before(kind):
+                if mode != "timeout_before_" + kind:
+                    return False
+                output = []
+                if kind in ("part_done", "item_done", "terminal", "changed_terminal"):
+                    item.update(status="incomplete", content=[part])
+                    if kind == "changed_terminal":
+                        part["annotations"] = []
+                    output.append(item)
+                send("failed", response=dict(id="resp_a", status="failed", error=error, output=output))
+                return True
+
             for status in ("created", "in_progress"):
+                if timeout_before(status):
+                    return
                 start = dict(id="resp_a", status="in_progress", output=[])
                 if mode == "failed_start":
                     start.update(status="failed", error=error)
@@ -158,6 +172,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             identity = dict(output_index=0, content_index=0, item_id=item["id"])
             if mode == "bad_start_annotation":
                 part["annotations"] = [{"type": "unknown"}]
+            if timeout_before("content"):
+                return
             send("content_part.added", part=part, **identity)
             if mode in identity:
                 identity[mode] = "foreign" if mode == "item_id" else 1
@@ -170,6 +186,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 identity["error"] = None
             if mode == "embedded":
                 identity["response"] = dict(id="resp_a")
+            if timeout_before("delta"):
+                return
             if mode != "no_delta":
                 send("output_text.delta", delta="visible", **identity)
             else:
@@ -207,6 +225,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 part["logprobs"] = [dict(token="x", logprob=-1, bytes=[120])]
             if mode == "invalid_annotation":
                 part["annotations"] = [dict(type="unknown")]
+            if timeout_before("part_done"):
+                return
             send("content_part.done", part=part, **identity)
             if mode == "byte_item":
                 part["logprobs"][0]["bytes"] = [120.0]
@@ -225,7 +245,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                  "comment_phase": "commentary"}[mode]
             if mode == "unknown_message":
                 item["debug"] = None
+            if timeout_before("item_done"):
+                return
             send("output_item.done", output_index=0, item=item)
+            if timeout_before("terminal") or timeout_before("changed_terminal"):
+                return
             if mode == "missing":
                 return
             if mode == "byte_terminal":
@@ -472,6 +496,14 @@ with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as con
         if text == "budget":
             assert not result.stdout and all(key in result.stderr for key in
                 [b"HTTP 400", b"context_length_exceeded", b"messages", b"context exceeded"]), result
+    for stage in ("created", "in_progress", "content", "delta", "part_done", "item_done", "terminal", "changed_terminal"):
+        server.media = "timeout_before_" + stage
+        result = subprocess.run(cli + ["--image", str(fixture)], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10)
+        visible = stage in ("part_done", "item_done", "terminal", "changed_terminal")
+        assert result.returncode and b"service_timeout" in result.stderr, (stage, result)
+        assert result.stdout == (b"visible" if visible else b""), (stage, result)
+        assert (b"inconsistent failed output" in result.stderr) == (stage == "changed_terminal"), (stage, result)
     for server.media in ("start_phase", "failed_phase", "bad_phase", "number_phase", "unknown_message",
                          "final_phase", "comment_phase", "rounded_item", "rounded_terminal", "equivalent", "invalid_annotation", "bad_start_annotation",
                          "invalid_score", "tiny_top", "bad_bytes", "failed_score", "event_space", "extra_space", "tab",

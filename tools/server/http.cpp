@@ -1154,6 +1154,7 @@ namespace {
                     }
                     replayable = false;
                     auto& out = output.emplace(Output{r, event, tokens, cached, &descriptor->tokenizer});
+                    out.probe = [&child] { child.check_service(); };
                     child.check_service();
                     child.deliver_response([&] {
                         if (r.stream) {

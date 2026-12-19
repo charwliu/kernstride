@@ -348,8 +348,21 @@ struct MediaEndpoints {
                 }
                 result[key] = parse_precise(value, probe, key);
             } else {
-                check(engine::json::valid_utf8(value), key);
-                result[key] = value;
+                // Validate and copy complete scalars even before the endpoint checks field sizes.
+                j::string text;
+                text.reserve(value.size());
+                while (!value.empty()) {
+                    if (probe) probe();
+                    size_t n = std::min<size_t>(value.size(), 65536);
+                    if (n < value.size()) {
+                        const auto limit = n - 3;
+                        while (n > limit && (uint8_t(value[n]) & 0xc0) == 0x80) --n;
+                    }
+                    check(engine::json::valid_utf8(value.substr(0, n)), key);
+                    text.append(value.substr(0, n));
+                    value.remove_prefix(n);
+                }
+                result[key] = std::move(text);
             }
             pos += 2;
         }

@@ -79,6 +79,14 @@ static void interrupt_protocol(const engine::QwenTokenizer& tokenizer) {
         expect_error(400, "invalid_request", [&] { Request invalid(history, false, false); });
     }
 
+    A parts;
+    for (int i = 0; i < 5000; ++i) parts.emplace_back(O{{"type", "input_text"}, {"text", "x"}});
+    O nested{{"model", "fixture"}, {"input", A{O{{"role", "user"}, {"content", parts}}}}};
+    Request joined(nested, false, false);
+    Request flat(O{{"model", "fixture"}, {"input", S(5000, 'x')}}, false, false);
+    check(joined.segments == flat.segments, "content part order");
+    stop.cancelled = [n = 0]() mutable { return ++n == 10; };
+    expect_error(499, "cancelled", [&] { Request interrupted(nested, false, false, {}, stop); });
     auto& names = tools.at("tools").at(0).at("parameters").at("required").as_array();
     for (auto bad : {"unknown", "arg0"}) {
         names.back() = bad;
@@ -94,6 +102,13 @@ static void interrupt_protocol(const engine::QwenTokenizer& tokenizer) {
     params = O{{"type", "object"}, {"properties", O{{"arg", O{{"type", "string"}, {"enum", choices}}}}},
                {"required", A{"arg"}}, {"additionalProperties", false}};
     Request allowed(tools, false, false);
+    const S invocation = "<tool_call><function=submit><parameter=arg>allowed</parameter></function></tool_call>";
+    check(allowed.calls(invocation).size() == 1, "last enum value rejected");
+    expect_error(499, "cancelled", [&] {
+        allowed.calls(invocation, [n = 0]() mutable {
+            if (++n == 5) throw ClientDisconnected{};
+        });
+    });
     stop.cancelled = [n = 0]() mutable { return ++n == 10; };
     expect_error(499, "cancelled", [&] { Request interrupted(tools, false, false, {}, stop); });
 
@@ -153,6 +168,30 @@ static void interrupt_preparation(const engine::QwenTokenizer& tokenizer) {
         media.handle("/v1/audio/transcriptions", {{"model", "missing"}, {"file", encoded}},
                      {disconnect, {}, 1s, 0ms, false});
     });
+
+    const S prompt = "--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n";
+    for (const S value : {S(32768, 'x'), S(65535, 'x') + "你好"}) {
+        auto parsed = media.parse_body("B", prompt + value + "\r\n--B--");
+        check(str(parsed.at("prompt")) == value, "multipart text chunk changed");
+    }
+    expect_error(400, "invalid_request", [&] {
+        media.parse_body("B", prompt + S(65535, 'x') + "\xe4\xb8\r\n--B--");
+    });
+    // Cancel after the delimiter scan, while copying a large UTF-8 field.
+    expect_error(499, "cancelled", [&] {
+        media.parse_body("B", prompt + S(1 << 20, 'x') + "\r\n--B--", [n = 0]() mutable {
+            if (++n == 12) throw ClientDisconnected{};
+        });
+    });
+    S brands(1 << 20, 'x');
+    brands.replace(0, 8, "\0\x10\0\0ftyp", 8);
+    brands.replace(brands.size() - 4, 4, "isom");
+    check(Media::matches_signature(brands, "video/mp4", true), "last compatible brand");
+    MediaControl scan;
+    scan.cancelled = [n = 0]() mutable { return ++n == 3; };
+    expect_error(499, "cancelled", [&] { Media::matches_signature(brands, "video/mp4", true, scan); });
+    brands.replace(8, 4, "qt  ");
+    check(!Media::matches_signature(brands, "video/mp4", true), "ignored major brand");
 
     Temp tmp;
     auto path = tmp.path / "output";
@@ -232,6 +271,37 @@ static void output_minimum(const engine::QwenTokenizer& tokenizer) {
         trial(hidden, 20, 17, true);
         trial("<think>" + repeated, 17, 16, false, false);
         trial("<think>" + repeated, 18, 17, true, false);
+        S batch;
+        for (int i = 0; i < 128; ++i) batch += ping;
+        engine::QwenTokenizer::MinimumTokens minimum;
+        minimum.push(tokenizer, batch);
+        trial(batch, int(minimum.count()) + 1, 0, true);
+        const S split = "<tool_call><function=ping><parameter=x>";
+        auto argument = S(65535, 'a') + "</parameter></function></tool_call>";
+        check(request.calls(split + argument).size() == 1, "split tool delimiter");
+        trial(batch, int(minimum.count()), 0, false);
+        auto interrupted = [&](S raw, int stop, int status, const S& code) {
+            int events = 0, checks = 0;
+            Output output{request, [&](O) { ++events; }, 10, 0, &tokenizer};
+            output.start();
+            output.push(raw);
+            auto before = events;
+            uint64_t position = 7;
+            output.probe = [&] {
+                if (++checks == stop) throw Error("expired", 504, "service_timeout");
+            };
+            expect_error(status, code, [&] { output.finish_worker(A{4096, true, 4105, 0, stats}, 4096, position); });
+            check(!output.terminal && position == 7 && events == before, "partial tool publication");
+        };
+        interrupted(batch, 3, 504, "service_timeout");
+        const S invalid = "<tool_call><function=unknown></function></tool_call>";
+        interrupted(invalid, 0, 502, "invalid_tool_call");
+        interrupted(invalid, 3, 504, "service_timeout");
+        expect_error(499, "cancelled", [&] {
+            request.calls(batch, [n = 0]() mutable {
+                if (++n == 5) throw ClientDisconnected{};
+            });
+        });
         trial(ping, 4, 0, false);
         trial(ping, 9, 0, false);
         trial(ping, 10, 0, true);
@@ -452,6 +522,73 @@ static void snapshot_turn(const char* exe, const char* model) {
     }
     ks_prepared_close(p);
     ks_model_close(m);
+}
+
+static void cancel_tool_output(const engine::QwenTokenizer& tokenizer, bool during_count) {
+    using namespace std::chrono_literals;
+    const auto mode = opt.mode;
+    opt.mode = "native";
+    auto model = std::make_shared<Model>(Model{O{{"context", 131072}, {"descriptor", O{{"bits", 4}}}},
+                                                {}, tokenizer, 0, 0, 0, "fixture"});
+    O tool{{"type", "function"}, {"name", "submit"}, {"strict", false}};
+    O body{{"model", "fixture"}, {"input", "hi"}, {"tools", A{tool}}, {"max_output_tokens", 60000}};
+    auto input = std::make_shared<embedded::Input>(model, body);
+    S raw;
+    for (int i = 0; i < 1000; ++i) raw += "<tool_call>\n<function=submit>\n</function>\n</tool_call>\n";
+    auto ids = tokenizer.encode(raw, true);
+    check(bool(ids), "tool encoding");
+    auto count = ids->size() + 1;
+    O diag{{"draft_tokens", 0}, {"accepted_draft_tokens", 0}, {"rejected_draft_tokens", 0},
+           {"verification_batches", 0}, {"max_valid_rows", 0}, {"max_physical_rows", 0}, {"max_draft_depth", 0}};
+    A record{count, true, input->prepared.tokens + count - 1, 0, diag};
+    KSGeneration g{};
+    g.lease = std::make_shared<embedded::Lease>();
+    auto& l = *g.lease;
+    auto& slot = runtime.slots[0];
+    slot.busy = true;
+    slot.phase = "ready";
+    slot.child.failure_code = "execution_aborted";
+    int sockets[2];
+    check(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), "tool socket");
+    slot.child.fd = sockets[0];
+    slot.child.pending = serialize(record) + "\n";
+    l.input = input;
+    l.permit = std::make_unique<Runtime::Permit>(runtime, slot, 0, "cancel-tools");
+    l.permit->consumed = true;
+    l.permit->activated = AdmissionClock::now();
+    std::binary_semaphore started{0};
+    l.start_output(0);
+    l.events.clear();
+    l.output->push(raw);
+    auto interrupt = [&] {
+        started.release();
+        const auto end = AdmissionClock::now() + 2s;
+        while (!l.cancelled && AdmissionClock::now() < end) std::this_thread::yield();
+    };
+    int emitted = 0, checks = 0;
+    auto probe = std::move(l.output->probe);
+    l.output->probe = [&] {
+        if (during_count && ++checks == 3) interrupt();
+        probe();
+    };
+    auto emit = std::move(l.output->emit);
+    l.output->emit = [&](O event) {
+        emit(std::move(event));
+        if (++emitted == 1 && !during_count) interrupt();
+    };
+    std::jthread cancel([&] {
+        if (started.try_acquire_for(2s)) ks_cancel(&g);
+    });
+    auto v = ks_next(&g);
+    cancel.join();
+    ::close(sockets[1]);
+    opt.mode = mode;
+    check(!v && ks_error_code() == 499 && emitted == (during_count ? 0 : 1) && l.events.empty(),
+          "continued cancelled tool delivery");
+    check(!slot.busy && !l.permit && !slot.committed && S(slot.failure_code) == "cancelled",
+          "cancelled tools committed");
+    slot.failure.clear();
+    slot.phase = "idle";
 }
 
 static void abnormal_release() {
@@ -3248,6 +3385,8 @@ int main(int argc, char** argv) try {
     opt.exe = fs::canonical(argv[0]).string();
     cleanup_boundaries();
     abnormal_release();
+    cancel_tool_output(*tokenizer, true);
+    cancel_tool_output(*tokenizer, false);
     contention();
     transport_limits();
     worker_errors();

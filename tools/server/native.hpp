@@ -250,7 +250,8 @@ struct Media {
         bool video;
         int64_t start, end;
     };
-    static bool matches_signature(std::string_view raw, const S& mime, bool video);
+    static bool matches_signature(std::string_view raw, const S& mime, bool video,
+                                  const MediaControl& control = {});
     static Source parse(const O&, bool chat, bool native, const S& path, size_t index,
                         const MediaControl& control = {});
     void append(A&, const Source&, image_grid::VisionProfile, const MediaControl&);
@@ -289,7 +290,7 @@ struct Request {
     // The second argument identifies the first media part, or is empty for text.
     using ResolveProfile = std::function<image_grid::VisionProfile(const S&, const S&)>;
     Request(const O&, bool, bool, image_grid::VisionProfile = {}, const MediaControl& = {}, const ResolveProfile& = {});
-    A calls(S) const;
+    A calls(std::string_view, const std::function<void()>& probe = {}) const;
 };
 struct Output {
     const Request& r;
@@ -305,6 +306,7 @@ struct Output {
     engine::QwenTokenizer::MinimumTokens segment;
     size_t text_minimum = 0, reasoning_minimum = 0;
     bool started = false, terminal = false;
+    std::function<void()> probe;
     static int cached_count(const V& prefix, int tokens);
     O finish_worker(const A& record, int budget, uint64_t& next);
     void failed(O error);

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <span>
 #include <utility>
 #include <boost/locale/utf.hpp>
 #include "kernstride/json.hpp"
@@ -71,8 +72,6 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         }
         return (std::trunc(d) > d) - (std::trunc(d) < d);
     }
-    // Schema equality is recursive. Compare integer storage directly, including
-    // when only one side was written with a decimal point or exponent.
     struct PreparationPoll {
         std::function<void()> probe;
         mutable size_t steps = 0;
@@ -82,6 +81,8 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         }
     };
 
+    // Schema equality is recursive. Compare integer storage directly, including
+    // when only one side was written with a decimal point or exponent.
     bool equivalent(const V& a, const V& b, const PreparationPoll& poll = {}) {
         poll.step();
         if (a.is_number() && b.is_number()) {
@@ -112,19 +113,18 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
         return std::regex_match(name, pattern);
     }
-    bool contains_marker(std::string_view text, std::string_view marker, const PreparationPoll& poll) {
+    size_t find_marker(std::string_view text, std::string_view marker, const PreparationPoll& poll) {
         constexpr size_t block = 64 << 10;
-        while (!text.empty()) {
-            if (text.substr(0, block + marker.size() - 1).contains(marker)) return true;
-            if (text.size() <= block) break;
-            text.remove_prefix(block);
-            if (poll.probe) poll.probe();
+        for (size_t offset = 0; offset < text.size(); offset += block) {
+            if (offset && poll.probe) poll.probe();
+            const auto at = text.substr(offset, block + marker.size() - 1).find(marker);
+            if (at != text.npos) return offset + at;
         }
-        return false;
+        return text.npos;
     }
     bool safe_argument_text(std::string_view text, const PreparationPoll& poll) {
         for (auto tag : {"</parameter>", "</function>", "<tool_call>", "</tool_call>"}) {
-            if (contains_marker(text, tag, poll)) {
+            if (find_marker(text, tag, poll) != text.npos) {
                 return false;
             }
         }
@@ -322,20 +322,20 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             return false;
         }
         if (v.is_object()) {
-            auto props = get(o, "properties", O{}), extra = get(o, "additionalProperties", true),
-                 req = get(o, "required", A{});
-            for (auto& k : req.as_array()) {
-                poll.step();
-                if (!v.as_object().contains(str(k))) {
-                    return false;
+            const auto* props = o.if_contains("properties");
+            const auto* extra = o.if_contains("additionalProperties");
+            if (auto req = o.if_contains("required")) {
+                for (const auto& k : req->as_array()) {
+                    poll.step();
+                    if (!v.as_object().contains(k.as_string())) return false;
                 }
             }
-            for (auto& [k, x] : v.as_object()) {
-                auto a = props.as_object().if_contains(k);
-                if (a ? !valid(x, a->as_object(), nullptr, poll)
-                      : extra != true && (!extra.is_object() || !valid(x, extra.as_object(), nullptr, poll))) {
-                    return false;
-                }
+            for (const auto& [k, x] : v.as_object()) {
+                poll.step();
+                auto rule = props ? props->as_object().if_contains(k) : nullptr;
+                if (!rule) rule = extra;
+                if (rule && *rule != true &&
+                    (!rule->is_object() || !valid(x, rule->as_object(), nullptr, poll))) return false;
             }
         }
         if (v.is_array()) {
@@ -644,15 +644,18 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // Keep raw strings when the schema permits them. Try each object-level
     // alternative as a unit, so values cannot be mixed across incompatible branches.
-    bool convert_arguments(const O& raw, const O& schema, O& result, const O& root, const O& original) {
+    bool convert_arguments(const O& raw, const O& schema, O& result, const O& root, const O& original,
+                           const PreparationPoll& poll) {
+        poll.step();
         // Nested branches inherit conversions. Decode each wire value at most once,
         // even when decoding a quoted JSON value produces another string.
         auto decode = [&](std::string_view key, V& value) {
-            return value == original.at(key) && parse_argument(value);
+            return value == original.at(key) && parse_argument(value, poll);
         };
         O candidate = raw;
         auto props = schema.if_contains("properties");
         for (auto& [key, value] : candidate) {
+            poll.step();
             const V* rule = props ? props->as_object().if_contains(key) : nullptr;
             if (!rule) {
                 rule = schema.if_contains("additionalProperties");
@@ -663,14 +666,14 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             if (*rule == false) {
                 return false;
             }
-            if (valid(value, rule->as_object())) {
+            if (valid(value, rule->as_object(), nullptr, poll)) {
                 continue;
             }
-            if (!decode(key, value) || !valid(value, rule->as_object())) {
+            if (!decode(key, value) || !valid(value, rule->as_object(), nullptr, poll)) {
                 return false;
             }
         }
-        if (valid(candidate, schema) && (&schema == &root || valid(candidate, root))) {
+        if (valid(candidate, schema, nullptr, poll) && (&schema == &root || valid(candidate, root, nullptr, poll))) {
             result = std::move(candidate);
             return true;
         }
@@ -679,9 +682,11 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         auto consider = [&](O converted) {
             size_t preserved = 0;
             for (const auto& field : converted) {
+                poll.step();
                 preserved += field.value() == original.at(field.key());
             }
-            if (!found || preserved > best || (preserved == best && serialize(converted) < serialize(result))) {
+            if (!found || preserved > best ||
+                (preserved == best && serialize_checked(converted, poll.probe) < serialize_checked(result, poll.probe))) {
                 best = preserved;
                 found = true;
                 result = std::move(converted);
@@ -690,23 +695,25 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         // Object literals constrain several fields together. Follow their types
         // directly instead of enumerating every string/JSON combination.
         auto literal = [&](const V& target) {
+            poll.step();
             if (!target.is_object() || target.as_object().size() != candidate.size()) {
                 return;
             }
             O converted = candidate;
             for (auto& [key, value] : converted) {
+                poll.step();
                 auto expected = target.as_object().if_contains(key);
                 if (!expected) {
                     return;
                 }
-                if (equivalent(value, *expected)) {
+                if (equivalent(value, *expected, poll)) {
                     continue;
                 }
-                if (!decode(key, value) || !equivalent(value, *expected)) {
+                if (!decode(key, value) || !equivalent(value, *expected, poll)) {
                     return;
                 }
             }
-            if (valid(converted, schema) && valid(converted, root)) {
+            if (valid(converted, schema, nullptr, poll) && valid(converted, root, nullptr, poll)) {
                 consider(std::move(converted));
             }
         };
@@ -721,8 +728,8 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         if (auto branches = schema.if_contains("anyOf")) {
             for (auto& branch : branches->as_array()) {
                 O converted;
-                if (convert_arguments(candidate, branch.as_object(), converted, root, original) &&
-                    valid(converted, schema)) {
+                if (convert_arguments(candidate, branch.as_object(), converted, root, original, poll) &&
+                    valid(converted, schema, nullptr, poll)) {
                     consider(std::move(converted));
                 }
             }
@@ -832,7 +839,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                              const PreparationPoll& poll = {}) {
         for (auto marker : media_markers) {
             auto start = offset >= marker.size() ? offset - marker.size() + 1 : 0;
-            if (contains_marker(text.substr(start), marker, poll)) throw Error(path);
+            if (find_marker(text.substr(start), marker, poll) != text.npos) throw Error(path);
         }
     }
     enum class TextContext {
@@ -1194,11 +1201,15 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     size_t groupSize = 0;
     struct Turn {
         S role;
-        V value;
+        S text;
         std::vector<S> calls;
         S path{};
+        // Borrow content only while rendering this request. The body and
+        // normalized input both outlive turns.
+        const A* parts = nullptr;
     };
     std::vector<Turn> turns;
+    const V missing, empty_text = "";
     size_t messageIndex = 0;
     for (auto& v : items->as_array()) {
         poll.step();
@@ -1217,20 +1228,20 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         if (chat && o.contains("name")) {
             check(o.at("name").is_string() && !field(o, "name").empty(), path + ".name");
         }
-        A calls;
+        std::span<const V> calls;
         if ((chat && role == "tool") || (!chat && kind == "function_call_output")) {
             keys(o, chat ? "role tool_call_id content" : "type id status call_id output", path + ".");
             const S key = chat ? "tool_call_id" : "call_id", output = chat ? "content" : "output";
             check(get(o, key).is_string(), path + "." + key);
             auto call = pending.find(field(o, key));
             check(call != pending.end(), path + "." + key);
-            auto result =
-                content(get(o, output), path + "." + output, chat ? TextContext::chat : TextContext::instruction, poll);
+            auto result = content(o.contains(output) ? o.at(output) : missing, path + "." + output,
+                                  chat ? TextContext::chat : TextContext::instruction, poll);
             if (groupSize > 1) {
                 result = "Result for tool call #" + std::to_string(call->second.ordinal) + ":\n" + result;
             }
             pending.erase(call);
-            turns.push_back({"tool", V(std::move(result)), {}});
+            turns.push_back({"tool", std::move(result), {}});
             continue;
         }
         if (!chat && kind == "function_call") {
@@ -1238,7 +1249,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 require_results();
                 turns.push_back({"assistant", "", {}});
             }
-            calls.push_back(v);
+            calls = {&v, 1};
         } else {
             check(kind == "message", path + ".type");
             require_results();
@@ -1251,13 +1262,15 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                     check(*status == "completed" || *status == "incomplete", path + ".status");
                 }
             }
-            auto value = get(o, "content");
-            auto history = get(o, "tool_calls", A{});
-            check(history.is_array(), path + ".tool_calls");
-            if (chat && role == "assistant" && value.is_null() &&
-                (o.contains("content") || !history.as_array().empty())) {
-                value = "";
+            const auto* value = o.if_contains("content");
+            if (auto history = o.if_contains("tool_calls"); history && !history->is_null()) {
+                check(history->is_array(), path + ".tool_calls");
+                calls = history->as_array();
             }
+            if (chat && role == "assistant" && (!value || value->is_null()) && (value || !calls.empty())) {
+                value = &empty_text;
+            }
+            if (!value) value = &missing;
             if (role == "developer") {
                 role = "system";
             }
@@ -1266,14 +1279,14 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                            : role == "system"    ? TextContext::instruction
                                                  : TextContext::user;
             if (role == "system" && turns.empty()) {
-                sys.push_back(content(value, path + ".content", context, poll));
+                sys.push_back(content(*value, path + ".content", context, poll));
                 continue;
             }
-            if (role != "user" || !value.is_array()) {
-                value = content(value, string_input ? inputKey : path + ".content", context, poll);
+            if (role == "user" && value->is_array()) {
+                turns.push_back({role, {}, {}, path + ".content", &value->as_array()});
+            } else {
+                turns.push_back({role, content(*value, string_input ? inputKey : path + ".content", context, poll), {}});
             }
-            turns.push_back({role, std::move(value), {}, path + ".content"});
-            calls = std::move(history.as_array());
         }
         if (pending.empty()) {
             groupSize = 0;
@@ -1321,17 +1334,17 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     }
     require_results();
     if (!sys.empty()) {
-        turns.insert(turns.begin(), Turn{"system", V(join(sys, "\n\n", probe)), {}});
+        turns.insert(turns.begin(), Turn{"system", join(sys, "\n\n", probe), {}});
     }
     std::vector<std::pair<size_t, Media::Source>> sources;
     auto part = [&](bool special, const S& t) { segments.emplace_back(A{special, t}); };
     for (auto& t : turns) {
         poll.step();
         part(true, "<|im_start|>" + t.role + "\n" + (t.role == "assistant" ? "<think></think>" : ""));
-        if (t.value.is_array()) {
+        if (t.parts) {
             S buf;
             size_t partIndex = 0;
-            for (auto& x : t.value.as_array()) {
+            for (const auto& x : *t.parts) {
                 poll.step();
                 const auto path = t.path + "[" + std::to_string(partIndex++) + "]";
                 check(x.is_object(), path);
@@ -1350,7 +1363,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                 part(false, buf);
             }
         } else {
-            part(false, str(t.value));
+            part(false, t.text);
         }
         for (auto& call : t.calls) {
             poll.step();
@@ -1392,12 +1405,14 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
 }
 
 
-A Request::calls(S raw) const {
+A Request::calls(std::string_view raw, const std::function<void()>& probe) const {
+    PreparationPoll poll{probe};
     A result;
     size_t repaired = 0;
     std::string_view rest(raw);
     auto ws = [&] {
         while (!rest.empty() && isspace((unsigned char)rest.front())) {
+            if (rest.size() % 65536 == 0 && probe) probe();
             rest.remove_prefix(1);
         }
     };
@@ -1407,7 +1422,7 @@ A Request::calls(S raw) const {
         rest.remove_prefix(tag.size());
     };
     auto take = [&](std::string_view end) {
-        auto i = rest.find(end);
+        auto i = find_marker(rest, end, poll);
         check(i != S::npos, "arguments");
         S x(rest.substr(0, i));
         rest.remove_prefix(i + end.size());
@@ -1415,6 +1430,7 @@ A Request::calls(S raw) const {
     };
     ws();
     while (!rest.empty()) {
+        poll.step();
         consume(open);
         consume("<function=");
         // Some Qwen4 outputs omit just the function opener's final '>'. Never
@@ -1437,6 +1453,7 @@ A Request::calls(S raw) const {
         O rawArgs, args;
         ws();
         while (rest.starts_with("<parameter=")) {
+            poll.step();
             consume("<parameter=");
             auto k = take(">");
             check(parameter_name(k) && !rawArgs.contains(k), "arguments");
@@ -1453,17 +1470,18 @@ A Request::calls(S raw) const {
         consume("</function>");
         consume(close);
         ws();
-        check(convert_arguments(rawArgs, schema, args, schema, rawArgs), "arguments");
+        check(convert_arguments(rawArgs, schema, args, schema, rawArgs, poll), "arguments");
         for (const auto& field : args) {
-            check_media_markers(render_argument(field.value(), "arguments"), "arguments");
+            poll.step();
+            check_media_markers(render_argument(field.value(), "arguments", poll), "arguments", 0, poll);
         }
-        O call{{"name", name}, {"arguments", serialize(args)}, {"call_id", uid("call_")}};
+        O call{{"name", name}, {"arguments", serialize_checked(args, probe)}, {"call_id", uid("call_")}};
         if (namespaces.contains(name)) {
             auto pos = name.find('.');
             call["namespace"] = name.substr(0, pos);
             call["name"] = name.substr(pos + 1);
         }
-        result.emplace_back(call);
+        result.emplace_back(std::move(call));
     }
     check((parallel || result.size() < 2) && (!required || !result.empty()), "tool_choice");
     if (repaired) {
@@ -1578,7 +1596,15 @@ O Output::finish_worker(const A& record, int budget, uint64_t& next) {
         required_text = std::max(required_text, text_minimum + (parser.thinking ? 0 : last.count()));
         required_reasoning = std::max(required_reasoning, reasoning_minimum + (parser.thinking ? last.count() : 0));
         engine::QwenTokenizer::MinimumTokens tools;
-        tools.push(*tokenizer, parser.raw);
+        // MinimumTokens retains its suffix across blocks, including split UTF-8 and control tokens.
+        std::string_view remaining(parser.raw);
+        while (!remaining.empty()) {
+            if (probe) probe();
+            auto block = remaining.substr(0, 1024);
+            tools.push(*tokenizer, block);
+            remaining.remove_prefix(block.size());
+        }
+        if (probe) probe();
         required_tools = tools.count();
     }
     require_accounting(required_reasoning <= nonempty && nonempty <= hidden);
@@ -1760,12 +1786,17 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
     A calls;
     try {
         if (stopped) {
-            calls = r.calls(parser.raw);
+            calls = r.calls(parser.raw, probe);
         }
     }
-    catch (...) {
+    catch (const Error& e) {
+        // Preserve an interruption from inside validation. Recheck the deadline
+        // before classifying a model error detected since the previous probe.
+        if (e.status != 400) throw;
+        if (probe) probe();
         throw Error("Invalid generated tool call", 502, "invalid_tool_call");
     }
+    if (probe) probe();
     require_accounting(calls.size() <= max_calls);
     O usage{{"total_tokens", tokens + n}}, details{{"cached_tokens", cached}};
     if (r.chat) {
@@ -1776,6 +1807,7 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
         O msg{{"role", "assistant"}, {"content", text.empty() && !calls.empty() ? V(nullptr) : V(text)}};
         A tc;
         for (auto& v : calls) {
+            if (probe) probe();
             auto& f = v.as_object();
             auto key = f.at("call_id");
             f.erase("call_id");
@@ -1810,6 +1842,7 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
         event("output_item.done", {{"output_index", 0}, {"item", items[0]}});
     }
     for (auto& v : calls) {
+        if (probe) probe();
         auto i = items.size();
         auto& f = v.as_object();
         auto args = f.at("arguments");

@@ -298,7 +298,7 @@ namespace {
         return plan;
     }
 } // namespace
-static bool video_signature(std::string_view raw, const S& mime) {
+static bool video_signature(std::string_view raw, const S& mime, const MediaControl& control) {
     if (raw.size() < 16 || raw.substr(4, 4) != "ftyp") {
         return false;
     }
@@ -325,15 +325,16 @@ static bool video_signature(std::string_view raw, const S& mime) {
         return true;
     }
     for (size_t i = 16; i < size; i += 4) {
+        if (i % 65536 == 0) control.check_service();
         if (mp4(raw.substr(i, 4))) {
             return true;
         }
     }
     return false;
 }
-bool Media::matches_signature(std::string_view raw, const S& mime, bool video) {
+bool Media::matches_signature(std::string_view raw, const S& mime, bool video, const MediaControl& control) {
     if (video) {
-        return video_signature(raw, mime);
+        return video_signature(raw, mime, control);
     }
     return (mime == "image/png" && raw.starts_with("\x89PNG\r\n\x1a\n")) ||
            (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
@@ -392,7 +393,7 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
         if (e.status != 400) throw;
         throw Error(source, e.status, e.code);
     }
-    check(matches_signature(raw, mime, video), source);
+    check(matches_signature(raw, mime, video, control), source);
     return {path, source, std::move(raw), std::move(mime), std::move(detail), std::move(temporal), video, start, end};
 }
 
