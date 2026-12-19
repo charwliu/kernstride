@@ -256,13 +256,10 @@ func foundationProjectionConstraints() throws {
         #"{"type":"integer","minimum":2,"anyOf":[{"type":"integer"},{"type":"string"}]}"#,
         #"{"type":"object","required":["common"],"properties":{"common":{"type":"integer"},"a":{"type":"string"}},"additionalProperties":false,"anyOf":[{"type":"object","required":["a"],"properties":{"a":{"type":"string"}}}]}"#,
         #"{"type":"object","required":["known"],"properties":{"known":{"type":"integer"}},"additionalProperties":{"type":"string"}}"#,
-        #"{"type":"integer","const":"yes"}"#,
         #"{"type":"integer","enum":[1,2]}"#,
         #"{"type":"boolean","enum":[true]}"#,
         #"{"type":"array","items":{"type":"integer"},"enum":[[1],[2]]}"#,
         #"{"enum":[1,false]}"#,
-        #"{"type":"integer","enum":["1"]}"#,
-        #"{"type":"string","const":"a","enum":["b"]}"#,
         #"{"title":"Choice","anyOf":[{"type":"string"},{"type":"number"}],"enum":["a"]}"#,
         #"{"type":"integer","minimum":1.5}"#,
         #"{"const":9007199254740993}"#,
@@ -272,7 +269,6 @@ func foundationProjectionConstraints() throws {
         #"{"type":"array","const":[1,false]}"#,
         #"{"type":"integer","maximum":18446744073709551615}"#,
         #"{"type":"integer","maximum":18446744073709551615.0}"#,
-        #"{"type":"integer","minimum":-9223372036854775809}"#,
         #"{"type":"object","additionalProperties":true}"#,
         #"{"type":"object","properties":{"known":{"type":"string"}}}"#,
         #"{"type":"object","required":["dynamic"],"additionalProperties":true}"#,
@@ -282,12 +278,10 @@ func foundationProjectionConstraints() throws {
         #"{"type":["array","string"]}"#,
         #"{"type":["integer","number"],"minimum":9007199254740993.0}"#,
         #"{"type":"number","minimum":9007199254740993.0}"#,
-        #"{"type":"number","maximum":9007199254740993}"#,
-        #"{"type":"number","minimum":1.000000000000000000001}"#
+        #"{"type":"number","maximum":9007199254740993}"#
     ]
     let lengths = ["minItems","maxItems"].flatMap { key in
-        ["9223372036854775808","18446744073709551615","18446744073709551616",
-         "2.0","2e0","-1","-0.0","null"].map { literal in
+        ["9223372036854775808","18446744073709551615"].map { literal in
             #"{"type":"array","items":{"type":"integer"},""# + key + #"":"# + literal + "}"
         }
     }
@@ -308,8 +302,7 @@ func foundationProjectionConstraints() throws {
         let wire = String(decoding:try request.encode(),as:UTF8.self)
         // Engine JSON preserves numeric lexemes even when the SDK cannot
         // represent them. Inspect the encoded bytes before Foundation parses them.
-        for token in ["9007199254740993", "18446744073709551615.0", "18446744073709551615",
-                      "-9223372036854775809"] where rule.contains(token) {
+        for token in ["9007199254740993", "18446744073709551615.0", "18446744073709551615"] where rule.contains(token) {
             guard wire.contains(token) else { throw InferenceError("Original numeric schema constraint lost") }
         }
         if rule.contains("enum") && !wire.contains("\"enum\"") {
@@ -352,7 +345,7 @@ func foundationProjectionConstraints() throws {
 }
 
 @available(macOS 27.2, *)
-func foundationOriginalKeywordsAndLengthShape() throws {
+func foundationOriginalValidationAndArrayShape() throws {
     let unknown = ["format", "minLength", "maxLength", "uniqueItems", "prefixItems", "contains",
                    "multipleOf", "exclusiveMinimum", "exclusiveMaximum", "maxProperties",
                    "minProperties", "dependentRequired", "dependentSchemas", "patternProperties",
@@ -378,27 +371,81 @@ func foundationOriginalKeywordsAndLengthShape() throws {
             }
         }
     }
+    let invalid: [(String, String)] = [
+        (#"{"type":"integer","const":"yes"}"#, "const"),
+        (#"{"type":"integer","enum":["1"]}"#, "enum"),
+        (#"{"type":"string","const":"a","enum":["b"]}"#, "const"),
+        (#"{"type":"integer","minimum":-9223372036854775809}"#, "minimum"),
+        (#"{"type":"number","minimum":1.000000000000000000001}"#, "minimum"),
+        (#"{"type":"string","title":null}"#, "title"),
+        (#"{"type":"string","title":7}"#, "title"),
+        (#"{"type":"string","description":null}"#, "description"),
+        (#"{"type":"string","description":7}"#, "description"),
+        (#"{"type":"string","examples":null}"#, "examples"),
+        (#"{"type":"string","examples":{"value":"a"}}"#, "examples"),
+        (#"{"type":"number","minimum":null}"#, "minimum"),
+        (#"{"type":"integer","maximum":null}"#, "maximum"),
+        (#"{"type":"object","additionalProperties":null}"#, "additionalProperties"),
+        (#"{"type":"object","required":null}"#, "required"),
+        (#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a","a"]}"#, "required[1]"),
+        (#"{"type":"array","items":null}"#, "items"),
+        (#"{"type":"array","items":{"type":"integer","description":null}}"#, "items.description"),
+        (#"{"anyOf":[{"type":"string","examples":null}]}"#, "anyOf[0].examples"),
+        (#"{"type":"object","additionalProperties":{"type":"number","maximum":null}}"#, "additionalProperties.maximum"),
+    ] + ["minItems", "maxItems"].flatMap { key in
+        ["18446744073709551616", "2.0", "2e0", "-1", "-0.0", "null"].map { literal in
+            (#"{"type":"array","items":{"type":"integer"},""# + key + #"":"# + literal + "}", key)
+        }
+    }
+    for (rule, field) in invalid {
+        let source = #"{"type":"object","additionalProperties":false,"properties":{"x":"# + rule + "}}"
+        do {
+            _ = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:Data(source.utf8))
+            throw InferenceError("SDK received invalid inline schema",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "parameters.properties.x." + field else { throw error }
+        }
+    }
+
     let values = #"{"type":"object","additionalProperties":false,"properties":{"format":{"const":"ok"},"x":{"const":{"format":"literal","not":"literal"}}}}"#
     _ = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:Data(values.utf8))
 
-    let source = Data(#"{"type":"object","additionalProperties":false,"properties":{"x":{"minItems":2,"maxItems":2}}}"#.utf8)
-    let sdk = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:source)
-    let data = String(decoding:try JSONEncoder().encode(sdk),as:UTF8.self)
-    guard data.contains(#""type":"array""#), data.contains(#""type":"string""#), data.contains(#""minItems":2"#)
-    else { throw InferenceError("Untyped length projection lost value shapes") }
+    let titleSource = Data(#"{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","title":"Text","description":"Free text"},"y":{"type":"string","title":"Choice","enum":["a","b"]},"z":{"type":"string","title":"Fixed","const":"yes"}}}"#.utf8)
+    let titled = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:titleSource)
     var request = ChatRequest(input:[.message(.user,[.text("hi")])])
-    let tool = Transcript.ToolDefinition(name:"read",description:"Read",parameters:sdk)
-    request.tools = [try KernstrideExecutor.tool(tool,originalSchema:nil)]
-    do {
-        _ = try request.encode()
-        throw InferenceError("Untyped length projection accepted without source",code:500)
-    } catch let error as InferenceError where error.code == 400 {
-        guard error.description.contains("requires the original inline schema") else { throw error }
+    let titledTool = Transcript.ToolDefinition(name:"read",description:"Read",parameters:titled)
+    request.tools = [try KernstrideExecutor.tool(titledTool,originalSchema:nil)]
+    let sdkWire = String(decoding:try request.encode(),as:UTF8.self)
+    guard sdkWire.contains(#""description":"Free text""#), sdkWire.contains(#""enum":["a","b"]"#),
+          sdkWire.contains(#""const":"yes""#)
+    else { throw InferenceError("Titled string projection lost content") }
+    request.tools = [try KernstrideExecutor.tool(titledTool,originalSchema:titleSource)]
+    guard String(decoding:try request.encode(),as:UTF8.self).contains(#""title":"Text""#)
+    else { throw InferenceError("Original title lost") }
+
+    for (rule, sdkConstraint, originalConstraint) in [
+        (#"{"minItems":2,"maxItems":2}"#, #""minItems":2"#, #""x":{"maxItems":2,"minItems":2}"#),
+        (#"{"items":{"type":"integer"}}"#, #""items":{"type":"integer"}"#, #""x":{"items":{"type":"integer"}}"#),
+    ] {
+        let text = #"{"type":"object","additionalProperties":false,"properties":{"x":"# + rule + "}}"
+        let source = Data(text.utf8)
+        let sdk = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:source)
+        let data = String(decoding:try JSONEncoder().encode(sdk),as:UTF8.self)
+        guard data.contains(#""type":"array""#), data.contains(#""type":"string""#), data.contains(sdkConstraint)
+        else { throw InferenceError("Untyped array projection lost value shapes") }
+        let tool = Transcript.ToolDefinition(name:"read",description:"Read",parameters:sdk)
+        request.tools = [try KernstrideExecutor.tool(tool,originalSchema:nil)]
+        do {
+            _ = try request.encode()
+            throw InferenceError("Untyped array projection accepted without source",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description.contains("requires the original inline schema") else { throw error }
+        }
+        request.tools = [try KernstrideExecutor.tool(tool,originalSchema:source)]
+        let wire = String(decoding:try request.encode(),as:UTF8.self)
+        guard wire.contains(originalConstraint)
+        else { throw InferenceError("Original untyped array constraint changed") }
     }
-    request.tools = [try KernstrideExecutor.tool(tool,originalSchema:source)]
-    let wire = String(decoding:try request.encode(),as:UTF8.self)
-    guard wire.contains(#""x":{"maxItems":2,"minItems":2}"#)
-    else { throw InferenceError("Original untyped length constraint changed") }
 }
 
 @main
@@ -408,7 +455,7 @@ struct LocalInferenceAudit {
         try await exactToolHistoryAndSchema()
         try foundationDefinitionNames()
         try foundationProjectionConstraints()
-        try foundationOriginalKeywordsAndLengthShape()
+        try foundationOriginalValidationAndArrayShape()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),

@@ -344,7 +344,7 @@ const char* ks_foundation_unique_titles_json(const char* input) {
         ks::check(input, "Invalid Foundation tool schema");
         auto value = engine::json::parse(input);
         ks::check(bool(value), "Invalid Foundation tool schema");
-        ks::validate_foundation_schema_keywords(*value, "parameters");
+        ks::validate_foundation_inline_schema(input, *value);
         size_t serial = 0;
         bool needs_inline = false;
         ks::project_foundation_schema(*value, serial, needs_inline);

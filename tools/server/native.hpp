@@ -172,6 +172,7 @@ inline bool tool_schema_keyword(std::string_view key) {
         "minItems maxItems anyOf const examples ";
     return !key.empty() && !key.contains(' ') && allowed.contains(" " + S(key) + " ");
 }
+void validate_foundation_inline_schema(std::string_view input, const engine::json::Value& source);
 inline constexpr unsigned default_verify_rows = 8;
 struct Options {
     int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = default_verify_rows, ram = 512, disk = 0,

@@ -897,6 +897,18 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         return s;
     }
 } // namespace
+void validate_foundation_inline_schema(std::string_view input, const Json& source) {
+    const S path = "parameters";
+    auto schema = parse_precise(input, {}, path);
+    check(schema.is_object() && get(schema.as_object(), "type") == "object", path);
+    if (auto suffix = restore_tool_numbers(schema, source, ToolNode::schema)) {
+        check(false, path + *suffix);
+    }
+    // Foundation tool definitions are sent with strict:false. Validate a
+    // separate copy so the projection still sees the original numeric tokens.
+    spec(schema.as_object(), 0, path, {});
+}
+
 void validate_message_fields(const O& message, const S& path) {
     keys(message, "type role content id status phase", path + ".");
     if (auto phase = message.if_contains("phase"); phase && !phase->is_null()) {

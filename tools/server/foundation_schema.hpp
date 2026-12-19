@@ -164,26 +164,6 @@ public:
 // inline declaration when assembling the native request.
 inline constexpr std::string_view foundation_inline_required = "KernstrideToolSchemaRequiresInline";
 
-// Inspect the original tree before any projection can discard assertions.
-// Property names and literal JSON values are data, not schema keywords.
-inline void validate_foundation_schema_keywords(const engine::json::Value& schema, const S& path) {
-    using Json = engine::json::Value;
-    for (const auto& [key, value] : schema.object()) {
-        const auto field = path + "." + key;
-        check(tool_schema_keyword(key), field);
-        if (key == "properties") {
-            for (const auto& [name, child] : value.object()) validate_foundation_schema_keywords(child, field + "." + name);
-        } else if (key == "items" || (key == "additionalProperties" && !std::holds_alternative<bool>(value.data))) {
-            validate_foundation_schema_keywords(value, field);
-        } else if (key == "anyOf") {
-            size_t index = 0;
-            for (const auto& child : value.array()) {
-                validate_foundation_schema_keywords(child, field + "[" + std::to_string(index++) + "]");
-            }
-        }
-    }
-}
-
 
 inline engine::json::Value foundation_value_shape(const engine::json::Value& value);
 
@@ -361,8 +341,8 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
         }
     }
     if (!object->contains("type") && !object->contains("anyOf") && !object->contains("const") &&
-        (object->contains("minItems") || object->contains("maxItems"))) {
-        // Length only constrains arrays in the source schema. Keep the other
+        (object->contains("items") || object->contains("minItems") || object->contains("maxItems"))) {
+        // These keywords only constrain arrays in the source schema. Keep the other
         // JSON kinds in the SDK shape, with the original required for validation.
         Json::Array kinds;
         for (std::string_view name : {"array", "string", "number", "boolean", "null", "object"}) {
@@ -442,7 +422,11 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
             needs_inline = true;
         }
     }
-    if (is_object || object->contains("properties") || object->contains("anyOf") || object->contains("title")) {
+    if (name && *name == "string" && !object->contains("enum") &&
+        !object->contains("const") && !object->contains("anyOf")) {
+        // Foundation interprets a named string type as an enum.
+        object->erase("title");
+    } else if (is_object || object->contains("properties") || object->contains("anyOf") || object->contains("title")) {
         object->insert_or_assign("title", Json("KernstrideToolSchema" + std::to_string(++serial)));
     }
     if (auto fields = object->find("properties"); fields != object->end()) {

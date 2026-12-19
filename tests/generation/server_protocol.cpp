@@ -3027,6 +3027,20 @@ int main(int argc, char** argv) {
                                          "anyOf":[{"properties":{"x":{"type":"integer"}}}]})");
         check(call_with(numeric,"42").at(0).at("arguments") == R"({"x":42})",
               "length does not constrain a converted integer");
+
+        const auto untyped_items = prepare(R"({"type":"object","properties":{"x":{"items":{"type":"integer"}}},
+                                               "required":["x"],"additionalProperties":false})");
+        check(call_with(untyped_items,R"([1,"two"])").at(0).at("arguments") == R"({"x":"[1,\"two\"]"})",
+              "items does not impose an array type");
+        const auto typed_items = prepare(R"({"type":"object","properties":{"x":{"items":{"type":"integer"}}},
+                                             "required":["x"],"additionalProperties":false,
+                                             "anyOf":[{"properties":{"x":{"type":"array"}}},
+                                                      {"properties":{"x":{"type":"integer"}}}]})");
+        check(call_with(typed_items,"[1,2]").at(0).at("arguments") == R"({"x":[1,2]})",
+              "items applies to a converted array");
+        rejects([&] { call_with(typed_items,R"([1,"two"])"); });
+        check(call_with(typed_items,"42").at(0).at("arguments") == R"({"x":42})",
+              "items does not constrain a converted integer");
     }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
