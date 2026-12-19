@@ -137,7 +137,9 @@ def probe_data(path, *, check_rasters=False):
         stream["clean_aperture"] = aperture
     # For these codecs FFprobe can report bitstream spacing even when
     # the platform format has no pixel aspect extension.
-    if aspect is None and stream.get("codec_name") in ("mpeg4", "mjpeg", "mpeg2video", "dvvideo"):
+    # Probe geometry is required even when the system cannot decode pixels.
+    if aspect is None and stream.get("codec_name") in (
+            "mpeg4", "mjpeg", "mpeg2video", "dvvideo", "h263", "dpx", "tiff", "png", "mpeg1video"):
         aspect = platform_aspect(path, track_id)
     if aspect:
         stream["sample_aspect_ratio"] = f"{aspect.numerator}:{aspect.denominator}"

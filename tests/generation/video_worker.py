@@ -453,8 +453,11 @@ def check_clean_aperture(base):
     # The bitstream advertises non-square pixels, but these platform
     # formats fall back to square pixels without a usable container pasp.
     for codec, tag, fmt in (("mpeg4", b"mp4v", "yuv420p"), ("mjpeg", b"jpeg", "yuvj420p"),
-                            ("mpeg2video", b"m2v1", "yuv420p"), ("dvvideo", b"dvc ", "yuv411p")):
+                            ("mpeg2video", b"m2v1", "yuv420p"), ("dvvideo", b"dvc ", "yuv411p"),
+                            ("h263", b"h263", "yuv420p")):
         w, h, rate = (720, 480, "30000/1001") if codec == "dvvideo" else (160, 128, "25")
+        if codec == "h263":
+            w, h = 176, 144
         path = base / f"{codec}-aspect.mov"
         run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate={rate}",
             "-frames:v", "2", "-vf", "setsar=3/2", "-c:v", codec, "-pix_fmt", fmt, path)
@@ -490,6 +493,43 @@ def check_clean_aperture(base):
         path = base / f"{codec}-scaled.mov"
         path.write_bytes(movie)
         decode(path, (w//2, h))
+
+    # Probe all tracks regardless of available system decoders. Compare
+    # worker decoding with direct platform access on the same fixtures.
+    fixtures = []
+    for codec, tag in (("dpx", b"dpx "), ("tiff", b"tiff"), ("h263p", b"H263"),
+                       ("png", b"png "), ("mpeg1video", b"m1v ")):
+        path = base / f"{codec}-probe.mov"
+        run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=176x144:rate=25",
+            "-frames:v", "2", "-vf", "setsar=3/2", "-c:v", codec, path)
+        data = bytearray(path.read_bytes())
+        parents = video_boxes(data, tag)
+        header, _ = child(data, parents[1], b"tkhd")
+        start, end = parents[-1]
+        pos, _ = child(data, (start+78, end), b"pasp")
+        data[pos-4:pos] = b"free"
+        struct.pack_into(">II", data, header+76, 176 << 16, 144 << 16)
+        path.write_bytes(data)
+        fixtures.append(path)
+    for ext in ("mov", "mp4"):
+        for fmt in ("420", "422", "444"):
+            path = base / f"mjpeg-{fmt}.{ext}"
+            run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=176x144:rate=25",
+                "-frames:v", "2", "-c:v", "mjpeg", "-pix_fmt", f"yuvj{fmt}p", path)
+            fixtures.append(path)
+    support = run("swift", Path(__file__).with_name("video_decode_support.swift"), *fixtures).stdout.splitlines()
+    for path, status in zip(fixtures, support, strict=True):
+        args = [path, "video", "0", "-1", "paired"]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        assert tuple(plan[:2]) == display_size(probe_data(path)[0]) == (176, 144), path
+        assert (plan[4], plan[2]) == probe(path, True), path
+        result = subprocess.run([exe, "--media-worker", "decode", *args, "4", "4"],
+                                capture_output=True, text=True, timeout=45)
+        if status == "decoded":
+            assert result.returncode == 0 and json.loads(result.stdout) == plan, (path, result)
+        else:
+            assert status == "unavailable" and (result.returncode, result.stdout) == (2, "media_invalid\n"), path
+            assert not Path(f"{path}.patches.0").exists(), path
 
     large = base / "large-coded.mp4"
     run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",

@@ -192,6 +192,26 @@ class VisualReferenceTests(unittest.TestCase):
             self.assertEqual(platform_aspect("clip.mov", 7), 1)
             read.assert_not_called()
 
+    def test_probe_uses_format_spacing_without_pixel_decode(self):
+        from visual_sampling import display_size, probe_data
+        packets = dict(streams=[dict(nb_read_packets="2")])
+        geometry = ((176, 144), None, None, (65536, 0, 0, 65536), (176 << 16, 144 << 16))
+        for codec in ("h263", "dpx", "tiff", "png", "mpeg1video", "mjpeg", "h264"):
+            stream = dict(id="0x7", codec_name=codec, time_base="1/25", sample_aspect_ratio="12:11")
+            clock = dict(frames=[dict(pts=0), dict(pts=1)], streams=[stream])
+            with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]),
+                  patch("visual_sampling.sample_geometry", return_value=geometry),
+                  patch("visual_sampling.read_edits", return_value=(Fraction(2, 25), [])),
+                  patch("visual_sampling.fragment_clock", return_value=([0, 1], 0)),
+                  patch("visual_sampling.platform_aspect", return_value=Fraction(1)) as spacing):
+                size = display_size(probe_data("clip.mov")[0])
+                if codec == "h264":
+                    spacing.assert_not_called()
+                    self.assertEqual(size, (192, 144))
+                else:
+                    spacing.assert_called_once_with("clip.mov", 7)
+                    self.assertEqual(size, (176, 144))
+
     def test_probe_partial_clock(self):
         from subprocess import CompletedProcess
         from visual_sampling import probe_data
