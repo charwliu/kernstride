@@ -34,7 +34,8 @@ func generator(_ url: URL, composition: Bool) async throws -> AVAssetImageGenera
 
 let args = CommandLine.arguments
 let source = try await generator(URL(fileURLWithPath: args[1]), composition: false)
-for value in args.dropFirst(4) {
+let rgba = args.count > 4 && args[4] == "--rgba"
+for value in args.dropFirst(rgba ? 5 : 4) {
     guard let us = Int64(value) else { throw ProfileError.invalidTime }
     let time = CMTime(value: us, timescale: 1_000_000)
     let (image, actual) = try await source.image(at: time)
@@ -61,7 +62,7 @@ if args[2] != "-" {
                 // Preserve all four luma positions within a 4:2:0 cell.
                 for row in y...y+1 {
                     for col in x...x+1 {
-                        table.append(Data(bytes: bytes + 4*(row*w+col), count: 3))
+                        table.append(Data(bytes: bytes + 4*(row*w+col), count: rgba ? 4 : 3))
                     }
                 }
             }

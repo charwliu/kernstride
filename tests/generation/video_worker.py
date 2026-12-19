@@ -305,10 +305,26 @@ def check_mjpeg_ocr(base):
 
 
 def check_prores_ocr(base):
+    import numpy as np
     from PIL import Image
-    from visual_reference import render_code
+    from visual_reference import render_code, video_profiles
 
     codes = ["KS1", "KS2", "KS3"]
+    gray = np.stack([np.asarray(render_code(code))[:, :, 0] for code in codes]).astype(int)
+    for profile in range(6):
+        # Near-white codes that survive independent OCR fixture validation
+        # but differ by one byte with HEVC or 8-bit RGB calibration.
+        folder = base / f"prores-gray-{profile}"
+        folder.mkdir()
+        y = np.where(gray == 255, 938 if profile < 4 else 932, np.rint(64+gray*876/255))
+        chroma = np.full((192 if profile < 4 else 384, 448), 512)
+        np.concatenate([np.vstack((plane, chroma)) for plane in y]).astype("<u2").tofile(folder / "gray.yuv")
+        run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", "448x192", "-pix_fmt",
+            "yuv422p10le" if profile < 4 else "yuv444p10le", "-framerate", "1", "-i", folder / "gray.yuv",
+            "-c:v", "prores_ks", "-profile:v", str(profile), "-alpha_bits", "0", "-qscale:v", "1",
+            "-quant_mat", "default", "-f", "mov", folder / "clip.mp4")
+        check_ocr_pixels(folder, codes, "mov")
+
     for profile in (4, 5):
         for bits in (8, 16):
             folder = base / f"prores-{profile}-{bits}"
@@ -325,6 +341,21 @@ def check_prores_ocr(base):
                 "-c:v", "prores_ks", "-profile:v", str(profile), "-alpha_bits", str(bits),
                 "-pix_fmt", "yuva444p10le", "-f", "mov", folder / "clip.mp4")
             check_ocr_pixels(folder, codes, "mov", check_trim=True)
+
+            # A black foreground isolates alpha rounding from RGB conversion.
+            # Exercise every input code, including the high end of 16-bit alpha.
+            clip = folder / "alpha.mov"
+            ramp = np.arange(1024).reshape(16, 64).repeat(12, 0).repeat(7, 1)
+            np.stack([np.full_like(ramp, value) for value in (64, 512, 512)] + [ramp]).astype(
+                "<u2").tofile(folder / "alpha.yuv")
+            run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", "448x192", "-pix_fmt",
+                "yuva444p10le", "-framerate", "1", "-i", folder / "alpha.yuv", "-c:v", "prores_ks",
+                "-profile:v", str(profile), "-alpha_bits", str(bits), clip)
+            run(exe, "--media-worker", "decode", clip, "video", "0", "-1", "paired", "28", "12")
+            raw = np.fromfile(f"{clip}.patches.0", dtype="<u2")
+            patches = (raw.astype("<u4") << 16).view("<f4").reshape(6, 14, 2, 2, 2, 16, 16, 3)
+            first = patches[:, :, :, :, 0].transpose(0, 2, 4, 1, 3, 5, 6).reshape(192, 448, 3)
+            np.testing.assert_array_equal(np.rint((first+1)*127.5), video_profiles(clip, [0])[0][1])
 
 
 def check_ocr_pixels(folder, codes, ext, check_trim=False):

@@ -593,14 +593,27 @@ def jpeg_420(raw, width, height, sx, sy):
     return np.concatenate((raw[:size], ((total+n//2)//n).astype(np.uint8).ravel()))
 
 
+def color_tags(space, transfer, primaries, location):
+    tags = []
+    for option, value in (("-colorspace", space), ("-color_trc", transfer), ("-color_primaries", primaries),
+                          ("-chroma_sample_location", location)):
+        if value:
+            tags.extend([option, value])
+    return tags
+
+
 def calibration(clip, count, temp, *, probe=None):
+    return calibration_data(clip, count, temp, probe=probe)[:3]
+
+
+def calibration_data(clip, count, temp, *, probe=None):
     """Read independent YUV codes, preserving the raw source indexes."""
     stream, (sources, _, _) = probe if probe is not None else probe_data(clip, check_rasters=True)
     require(len(sources) == count, "wrong color profile count")
     width, height = stream["width"], stream["height"]
     geometry = display_geometry(stream)
     _, crop, _ = geometry
-    fallback = "-", 0, [None]*count
+    fallback = "-", 0, [None]*count, None
     formats = {stream["source_formats"][i] for i in sources}
     if not formats or len({f[1:] for f in formats}) != 1:
         return fallback
@@ -669,15 +682,12 @@ def calibration(clip, count, temp, *, probe=None):
     codes = np.resize(colors, (pages, 24, 56, colors.shape[1]))
     full = color_range == "pc" or fmt.startswith("yuvj")
     tags = ["-color_range", "pc" if full else "tv"]
-    for option, value in (("-colorspace", space), ("-color_trc", transfer), ("-color_primaries", primaries),
-                          ("-chroma_sample_location", location)):
-        if value:
-            tags.extend([option, value])
+    tags.extend(color_tags(space, transfer, primaries, location))
     if jpeg:
         # Identical YCbCr codes in lossless AVC and JPEG do not necessarily
         # yield the same platform RGB bytes, even with constant chroma.
         mjpeg_ramp(ramp, codes, sx, sy, tags)
-        return ramp, pages, [(planes[i], local) for i in sources]
+        return ramp, pages, [(planes[i], local) for i in sources], colors
     params = "lossless=1:pools=1:log-level=error" + (":range=full" if full else "")
     codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
              if ten_bit else ["-c:v", "libx264", "-qp", "0"])
@@ -691,7 +701,7 @@ def calibration(clip, count, temp, *, probe=None):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", "448x192",
                         "-framerate", "1", *tags, "-i", "-", *codec, "-g", "1", "-pix_fmt", "+"+fmt, *tags, ramp],
                        stdin=data, check=True)
-    return ramp, pages, [(planes[i], local) for i in sources]
+    return ramp, pages, [(planes[i], local) for i in sources], colors
 
 
 def calibrated_frames(table, planes):
@@ -738,24 +748,90 @@ def display_srgb(frames, geometry, shape, count):
     return list(rendered[:, :, :, 2::-1])
 
 
-def prores_srgb(clip, stream, sources, transforms):
+def prores_ramp(stream, sources, temp):
+    """Use opaque neutral tiles and a separate synthetic alpha sweep."""
+    formats = {stream["source_formats"][i] for i in sources}
+    if len(formats) != 1:
+        return None
+    fmt, color_range, space, transfer, primaries, location = formats.pop()
+    if fmt not in ("yuv422p10le", "yuv444p12le", "yuva444p12le") or color_range not in (None, "tv"):
+        return None
+    alpha = fmt.startswith("yuva")
+    subsampled = fmt == "yuv422p10le"
+    tags = color_tags(space, transfer, primaries, location)
+    # All 1,024 ten-bit levels fit into a single page of constant 8x8
+    # blocks. The encoder accepts 10-bit input even for 12-bit ProRes.
+    tiles = np.resize(np.arange(1024, dtype="<u2"), (24, 56)).repeat(8, 0).repeat(8, 1)
+    chroma = np.full(tiles.size*(1 if subsampled else 2), 512, dtype="<u2").tobytes()
+    data = tiles.tobytes()+chroma
+    if alpha:
+        data += np.full_like(tiles, 1023).tobytes()
+        data += np.full_like(tiles, 64).tobytes()+chroma+tiles.tobytes()
+    ramp = temp / "ramp.mov"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt.replace("12le", "10le"),
+                    "-s", "448x192", "-framerate", "1", *tags, "-i", "-", "-c:v", "prores_ks",
+                    "-profile:v", "3" if subsampled else "4", "-alpha_bits", "16" if alpha else "0",
+                    "-qscale:v", "1", *tags, ramp], input=data, check=True)
+    return ramp, 2 if alpha else 1, fmt
+
+
+def prores_planes(samples, fmt, table):
+    """Calibrate neutral luma only where the entire chroma footprint is neutral."""
+    mask = (samples[1] == 2048) & (samples[2] == 2048)
+    levels = np.minimum((samples[0]+2) >> 2, 1023)
+    # The alpha plane is full range, not a limited-range luma signal.
+    # Index the measured transfer before reducing it to an 8-bit channel.
+    alpha = table[1, samples[3] >> 2, 3] if fmt.startswith("yuva") else None
+    return mask, table[0, levels[mask], :3], alpha
+
+
+def prores_srgb(clip, stream, sources, transforms, calibration=None):
     """Convert straight RGB before compositing on the sRGB white backing."""
     from PIL import Image, ImageCms
 
-    def frames(decoded):
+    def frames(decoded, samples):
         for index, transform in zip(sources, transforms, strict=True):
             with Image.open(decoded[index]) as image:
                 require(image.size == (stream["width"], stream["height"]), "wrong decoded raster")
                 rgb = ImageCms.applyTransform(image.convert("RGB"), transform)
+                alpha = None
+                if calibration is not None:
+                    mask, gray, alpha = prores_planes(samples[index], *calibration)
+                    pixels = np.array(rgb)
+                    pixels[mask] = gray
+                    rgb = Image.fromarray(pixels)
                 if (stream["source_formats"][index][0] or "").startswith("yuva"):
                     require("A" in image.getbands(), "missing ProRes alpha")
-                    rgb.putalpha(image.getchannel("A"))
+                    rgb.putalpha(image.getchannel("A") if alpha is None else Image.fromarray(alpha))
                 yield np.asarray(visible_rgb(rgb))
 
     geometry = display_geometry(stream)
     with tempfile.TemporaryDirectory() as temp:
         decoded = source_pngs(clip, stream, sources, Path(temp))
-        return display_srgb(frames(decoded), geometry, (stream["height"], stream["width"]), len(sources))
+        shape = stream["height"], stream["width"]
+        samples = {}
+        if calibration is not None:
+            fmt, _ = calibration
+            ordered = sorted(decoded)
+            channels = 4 if fmt.startswith("yuva") else 3
+            raw = Path(temp) / "source.yuv"
+            target = fmt if stream.get("changing_rasters") else "+"+fmt
+            decode_sources(clip, stream, ordered, ["-pix_fmt", target, "-f", "rawvideo", raw])
+            require(raw.stat().st_size == 2*len(ordered)*channels*shape[0]*shape[1], "wrong ProRes raster count")
+            planes = np.memmap(raw, mode="r", dtype="<u2", shape=(len(ordered), channels, *shape))
+            samples = dict(zip(ordered, planes, strict=True))
+        return display_srgb(frames(decoded, samples), geometry, shape, len(sources))
+
+
+def read_swatch_profiles(clip, times, ramp, pages, rgba=False):
+    result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp, str(pages),
+                             *(["--rgba"] if rgba else []), *map(str, times)],
+                            check=True, stdout=subprocess.PIPE, timeout=90)
+    profiles = result.stdout.splitlines()
+    require(len(profiles) == len(times)+pages, "missing video color profile")
+    raw = b"".join(base64.b64decode(line, validate=True) for line in profiles[len(times):])
+    table = np.frombuffer(raw, np.uint8).reshape(pages, 24*56, 4, 4 if rgba else 3)
+    return profiles[:len(times)], table
 
 
 def video_profiles(clip, times):
@@ -763,24 +839,39 @@ def video_profiles(clip, times):
     from PIL import ImageCms
     probe = probe_data(clip, check_rasters=True)
     stream, (sources, _, _) = probe
+    require(len(sources) == len(times), "wrong color profile count")
+    correction = None
     with tempfile.TemporaryDirectory() as temp:
-        ramp, pages, planes = calibration(clip, len(times), Path(temp), probe=probe)
-        result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp, str(pages),
-                                 *map(str, times)], check=True, stdout=subprocess.PIPE, timeout=90)
-    profiles = result.stdout.splitlines()
-    require(len(profiles) == len(times)+pages, "missing video color profile")
-    if pages:
-        raw = b"".join(base64.b64decode(line, validate=True) for line in profiles[len(times):])
-        table = np.frombuffer(raw, np.uint8).reshape(pages*24*56*4, 3)
-        return [(None, rgb) for rgb in calibrated_frames(table, planes)]
+        root = Path(temp)
+        prores = prores_ramp(stream, sources, root) if stream.get("codec_name") == "prores" else None
+        if prores:
+            ramp, pages, fmt = prores
+            profiles, table = read_swatch_profiles(clip, times, ramp, pages, rgba=True)
+            correction = fmt, table[:, :1024, 0]
+        if not prores or fmt == "yuv422p10le":
+            ramp, pages, planes, colors = calibration_data(clip, len(times), root, probe=probe)
+            if prores:
+                require(pages > 0, "missing ProRes 422 calibration")
+                # Keep the original phase-dependent conversion wherever
+                # either chroma neighborhood contains a colored sample.
+                neutral = np.all(colors[:, 1:] == 512, axis=1)
+                table = np.empty((len(colors), 4, 3), dtype=np.uint8)
+                if not neutral.all():
+                    _, mixed = read_swatch_profiles(clip, [], ramp, pages)
+                    table[:] = mixed.reshape(-1, 4, 3)[:len(colors)]
+                table[neutral] = correction[1][0, colors[neutral, 0], None, :3]
+            else:
+                profiles, table = read_swatch_profiles(clip, times, ramp, pages)
+            if pages:
+                return [(None, rgb) for rgb in calibrated_frames(table.reshape(-1, 3), planes)]
     srgb = ImageCms.createProfile("sRGB")
     transforms = {}
     for profile in set(profiles):
         source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
         transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
-    if stream.get("codec_name") == "prores" and any(
-            (stream["source_formats"][i][0] or "").startswith("yuva") for i in sources):
-        frames = prores_srgb(clip, stream, sources, [transforms[p] for p in profiles])
+    if prores or (stream.get("codec_name") == "prores" and any(
+            (stream["source_formats"][i][0] or "").startswith("yuva") for i in sources)):
+        frames = prores_srgb(clip, stream, sources, [transforms[p] for p in profiles], correction)
         return [(None, rgb) for rgb in frames]
     return [(transforms[p], None) for p in profiles]
 

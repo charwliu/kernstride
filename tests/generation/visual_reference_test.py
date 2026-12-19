@@ -978,6 +978,47 @@ class VisualReferenceTests(unittest.TestCase):
                 np.testing.assert_array_equal(plane[y-sy+1:y+sy, x-sx+1:x+sx], expected)
                 self.assertEqual(np.count_nonzero(plane), 64//(sx*sy))
 
+    def test_prores_gray_and_alpha_use_independent_high_precision_codes(self):
+        table = np.zeros((2, 1024, 4), dtype=np.uint8)
+        table[0, 932, :3] = 253
+        table[0, 1023, :3] = 255
+        table[1, [896, 900, 1023], 3] = [224, 225, 255]
+        raw = np.array([[[3728, 3728, 4095]], [[2048, 2047, 2048]],
+                        [[2048]*3], [[3587, 3600, 4095]]], dtype="<u2")
+        mask, gray, alpha = audit.prores_planes(raw, "yuva444p12le", table)
+        np.testing.assert_array_equal(mask, [[True, False, True]])
+        np.testing.assert_array_equal(gray, [[253]*3, [255]*3])
+        np.testing.assert_array_equal(alpha, [[224, 225, 255]])
+        self.assertIsNone(audit.prores_planes(raw[:3], "yuv444p12le", table[:1])[2])
+
+    def test_prores_422_preserves_colored_neighbors_and_phase(self):
+        stream = dict(codec_name="prores")
+        geometry = (4, 1), (0, 0, 4, 1), (1, 0, 0, 1)
+        colors = np.full((2, 7), 512, dtype="<u2")
+        colors[:, 0] = 938
+        colors[1, -1] = 513
+        planes = [(np.array([[0, 1, 4, 5]]), geometry)]
+        gray = np.zeros((1, 1344, 4, 4), dtype=np.uint8)
+        gray[0, 938, :, :3] = 254
+        mixed = np.full((1, 1344, 4, 3), 255, dtype=np.uint8)
+        mixed[0, 1, 1] = [252, 253, 254]
+        with (patch.object(audit, "probe_data", return_value=(stream, ([2], [0], 1))),
+              patch.object(audit, "prores_ramp", return_value=("gray", 1, "yuv422p10le")),
+              patch.object(audit, "calibration_data", return_value=("mixed", 1, planes, colors)),
+              patch.object(audit, "read_swatch_profiles", side_effect=[([b"icc"], gray), ([], mixed)])):
+            rgb = audit.video_profiles(None, [0])[0][1]
+            np.testing.assert_array_equal(rgb[0], [[254]*3, [254]*3, [255]*3, [252, 253, 254]])
+
+    def test_prores_calibration_only_considers_selected_sources(self):
+        fmt = ("yuva444p12le", "tv", "bt709", "bt709", "bt709", "left")
+        stream = dict(source_formats={2: fmt, 3: ("yuv444p12le", *fmt[1:])})
+        with patch.object(audit.subprocess, "run") as run:
+            self.assertIsNone(audit.prores_ramp(stream, [2, 3], Path(".")))
+            run.assert_not_called()
+            _, pages, layout = audit.prores_ramp(stream, [2, 2], Path("."))
+            self.assertEqual((pages, layout), (2, fmt[0]))
+            self.assertEqual(run.call_args.args[0].count("bt709"), 6)
+
     def test_prores_transforms_source_rgb_before_white_compositing(self):
         from PIL import Image, ImageCms
         stream = dict(width=3, height=1, source_formats={2: ("yuva444p12le",), 5: ("yuva444p12le",)})
