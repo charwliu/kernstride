@@ -347,6 +347,15 @@ def check_scaled_prores(base, codes, gray, clean):
                 fixtures.append((encoder, profile, scale, chroma, None, False))
     fixtures.append(("prores_videotoolbox", 1, 8,
                      ((938, 4, 4, 4, 8, 1), (938, 4, -4, -4, 2, 2), (937, 4, -4, -4, 2, 8)), None, True))
+    # Opposite chroma phases at 4x and equal phases at 8x can move the
+    # reconstructed RGB across a rounding boundary after downsampling.
+    for profile in (4, 5):
+        for scale, cb in ((4, -1), (8, 1)):
+            patterns = ((933, 0, cb, 1, 1, 1), (933, 0, 1, -1, 1, 1), (933, 0, 0, 0, 1, 1))
+            for opacity in (None, 1023, 512):
+                fixtures.append(("prores_videotoolbox", profile, scale, patterns, opacity, False))
+    for profile, level, cb in ((4, 932, 1), (5, 934, -1)):
+        fixtures.append(("prores_videotoolbox", profile, 1, ((level, 0, cb, 1, 8, 4),)*3, 1023, True))
     for case, (encoder, profile, scale, patterns, opacity, constant_tint) in enumerate(fixtures):
         sx = 2 if profile < 4 else 1
         fmt = "yuv422p10le" if sx == 2 else "yuv444p10le" if opacity is None else "yuva444p10le"
@@ -373,7 +382,7 @@ def check_scaled_prores(base, codes, gray, clean):
             options = ["-qscale:v", "1", "-quant_mat", "default"] if encoder == "prores_ks" else []
             if case >= tagged_start:
                 options.extend(["-colorspace", "bt709", "-movflags", "write_colr"])
-            if sx == 1:
+            if sx == 1 and encoder == "prores_ks":
                 options.extend(["-alpha_bits", "0" if opacity is None else "16"])
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}",
                             "-pix_fmt", fmt, "-framerate", "1", "-i", "-", "-c:v", encoder,

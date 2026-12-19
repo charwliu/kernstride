@@ -1070,7 +1070,30 @@ def decoded_means(path):
             yield np.concatenate((dc[..., :2].ravel(), dc[..., 2:].transpose(2, 0, 1).ravel()))
 
 
-def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None):
+def prores_444_levels(blocks):
+    """Estimate each periodic level before rounding individual 12-bit samples."""
+    patterns = prores_patterns()
+    samples = blocks.astype(np.int32)
+    scores = samples @ patterns.T
+    pattern = patterns[np.argmax(abs(scores), axis=1)]
+    # Every nonconstant pattern has 32 samples in each phase. Average
+    # them in source precision, then reduce to the ten-bit input grid.
+    high = (samples*(pattern > 0)).sum(axis=1, keepdims=True)
+    low = samples.sum(axis=1, keepdims=True)-high
+    levels = (np.where(pattern > 0, high, low)+64)//128
+    return np.minimum(levels, 1023).astype("<u2")
+
+
+def prores_709_page(levels):
+    """Try a BT.601 to BT.709 conversion without truncating its output."""
+    raw = subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv444p10le",
+        "-s", "448x192", "-colorspace", "smpte170m", "-i", "-", "-colorspace", "bt709",
+        "-pix_fmt", "yuv444p16le", "-f", "rawvideo", "-"], input=prores_bytes(levels, 1))
+    return prores_tiles(np.frombuffer(raw, "<u2"), 1)
+
+
+def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None, wide=False):
     """Keep a candidate only if all 64 decoded codes match at source precision."""
     samples = prores_input(blocks, sx)
     candidates, rows = prores_candidates(samples)
@@ -1078,9 +1101,20 @@ def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None):
         extra, extra_rows = prores_lt_candidates(samples, means)
         candidates += extra
         rows = np.union1d(rows, extra_rows)
+    independent = len(candidates)
+    if wide:
+        levels = prores_444_levels(blocks)
+        # Flat chroma has no phase to recover. Different matrix inputs
+        # can yield identical 12-bit codes but different platform RGB.
+        chroma = levels.reshape(3, -1, 64)[1:]
+        alternating = np.any(np.ptp(chroma, axis=2) != 0, axis=0)
+        samples = samples << 6
+        candidates = tuple(page << 6 for page in (*candidates, levels))
+        candidates += (prores_709_page(levels),)
+        rows = np.arange(len(blocks))
     if not len(rows):
         return prores_bytes(samples, sx)
-    fmt = "yuv422p10le" if sx == 2 else "yuv444p10le"
+    fmt = "yuv422p10le" if sx == 2 else "yuv444p16le" if wide else "yuv444p10le"
     decoded_fmt = "yuv422p10le" if sx == 2 else "yuv444p12le"
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         ramp = Path(temp) / "tiles.mov"
@@ -1091,9 +1125,15 @@ def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None):
                                            "-pix_fmt", "+"+decoded_fmt, "-f", "rawvideo", "-"])
         dc = list(decoded_means(ramp)) if means is not None else [None]*len(candidates)
     frames = np.frombuffer(decoded, "<u2").reshape(len(candidates), blocks.size)
-    for page, frame, recovered in zip(candidates, frames, dc, strict=True):
+    for index, (page, frame, recovered) in enumerate(zip(candidates, frames, dc, strict=True)):
         verified = prores_tiles(frame, sx)
-        exact = np.all(verified[rows] == blocks[rows], axis=1)
+        if index >= independent:
+            # A matrix conversion couples the three planes. Partial matches
+            # can shift sRGB rounding even with one exact chroma block.
+            matched = np.all(verified == blocks, axis=1).reshape(3, -1)
+            exact = np.tile(alternating & matched.all(axis=0), 3)[rows]
+        else:
+            exact = np.all(verified[rows] == blocks[rows], axis=1)
         if means is not None:
             exact &= recovered[rows] == means[rows]
         samples[rows[exact]] = page[rows[exact]]
@@ -1103,8 +1143,11 @@ def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None):
 
 def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
     """Measure straight sRGB on opaque tiles, then alpha on a separate page."""
-    fmt = "yuv422p10le" if sx == 2 else "yuva444p10le" if alpha else "yuv444p10le"
-    opaque = np.full((192, 448), 1023, dtype="<u2")
+    wide = (sx == 1 and encoder is not None and encoder[0] == "prores_videotoolbox" and
+            "-colorspace" in tags and tags[tags.index("-colorspace")+1] == "bt709")
+    shift = 6 if wide else 0
+    fmt = "yuv422p10le" if sx == 2 else ("yuva" if alpha else "yuv")+"444p"+("16le" if wide else "10le")
+    opaque = np.full((192, 448), 1023 << shift, dtype="<u2")
     codec = (["-c:v", encoder[0], "-profile:v", encoder[1]] if encoder else
              ["-c:v", "prores_ks", "-profile:v", "3" if sx == 2 else "4",
               "-alpha_bits", "16" if alpha else "0", "-qscale:v", "1", "-quant_mat", "default"])
@@ -1114,13 +1157,13 @@ def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
                 data.write(prores_422_page(raw, codec, ramp.parent, lt=encoder == ("prores_aw", "1")))
                 continue
             blocks = raw.reshape(24, 56, 3, 64).transpose(2, 0, 1, 3).reshape(-1, 64)
-            data.write(verified_prores_page(blocks, sx, codec, ramp.parent))
+            data.write(verified_prores_page(blocks, sx, codec, ramp.parent, wide=wide))
             if alpha:
                 data.write(opaque.tobytes())
         if alpha:
             for value in (64, 512, 512):
-                data.write(np.full_like(opaque, value).tobytes())
-            tiles = np.resize(np.arange(1024, dtype="<u2"), (24, 56))
+                data.write(np.full_like(opaque, value << shift).tobytes())
+            tiles = np.resize(np.arange(1024, dtype="<u2") << shift, (24, 56))
             data.write(tiles.repeat(8, 0).repeat(8, 1).tobytes())
         data.seek(0)
         # AVFoundation can ignore a matrix present only in the frame header.

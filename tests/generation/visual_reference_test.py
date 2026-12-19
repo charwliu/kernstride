@@ -1375,6 +1375,77 @@ class VisualReferenceTests(unittest.TestCase):
                     path.write_bytes(changed)
                     self.assertIsNone(audit.prores_encoder(path, stream, [0]))
 
+    def test_prores_444_levels_average_before_rounding_and_keep_phase(self):
+        row, col = np.indices((8, 8))
+        sign = 1-2*((row+col) % 2)
+        # Rounding individual samples first biases both phase means upward.
+        noisy = 2048+sign*np.where(row < 4, 6, 2)
+        raw = np.stack([noisy, 4096-noisy, 3732+sign, 4095+0*sign]).astype("<u2").reshape(4, 64)
+        self.assertFalse(np.array_equal(audit.prores_input(raw, 1)[0], (512+sign).ravel()))
+        expected = np.stack([512+sign, 512-sign, 933+0*sign, 1023+0*sign])
+        np.testing.assert_array_equal(audit.prores_444_levels(raw).reshape(4, 8, 8), expected)
+
+    def test_prores_709_candidates_require_full_precision_per_block(self):
+        raw = np.full((24*56*3, 64), 3733, dtype="<u2")
+        converted = np.full_like(raw, 59714)
+        first, second = raw.copy(), raw.copy()
+        first[1:3, 0] -= 1
+        second[2, -1] += 1
+        payload = audit.prores_bytes(first, 1)+audit.prores_bytes(second, 1)
+        levels = np.full_like(raw, 932)
+        levels[24*56:24*56+3, ::2] += 2
+        with (patch.object(audit, "prores_444_levels", return_value=levels),
+              patch.object(audit, "prores_709_page", return_value=converted),
+              patch.object(audit.subprocess, "run") as encode,
+              patch.object(audit.subprocess, "check_output", return_value=payload)):
+            result = audit.verified_prores_page(raw, 1, [], Path("."), wide=True)
+        self.assertIn("yuv444p16le", encode.call_args.args[0])
+        tiles = audit.prores_tiles(np.frombuffer(result, "<u2"), 1)
+        # Both match the first tile, only the converted page matches the
+        # second, and neither matches the third despite equal rounded codes.
+        np.testing.assert_array_equal(tiles[0], 932 << 6)
+        np.testing.assert_array_equal(tiles[1], 59714)
+        np.testing.assert_array_equal(tiles[2], 933 << 6)
+        # Even an exact round trip cannot identify a flat tint.
+        np.testing.assert_array_equal(tiles[3], 933 << 6)
+        # Cb and Cr match both proposals independently. A single Y
+        # mismatch must rule out that proposal for both chroma planes.
+        for offset in (24*56, 2*24*56):
+            np.testing.assert_array_equal(tiles[offset+1], 59714)
+            np.testing.assert_array_equal(tiles[offset+2], 933 << 6)
+
+    def test_prores_709_page_preserves_color_planes_and_rejects_short_output(self):
+        levels = np.repeat(np.array([933, 511, 513], dtype="<u2"), 448*192).reshape(-1, 64)
+        output = np.repeat(np.array([59708, 32710, 32827], dtype="<u2"), 448*192).tobytes()
+        with patch.object(audit.subprocess, "check_output", return_value=output) as convert:
+            page = audit.prores_709_page(levels)
+        args = convert.call_args.args[0]
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "-colorspace"],
+                         ["smpte170m", "bt709"])
+        self.assertEqual(convert.call_args.kwargs["input"], audit.prores_bytes(levels, 1))
+        self.assertEqual(audit.prores_bytes(page, 1), output)
+        with patch.object(audit.subprocess, "check_output", return_value=output[:-2]), self.assertRaises(ValueError):
+            audit.prores_709_page(levels)
+
+    def test_prores_wide_input_keeps_alpha_lookup_and_respects_encoder_and_matrix(self):
+        page = np.zeros((1, 24, 56, 192), dtype="<u2")
+        for encoder, tags, shift in ((("prores_videotoolbox", "4"), ["-colorspace", "bt709"], 6),
+                                     (("prores_videotoolbox", "5"), ["-colorspace", "bt709"], 6),
+                                     (("prores_videotoolbox", "5"), ["-color_trc", "bt709"], 0),
+                                     (None, ["-colorspace", "bt709"], 0)):
+            def capture(args, *, stdin, check):
+                self.assertIn("yuva444p16le" if shift else "yuva444p10le", args)
+                pixels = np.frombuffer(stdin.read(), "<u2").reshape(2, 4, 192, 448)
+                np.testing.assert_array_equal(pixels[0, 3], 1023 << shift)
+                np.testing.assert_array_equal(pixels[1, :3, 0, 0], np.array([64, 512, 512]) << shift)
+                codes = pixels[1, 3, ::8, ::8].ravel()
+                np.testing.assert_array_equal(codes[:1024], np.arange(1024) << shift)
+
+            with (patch.object(audit, "verified_prores_page", return_value=bytes(448*192*6)) as verify,
+                  patch.object(audit.subprocess, "run", side_effect=capture)):
+                audit.prores_ramp(Path("ramp.mov"), page, 1, tags, True, encoder=encoder)
+            self.assertEqual(verify.call_args.kwargs["wide"], bool(shift))
+
     def test_prores_periodic_completion_preserves_known_signs_and_inverse(self):
         # Only the four central rows carry any contrast. The two end
         # pairs of columns distinguish the wide cells from a flat block.
