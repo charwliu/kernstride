@@ -110,6 +110,7 @@ struct OutputParser {
                 throw Invalid{"Incomplete output marker"};
             }
         }
+        // A closing tag ends one call. EOS confirms the end of the group.
         if (!stopped && !raw.empty()) {
             throw Invalid{"Truncated tool call", "invalid_tool_call"};
         }

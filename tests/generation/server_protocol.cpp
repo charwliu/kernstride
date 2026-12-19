@@ -2608,11 +2608,30 @@ int main(int argc, char** argv) {
                 O{{"v", O{{"type", "object"}}}};
             forbidden(tool_value(R"({"nested":"\u003c|image_pad|>"})"), "invalid_tool_call");
             accounting(false, tool_value(R"({"nested":"ok"})"), 32, true, 0, true);
-            Output near{request, [](O) {}, 10, 0};
-            near.start();
-            near.push("a<|image_pad!>b<|video_");
-            near.finish(15, true);
-            check(near.text == "a<|image_pad!>b<|video_", "ordinary marker prefix lost");
+            for (const S marker : {"<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
+                                   "<|image_pad|>", "<|video_pad|>"}) {
+                for (size_t size = 2; size < marker.size(); ++size) {
+                    const auto prefix = marker.substr(0, size);
+                    for (bool stopped : {false, true}) {
+                        A events;
+                        Output near{request, [&](O event) { events.emplace_back(std::move(event)); }, 10, 0};
+                        near.start();
+                        const S safe = "a<|image_pad!>b";
+                        near.push(safe);
+                        const auto before = events.size();
+                        // Verify that joins across an omitted reasoning segment are held too.
+                        near.push(prefix.substr(0, 1) + "<think>x</think>");
+                        for (char c : prefix.substr(1)) near.push(S(1, c));
+                        check(near.text == safe && events.size() == before, "pending media prefix published");
+                        uint64_t position = 7;
+                        auto result = near.finish_worker(A{32, stopped, 41, 1, zero}, 32, position);
+                        const auto& end_state = chat ? result.at("choices").at(0).at("finish_reason") : result.at("status");
+                        const auto expected = chat ? (stopped ? "stop" : "length") : (stopped ? "completed" : "incomplete");
+                        check(near.text == (stopped ? safe + prefix : safe) && position == 41 &&
+                              end_state == expected, "media prefix terminal delivery");
+                    }
+                }
+            }
 
             Output failed{request, [&](O event) { emitted.emplace_back(std::move(event)); }, 10, 5};
             failed.start();
@@ -2844,7 +2863,29 @@ int main(int argc, char** argv) {
     rejects([&] { collect(r, "<tool_call><function=read</function></tool_call>"); });
     rejects([&] { collect(r, S(missing).replace(missing.find("3"), 1, "bad")); });
     rejects([&] { collect(r, missing.substr(0, missing.find("</function>"))); });
-    rejects([&] { collect(r, missing, false); });
+    for (const S& group : {call, call + call, missing, call + missing}) {
+        A events;
+        Output at_limit{r, [&](O e) { events.emplace_back(std::move(e)); }, 10, 0};
+        at_limit.start();
+        const auto before = events.size();
+        at_limit.push(group);
+        try {
+            at_limit.finish(32, false);
+            check(false, "published a tool group without EOS");
+        } catch (const Error& e) {
+            check(e.status == 502 && e.code == "invalid_tool_call" && events.size() == before &&
+                  !at_limit.terminal, "unconfirmed group must fail before the first tool event");
+        }
+        const auto confirmed = collect(r, group);
+        check(!confirmed.at("output").as_array().empty(), "EOS confirms the closed tool group");
+    }
+    for (const S& malformed : {S("<parameter n>"), S("<parameter=n"), S("</parameter"), S("</function")}) {
+        auto bad = missing;
+        const S tag = malformed.starts_with("</function") ? "</function>" :
+                      malformed.starts_with("</parameter") ? "</parameter>" : "<parameter=n>";
+        bad.replace(bad.find(tag), tag.size(), malformed);
+        rejects([&] { collect(r, bad); });
+    }
     auto result = collect(r, "hello<abc><think></think>");
     check(result.at("output").at(0).at("content").at(0).at("text") == "hello<abc>", "delta");
     check(result.at("usage").at("input_tokens_details").at("cached_tokens") == 20, "cached");

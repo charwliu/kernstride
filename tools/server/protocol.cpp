@@ -1794,7 +1794,13 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
     }
     try {
         parser.finish(stopped, [&](S t) { append(std::move(t)); });
-        publish_text(std::exchange(media_prefix, {}));
+        // EOS confirms that a proper prefix cannot become a reserved marker.
+        // The output budget can cut a marker short, so discard its pending bytes.
+        if (stopped) {
+            publish_text(std::exchange(media_prefix, {}));
+        } else {
+            media_prefix.clear();
+        }
     }
     catch (const engine::cli::OutputParser::Invalid& e) {
         throw Error(e.message, 502, e.code);
