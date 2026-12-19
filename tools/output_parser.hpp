@@ -11,7 +11,8 @@ struct OutputParser {
         const char* message;
         const char* code = "invalid_model_output";
     };
-    static constexpr std::string_view tool = "<tool_call>";
+    static constexpr std::string_view tool = "<tool_call>", tool_end = "</tool_call>";
+    static constexpr std::string_view begin = "<think>", end = "</think>";
     bool thinking = false;
     std::string pending, raw;
     // Keep only lengths, never a copy of hidden text. The opening marker
@@ -50,7 +51,6 @@ struct OutputParser {
             return;
         }
         pending += piece;
-        constexpr std::string_view begin = "<think>", end = "</think>";
         while (!pending.empty()) {
             auto i = pending.find('<');
             if (i != 0) {
@@ -82,7 +82,9 @@ struct OutputParser {
             } else if (!thinking && pending.starts_with(tool)) {
                 raw.swap(pending);
                 return;
-            } else if (!thinking && tool.starts_with(pending)) {
+            } else if (!thinking && pending.starts_with(tool_end)) {
+                throw Invalid{"Unexpected tool end marker", "invalid_tool_call"};
+            } else if (!thinking && (tool.starts_with(pending) || tool_end.starts_with(pending))) {
                 return;
             } else {
                 content(1);
@@ -100,11 +102,12 @@ struct OutputParser {
             pending.clear();
         }
         if (!pending.empty() && pending != "<") {
-            if (tool.starts_with(pending)) {
+            const bool reasoning_prefix = begin.starts_with(pending) || end.starts_with(pending);
+            if (!reasoning_prefix && (tool.starts_with(pending) || (stopped && tool_end.starts_with(pending)))) {
                 throw Invalid{"Truncated tool call", "invalid_tool_call"};
             }
             if (stopped) {
-                throw Invalid{"Incomplete reasoning marker"};
+                throw Invalid{"Incomplete output marker"};
             }
         }
         if (!stopped && !raw.empty()) {
@@ -122,7 +125,7 @@ struct OutputParser {
 class ReasoningCounter {
     OutputParser parser;
     // Only an incomplete marker can survive scan(). Keep one origin per byte.
-    std::array<std::size_t, OutputParser::tool.size()> origins{};
+    std::array<std::size_t, OutputParser::tool_end.size()> origins{};
     std::size_t serial = 0, last_hidden = 0;
     bool done = false;
 
@@ -161,7 +164,7 @@ public:
         try {
             parser.scan(bytes, content, [&](std::string_view marker) { offset += marker.size(); });
         } catch (const OutputParser::Invalid&) {
-            // The receiving parser owns invalid_model_output classification.
+            // The receiving parser owns model output error classification.
             done = true;
             return;
         }

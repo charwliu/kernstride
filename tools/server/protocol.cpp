@@ -36,7 +36,7 @@ PARAMETER_VALUE
 </function>
 </tool_call>
 Use one parameter block per argument. Use raw text for strings and JSON for other values.)TOOLS";
-    const S open = "<tool_call>", close = "</tool_call>";
+    const S open(engine::cli::OutputParser::tool), close(engine::cli::OutputParser::tool_end);
     bool contains(const V& set, const V& v) {
         if (!set.is_array()) {
             return set == v;

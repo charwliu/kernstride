@@ -2155,12 +2155,39 @@ int main(int argc, char** argv) {
         rejects([&] { collect(plain, "<think>unfinished"); });
         rejects([&] { collect(plain, "prefix<thin"); });
         rejects([&] { collect(plain, "prefix<tool_ca"); });
-        for (auto suffix : {"<t", "<to", "<too", "<tool", "<tool_ca"}) {
-            rejects([&] { collect(plain, "visible"s + suffix, false); });
+        const auto verify_marker_error = [&](const S& bytes, bool stopped, S expected) {
+            try {
+                collect(plain, bytes, stopped);
+            } catch (const Error& e) {
+                check(e.status == 502 && e.code == expected, "output marker error classification");
+                return;
+            }
+            check(false, "expected output marker error");
+        };
+        for (const S& marker : {"<think>"s, "</think>"s, "<tool_call>"s, "</tool_call>"s}) {
+            for (size_t size = 2; size < marker.size(); ++size) {
+                const auto prefix = marker.substr(0, size);
+                const bool reasoning_prefix = std::string_view("<think>").starts_with(prefix) || std::string_view("</think>").starts_with(prefix);
+                const bool tool_prefix = !reasoning_prefix && std::string_view("<tool_call>").starts_with(prefix);
+                verify_marker_error("visible" + prefix, true,
+                                    reasoning_prefix ? "invalid_model_output" : "invalid_tool_call");
+                if (tool_prefix) {
+                    verify_marker_error("visible" + prefix, false, "invalid_tool_call");
+                } else {
+                    auto truncated = collect(plain, "visible" + prefix, false);
+                    check(truncated.at("status") == "incomplete" &&
+                          truncated.at("output").at(0).at("content").at(0).at("text") == "visible",
+                          "ambiguous or incomplete delimiter at output limit");
+                }
+            }
         }
-        for (auto suffix : {"<", "</", "<th", "</th", "<think"}) {
-            auto truncated = collect(plain, "visible"s + suffix, false);
-            check(truncated.at("output").at(0).at("content").at(0).at("text") == "visible", "partial marker");
+        for (bool stopped : {false, true}) {
+            verify_marker_error("visible</tool_call>", stopped, "invalid_tool_call");
+            const auto literal = collect(plain, "<function=x><parameter=y>z</parameter></function>", stopped);
+            check(literal.at("output").at(0).at("content").at(0).at("text") ==
+                  "<function=x><parameter=y>z</parameter></function>", "inner tool tags are ordinary text");
+            const auto hidden = collect(plain, "<think></tool_call></think>visible", stopped);
+            check(hidden.at("output").at(0).at("content").at(0).at("text") == "visible", "tool end inside reasoning");
         }
         check(collect(plain, "a < b <table> <").at("output").at(0).at("content").at(0).at("text") ==
               "a < b <table> <", "ordinary angle brackets");
