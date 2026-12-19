@@ -63,9 +63,18 @@ def check_color_calibration(base, aperture):
             ("half", "420", 6, None), ("tint", "422", 6, None), ("tint10", "420", 1, None),
             ("full-pq", "420", 9, 16), ("full-hlg", "420", 9, 18),
             ("full-pq10", "420", 9, 16), ("full-hlg10", "420", 9, 18),
-            ("pages", "444", 6, None)):
-        cropped = name in ("crop", "outside")
+            ("pages", "444", 6, None), ("checker", "420", 6, None),
+            ("checker10", "420", 1, None), ("checker-hlg", "420", 9, 18),
+            ("full-checker-hlg", "420", 9, 18), ("checker-hlg10", "420", 9, 18),
+            ("checker422", "422", 6, None), ("fraction", "420", 6, None),
+            ("fraction-pq", "420", 9, 16), ("fraction-hlg", "420", 9, 18),
+            ("odd-width", "444", 6, None), ("odd-height", "444", 9, 16),
+            ("odd-both", "444", 9, 18)):
+        cropped = name in ("crop", "outside") or name.startswith("fraction")
         w, h = (480, 224) if cropped else (448, 192)
+        if name.startswith("odd"):
+            w += int(name != "odd-height")
+            h += int(name != "odd-width")
         full = name.startswith("full-")
         depth = 10 if name == "hevc" or name.endswith("10") else 8
         pix = f"yuv{fmt}p" + ("10le" if depth == 10 else "")
@@ -80,6 +89,10 @@ def check_color_calibration(base, aperture):
             chroma[:len(chroma)//4] += 1
         if name.startswith("tint"):
             chroma[len(chroma)//2:] += factor
+        if "checker" in name:
+            cells = chroma.reshape(2, -1, w//2)
+            pattern = np.indices(cells.shape[1:]).sum(axis=0) % 2
+            cells[1 if depth == 10 else 0] += pattern*factor
         if name == "pages":
             # 192 x 8 distinct triplets span two calibration frames.
             y[:] = np.arange(h)[:, None]+16
@@ -97,7 +110,10 @@ def check_color_calibration(base, aperture):
         run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix, "-s", f"{w}x{h}",
             "-framerate", "1", *tags, "-i", raw, *codec, "-g", "1", *tags, path)
         if cropped:
-            aperture(path, path, 448, 192, 0, 0)
+            offset = Fraction(1, 1024) if name.startswith("fraction") else 0
+            aperture(path, path, 448, 192, offset, -offset)
+        elif name.startswith("odd"):
+            aperture(path, path, 448, 192, Fraction(448-w, 2), Fraction(192-h, 2))
         clip.write_bytes(path.read_bytes())
         with tempfile.TemporaryDirectory() as tmp:
             for frame in clip_frames(folder, 2, Path(tmp)):
@@ -108,12 +124,13 @@ def check_color_calibration(base, aperture):
         patches = (data.astype("<u4") << 16).view("<f4").reshape(336, 2, 16, 16, 3)
         actual = dict(grid=[[0, 6, 14]], slots=plan[4], patches=patches)
         profiles = video_profiles(path, plan[2])
-        for _, (table, indexes) in profiles:
-            assert indexes.min() == 0 and indexes.max() < len(table), name
+        for _, (table, (indexes, _)) in profiles:
+            assert 0 <= indexes.min() and indexes.max() < len(table), name
             if name == "pages":
-                assert indexes.max() == 1535 and len(table) == 2688
+                assert indexes.max()//4 == 1535 and len(table) == 2688*4
             if name == "inside":
-                assert np.count_nonzero(indexes != indexes[-1, -1]) == 16*w+4
+                # The changed corner cell also affects the adjacent 3 cells.
+                assert np.count_nonzero(indexes//4 != indexes[-1, -1]//4) == 16*w+16
         verify_pixels(actual, folder, iter([0, 1]), profiles=profiles)
         if name == "crop":
             baseline = data

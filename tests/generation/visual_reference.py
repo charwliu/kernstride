@@ -170,7 +170,7 @@ def visible_rgb(image):
     return Image.alpha_composite(Image.new("RGBA", image.size, "white"), rgba).convert("RGB")
 
 
-def display_frame(image, geometry, *, nearest=False):
+def display_frame(image, geometry):
     """Map coded RGB pixels to the planned display, independently of native patches."""
     from PIL import Image
     size, (left, top, width, height), (a, b, c, d) = geometry
@@ -184,8 +184,7 @@ def display_frame(image, geometry, *, nearest=False):
     cx = left-x + (width-xx*size[0]-xy*size[1])/2
     cy = top-y + (height-yx*size[0]-yy*size[1])/2
     matrix = tuple(map(float, (xx, xy, cx, yx, yy, cy)))
-    method = Image.Resampling.NEAREST if nearest else Image.Resampling.BILINEAR
-    return region.transform(size, Image.Transform.AFFINE, matrix, method, fillcolor=-1 if nearest else "white")
+    return region.transform(size, Image.Transform.AFFINE, matrix, Image.Resampling.BILINEAR, fillcolor="white")
 
 
 def decode_command(clip, ordered):
@@ -431,9 +430,19 @@ def normalized_bytes():
     return ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
 
 
+def chroma_tiles(page, sx, sy):
+    """Place each chroma neighborhood around the central 2x2 luma samples."""
+    ny, nx = 2*sy-1, 2*sx-1
+    for component in page[..., 1:].reshape(24, 56, 2, ny, nx).transpose(2, 0, 1, 3, 4):
+        # Subsampled axes use four cells per tile, with the source cell
+        # at offset 2. Unsubsampled axes repeat a single value throughout.
+        rows = [0, 0, 1, 2] if sy == 2 else [0]*8
+        cols = [0, 0, 1, 2] if sx == 2 else [0]*8
+        yield component[:, :, rows, :][:, :, :, cols].transpose(0, 2, 1, 3).tobytes()
+
+
 def calibration(clip, count, temp):
     """Read independent YUV codes, preserving the raw source indexes."""
-    from PIL import Image
     stream, (sources, _, _) = probe_data(clip, check_rasters=True)
     require(len(sources) == count, "wrong color profile count")
     width, height = stream["width"], stream["height"]
@@ -441,7 +450,7 @@ def calibration(clip, count, temp):
     _, crop, (a, b, c, d) = geometry
     fallback = "-", 0, [None]*count
     formats = {stream["source_formats"][i] for i in sources}
-    if (len(formats) != 1 or width % 2 or height % 2 or any(int(x) != x for x in crop)
+    if (len(formats) != 1
             or sorted(map(abs, (a, b, c, d))) != [0, 0, 1, 1] or abs(a*d-b*c) != 1):
         return fallback
     fmt, color_range, space, transfer, primaries = formats.pop()
@@ -449,10 +458,17 @@ def calibration(clip, count, temp):
     if not match or color_range not in (None, "tv", "pc"):
         return fallback
     sx, sy = {"420": (2, 2), "422": (2, 1), "444": (1, 1)}[match[1]]
-    levels, dtype = (1024, "<u2") if match[2] else (256, "u1")
+    dtype = "<u2" if match[2] else "u1"
+    cw, ch = (width+sx-1)//sx, (height+sy-1)//sy
+    left, top, w, h = crop
+    x0, y0 = math.floor(left), math.floor(top)
+    x = np.arange(x0, math.ceil(left+w))
+    y = np.arange(y0, math.ceil(top+h))
+    local = geometry[0], (left-x0, top-y0, w, h), geometry[2]
+    phase = (y[:, None] % sy)*2 + x % sx
     ordered = sorted(set(sources))
     size = width*height
-    length = (size+2*(size//(sx*sy)))*np.dtype(dtype).itemsize
+    length = (size+2*cw*ch)*np.dtype(dtype).itemsize
     planes = {}
     with tempfile.TemporaryFile() as output:
         subprocess.run([*decode_command(clip, ordered), "-pix_fmt", "+"+fmt, "-f", "rawvideo", "-"],
@@ -461,28 +477,27 @@ def calibration(clip, count, temp):
         output.seek(0)
         for i in ordered:
             raw = np.frombuffer(output.read(length), dtype)
-            chroma = raw[size:].reshape(2, height//sy, width//sx)
-            # Three 10-bit codes fit in a signed 32-bit Pillow plane. Transform
-            # the indices without interpolating or mixing distinct colors.
-            packed = raw[:size].reshape(height, width).astype(np.int32)
-            for component in chroma:
-                packed *= levels
-                packed += component.repeat(sy, 0).repeat(sx, 1)
-            planes[i] = np.asarray(display_frame(Image.fromarray(packed), geometry, nearest=True))
+            chroma = raw[size:].reshape(2, ch, cw)
+            # Keep neighbors in coded coordinates even at a crop boundary.
+            # Only extend samples at the actual edge of the coded raster.
+            padded = np.pad(chroma, ((0, 0), (sy-1, sy-1), (sx-1, sx-1)), mode="edge")
+            windows = np.lib.stride_tricks.sliding_window_view(padded, (2*sy-1, 2*sx-1), axis=(1, 2))
+            nearby = windows[:, y[:, None]//sy, x//sx].transpose(1, 2, 0, 3, 4)
+            luma = raw[:size].reshape(height, width)[y[:, None], x]
+            planes[i] = np.column_stack((luma.ravel(), nearby.reshape(luma.size, -1)))
 
-    colors, inverse = np.unique(np.stack(list(planes.values())), return_inverse=True)
-    require(colors[0] >= 0, "invalid calibration geometry")
-    indexes = dict(zip(planes, inverse.reshape(len(planes), *geometry[0][::-1])))
-    # Each synthetic frame holds 56 x 24 constant 8x8 swatches. Sample
-    # their centers so adjacent swatches cannot bleed into the lookup.
+    # Deduplicate independent neighborhoods, preserving each pixel's
+    # position within its chroma cell. Never interpolate lookup indices.
+    colors, inverse = np.unique(np.concatenate(list(planes.values())), axis=0, return_inverse=True)
+    offsets = inverse.reshape(len(planes), len(y), len(x))*4 + phase
+    indexes = dict(zip(planes, offsets))
     ramp = temp / "ramp.mp4"
     pages = (len(colors)+1343)//1344
-    codes = np.resize(colors, (pages, 24, 56))
+    codes = np.resize(colors, (pages, 24, 56, colors.shape[1]))
     data = []
     for page in codes:
-        for component, dx, dy in ((page//(levels*levels), 1, 1), (page//levels % levels, sx, sy),
-                                  (page % levels, sx, sy)):
-            data.append(component.repeat(8//dy, 0).repeat(8//dx, 1).astype(dtype).tobytes())
+        data.append(page[..., 0].repeat(8, 0).repeat(8, 1).tobytes())
+        data.extend(chroma_tiles(page, sx, sy))
     full = color_range == "pc" or fmt.startswith("yuvj")
     tags = ["-color_range", "pc" if full else "tv"]
     for option, value in (("-colorspace", space), ("-color_trc", transfer), ("-color_primaries", primaries)):
@@ -494,7 +509,7 @@ def calibration(clip, count, temp):
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", "448x192",
                     "-framerate", "1", *tags, "-i", "-", *codec, "-g", "1", "-pix_fmt", "+"+fmt, *tags, ramp],
                    input=b"".join(data), check=True)
-    return ramp, pages, [indexes[i] for i in sources]
+    return ramp, pages, [(indexes[i], local) for i in sources]
 
 
 def video_profiles(clip, times):
@@ -508,7 +523,7 @@ def video_profiles(clip, times):
     require(len(profiles) == len(times)+pages, "missing video color profile")
     if pages:
         raw = b"".join(base64.b64decode(line, validate=True) for line in profiles[len(times):])
-        table = np.frombuffer(raw, np.uint8).reshape(pages*24*56, 3)
+        table = np.frombuffer(raw, np.uint8).reshape(pages*24*56*4, 3)
         profiles = profiles[:len(times)]
     srgb = ImageCms.createProfile("sRGB")
     transforms = {}
@@ -524,8 +539,9 @@ def srgb_pixels(image, profile):
     transform, calibration_data = profile
     if calibration_data is None:
         return np.asarray(ImageCms.applyTransform(image, transform))
-    table, indexes = calibration_data
-    return table[indexes]
+    from PIL import Image
+    table, (indexes, geometry) = calibration_data
+    return np.asarray(display_frame(Image.fromarray(table[indexes]), geometry))
 
 
 def verify_pixels(actual, directory, indexes, seen=None, profiles=None):

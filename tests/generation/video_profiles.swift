@@ -58,7 +58,12 @@ if args[2] != "-" {
         var table = Data()
         for y in stride(from: 4, to: h, by: 8) {
             for x in stride(from: 4, to: w, by: 8) {
-                table.append(Data(bytes: bytes + 4*(y*w+x), count: 3))
+                // Preserve all four luma positions within a 4:2:0 cell.
+                for row in y...y+1 {
+                    for col in x...x+1 {
+                        table.append(Data(bytes: bytes + 4*(row*w+col), count: 3))
+                    }
+                }
             }
         }
         print(table.base64EncodedString())

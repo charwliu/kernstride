@@ -773,6 +773,26 @@ class VisualReferenceTests(unittest.TestCase):
             path.write_bytes(src[:8]+header+chunk(b"IDAT", stream[:5])+chunk(b"IDAT", stream[5:])+tail)
             audit.verify_codes(root, ["KS1"])
 
+    def test_chroma_tile_neighbors_and_depth(self):
+        for sx, sy in ((2, 2), (2, 1), (1, 1)):
+            ny, nx = 2*sy-1, 2*sx-1
+            page = np.zeros((24, 56, 1+2*ny*nx), dtype="<u2")
+            page[1, 2, 1:] = np.arange(2*ny*nx)+500
+            for i, raw in enumerate(audit.chroma_tiles(page, sx, sy)):
+                plane = np.frombuffer(raw, dtype="<u2").reshape(192//sy, 448//sx)
+                y, x = 12//sy, 20//sx
+                expected = (np.arange(ny*nx)+500+i*ny*nx).reshape(ny, nx)
+                np.testing.assert_array_equal(plane[y-sy+1:y+sy, x-sx+1:x+sx], expected)
+                self.assertEqual(np.count_nonzero(plane), 64//(sx*sy))
+
+    def test_fractional_crop_interpolates_srgb_after_lookup(self):
+        from PIL import Image
+        table = np.array([[0]*3, [255]*3, [80]*3], dtype=np.uint8)
+        indexes = np.array([[0, 2, 1]])
+        geometry = (2, 1), (Fraction(1, 2), 0, 2, 1), (1, 0, 0, 1)
+        rgb = audit.srgb_pixels(Image.new("RGB", (2, 1)), (None, (table, (indexes, geometry))))
+        np.testing.assert_array_equal(rgb, [[[40]*3, [167]*3]])
+
     def test_strict_video_mean_after_color_conversion(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as temp:
@@ -784,8 +804,11 @@ class VisualReferenceTests(unittest.TestCase):
             patches[:] = audit.normalized_bytes()[ramp[233]]
             actual = dict(grid=[[0, 1, 1]], patches=patches, slots=[0])
 
+            geometry = (32, 32), (0, 0, 32, 32), (1, 0, 0, 1)
+            profile = None, (ramp, (np.full((32, 32), 233), geometry))
+
             def check():
-                audit.verify_pixels(actual, root, iter([0, 0]), profiles=[(None, (ramp, np.full((32, 32), 233)))])
+                audit.verify_pixels(actual, root, iter([0, 0]), profiles=[profile])
 
             check()
             # Alter just under 1/4 of each temporal plane by one code value.
