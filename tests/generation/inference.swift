@@ -131,11 +131,112 @@ func exactToolHistoryAndSchema() async throws {
     } catch let error as InferenceError where error.code == 400 {}
 }
 
+@available(macOS 27.2, *)
+func foundationDefinitionNames() throws {
+    typealias Object = [String: Any]
+    func object(_ properties: Object) -> Object {
+        ["type":"object", "properties":properties, "required":Array(properties.keys).sorted(),
+         "additionalProperties":false]
+    }
+    func definition(_ schema: Object) throws -> Transcript.ToolDefinition {
+        let bytes = try JSONSerialization.data(withJSONObject:schema,options:.sortedKeys)
+        let parameters = try JSONDecoder().decode(GenerationSchema.self,from:bytes)
+        return Transcript.ToolDefinition(name:"read",description:"Read",parameters:parameters)
+    }
+    func encode(_ tool: FunctionTool) throws -> Object {
+        var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+        request.tools = [tool]
+        guard let body = try JSONSerialization.jsonObject(with:request.encode()) as? Object,
+              let tools = body["tools"] as? [Object],
+              let schema = tools.first?["parameters"] as? Object
+        else { throw InferenceError("Foundation tool schema encoding") }
+        return schema
+    }
+    func expectRejection(_ tool: FunctionTool, message: String) throws {
+        do {
+            _ = try encode(tool)
+            throw InferenceError("Accepted ambiguous schema",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description.contains(message) else { throw error }
+        }
+    }
+
+    let first = object(["first":["type":"string"]])
+    let second = object(["second":["type":"integer"]])
+    for key in ["zone/name", "zone//name", "t~n", "t~0n", "t~1n", "t~2n", "é", "%2F"] {
+        let original = object([key:first])
+        let schema = try encode(KernstrideExecutor.tool(definition(original),originalSchema:nil))
+        guard let properties = schema["properties"] as? Object,
+              let nested = properties[key] as? Object,
+              let fields = nested["properties"] as? Object, fields["first"] != nil
+        else { throw InferenceError("Foundation definition key was not resolved") }
+    }
+    let escaped = ##"{"type":"object","properties":{"x":{"$ref":"#/$defs/a~1b~0c"}},"$defs":{"a/b~c":{"type":"string"}}}"##
+    let resolved = try encode(FunctionTool(name:"read",description:"Read",foundationSchema:escaped))
+    guard let properties = resolved["properties"] as? Object, let x = properties["x"] as? Object,
+          x["type"] as? String == "string" else { throw InferenceError("Escaped pointer not resolved") }
+    let ambiguous = ##"{"type":"object","properties":{"x":{"$ref":"#/$defs/a~1b"}},"$defs":{"a/b":{"type":"string"},"a~1b":{"type":"integer"}}}"##
+    try expectRejection(FunctionTool(name:"read",description:"Read",foundationSchema:ambiguous),
+                        message:"Ambiguous Foundation schema definition reference")
+
+    let same = ambiguous.replacingOccurrences(of:#"{"type":"integer"}"#,with:#"{"type":"string"}"#)
+    _ = try encode(FunctionTool(name:"read",description:"Read",foundationSchema:same))
+
+    let nested = object(["a.properties.b":first, "a":object(["b":second])])
+    let array = object(["a.items":first, "a":["type":"array","items":second]])
+    for original in [nested,array] {
+        let tool = try definition(original)
+        try expectRejection(KernstrideExecutor.tool(tool,originalSchema:nil),message:"Colliding Foundation schema paths")
+        let data = try JSONSerialization.data(withJSONObject:original,options:.sortedKeys)
+        let schema = try encode(KernstrideExecutor.tool(tool,originalSchema:data))
+        guard try JSONSerialization.data(withJSONObject:schema,options:.sortedKeys) == data else {
+            throw InferenceError("Original inline tool schema changed")
+        }
+    }
+
+    var namedFirst = first
+    var namedSecond = second
+    namedFirst["title"] = "Shared"
+    namedSecond["title"] = "Shared"
+    let original = object(["a":namedFirst,"b":namedSecond])
+    let tool = try definition(original)
+    let emitted = try encode(KernstrideExecutor.tool(tool,originalSchema:nil))
+    guard let aliases = emitted["properties"] as? Object,
+          let a = aliases["a"] as? Object, let b = aliases["b"] as? Object,
+          try JSONSerialization.data(withJSONObject:a,options:.sortedKeys) ==
+              JSONSerialization.data(withJSONObject:b,options:.sortedKeys)
+    else { throw InferenceError("Expected the SDK to merge repeated titles") }
+    let exact = try JSONSerialization.data(withJSONObject:original,options:.sortedKeys)
+    let restored = try encode(KernstrideExecutor.tool(tool,originalSchema:exact))
+    guard try JSONSerialization.data(withJSONObject:restored,options:.sortedKeys) == exact else {
+        throw InferenceError("Inline schemas with repeated titles lost constraints")
+    }
+
+    func notationFree(_ value: Any) -> Any {
+        if var object = value as? Object {
+            object.removeValue(forKey:"title")
+            return object.mapValues(notationFree)
+        }
+        if let array = value as? [Any] { return array.map(notationFree) }
+        return value
+    }
+    for source in [nested,array,original] {
+        let data = try JSONSerialization.data(withJSONObject:source,options:.sortedKeys)
+        let parameters = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data)
+        let safeTool = Transcript.ToolDefinition(name:"read",description:"Read",parameters:parameters)
+        let safe = try encode(KernstrideExecutor.tool(safeTool,originalSchema:nil))
+        guard try JSONSerialization.data(withJSONObject:notationFree(safe),options:.sortedKeys) ==
+                  JSONSerialization.data(withJSONObject:notationFree(source),options:.sortedKeys)
+        else { throw InferenceError("SDK lost constraints despite unique definition names") }
+    }
+}
+
 @main
 struct LocalInferenceAudit {
     static func main() async throws {
         try ChatEvents.mutations()
         try await exactToolHistoryAndSchema()
+        try foundationDefinitionNames()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),

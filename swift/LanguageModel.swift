@@ -15,9 +15,24 @@ public struct KernstrideLanguageModel: LanguageModel {
     public let runtime: KernstrideRuntime
     public let ledger: KernstrideToolLedger?
     fileprivate let toolHistory = ToolHistory()
-    public init(runtime: KernstrideRuntime, session: UUID = UUID(), ledger: KernstrideToolLedger? = nil) throws {
+    fileprivate let inlineToolSchemas: [String: Data]
+    /// Build the framework's schema with unique definition names. Pass the same
+    /// original bytes in inlineToolSchemas to retain native constraints.
+    public static func foundationToolSchema(fromInlineJSON data: Data) throws -> GenerationSchema {
+        guard let json = String(data:data, encoding:.utf8), !json.utf8.contains(0) else {
+            throw InferenceError("Invalid inline tool schema")
+        }
+        guard let titled = ks_foundation_unique_titles_json(json) else { throw InferenceError.current() }
+        return try JSONDecoder().decode(GenerationSchema.self,from:Data(String(cString:titled).utf8))
+    }
+
+    /// Supply original inline JSON schemas for enabled tools whose Foundation
+    /// representation would otherwise lose constraints through shared names.
+    public init(runtime: KernstrideRuntime, session: UUID = UUID(), ledger: KernstrideToolLedger? = nil,
+                inlineToolSchemas: [String: Data] = [:]) throws {
         guard ledger == nil || ledger?.session == session else { throw InferenceError("Tool session mismatch") }
         self.ledger = ledger
+        self.inlineToolSchemas = inlineToolSchemas
         self.runtime = runtime
         self.executorConfiguration = session
         guard let info = try JSONSerialization.jsonObject(with: runtime.descriptor) as? [String: Any],
@@ -104,6 +119,14 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         }
         return .text(try text(segment))
     }
+    static func tool(_ definition: Transcript.ToolDefinition, originalSchema: Data?) throws -> FunctionTool {
+        let schema = try originalSchema ?? JSONEncoder().encode(definition.parameters)
+        guard let json = String(data:schema,encoding:.utf8), !json.utf8.contains(0) else {
+            throw InferenceError("Invalid inline tool schema")
+        }
+        return FunctionTool(name:definition.name,description:definition.description,foundationSchema:json)
+    }
+
     static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws -> ChatRequest {
         guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
         var input = [ChatItem]()
@@ -134,10 +157,8 @@ public struct KernstrideExecutor: LanguageModelExecutor {
             }
         }
         await model.toolHistory.retain(historyIDs)
-        let tools = try request.enabledToolDefinitions.map { tool in
-            let schema = try JSONEncoder().encode(tool.parameters)
-            return FunctionTool(name:tool.name,description:tool.description,
-                                foundationSchema:String(decoding:schema,as:UTF8.self))
+        let tools = try request.enabledToolDefinitions.map { definition in
+            try tool(definition,originalSchema:model.inlineToolSchemas[definition.name])
         }
         let options = request.generationOptions
         var body = ChatRequest(input:input)

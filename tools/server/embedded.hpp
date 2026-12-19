@@ -334,6 +334,19 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
     });
 }
 
+const char* ks_foundation_unique_titles_json(const char* input) {
+    return embedded::boundary<const char*>([&] {
+        ks::check(input, "Invalid Foundation tool schema");
+        auto value = engine::json::parse(input);
+        ks::check(bool(value), "Invalid Foundation tool schema");
+        size_t serial = 0;
+        ks::unique_foundation_titles(*value, serial);
+        thread_local ks::S result;
+        result = engine::json::dump(*value);
+        return result.c_str();
+    });
+}
+
 KSModel* ks_speech_open(const char* executable) {
     using namespace ks;
     return embedded::boundary<KSModel*>([&] {
