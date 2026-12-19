@@ -206,6 +206,11 @@ namespace {
             try {
                 deliver();
             }
+            catch (const Error& e) {
+                // A deadline reached while encoding a response bypasses check_service().
+                if (e.code == "service_timeout") abort_worker("service_timeout");
+                throw;
+            }
             catch (const ResponseClosed&) {
                 // The consumer disappeared while writing HTTP, outside worker I/O.
                 abort_worker("cancelled");
@@ -902,10 +907,11 @@ namespace {
         auto deadline = AdmissionClock::time_point::max();
         auto reply = [&](O data, int status = 200) {
             auto body = serialize(data);
+            auto response = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error") +
+                            "\r\n" + request_header + "Connection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                            std::to_string(body.size()) + "\r\n\r\n" + body;
             if (status == 200) check_text_deadline(deadline);
-            write("HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error") + "\r\n" + request_header +
-                  "Connection: close\r\nContent-Type: application/json\r\nContent-Length: " +
-                  std::to_string(body.size()) + "\r\n\r\n" + body);
+            write(response);
         };
         std::optional<Request> request;
         std::optional<Output> output;

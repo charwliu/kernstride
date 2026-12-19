@@ -1083,7 +1083,9 @@ static void http_delivery_boundaries() {
                       "lost usage after committed finish_reason");
                 continue;
             }
-            expect_error(504, "service_timeout", deliver);
+            Child worker;
+            expect_error(504, "service_timeout", [&] { worker.deliver_response(deliver); });
+            check(S(worker.failure_code) == "service_timeout", "lost delivery timeout diagnostic");
             check(!out.terminal && int(sent.size()) == expire, "late SSE frame");
             out.failed({{"code", "service_timeout"}});
             out.failed({});
