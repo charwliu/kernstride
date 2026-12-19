@@ -415,8 +415,9 @@ namespace {
                 }
                 auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now()).count();
                 auto rc = poll(&p, 1, int(std::clamp<int64_t>(left, 0, 250)));
+                const bool interrupted = rc < 0 && errno == EINTR;
                 check_service();
-                if (rc < 0 && errno == EINTR) {
+                if (interrupted) {
                     continue;
                 }
                 if (!rc && Clock::now() < until) {
@@ -862,6 +863,27 @@ namespace {
             }
         }
     }
+    template <class F>
+    auto probe_io(F operation) {
+        for (;;) {
+            auto result = operation();
+            if (result >= 0 || errno != EINTR) return result;
+            check_drain();
+        }
+    }
+    void check_client(int fd) {
+        check_drain();
+        pollfd p{fd, POLLIN, 0};
+        auto ready = probe_io([&] { return poll(&p, 1, 0); });
+        if (!ready) return;
+        if (ready > 0 && !(p.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            // A subsequent HTTP request may already be queued. Never consume its bytes.
+            char byte;
+            auto n = probe_io([&] { return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); });
+            if (n > 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) return;
+        }
+        throw Error("disconnected", 499, "cancelled");
+    }
     void handle(Socket s, MediaEndpoints& media) {
         const auto request_id = uid("req_");
         const auto request_header = "X-Request-ID: " + request_id + "\r\n";
@@ -994,6 +1016,7 @@ namespace {
                 write("HTTP/1.1 100 Continue\r\n\r\n");
             }
             read_request(s, buffer, parser, false);
+            auto connected = [fd = s.native_handle()] { check_client(fd); };
             if (media_request) {
                 auto input = media.parse_body(boundary, req.body());
                 if (auto stream = input.if_contains("stream")) {
@@ -1010,17 +1033,7 @@ namespace {
                         write(frame);
                     }
                 };
-                auto [mime, data] = media.handle(path,
-                                                 input,
-                                                 {[&] {
-                                                      check_drain();
-                                                      pollfd p{s.native_handle(), POLLIN, 0};
-                                                      check(poll(&p, 1, 0) == 0, "disconnected", 499);
-                                                  },
-                                                  emit,
-                                                  wait,
-                                                  service,
-                                                  media_stream});
+                auto [mime, data] = media.handle(path, input, {connected, emit, wait, service, media_stream});
                 if (media_stream) {
                     auto result = j::parse(data).as_object();
                     result["type"] = path.starts_with("/v1/images/") ? "image.completed" : "speech.completed";
@@ -1038,14 +1051,6 @@ namespace {
                 // A failed vision probe cannot distinguish a damaged snapshot from a text-only model.
                 descriptor = Model::resolve(registration_for_load(name));
                 return request_profile(descriptor->entry, first_media);
-            };
-            auto connected = [&] {
-                check_drain();
-                pollfd p{s.native_handle(), POLLIN, 0};
-                if (poll(&p, 1, 0) > 0) {
-                    char c;
-                    check(recv(p.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0, "disconnected", 499);
-                }
             };
             MediaControl probe;
             probe.cancelled = [&] {

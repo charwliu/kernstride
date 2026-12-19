@@ -992,6 +992,11 @@ static void speech_formats() {
 static int speech_worker(const S& scenario) {
     S line;
     if (!std::getline(std::cin, line)) return 1;
+    if (scenario == "probe-wait") {
+        atomic(std::getenv("KS_TEST_STARTED"), "ready");
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        return 1;
+    }
     if (scenario == "probe-stall") {
         std::cout << "bad" << std::endl;
         std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -1029,6 +1034,61 @@ static int speech_worker(const S& scenario) {
         std::cout << "{" << std::flush;
     }
     return scenario == "exit" ? 1 : 0;
+}
+
+static void client_boundaries() {
+    using namespace std::chrono_literals;
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "client transport");
+    Child client, server;
+    client.fd = pair[0];
+    server.fd = pair[1];
+    check_client(server.fd);
+    int attempts = 0;
+    auto ready = probe_io([&] {
+        if (++attempts <= 2) {
+            errno = EINTR;
+            return -1;
+        }
+        return 1;
+    });
+    check(ready == 1 && attempts == 3, "interrupted connection probe");
+    client.send("GET /v1/models HTTP/1.1");
+    check_client(server.fd);
+    check_client(server.fd);
+    check(server.line(1000) == "GET /v1/models HTTP/1.1", "client probe consumed request");
+    client.close();
+    expect_error(499, "cancelled", [&] { check_client(server.fd); });
+
+    // Disconnect only after the pre-admission worker has received its request.
+    Temp tmp;
+    auto marker = tmp.path / "started";
+    MediaEndpoints media;
+    auto& entry = media.registry["fixture"];
+    entry.architecture = "system";
+    entry.model = std::make_shared<KSModel>();
+    entry.model->speech = opt.exe;
+    check(!setenv("KS_TEST_STARTED", marker.c_str(), 1) && !setenv("KS_TEST_SPEECH", "probe-wait", 1), "probe setup");
+    for (bool asr : {false, true}) {
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "preparation transport");
+        server.close();
+        client.fd = pair[0];
+        server.fd = pair[1];
+        auto connected = [&] {
+            if (fs::exists(marker)) client.close();
+            check_client(server.fd);
+        };
+        const auto start = AdmissionClock::now();
+        expect_error(499, "cancelled", [&] {
+            O body{{"model", "fixture"}, {asr ? "file" : "input", asr ? "AAA=" : "hello"}};
+            media.handle(asr ? "/v1/audio/transcriptions" : "/v1/audio/speech", body, {connected, {}, 1ms, 1ms, false});
+        });
+        check(fs::remove(marker) && AdmissionClock::now() - start < 2s && waitpid(-1, nullptr, WNOHANG) == -1 &&
+                  errno == ECHILD && !runtime.media_busy[1] && !shared_memory.data->workers[9].charge(),
+              "disconnected speech preparation not reaped");
+    }
+    unsetenv("KS_TEST_STARTED");
+    unsetenv("KS_TEST_SPEECH");
 }
 
 static void speech_boundaries() {
@@ -2647,6 +2707,7 @@ int main(int argc, char** argv) try {
     check(acquired.try_acquire_for(2s), "local device turn not released");
     contender.join();
     check(!held(), "outer turn not released");
+    client_boundaries();
     speech_boundaries();
     install();
     slot.last = AdmissionClock::now();

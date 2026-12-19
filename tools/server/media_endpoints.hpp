@@ -348,6 +348,10 @@ struct MediaEndpoints {
         std::chrono::milliseconds wait, service;
         bool stream;
     };
+    static KSPrepared* prepare_speech(const KSModel*, KSTask, const char* input, const char* locale,
+                                      const char* voice, double speed, const char* output,
+                                      const std::function<void()>& connected, const char* reference = nullptr,
+                                      const char* transcript = nullptr);
     static std::pair<KSPermit*, AdmissionClock::time_point> admit(KSPrepared*, const Transfer&);
     static O run(KSPrepared* raw, const Transfer& transfer) {
         std::unique_ptr<KSPrepared, decltype(&ks_prepared_close)> p(checked(raw), ks_prepared_close);
@@ -430,10 +434,8 @@ struct MediaEndpoints {
             auto input = save(field(body, "file"), "audio", "file");
             resolve();
             auto selected = load(id);
-            auto result =
-                run(ks_prepare_speech(
-                        selected.get(), KS_SPEECH_RECOGNIZE, input.c_str(), locale.c_str(), nullptr, 1, nullptr),
-                    connected);
+            auto result = run(prepare_speech(selected.get(), KS_SPEECH_RECOGNIZE, input.c_str(), locale.c_str(),
+                                             nullptr, 1, nullptr, connected.connected), connected);
             return {"application/json", serialize(O{{"text", result.at("text")}})};
         }
         if (path == "/v1/audio/speech") {
@@ -460,28 +462,12 @@ struct MediaEndpoints {
             const bool system = registry.at(id).architecture == "system";
             check(system || speed == 1, "speed");
             const auto* destination = connected.stream ? nullptr : output.c_str();
-            O terminal;
-            if (!reference.empty()) {
-                check(!system, "reference_audio");
-                auto selected = load(id);
-                terminal = run(ks_prepare_voice_clone(selected.get(),
-                                                      text.c_str(),
-                                                      locale.c_str(),
-                                                      reference.c_str(),
-                                                      transcript.c_str(),
-                                                      destination),
-                               connected);
-            } else {
-                auto selected = load(id);
-                terminal = run(ks_prepare_speech(selected.get(),
-                                                 KS_SPEECH_SYNTHESIZE,
-                                                 text.c_str(),
-                                                 locale.c_str(),
-                                                 voice.c_str(),
-                                                 speed,
-                                                 destination),
-                               connected);
-            }
+            check(reference.empty() || !system, "reference_audio");
+            auto selected = load(id);
+            auto terminal = run(prepare_speech(selected.get(), KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(),
+                                               voice.c_str(), speed, destination, connected.connected,
+                                               reference.empty() ? nullptr : reference.c_str(), transcript.c_str()),
+                                connected);
             if (connected.stream) {
                 return {"application/json", serialize(terminal)};
             }

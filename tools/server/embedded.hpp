@@ -239,6 +239,24 @@ ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
     return media_permit(p, 60000, transfer.wait, transfer.connected, transfer.service);
 }
 
+KSPrepared* ks::MediaEndpoints::prepare_speech(const KSModel* m, KSTask task, const char* input, const char* locale,
+                                                const char* voice, double speed, const char* output,
+                                                const std::function<void()>& connected, const char* reference,
+                                                const char* transcript) {
+    return embedded::boundary<KSPrepared*>([&] {
+        if (reference) {
+            check(m && m->qwenSpeech && m->qwenSpeech->base && *reference, "reference_audio");
+        } else {
+            check(m && !m->speech.empty(), "expected speech model");
+        }
+        auto p = std::make_unique<KSPrepared>();
+        p->speech = std::make_shared<embedded::SpeechPlan>(
+            m->speech, task, input, locale, voice ? voice : "", speed, output ? output : "", m->qwenSpeech,
+            reference ? reference : "", transcript ? transcript : "", connected);
+        return p.release();
+    });
+}
+
 extern "C" {
 const char* ks_error_message() {
     return embedded::message;
@@ -277,33 +295,12 @@ KSModel* ks_speech_open(const char* executable) {
 }
 KSPrepared* ks_prepare_speech(const KSModel* m, KSTask task, const char* input, const char* locale, const char* voice,
                               double speed, const char* output) {
-    using namespace ks;
-    return embedded::boundary<KSPrepared*>([&] {
-        check(m && !m->speech.empty(), "expected speech model");
-        auto p = std::make_unique<KSPrepared>();
-        p->speech = std::make_shared<embedded::SpeechPlan>(
-            m->speech, task, input, locale, voice ? voice : "", speed, output ? output : "", m->qwenSpeech);
-        return p.release();
-    });
+    return ks::MediaEndpoints::prepare_speech(m, task, input, locale, voice, speed, output, {});
 }
 KSPrepared* ks_prepare_voice_clone(const KSModel* m, const char* text, const char* locale, const char* reference,
                                    const char* transcript, const char* output) {
-    using namespace ks;
-    return embedded::boundary<KSPrepared*>([&] {
-        check(m && m->qwenSpeech && m->qwenSpeech->base && reference && *reference, "reference_audio");
-        auto p = std::make_unique<KSPrepared>();
-        p->speech = std::make_shared<embedded::SpeechPlan>(m->speech,
-                                                           KS_SPEECH_SYNTHESIZE,
-                                                           text,
-                                                           locale,
-                                                           "",
-                                                           1.,
-                                                           output ? output : "",
-                                                           m->qwenSpeech,
-                                                           reference,
-                                                           transcript ? transcript : "");
-        return p.release();
-    });
+    return ks::MediaEndpoints::prepare_speech(m, KS_SPEECH_SYNTHESIZE, text, locale, "", 1., output, {},
+                                               reference ? reference : "", transcript);
 }
 KSModel*
 ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv) {

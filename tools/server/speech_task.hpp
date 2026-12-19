@@ -110,8 +110,10 @@ struct SpeechPlan {
     bool recognize{};
     std::shared_ptr<const QwenSpeech> qwen;
     SpeechPlan(S binary, KSTask task, const char* input, const char* locale, S voice, double speed, S destination,
-               std::shared_ptr<const QwenSpeech> model, S reference = {}, S transcript = {}) :
+               std::shared_ptr<const QwenSpeech> model, S reference = {}, S transcript = {},
+               const std::function<void()>& connected = {}) :
         worker(std::move(binary)), recognize(task == KS_SPEECH_RECOGNIZE), qwen(std::move(model)) {
+        if (connected) connected();
         check(input && *input, "speech input");
         check(locale && ks_speech_locale(locale, std::strlen(locale)), "language");
         if (!recognize) {
@@ -148,6 +150,7 @@ struct SpeechPlan {
             std::ofstream to(copy, std::ios::binary);
             std::array<char, 65536> block;
             for (auto left = size; left;) {
+                if (connected) connected();
                 auto n = std::min<uintmax_t>(block.size(), left);
                 check(bool(from.read(block.data(), n)) && bool(to.write(block.data(), n)), "audio copy");
                 left -= n;
@@ -180,6 +183,14 @@ struct SpeechPlan {
             return;
         }
         Child probe;
+        // The HTTP connection owns this probe only during preparation, before admission.
+        if (connected) {
+            connected();
+            probe.cancelled = [&] {
+                connected();
+                return false;
+            };
+        }
         O format;
         try {
             probe.start({}, {}, worker);
