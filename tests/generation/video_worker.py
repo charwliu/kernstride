@@ -424,6 +424,32 @@ def check_clean_aperture(base):
             decode(path, (width, 128))
             assert path.read_bytes() == movie
 
+    # The track canvas is independent of the codec SAR, even without
+    # a display matrix. Check both the probe and the actual decoded pixels.
+    for coded_width, width in ((128, 160), (192, 240)):
+        source = (base / f"coded-{coded_width}.mp4").read_bytes()
+        parents = video_boxes(source)
+        header, _ = child(source, parents[1], b"tkhd")
+        start, end = parents[-1]
+        spacing, _ = child(source, (start+78, end), b"pasp")
+        expected = decode(base / f"coded-{coded_width}.mp4", (width, 128))
+        for i, (ratio, w, h, scale) in enumerate((
+                (None, 80, 128, 1), ((0, 1), 160, 64, 1), ((1, 0), 161, 128, 1),
+                ((0, 0), 160, 129, 1), (None, 0, 0, 1), (None, 80, 128, 2))):
+            movie = bytearray(source)
+            if ratio is None:
+                movie[spacing-4:spacing] = b"free"
+            else:
+                struct.pack_into(">II", movie, spacing, *ratio)
+            struct.pack_into(">II", movie, header+76, w << 16, h << 16)
+            struct.pack_into(">i", movie, header+40, 65536//scale)
+            path = base / f"canvas-{coded_width}-{i}.mp4"
+            path.write_bytes(movie)
+            planes = decode(path, (width//scale, 128))
+            if scale == 1:
+                assert planes == expected, path
+            assert path.read_bytes() == movie
+
     large = base / "large-coded.mp4"
     run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",
         "-frames:v", "12", "-c:v", "libx264", "-preset", "ultrafast", large)

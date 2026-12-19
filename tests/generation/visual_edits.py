@@ -105,17 +105,21 @@ def entry_geometry(data, start, end):
     return (width, height), aperture, aspect
 
 
-def clear_display_matrices(path, track_id):
-    """Neutralize movie and selected-track transforms in a private probe copy."""
+def clear_display_geometry(path, track_id):
+    """Neutralize display matrices and selected-track dimensions in a private probe copy."""
     with open(path, "r+b") as file, mmap(file.fileno(), 0) as data:
         movie = child(data, (0, len(data)), b"moov")
         track = video_track(data, movie, track_id)
         for parent, kind, base in ((movie, b"mvhd", 36), (track, b"tkhd", 40)):
             start, stop = child(data, parent, kind)
             offset = start + base + (12 if data[start] else 0)
-            if offset+36 > stop:
-                raise ValueError("media_invalid: short display matrix")
+            if offset+36+(8 if kind == b"tkhd" else 0) > stop:
+                raise ValueError("media_invalid: short display geometry")
             struct.pack_into(">9i", data, offset, 65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
+            if kind == b"tkhd":
+                # Zero means unspecified. A square-pixel display declaration
+                # could otherwise mask a non-square aspect in the bitstream.
+                struct.pack_into(">II", data, offset+36, 0, 0)
 
 
 def sample_geometry(path, track_id):
@@ -127,9 +131,10 @@ def sample_geometry(path, track_id):
         # one track into a fresh composition and uses only its linear transform.
         header, stop = child(data, track, b"tkhd")
         offset = header + (52 if data[header] else 40)
-        if offset + 36 > stop:
-            raise ValueError("media_invalid: short track matrix")
+        if offset + 44 > stop:
+            raise ValueError("media_invalid: short track geometry")
         matrix = struct.unpack_from(">9i", data, offset)
+        extent = struct.unpack_from(">II", data, offset+36)  # unsigned 16.16
         transform = matrix[0], matrix[1], matrix[3], matrix[4]
         table = child(data, child(data, child(data, track, b"mdia"), b"minf"), b"stbl")
         start, end = child(data, table, b"stsd")
@@ -146,7 +151,7 @@ def sample_geometry(path, track_id):
             seen += 1
         if not seen or seen != count:
             raise ValueError("media_invalid: sample description count")
-        return (*geometry, transform)
+        return (*geometry, transform, extent)
 
 
 def read_edits(path, track_id):

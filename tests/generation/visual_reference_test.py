@@ -186,7 +186,8 @@ class VisualReferenceTests(unittest.TestCase):
             with patch("subprocess.run", return_value=partial), self.assertRaisesRegex(ValueError, "media_invalid"):
                 probe_data("broken.mp4")
 
-    @patch("visual_sampling.sample_geometry", return_value=((160, 128), None, None, (65536, 0, 0, 65536)))
+    @patch("visual_sampling.sample_geometry",
+           return_value=((160, 128), None, None, (65536, 0, 0, 65536), (160 << 16, 128 << 16)))
     def test_probe_counts_before_edits(self, geometry):
         from visual_sampling import probe_data
         packets = dict(streams=[dict(nb_frames="6", nb_read_packets="6")])
@@ -218,7 +219,8 @@ class VisualReferenceTests(unittest.TestCase):
         frames = [dict(pts=i, width=w, height=64) for i, w in enumerate((96, 64, 64))]
         clock = dict(frames=frames, streams=[dict(id="1", time_base="1/1")])
         with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]*3),
-              patch("visual_sampling.sample_geometry", return_value=((64, 64), None, None, (65536, 0, 0, 65536))),
+              patch("visual_sampling.sample_geometry",
+                    return_value=((64, 64), None, None, (65536, 0, 0, 65536), (64 << 16, 64 << 16))),
               patch("visual_sampling.read_edits", return_value=(2, [(2, 1, 1)])),
               patch("visual_sampling.fragment_clock", return_value=([0, 1, 2], 0))):
             self.assertEqual(probe_data("edited.mov", check_rasters=True)[1][0], [1, 2])
@@ -940,18 +942,18 @@ class VisualReferenceTests(unittest.TestCase):
             timeline(range(72001), Fraction(1, 120), Fraction(1), [])
 
     def test_neutral_probe_preserves_other_tracks_and_header_fields(self):
-        from visual_edits import clear_display_matrices
+        from visual_edits import clear_display_geometry
 
         def box(kind, payload):
             return struct.pack(">I4s", len(payload)+8, kind) + payload
 
-        def movie(version, matrix):
+        def movie(version, matrix, extent):
             prefix = bytes([version]) + bytes(11+8*version)
             mvhd = box(b"mvhd", prefix+bytes(24+4*version)+matrix+bytes(28))
 
             def track(number, transform):
                 fields = prefix+struct.pack(">I", number)+bytes(24+4*version)
-                return box(b"trak", box(b"tkhd", fields+transform+bytes(8)))
+                return box(b"trak", box(b"tkhd", fields+transform+(extent if number == 2 else b"z"*8)))
 
             return box(b"moov", mvhd+track(1, b"x"*36)+track(2, matrix))
 
@@ -959,9 +961,12 @@ class VisualReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "neutral.mp4"
             for version in (0, 1):
-                path.write_bytes(movie(version, b"y"*36))
-                clear_display_matrices(path, 2)
-                self.assertEqual(path.read_bytes(), movie(version, identity))
+                path.write_bytes(movie(version, b"y"*36, b"z"*8))
+                clear_display_geometry(path, 2)
+                self.assertEqual(path.read_bytes(), movie(version, identity, bytes(8)))
+                path.write_bytes(movie(version, identity, bytes(7)))
+                with self.assertRaisesRegex(ValueError, "short display geometry"):
+                    clear_display_geometry(path, 2)
 
     def test_video_sample_descriptions(self):
         from visual_edits import sample_geometry
@@ -972,7 +977,7 @@ class VisualReferenceTests(unittest.TestCase):
         def track(number, count, entries, version=0):
             prefix = bytes([version]) + bytes(11+version*8) + struct.pack(">I", number) + bytes(24+version*4)
             matrix = struct.pack(">9i", 0, 65536, 0, -65536, 0, 0, 0, 0, 1 << 30)
-            tkhd = box(b"tkhd", prefix+matrix+bytes(8))
+            tkhd = box(b"tkhd", prefix+matrix+struct.pack(">II", 0x80000001, 0x00800002))
             stsd = box(b"stsd", struct.pack(">II", 0, count) + entries)
             return box(b"trak", tkhd + box(b"mdia", box(b"minf", box(b"stbl", stsd))))
 
@@ -993,7 +998,8 @@ class VisualReferenceTests(unittest.TestCase):
 
             for version in (0, 1):
                 self.assertEqual(read(2, first+second, version),
-                                 ((160, 128), (40, 96, Fraction(-1, 2), 0), 2, (0, 65536, -65536, 0)))
+                                 ((160, 128), (40, 96, Fraction(-1, 2), 0), 2, (0, 65536, -65536, 0),
+                                  (0x80000001, 0x00800002)))
             with self.assertRaisesRegex(ValueError, "description count"):
                 read(1, first+second)
             for dimension in (24, 26):

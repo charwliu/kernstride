@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-from visual_edits import clear_display_matrices, check_dimensions, fragment_clock, read_edits, sample_geometry, timeline
+from visual_edits import clear_display_geometry, check_dimensions, fragment_clock, read_edits, sample_geometry, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -112,20 +112,21 @@ def probe_data(path, *, check_rasters=False):
     duration, edits = read_edits(path, track_id)
     # Probe plans use the track declaration. The pixel audit separately
     # requires the decoder to produce this raster without rescaling.
-    coded, aperture, aspect, transform = sample_geometry(path, track_id)
+    coded, aperture, aspect, transform, extent = sample_geometry(path, track_id)
     stream["width"], stream["height"] = coded
     stream["track_transform"] = transform
     if aperture:
         stream["clean_aperture"] = aperture
     if aspect:
         stream["sample_aspect_ratio"] = f"{aspect.numerator}:{aspect.denominator}"
-    elif any("displaymatrix" in side for side in stream.get("side_data_list", [])):
-        # MOV demuxing can replace the codec SAR with the ratio of the
-        # display matrix scales. Only re-probe SAR on the neutral copy.
+    elif (extent != (coded[0] << 16, coded[1] << 16)
+          or any("displaymatrix" in side for side in stream.get("side_data_list", []))):
+        # MOV may infer SAR from tkhd dimensions even with identity matrices.
+        # Re-probe only SAR, retaining the original clock and geometry.
         with tempfile.TemporaryDirectory() as temp:
             neutral = Path(temp) / "neutral.mp4"
             shutil.copyfile(path, neutral)
-            clear_display_matrices(neutral, track_id)
+            clear_display_geometry(neutral, track_id)
             source = ffprobe(neutral, "stream=id,sample_aspect_ratio", "-ignore_editlist", "1")["streams"][0]
             if int(source["id"], 0) != track_id:
                 raise ValueError("media_invalid: different video track")
