@@ -2884,6 +2884,36 @@ int main(int argc, char** argv) {
         check(task_argument(collect(Request(exact, false, false), wire_call(missing_end, "\r\n", "\r\ntest\r\n"))) ==
                   "test", "CRLF structural line breaks must pass string const validation");
     }
+    for (bool missing_end : {false, true}) {
+        for (const S framing : {"\n", "\r\n"}) {
+            for (const S indent : {" ", "\t", " \t"}) {
+                const S value = indent + "test" + framing + indent;
+                const S padded = wire_call(missing_end, framing, framing + value + framing);
+                check(task_argument(collect(status_request, padded)) == value,
+                      "leading and trailing indentation belongs to the string");
+                O exact = status;
+                auto& rule = exact.at("tools").at(0).at("parameters").at("properties").at("task").as_object();
+                rule["const"] = "test";
+                Request unpadded(exact, false, false);
+                rejects([&] { collect(unpadded, padded); });
+                const S quoted = wire_call(missing_end, framing, framing + indent + "\"test\"" + framing + indent);
+                check(task_argument(collect(unpadded, quoted)) == "test", "JSON string with layout outside quotes");
+                rule["const"] = value;
+                check(task_argument(collect(Request(exact, false, false), padded)) == value,
+                      "const must accept intentional indentation");
+                rule.erase("const");
+                rule["enum"] = A{"test", value};
+                check(task_argument(collect(Request(exact, false, false), padded)) == value,
+                      "enum must prefer the actual indented string");
+                rule["enum"] = A{"test"};
+                rejects([&] { collect(Request(exact, false, false), padded); });
+            }
+        }
+    }
+    const auto prompt_keeps_argument_bytes = std::ranges::any_of(status_request.segments, [](const V& segment) {
+        return !segment.at(0).as_bool() && str(segment.at(1)).contains("Do not add indentation to the value");
+    });
+    check(prompt_keeps_argument_bytes, "tool prompt must explain indentation semantics");
     // Replay through the history template, which frames arguments with LF.
     for (const S original : {"\r"s, "\r\n"s, "\nstart\r\nend\r"s, " \v\f\t "s}) {
         auto confirmed = collect(status_request, wire_call(false, "\n", "\n" + original + "\n"));

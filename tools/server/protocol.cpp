@@ -35,7 +35,8 @@ PARAMETER_VALUE
 </parameter>
 </function>
 </tool_call>
-Use one parameter block per argument. Use raw text for strings and JSON for other values.)TOOLS";
+Use one parameter block per argument. Use raw text for strings and JSON for other values.
+Spaces and tabs inside a string parameter are part of its value. Do not add indentation to the value or before its closing tag.)TOOLS";
     const S open(engine::cli::OutputParser::tool), close(engine::cli::OutputParser::tool_end);
     constexpr std::string_view tool_space = " \t\r\n";
     bool contains(const V& set, const V& v) {
