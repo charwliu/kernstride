@@ -1,9 +1,12 @@
 """Independent presentation-clock reference for single-track visual fixtures."""
 from fractions import Fraction
 import json
+from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 
-from visual_edits import check_dimensions, fragment_clock, read_edits, sample_geometry, timeline
+from visual_edits import clear_display_matrices, check_dimensions, fragment_clock, read_edits, sample_geometry, timeline
 
 
 def sample(pts, duration, paired, max_groups=8):
@@ -103,7 +106,7 @@ def probe_data(path, *, check_rasters=False):
     if check_rasters:
         fields += ",width,height," + ",".join(color_fields)
     data = ffprobe(path, f"frame={fields}:stream=id,time_base,sample_aspect_ratio"
-                         ":stream_side_data=crop_left,crop_right,crop_top,crop_bottom", "-ignore_editlist", "1")
+                         ":stream_side_data=crop_left,crop_right,crop_top,crop_bottom,displaymatrix", "-ignore_editlist", "1")
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
     duration, edits = read_edits(path, track_id)
@@ -116,6 +119,17 @@ def probe_data(path, *, check_rasters=False):
         stream["clean_aperture"] = aperture
     if aspect:
         stream["sample_aspect_ratio"] = f"{aspect.numerator}:{aspect.denominator}"
+    elif any("displaymatrix" in side for side in stream.get("side_data_list", [])):
+        # MOV demuxing can replace the codec SAR with the ratio of the
+        # display matrix scales. Only re-probe SAR on the neutral copy.
+        with tempfile.TemporaryDirectory() as temp:
+            neutral = Path(temp) / "neutral.mp4"
+            shutil.copyfile(path, neutral)
+            clear_display_matrices(neutral, track_id)
+            source = ffprobe(neutral, "stream=id,sample_aspect_ratio", "-ignore_editlist", "1")["streams"][0]
+            if int(source["id"], 0) != track_id:
+                raise ValueError("media_invalid: different video track")
+            stream["sample_aspect_ratio"] = source.get("sample_aspect_ratio", "N/A")
     frames = data.get("frames", [])
     if not frames or any("pts" not in frame for frame in frames):
         raise ValueError("media_invalid: missing presentation clock")

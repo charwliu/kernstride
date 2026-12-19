@@ -105,6 +105,19 @@ def entry_geometry(data, start, end):
     return (width, height), aperture, aspect
 
 
+def clear_display_matrices(path, track_id):
+    """Neutralize movie and selected-track transforms in a private probe copy."""
+    with open(path, "r+b") as file, mmap(file.fileno(), 0) as data:
+        movie = child(data, (0, len(data)), b"moov")
+        track = video_track(data, movie, track_id)
+        for parent, kind, base in ((movie, b"mvhd", 36), (track, b"tkhd", 40)):
+            start, stop = child(data, parent, kind)
+            offset = start + base + (12 if data[start] else 0)
+            if offset+36 > stop:
+                raise ValueError("media_invalid: short display matrix")
+            struct.pack_into(">9i", data, offset, 65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
+
+
 def sample_geometry(path, track_id):
     """Read the selected track transform and common sample description geometry."""
     with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:

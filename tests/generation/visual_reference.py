@@ -541,6 +541,38 @@ def calibration(clip, count, temp):
     return ramp, pages, [(planes[i], local) for i in sources]
 
 
+def calibrated_frames(table, planes):
+    """Render calibrated samples without using pixels from the platform decoder."""
+    from PIL import Image
+    for indexes, geometry in planes:
+        require(geometry == planes[0][1] and indexes.shape == planes[0][0].shape, "inconsistent calibration geometry")
+        require(0 <= indexes.min() and indexes.max() < len(table), "invalid calibration index")
+    size, crop, matrix = planes[0][1]
+    a, b, c, d = matrix
+    if sorted(map(abs, matrix)) == [0, 0, 1, 1] and abs(a*d-b*c) == 1:
+        return [np.asarray(display_frame(Image.fromarray(table[indexes]), geometry))
+                for indexes, geometry in planes]
+
+    # Core Graphics chooses different filters even for one 16.16 tick of
+    # scale difference. Submit the exact mapping, not a rounded resize.
+    width, height = size
+    rows, columns = planes[0][0].shape
+    left, top, w, h = map(float, crop)
+    a, b, c, d = map(float, matrix)
+    config = dict(width=width, height=height, columns=columns, rows=rows, left=left, top=top,
+                  cropWidth=w, cropHeight=h, a=a, b=b, c=c, d=d, count=len(planes))
+    bgra = np.empty((len(table), 4), dtype=np.uint8)
+    bgra[:, :3], bgra[:, 3] = table[:, ::-1], 255
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "display.json").write_text(json.dumps(config))
+        for i, (indexes, _) in enumerate(planes):
+            bgra[indexes].tofile(root / f"{i}.bgra")
+        data = subprocess.check_output(["swift", Path(__file__).with_name("video_display.swift"), root], timeout=90)
+    rendered = np.frombuffer(data, np.uint8).reshape(len(planes), height, width, 4)
+    return list(rendered[:, :, :, 2::-1])
+
+
 def video_profiles(clip, times):
     """Build source-to-sRGB transforms without reading native patch data."""
     from PIL import ImageCms
@@ -553,31 +585,22 @@ def video_profiles(clip, times):
     if pages:
         raw = b"".join(base64.b64decode(line, validate=True) for line in profiles[len(times):])
         table = np.frombuffer(raw, np.uint8).reshape(pages*24*56*4, 3)
-        profiles = profiles[:len(times)]
+        return [(None, rgb) for rgb in calibrated_frames(table, planes)]
     srgb = ImageCms.createProfile("sRGB")
     transforms = {}
     for profile in set(profiles):
         source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
         transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
-    return [(transforms[p], None if y is None else (table, y)) for p, y in zip(profiles, planes)]
+    return [(transforms[p], None) for p in profiles]
 
 
 def srgb_pixels(image, profile):
     """Apply after verify_clip has bound the PNG to this presentation frame."""
     from PIL import ImageCms
-    transform, calibration_data = profile
-    if calibration_data is None:
-        return np.asarray(ImageCms.applyTransform(image, transform))
-    from PIL import Image
-    table, (indexes, geometry) = calibration_data
-    source = Image.fromarray(table[indexes])
-    size, crop, (a, b, c, d) = geometry
-    # An exact axis-aligned reduction uses a wider antialiasing footprint
-    # than the four neighboring taps of a generic affine transform.
-    if (b == c == 0 and 0 < a <= 1 and 0 < d <= 1 and size != source.size
-            and crop == (0, 0, *source.size) and size == (source.width*a, source.height*d)):
-        return np.asarray(source.resize(size, Image.Resampling.BICUBIC))
-    return np.asarray(display_frame(source, geometry))
+    transform, calibrated = profile
+    if calibrated is not None:
+        return calibrated
+    return np.asarray(ImageCms.applyTransform(image, transform))
 
 
 def verify_pixels(actual, directory, indexes, seen=None, profiles=None):

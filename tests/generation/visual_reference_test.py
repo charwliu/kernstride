@@ -832,11 +832,10 @@ class VisualReferenceTests(unittest.TestCase):
                 self.assertEqual(np.count_nonzero(plane), 64//(sx*sy))
 
     def test_fractional_crop_interpolates_srgb_after_lookup(self):
-        from PIL import Image
         table = np.array([[0]*3, [255]*3, [80]*3], dtype=np.uint8)
         indexes = np.array([[0, 2, 1]])
         geometry = (2, 1), (Fraction(1, 2), 0, 2, 1), (1, 0, 0, 1)
-        rgb = audit.srgb_pixels(Image.new("RGB", (2, 1)), (None, (table, (indexes, geometry))))
+        rgb, = audit.calibrated_frames(table, [(indexes, geometry)])
         np.testing.assert_array_equal(rgb, [[[40]*3, [167]*3]])
 
     def test_strict_video_mean_after_color_conversion(self):
@@ -851,7 +850,7 @@ class VisualReferenceTests(unittest.TestCase):
             actual = dict(grid=[[0, 1, 1]], patches=patches, slots=[0])
 
             geometry = (32, 32), (0, 0, 32, 32), (1, 0, 0, 1)
-            profile = None, (ramp, (np.full((32, 32), 233), geometry))
+            profile = None, audit.calibrated_frames(ramp, [(np.full((32, 32), 233), geometry)])[0]
 
             def check():
                 audit.verify_pixels(actual, root, iter([0, 0]), profiles=[profile])
@@ -939,6 +938,30 @@ class VisualReferenceTests(unittest.TestCase):
         self.assertEqual(timeline(range(72000), Fraction(1, 120), Fraction(1), [])[0], list(range(120)))
         with self.assertRaisesRegex(ValueError, "frame count"):
             timeline(range(72001), Fraction(1, 120), Fraction(1), [])
+
+    def test_neutral_probe_preserves_other_tracks_and_header_fields(self):
+        from visual_edits import clear_display_matrices
+
+        def box(kind, payload):
+            return struct.pack(">I4s", len(payload)+8, kind) + payload
+
+        def movie(version, matrix):
+            prefix = bytes([version]) + bytes(11+8*version)
+            mvhd = box(b"mvhd", prefix+bytes(24+4*version)+matrix+bytes(28))
+
+            def track(number, transform):
+                fields = prefix+struct.pack(">I", number)+bytes(24+4*version)
+                return box(b"trak", box(b"tkhd", fields+transform+bytes(8)))
+
+            return box(b"moov", mvhd+track(1, b"x"*36)+track(2, matrix))
+
+        identity = struct.pack(">9i", 65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "neutral.mp4"
+            for version in (0, 1):
+                path.write_bytes(movie(version, b"y"*36))
+                clear_display_matrices(path, 2)
+                self.assertEqual(path.read_bytes(), movie(version, identity))
 
     def test_video_sample_descriptions(self):
         from visual_edits import sample_geometry

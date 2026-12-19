@@ -49,7 +49,7 @@ def decoded_planes(clip, slots):
 
 def check_color_calibration(base, aperture):
     import numpy as np
-    from visual_reference import verify_pixels, video_profiles
+    from visual_reference import calibration, render_code, verify_pixels, video_profiles
 
     folder = base / "calibration"
     folder.mkdir()
@@ -60,6 +60,11 @@ def check_color_calibration(base, aperture):
         "scale": (65537, 0, 0, 65536), "shear": (65536, 1, 0, 65536),
         "rotate": (65536, 1, -1, 65536), "reduce": (16384, 0, 0, 16384),
     }
+    # Repeat sharp text pixels to distinguish antialiasing filters and
+    # the dispatch change one 16.16 tick away from an exact reduction.
+    reductions = {"double": (2, 2, 0), "third": (3, 3, 0), "quarter": (4, 4, 0),
+                  "tick": (4, 4, 1), "wide": (4, 2, 0), "tall": (2, 4, 0),
+                  "horizontal": (2, 1, 0), "vertical": (1, 2, 0)}
     locations = {"center10": "center", "bottom10": "bottom", "topleft10": "topleft"}
     for name, fmt, matrix, transfer in (
             ("crop", "420", 6, None), ("outside", "420", 6, None), ("inside", "420", 6, None),
@@ -77,9 +82,14 @@ def check_color_calibration(base, aperture):
             ("odd-both", "444", 9, 18), ("scale", "420", 6, None),
             ("shear", "420", 9, 16), ("rotate", "420", 9, 18), ("aspect", "420", 9, 18),
             ("reduce", "420", 6, None), ("center10", "420", 1, None),
-            ("bottom10", "420", 9, 18), ("topleft10", "420", 9, 18)):
+            ("bottom10", "420", 9, 18), ("topleft10", "420", 9, 18),
+            *((key, "420", 9, {"tick": 16, "wide": 18}.get(key)) for key in reductions)):
         cropped = name in ("crop", "outside") or name.startswith("fraction")
         w, h = (480, 224) if cropped else (448, 192)
+        if name in reductions:
+            rx, ry, tick = reductions[name]
+            transforms[name] = (round(65536/rx)+tick, 0, 0, round(65536/ry))
+            w, h = 448*rx, 192*ry
         if name == "reduce":
             w, h = 448*4, 192*4
         if name.startswith("odd"):
@@ -92,6 +102,9 @@ def check_color_calibration(base, aperture):
         factor = 1 << (depth-8)
         y = np.full((h, w), 233*factor)
         y[h//2-8:h//2+8] = np.arange(16)[:, None]*12*factor+16*factor
+        if name in reductions:
+            gray = np.asarray(render_code("KS1"), dtype=np.uint16)[:, :, 0].clip(max=253)
+            y = ((gray*219+127)//255+16).repeat(ry, axis=0).repeat(rx, axis=1)
         chroma = np.full(count*2//{"420": 4, "422": 2, "444": 1}[fmt], 128*factor)
         if name in ("outside", "inside"):
             chroma[0] += 1
@@ -150,17 +163,21 @@ def check_color_calibration(base, aperture):
         patches = (data.astype("<u4") << 16).view("<f4").reshape(336, 2, 16, 16, 3)
         actual = dict(grid=[[0, 6, 14]], slots=plan[4], patches=patches)
         profiles = video_profiles(path, plan[2])
-        for _, (table, (indexes, geometry)) in profiles:
-            if name == "reduce":
-                assert indexes.shape == (h, w) and len(table) == 1344*4
-            if name == "aspect":
-                assert geometry[2][0] == Fraction(65534, 65535)
-            assert 0 <= indexes.min() and indexes.max() < len(table), name
-            if name == "pages":
-                assert indexes.max()//4 == 1535 and len(table) == 2688*4
-            if name == "inside":
-                # The changed corner cell also affects the adjacent 3 cells.
-                assert np.count_nonzero(indexes//4 != indexes[-1, -1]//4) == 16*w+16
+        assert all(rgb is not None and rgb.shape == (192, 448, 3) for _, rgb in profiles), name
+        if name in ("pages", "inside", "reduce", "aspect"):
+            with tempfile.TemporaryDirectory() as tmp:
+                _, pages, planes = calibration(path, len(plan[2]), Path(tmp))
+            for indexes, geometry in planes:
+                if name == "reduce":
+                    assert indexes.shape == (h, w) and pages == 1
+                if name == "aspect":
+                    assert geometry[2][0] == Fraction(65534, 65535)
+                assert 0 <= indexes.min() and indexes.max() < pages*1344*4, name
+                if name == "pages":
+                    assert indexes.max()//4 == 1535 and pages == 2
+                if name == "inside":
+                    # The changed corner cell also affects the adjacent 3 cells.
+                    assert np.count_nonzero(indexes//4 != indexes[-1, -1]//4) == 16*w+16
         verify_pixels(actual, folder, iter([0, 1]), profiles=profiles)
         if name == "crop":
             baseline = data
@@ -389,6 +406,23 @@ def check_clean_aperture(base):
                 baseline = planes
             else:
                 assert planes == baseline, spacing
+
+    # MOV probing can substitute movie or track scales for codec SAR.
+    # Preserve AVC 3:2 and apply only the track scale, exactly once.
+    moov, trak = video_boxes(data)[:2]
+    mvhd, _ = child(data, moov, b"mvhd")
+    tkhd, _ = child(data, trak, b"tkhd")
+    for header, width in ((mvhd+36, 240), (tkhd+40, 120)):
+        for spacing in (None, (0, 1), (1, 0), (0, 0)):
+            movie = data.copy()
+            movie[pos-4:pos] = b"pasp" if spacing else b"free"
+            struct.pack_into(">II", movie, pos, *(spacing or (3, 2)))
+            struct.pack_into(">i", movie, header, 32768)
+            path = base / f"fallback-{header}-{spacing}.mp4"
+            path.write_bytes(movie)
+            assert display_size(probe_data(path)[0]) == (width, 128)
+            decode(path, (width, 128))
+            assert path.read_bytes() == movie
 
     large = base / "large-coded.mp4"
     run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",
