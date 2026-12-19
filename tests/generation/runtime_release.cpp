@@ -1342,6 +1342,84 @@ static void speech_release(const ks::P& root, const KSModel& model) {
         bad["worker_generation"] = value;
         reject(bad);
     }
+    // Hold accounting across the terminal reply. Cancellation must reap the
+    // worker, but cannot expose the slot or advance the generation meanwhile.
+    for (bool file : {false, true}) {
+        for (bool timeout : {false, true}) {
+            const auto sent = tmp.path / uid("terminal_");
+            auto end = terminal;
+            end["sent"] = sent.string();
+            plan->request["text"] = serialize(end);
+            if (file) plan->output = tmp.path / "cancelled.wav";
+            KSGeneration generation{};
+            generation.speech = reserve();
+            auto& task = *generation.speech;
+            if (!file) check(j::parse(ks_next(&generation)) == fixture_pcm(3840), "missing speech audio");
+            std::future<int> read;
+            std::future<void> cancel;
+            {
+                SharedMemory::Lease held(shared_memory, 0);
+                const auto charge = worker.charge();
+                if (timeout) task.service_end = AdmissionClock::now() + 300ms;
+                read = std::async(std::launch::async, [&] { return ks_next(&generation) ? 200 : ks_error_code(); });
+                const auto limit = AdmissionClock::now() + 2s;
+                while (!fs::exists(sent) && AdmissionClock::now() < limit) std::this_thread::sleep_for(1ms);
+                check(fs::exists(sent) && read.wait_for(50ms) == std::future_status::timeout, "terminal not blocked");
+                const auto pid = std::stoi(ks::read(sent));
+                if (!timeout) cancel = std::async(std::launch::async, [&] { ks_cancel(&generation); });
+                while (!kill(pid, 0) && AdmissionClock::now() < limit) std::this_thread::sleep_for(1ms);
+                check(kill(pid, 0) < 0 && errno == ESRCH, "interrupted worker waited for ledger");
+                {
+                    std::lock_guard lock(runtime.mutex);
+                    check(runtime.media_busy[1] && charge && worker.charge() == charge,
+                          "speech terminal released reservation early");
+                }
+                expect_error(429, "queue_timeout", [] {
+                    runtime.admit_media(true, 50ms, [] {}, [](const auto&, const auto&, const auto&) {});
+                });
+                check(read.wait_for(0ms) == std::future_status::timeout, "returned before ledger cleanup");
+            }
+            if (cancel.valid()) cancel.get();
+            check(read.get() == (timeout ? 504 : 499), "interrupted speech returned success");
+            check(!runtime.media_busy[1] && !worker.charge() && !embedded::QwenSpeech::resident &&
+                      speech->worker.pid < 0 && !speech->completed_generations && !fs::exists(plan->output),
+                  "interrupted terminal retained worker, advanced generation or published WAV");
+            plan->output.clear();
+        }
+    }
+
+    // Block the final commit after device sampling. A published WAV wins;
+    // a streaming result can still be cancelled until accounting commits.
+    for (bool file : {false, true}) {
+        plan->request["text"] = serialize(terminal);
+        if (file) plan->output = tmp.path / "published.wav";
+        KSGeneration generation{};
+        generation.speech = reserve();
+        if (!file) check(j::parse(ks_next(&generation)) == fixture_pcm(3840), "missing speech audio");
+        std::future<int> read;
+        std::future<void> cancel;
+        {
+            std::unique_lock lock(runtime.mutex);
+            read = std::async(std::launch::async, [&] { return ks_next(&generation) ? 200 : ks_error_code(); });
+            const auto limit = AdmissionClock::now() + 2s;
+            while (file && !fs::exists(plan->output) && AdmissionClock::now() < limit) std::this_thread::sleep_for(1ms);
+            check((!file || fs::exists(plan->output)) && read.wait_for(50ms) == std::future_status::timeout,
+                  "missed terminal commit");
+            cancel = std::async(std::launch::async, [&] { ks_cancel(&generation); });
+            while (!generation.speech->cancelled && AdmissionClock::now() < limit) std::this_thread::sleep_for(1ms);
+            check(generation.speech->cancelled && runtime.media_busy[1], "missed cancellation");
+        }
+        cancel.get();
+        check(read.get() == (file ? 200 : 499) && !runtime.media_busy[1] &&
+                  speech->completed_generations == unsigned(file) && bool(embedded::QwenSpeech::resident) == file,
+              "wrong speech publication boundary");
+        if (file) {
+            check(fs::file_size(plan->output) == 44 + 3840 * 2, "published WAV lost");
+            std::unique_lock lock(runtime.mutex);
+            check(evict_idle_speech(lock), "expected resident after WAV publication");
+            plan->output.clear();
+        }
+    }
     auto complete = [&](unsigned generation) {
         auto end = terminal;
         end["worker_generation"] = generation;
@@ -2341,6 +2419,7 @@ int main(int argc, char** argv) try {
             auto audio = fixture_pcm(end.at("frames").to_number<unsigned>());
             audio["transcript"] = "private";
             std::cout << serialize(audio) << '\n' << serialize(end) << std::endl;
+            if (end.contains("sent")) atomic(field(end, "sent"), std::to_string(getpid()));
         }
         std::this_thread::sleep_for(300ms); // Keep eviction observable during shutdown.
         return 0;

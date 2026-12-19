@@ -362,11 +362,15 @@ struct SpeechTask {
     ~SpeechTask() {
         finish();
     }
+    void check_active() const {
+        check(!cancelled, "cancelled", 499);
+        check_media_deadline(service_end);
+    }
     void finish(bool completed = false) {
         if (done) {
             return;
         }
-        done = true;
+        const bool published = completed && wave;
         if (completed) child.close();
         else child.abort_worker();
         wave.reset();
@@ -383,6 +387,12 @@ struct SpeechTask {
         std::unique_lock admission(runtime.mutex);
         std::optional<SharedMemory::Lease> ledger;
         runtime.cleanup_ledger(admission, ledger);
+        // Streaming commits here. A failed check unwinds both locks before
+        // next() aborts the worker and cleans up the still-owned slot.
+        // A successful WAV rename has already committed the result.
+        if (completed && !published) check_active();
+        done = true;
+        if (completed && plan->qwen) ++plan->qwen->completed_generations;
         auto& slot = shared_memory.data->workers[9];
         const auto previous = slot.charge();
         QwenSpeech::resident = completed ? plan->qwen.get() : nullptr;
@@ -510,7 +520,7 @@ struct SpeechTask {
                                              result.at("worker_generation").to_number<uint64_t>() ==
                                                  plan->qwen->completed_generations + 1);
                         plan->qwen->verify();
-                        SharedMemory::Lease ledger(shared_memory, 0);
+                        SharedMemory::Lease ledger(shared_memory, 0, [this] { check_active(); });
                         auto& slot = shared_memory.data->workers[9];
                         result["device_bytes"] = slot.current;
                         result["device_peak_bytes"] = slot.peak;
@@ -524,7 +534,6 @@ struct SpeechTask {
                     if (wave) {
                         wave->publish(plan->output, frames, rate, cancelled, service_end);
                     }
-                    if (plan->qwen) ++plan->qwen->completed_generations;
                     finish(true);
                     return event.c_str();
                 }
