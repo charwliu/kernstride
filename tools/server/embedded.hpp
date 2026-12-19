@@ -4,6 +4,7 @@
 #pragma once
 
 #include "kernstride/inference_bridge.h"
+#include "kernstride/comparison_fixture.hpp"
 #include "speech_task.hpp"
 #include "tool_probe.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
@@ -365,12 +366,6 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
             if (!sdk || std::holds_alternative<std::string>(encoded.data)) {
                 const auto source = engine::json::parse(encoded.string());
                 ks::check(bool(source), "Invalid Foundation schema");
-                if (sdk) {
-                    const auto* title = source->find("title");
-                    const auto* name = title ? std::get_if<ks::S>(&title->data) : nullptr;
-                    ks::check(!name || *name != ks::foundation_inline_required,
-                              "Foundation tool projection requires the original inline schema");
-                }
                 parameters = ks::FoundationSchema(*source, sdk).inline_schema(*source, host_key);
                 if (!sdk) fields.erase(original);
             }
@@ -382,25 +377,39 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
     });
 }
 
+int ks_foundation_check_tool_field(const char* input, const char* host_key) {
+    return embedded::boundary<int>([&] {
+        ks::check(input && host_key, "Invalid Foundation tool schema");
+        const auto schema = engine::json::parse(input);
+        ks::check(bool(schema), "Invalid Foundation tool schema");
+        ks::FoundationSchema(*schema, true).check_tool_field(*schema, host_key);
+        return 1;
+    });
+}
+
 const char* ks_foundation_unique_titles_json(const char* input) {
     return embedded::boundary<const char*>([&] {
         ks::check(input, "Invalid Foundation tool schema");
         auto value = engine::json::parse(input);
         ks::check(bool(value), "Invalid Foundation tool schema");
         ks::validate_foundation_inline_schema(input, *value);
+        const std::string_view source(input);
+        const auto bytes = std::as_bytes(std::span(source.data(), source.size()));
+        const auto digest = engine::validation::content_sha256(bytes);
+        ks::check(bool(digest), "Cannot identify Foundation schema projection", 500);
+        const auto prefix = ks::S(ks::foundation_projection_prefix) + *digest;
         size_t serial = 0;
         bool needs_inline = false;
-        ks::project_foundation_schema(*value, serial, needs_inline);
+        ks::project_foundation_schema(*value, prefix, serial, needs_inline);
         if (needs_inline) {
             using Json = engine::json::Value;
-            if (ks::foundation_typed_map(value->object())) {
-                // A root typed map loses its title when encoded by GenerationSchema.
-                // An outer union keeps the source requirement without changing the shape.
-                Json::Array branches;
-                branches.emplace_back(std::move(*value));
-                *value = Json(Json::Object{{"anyOf", Json(std::move(branches))}});
-            }
-            std::get<Json::Object>(value->data).insert_or_assign("title", Json(ks::S(ks::foundation_inline_required)));
+            // A single-branch union retains its identifying metadata even when
+            // the projected shape is nested or is a typed map.
+            Json::Array branches;
+            branches.emplace_back(std::move(*value));
+            *value = Json(Json::Object{{"anyOf", Json(std::move(branches))},
+                                       {"title", Json(prefix + "_source")},
+                                       {"description", Json(ks::S(ks::foundation_source_description))}});
         }
         thread_local ks::S result;
         result = engine::json::dump(*value);

@@ -4,6 +4,26 @@
 #endif
 
 namespace ks {
+inline constexpr std::string_view foundation_projection_prefix = "KernstrideProjection_";
+inline constexpr std::string_view foundation_source_description = "Kernstride requires the original inline tool schema";
+
+inline bool foundation_source_marker(const engine::json::Value::Object& schema) {
+    using Json = engine::json::Value;
+    const auto title = schema.find("title");
+    const auto description = schema.find("description");
+    const auto choices = schema.find("anyOf");
+    if (title == schema.end() || description == schema.end() || choices == schema.end()) return false;
+    const auto* name = std::get_if<S>(&title->second.data);
+    const auto* text = std::get_if<S>(&description->second.data);
+    const auto* branches = std::get_if<Json::Array>(&choices->second.data);
+    constexpr std::string_view suffix = "_source";
+    if (!name || !text || *text != foundation_source_description || !branches || branches->size() != 1 ||
+        !name->starts_with(foundation_projection_prefix) || !name->ends_with(suffix) ||
+        name->size() != foundation_projection_prefix.size() + 64 + suffix.size()) return false;
+    const auto identity = std::string_view(*name).substr(foundation_projection_prefix.size(), 64);
+    return std::ranges::all_of(identity, [](char c) { return std::string_view("0123456789abcdef").contains(c); });
+}
+
 inline bool foundation_typed_map(const engine::json::Value::Object& schema) {
     const auto type = schema.find("type");
     const auto extra = schema.find("additionalProperties");
@@ -91,13 +111,17 @@ class FoundationSchema {
 
     void check_origin(const S& name, const Path& path) {
         S inferred;
-        bool first = true;
-        for (const auto& segment : path) {
-            if (!first) inferred += '.';
-            first = false;
-            inferred += segment;
+        S unindexed;
+        for (size_t i = 0; i < path.size(); ++i) {
+            if (i) inferred += '.';
+            inferred += path[i];
+            // SDK-inferred names for unnamed union branches omit the branch index.
+            if (i && path[i - 1] == "anyOf" &&
+                std::ranges::all_of(path[i], [](char c) { return c >= '0' && c <= '9'; })) continue;
+            if (!unindexed.empty()) unindexed += '.';
+            unindexed += path[i];
         }
-        if (inferred != name) return;
+        if (inferred != name && unindexed != name) return;
         const auto [it, inserted] = inferred_paths.emplace(name, path);
         check(inserted || it->second == path, "Colliding Foundation schema paths require an inline tool schema");
     }
@@ -106,6 +130,10 @@ class FoundationSchema {
         check(depth <= 64 && ++expanded <= 16384, "Foundation schema expansion limit");
         Object output;
         const auto& source = node.object();
+        // Inspect each schema node before a reference sibling can replace its metadata.
+        // Literal data such as enum and const never goes through this traversal.
+        check(!sdk_encoded || !foundation_source_marker(source),
+              "Foundation tool projection requires the original inline schema");
         if (auto ref = source.find("$ref"); ref != source.end()) {
             const auto& [name, definition] = target(ref->second.string());
             check_origin(name, path);
@@ -156,6 +184,37 @@ class FoundationSchema {
         return Json(std::move(output));
     }
 
+    bool root_uses_field(const Object& schema, std::string_view field, Path& path, size_t depth, size_t& visited) {
+        check(depth <= 64 && ++visited <= 16384, "Foundation schema expansion limit");
+        if (const auto fields = schema.find("properties"); fields != schema.end() &&
+            fields->second.object().contains(field)) return true;
+        if (const auto required = schema.find("required"); required != schema.end() &&
+            std::ranges::any_of(required->second.array(), [&](const Json& name) { return name.string() == field; })) {
+            return true;
+        }
+        if (const auto ref = schema.find("$ref"); ref != schema.end()) {
+            const auto& [name, definition] = target(ref->second.string());
+            check_origin(name, path);
+            check(active.insert(name).second, "Recursive Foundation schema definition");
+            const bool reserved = root_uses_field(definition.object(), field, path, depth + 1, visited);
+            active.erase(name);
+            if (reserved) return true;
+        }
+        const auto alternatives = schema.find("anyOf");
+        if (alternatives == schema.end()) return false;
+        path.push_back("anyOf");
+        size_t index = 0;
+        bool reserved = false;
+        for (const auto& branch : alternatives->second.array()) {
+            path.push_back(std::to_string(index++));
+            reserved = root_uses_field(branch.object(), field, path, depth + 1, visited);
+            path.pop_back();
+            if (reserved) break;
+        }
+        path.pop_back();
+        return reserved;
+    }
+
 public:
     FoundationSchema(const Json& schema, bool sdk) : root(schema.object()), sdk_encoded(sdk) {
         // GenerationSchema encodes definitions under a different key for a root typed map.
@@ -165,25 +224,32 @@ public:
         }
     }
 
+    void check_tool_field(const Json& schema, std::string_view host_key) {
+        size_t visited = 0;
+        Path path;
+        check(!root_uses_field(schema.object(), host_key, path, 0, visited), "Tool schema collision");
+    }
+
     Json inline_schema(const Json& schema, std::string_view host_key) {
         Path path;
         auto value = expand(schema, 0, path);
         auto& object = std::get<Object>(value.data);
         // The SDK union encoding omits the object type required on tool parameters.
         if (sdk_encoded && object.contains("anyOf")) object.try_emplace("type", Json(S("object")));
-        if (auto it = object.find("properties"); it != object.end()) {
-            std::get<Object>(it->second.data).erase(S(host_key));
+        if (sdk_encoded) {
+            // Only the SDK wrapper's direct declaration is added by the host.
+            if (auto it = object.find("properties"); it != object.end()) {
+                std::get<Object>(it->second.data).erase(S(host_key));
+            }
+            if (auto it = object.find("required"); it != object.end()) {
+                auto& fields = std::get<Json::Array>(it->second.data);
+                std::erase_if(fields, [&](const Json& name) { return name.string() == host_key; });
+            }
         }
-        if (auto it = object.find("required"); it != object.end()) {
-            auto& fields = std::get<Json::Array>(it->second.data);
-            std::erase_if(fields, [&](const Json& name) { return name.string() == host_key; });
-        }
+        check_tool_field(value, host_key);
         return value;
     }
 };
-// This title survives GenerationSchema encoding and requires the original
-// inline declaration when assembling the native request.
-inline constexpr std::string_view foundation_inline_required = "KernstrideToolSchemaRequiresInline";
 
 
 inline engine::json::Value foundation_value_shape(const engine::json::Value& value);
@@ -326,7 +392,7 @@ inline S foundation_property_identity(const S& name) {
 
 // Keep only SDK-representable constraints in the Foundation copy. The native
 // declaration remains authoritative for enums, literals and numeric bounds.
-inline void project_foundation_schema(engine::json::Value& value, size_t& serial, bool& needs_inline) {
+inline void project_foundation_schema(engine::json::Value& value, const S& prefix, size_t& serial, bool& needs_inline) {
     using Json = engine::json::Value;
     auto* object = std::get_if<Json::Object>(&value.data);
     check(bool(object), "Expected an inline Foundation tool schema");
@@ -477,23 +543,23 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
         // Foundation interprets a named string type as an enum.
         object->erase("title");
     } else if (is_object || object->contains("properties") || object->contains("anyOf") || object->contains("title")) {
-        object->insert_or_assign("title", Json("KernstrideToolSchema" + std::to_string(++serial)));
+        object->insert_or_assign("title", Json(prefix + "_" + std::to_string(++serial)));
     }
     if (auto fields = object->find("properties"); fields != object->end()) {
         auto* properties = std::get_if<Json::Object>(&fields->second.data);
         check(bool(properties), "Invalid inline schema properties");
-        for (auto& [name, field] : *properties) project_foundation_schema(field, serial, needs_inline);
+        for (auto& [name, field] : *properties) project_foundation_schema(field, prefix, serial, needs_inline);
     }
     for (auto key : {"items", "additionalProperties"}) {
         if (auto child = object->find(key); child != object->end() &&
             std::holds_alternative<Json::Object>(child->second.data)) {
-            project_foundation_schema(child->second, serial, needs_inline);
+            project_foundation_schema(child->second, prefix, serial, needs_inline);
         }
     }
     if (auto alternatives = object->find("anyOf"); alternatives != object->end()) {
         auto* branches = std::get_if<Json::Array>(&alternatives->second.data);
         check(bool(branches), "Invalid inline schema alternatives");
-        for (auto& branch : *branches) project_foundation_schema(branch, serial, needs_inline);
+        for (auto& branch : *branches) project_foundation_schema(branch, prefix, serial, needs_inline);
     }
 }
 

@@ -3086,10 +3086,9 @@ int main(int argc, char** argv) {
         check(call(titled, "2").at(0).at("arguments") == R"({"x":2})", "inline title is an annotation");
         rejects([&] { call(titled, "3"); });
         rejects([&] { titled.calls("<tool_call><function=f></function></tool_call>"); });
-        rejects([&] {
-            bridge(R"({"title":"KernstrideToolSchemaRequiresInline","anyOf":[{"type":"object",
-                       "additionalProperties":{"type":"integer"}}]})", false);
-        });
+        const auto sdk_title = bridge(R"({"title":"KernstrideToolSchemaRequiresInline","anyOf":[{"type":"object",
+                                          "additionalProperties":{"type":"integer"}}]})", false);
+        check(call(sdk_title, "2").at(0).at("arguments") == R"({"x":2})", "ordinary SDK title is an annotation");
         const auto sdk_union = bridge(R"({"title":"Root","anyOf":[{"$ref":"#/$defs/record"}],
                                           "$defs":{"record":{"type":"object","properties":{"x":{"type":"integer"}},
                                           "required":["x"],"additionalProperties":false}}})", false);

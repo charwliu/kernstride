@@ -579,6 +579,84 @@ func rootFoundationMaps() throws {
 }
 
 @available(macOS 27.2, *)
+func composedFoundationSchemas() throws {
+    typealias Object = [String:Any]
+    func object(_ properties: Object, required: [String] = []) -> Object {
+        ["type":"object","properties":properties,"required":required,"additionalProperties":false]
+    }
+    func projected(_ source: Object) throws -> GenerationSchema {
+        try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:
+            JSONSerialization.data(withJSONObject:source,options:.sortedKeys))
+    }
+    func encoded(_ schema: GenerationSchema) throws -> Object {
+        guard let json = try JSONSerialization.jsonObject(with:JSONEncoder().encode(schema)) as? Object else {
+            throw InferenceError("Expected encoded schema object")
+        }
+        return json
+    }
+    func encode(_ source: Object, original: Data? = nil) throws -> Object {
+        let schema = try JSONDecoder().decode(GenerationSchema.self,from:
+            JSONSerialization.data(withJSONObject:source))
+        let tool = Transcript.ToolDefinition(name:"read",description:"Read",parameters:schema)
+        var body = ChatRequest(input:[.message(.user,[.text("hi")])])
+        body.tools = [try KernstrideExecutor.tool(tool,originalSchema:original)]
+        guard let request = try JSONSerialization.jsonObject(with:body.encode()) as? Object,
+              let tools = request["tools"] as? [Object], let params = tools.first?["parameters"] as? Object else {
+            throw InferenceError("Missing native tool schema")
+        }
+        return params
+    }
+
+    let left = object(["a":["type":"integer"]],required:["a"])
+    let right = object(["b":["type":"string"]],required:["b"])
+    let leftSchema = try projected(left), rightSchema = try projected(right)
+    guard try leftSchema.name == projected(left).name, leftSchema.name != rightSchema.name else {
+        throw InferenceError("Independent schema definition names are unstable or collide")
+    }
+    let combined = try object(["left":encoded(leftSchema),"right":encoded(rightSchema)])
+    let native = try encode(combined)
+    guard let properties = native["properties"] as? [String:Object],
+          let a = properties["left"]?["properties"] as? Object,
+          let b = properties["right"]?["properties"] as? Object,
+          Set(a.keys) == ["a"], Set(b.keys) == ["b"] else {
+        throw InferenceError("Composed projection lost an independent definition")
+    }
+
+    let exact = object(["n":["type":"integer","enum":[1,2]]],required:["n"])
+    var marked = try encoded(projected(exact))
+    let definitions = marked.removeValue(forKey:"$defs")
+    let forms: [(Object, Object)] = [
+        (marked, exact),
+        (["type":"array","items":marked], ["type":"array","items":exact]),
+        (["type":"object","additionalProperties":marked], ["type":"object","additionalProperties":exact]),
+        (["title":"Choice","anyOf":[marked,["type":"null"]]], ["anyOf":[exact,["type":"null"]]]),
+    ]
+    for (sdk, unprojected) in forms {
+        var outer = object(["x":sdk])
+        outer["$defs"] = definitions
+        do {
+            _ = try encode(outer)
+            throw InferenceError("Nested projection accepted without its original schema",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description.contains("requires the original inline schema") else { throw error }
+        }
+        _ = try encode(outer,original:JSONSerialization.data(withJSONObject:object(["x":unprojected])))
+    }
+
+    var ordinary = object(["x":["type":"integer"]])
+    ordinary["title"] = "KernstrideToolSchemaRequiresInline"
+    guard try encode(ordinary)["title"] as? String == ordinary["title"] as? String else {
+        throw InferenceError("Ordinary SDK title treated as an internal marker")
+    }
+    ordinary["title"] = marked["title"]
+    _ = try encode(ordinary)
+    ordinary["title"] = "OrdinaryDescription"
+    ordinary["description"] = marked["description"]
+    _ = try encode(ordinary)
+    _ = try encode(object(["x":["const":"KernstrideToolSchemaRequiresInline"]]))
+}
+
+@available(macOS 27.2, *)
 private struct RootToolTestModel: LanguageModel {
     typealias Executor = RootToolTestExecutor
     let executorConfiguration = UUID()
@@ -627,6 +705,65 @@ func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
         let session = LanguageModelSession(model:RootToolTestModel(ledger:ledger),tools:[tool])
         let response = try await session.respond(to:"Read x.")
         guard response.content == #"{"x":4}"# else { throw InferenceError("Credential handoff lost root tool parameters") }
+    }
+
+    let key = KernstrideToolLedger.field
+    let reserved: [String:Any] = ["type":"object","title":"Reserved","properties":[key:["type":"string"]],
+                                  "required":[key],"additionalProperties":false]
+    let control: [String:Any] = ["type":"object","title":"Status","properties":["x":["type":"integer"]],
+                                 "required":["x"],"additionalProperties":false]
+    let branch: [String:Any] = ["anyOf":[control,reserved],"title":"RootChoice"]
+    let nestedBranch: [String:Any] = ["anyOf":[["anyOf":[control,reserved],"title":"Branch"]],"title":"OuterChoice"]
+    let rootReference: [String:Any] = ["anyOf":[["$ref":"#/$defs/Reserved"]],"title":"RootReference","$defs":["Reserved":reserved]]
+    for invalid in [reserved,branch,nestedBranch,rootReference] {
+        let data = try JSONSerialization.data(withJSONObject:invalid)
+        let schema = try JSONDecoder().decode(GenerationSchema.self,from:data)
+        do {
+            _ = try KernstrideTool(name:"readTaskStatus",target:"tasks/v1",description:"Read",
+                                   schema:schema,ledger:ledger) { _ in "unused" }
+            throw InferenceError("Reserved root credential accepted",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "Tool schema collision" else { throw error }
+        }
+    }
+    let other: [String:Any] = ["type":"object","properties":["y":["type":"string"]],"additionalProperties":false]
+    let unnamed = [control.filter { $0.key != "title" },other]
+    let ambiguous = try JSONDecoder().decode(GenerationSchema.self,from:
+        JSONSerialization.data(withJSONObject:["title":"Choice","anyOf":unnamed]))
+    do {
+        _ = try KernstrideTool(name:"readTaskStatus",target:"tasks/v1",description:"Read",
+                               schema:ambiguous,ledger:ledger) { _ in "unused" }
+        throw InferenceError("Ambiguous inferred branch declaration accepted",code:500)
+    } catch let error as InferenceError where error.code == 400 {
+        guard error.description == "Colliding Foundation schema paths require an inline tool schema" else { throw error }
+    }
+
+    let nested: [String:Any] = ["type":"object","properties":["x":reserved],"additionalProperties":false]
+    let nestedData = try JSONSerialization.data(withJSONObject:nested)
+    let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:nestedData)
+    let wrapper = try KernstrideTool(name:"readTaskStatus",target:"tasks/v1",description:"Read",
+                                     schema:schema,ledger:ledger) { _ in "unused" }
+    let definition = Transcript.ToolDefinition(name:wrapper.name,description:wrapper.description,parameters:wrapper.parameters)
+    var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+    request.tools = [try KernstrideExecutor.tool(definition,originalSchema:nil)]
+    guard let wire = try JSONSerialization.jsonObject(with:request.encode()) as? [String:Any],
+          let tools = wire["tools"] as? [[String:Any]],
+          let parameters = tools.first?["parameters"] as? [String:Any],
+          let fields = parameters["properties"] as? [String:[String:Any]], fields[key] == nil,
+          let nestedFields = fields["x"]?["properties"] as? [String:Any], nestedFields[key] != nil else {
+        throw InferenceError("Nested credential-shaped parameter was removed")
+    }
+
+    let dynamicRequired: [String:Any] = ["type":"object","required":[key],"additionalProperties":["type":"string"]]
+    for invalid in [reserved,dynamicRequired] {
+        let invalidOriginal = try JSONSerialization.data(withJSONObject:["type":"object","anyOf":[control,invalid]])
+        request.tools = [try KernstrideExecutor.tool(definition,originalSchema:invalidOriginal)]
+        do {
+            _ = try request.encode()
+            throw InferenceError("Original schema introduced a reserved root field",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "Tool schema collision" else { throw error }
+        }
     }
 }
 
@@ -691,6 +828,7 @@ struct LocalInferenceAudit {
         try foundationOriginalValidationAndArrayShape()
         try untypedAndUnicodeToolSchemas()
         try rootFoundationMaps()
+        try composedFoundationSchemas()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),
