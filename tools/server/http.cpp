@@ -1025,7 +1025,7 @@ namespace {
                     auto permit = runtime.admit(descriptor,
                                                 target.empty() ? S{} : sha(target),
                                                 connected,
-                                                r.media.reservation(),
+                                                r.media.workspace(),
                                                 wait,
                                                 request_id,
                                                 deadline);
@@ -1168,7 +1168,8 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
         const auto contrast = (*stats)[1].as_int64();
         return (*stats)[2].as_int64() <= contrast && contrast <= nonflat && (*stats)[3].as_int64() <= nonflat;
     }
-    if (args[3] != "video" || args.size() < 7 || plan.size() != 11 || !plan[3].is_bool() ||
+    if (args[3] != "video" || args.size() < 7 || plan.size() != 12 || !plan[3].is_bool() ||
+        !integer(plan[11], 1, 16777216 + 8192) ||
         (plan[9] != "sdr-v1" && plan[9] != "hdr-to-sdr-v1") || !plan[4].is_array() ||
         plan[4].as_array().size() != times.size() || !integer(plan[5], INT32_MIN, INT32_MAX) ||
         plan[5].as_int64() == 0 || !integer(plan[10], 1, 72000) || !plan[6].is_array() ||

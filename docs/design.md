@@ -386,7 +386,7 @@ Metal Tensor 提供平面转换、缩放、归一化和 patch 排列，允许融
 
 **准备结果查询。** 保留按值返回的 `KSResources` 布局。C 接口另提供 `ks_chat_resources` 与按输入顺序、从零编号的 `ks_media_resources`。C++ 在 `PreparedRequest` 上调用 `chatResources()` 和 `mediaResources(index)`，Swift 读取 `chatResources` 和 `mediaResources` 数组。非聊天任务及越界索引返回零值。输出预算取显式值，省略时取 4096 与剩余窗口的较小值。状态估算和媒体工作区已计入总预留，不能再次累加。
 
-媒体明细报告定向后的源尺寸、合并后网格、源采样帧数、时间组数和视觉词元数。C ABI 新增 `ks_media_format` 和 `ks_media_timestamp_us`，保留原资源结构布局。C++ 通过 `mediaFormat` 和 `mediaTimestampUs` 查询，Swift 通过 `mediaFormats` 读取。格式描述实际解码后的四通道 BGRA8-sRGB 光栅。视频报告解析后的半开区间和源呈现时间戳，单位为微秒，排除窗口重叠和补帧。输入像素按每次媒体出现的源采样帧计，重叠窗口和末尾补帧不增加该项。解码字节预算按每个时间组两个光栅槽计。给 Swift 推理验收设置 `KS_TEST_RESOURCE_VIDEO` 指向 64×64、每秒一帧、共三帧的 MP4，可核对图片与重叠视频的合并预算。
+媒体明细报告定向后的源尺寸、合并后网格、源采样帧数、时间组数和视觉词元数。C ABI 新增 `ks_media_format` 和 `ks_media_timestamp_us`，保留原资源结构布局。C++ 通过 `mediaFormat` 和 `mediaTimestampUs` 查询，Swift 通过 `mediaFormats` 读取。格式描述实际解码后的四通道 BGRA8-sRGB 光栅。视频报告解析后的半开区间和源呈现时间戳，单位为微秒，排除窗口重叠和补帧。输入像素按每次媒体出现的源采样帧计，重叠窗口和末尾补帧不增加该项。解码字节预算按每个时间组两个光栅槽计。媒体工作区另按串行解码峰值预留源光栅、行距填充和纹理上传回退。源光栅取编码画幅、像素宽高比校正后画幅和最终显示画幅的最大像素数，每像素按 8 字节估算。上传纹理按每个实际帧对最多两张估算，单帧复用一张。纹理和页对齐的 patch 映射同时受设备预算约束，在统一内存总额中只计一次，随请求许可释放。给 Swift 推理验收设置 `KS_TEST_RESOURCE_VIDEO` 指向 64×64、每秒一帧、共三帧的 MP4，可核对图片与重叠视频的合并预算。
 
 ### 本机语音识别与合成
 

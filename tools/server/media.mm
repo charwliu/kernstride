@@ -918,7 +918,7 @@ namespace {
         if (decode)
             completed.files.reserve((frames + 1) / 2);
         std::shared_ptr<Frame> previous, current;
-        for (unsigned i = 0; i < frames; ++i) {
+        for (unsigned i = 0; i < frames; ++i) @autoreleasepool {
             auto t = seeks[i];
             if (decode) {
                 if (!i || slots[i] != slots[i - 1]) {
@@ -951,9 +951,12 @@ namespace {
         printf("],%s,[", slots.size() > samples.size() ? "true" : "false");
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%zu", i ? "," : "", samples[slots[i]].source);
-        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\",%zu]\n", track.trackID, t.a, t.b, t.c, t.d,
+        // A display transform can shrink a full coded or aspect-corrected raster.
+        const auto rasterPixels = std::max(frame.size.width * frame.size.height,
+                                           std::round(display.width) * std::round(display.height));
+        printf("],%d,[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],%lld,%lld,\"%s\",%zu,%.0f]\n", track.trackID, t.a, t.b, t.c, t.d,
                t.tx, t.ty, static_cast<long long>(start), static_cast<long long>(end),
-               hdr ? "hdr-to-sdr-v1" : "sdr-v1", samples.size());
+               hdr ? "hdr-to-sdr-v1" : "sdr-v1", samples.size(), rasterPixels);
         return 0;
     }
 } // namespace

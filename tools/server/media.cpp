@@ -216,12 +216,7 @@ namespace {
             Memory::Lease lock(memory, 0);
             auto& h = *memory.data;
             const uint64_t host = pixels * 8 + (8ull << 20), device = 16ull << 20;
-            uint64_t used = 0;
-            for (auto& worker : h.workers) {
-                used += std::max(worker.current, worker.planned);
-            }
-            if (h.preview_device || device > h.device_limit || used > h.device_limit - device ||
-                host + device > h.budget || h.reserved() > h.budget - host - device) {
+            if (h.preview_device || !h.can_reserve(host + device, device)) {
                 ++h.preview_denials;
                 throw Error("preview memory budget", 503, "preview_memory_limit");
             }
@@ -532,7 +527,7 @@ namespace {
         // Keep actual sample times, frame indices, track and transform. Only the
         // requested interval and its total frame count are redundant after selection.
         if (video) {
-            raster.pop_back();
+            raster.erase(raster.begin() + 10);
             raster.erase(raster.begin() + 7, raster.begin() + 9);
         }
         return sha(serialize(A{version,
@@ -555,15 +550,29 @@ namespace {
         return sha(serialize(A{mapping, job.plan, std::move(args)}));
     }
 } // namespace
-uint64_t Media::reservation() const {
+Media::Workspace Media::workspace() const {
     if (jobs.empty()) {
-        return 0;
+        return {};
     }
-    uint64_t peak = 0;
+    const uint64_t page = getpagesize();
+    auto aligned = [](uint64_t n, uint64_t unit) { return (n + unit - 1) / unit * unit; };
+    // Jobs run serially. The two display slots are already in bytes. Allow
+    // for row padding, a source CGImage and a separate upload on mapping failure.
+    uint64_t scratch = 0, device = 0, peak = 0;
     for (const auto& job : jobs) {
-        peak = std::max(peak, uint64_t(job.w) * job.h * 4 * 1536 * 2);
+        const auto& plan = job.plan;
+        const uint64_t w = plan.at(0).as_int64(), h = plan.at(1).as_int64();
+        const uint64_t source = plan.size() == 12 ? plan.at(11).as_int64() : w * h;
+        const uint64_t slots = plan.at(2).as_array().size() > 1 ? 2 : 1;
+        const auto raster = aligned(aligned(w * 4, 256) * h, page);
+        const auto patch = aligned(uint64_t(job.w) * job.h * 4 * 1536 * 2, page);
+        peak = std::max(peak, patch);
+        scratch = std::max(scratch, 8 * std::max(source, w * h) + slots * (2 * raster - w * h * 4));
+        // The mapped patch is already charged in the total. Shared Metal
+        // textures and the NoCopy buffer also consume the device allowance.
+        device = std::max(device, slots * raster + patch);
     }
-    return bytes + rows * (4 * 1536 * 2 + 2048 * 4 * 2) + peak + 16 * 8 * getpagesize();
+    return {bytes + rows * (4 * 1536 * 2 + 2048 * 4 * 2) + peak + 16 * 8 * page + scratch, device};
 }
 Media::Lease Media::pin(const S& scope) {
     Lease result{this, {}, {}};

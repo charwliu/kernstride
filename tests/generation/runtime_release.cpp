@@ -984,7 +984,7 @@ static void reclamation(const KSModel& fixture) {
     std::jthread request([&] {
         try {
             expect_error(429, "queue_timeout", [&] {
-                runtime.admit(large, "timeout", {}, 0, 50ms);
+                runtime.admit(large, "timeout", {}, {}, 50ms);
             });
         } catch (...) {
             failure = std::current_exception();
@@ -1024,7 +1024,7 @@ static void reclamation(const KSModel& fixture) {
         auto waiting = runtime.queue.push("other", "other", now + 1s);
         runtime.queue.pressure(waiting, now);
         {
-            auto grant = runtime.admit(large, "active", {}, temporary);
+            auto grant = runtime.admit(large, "active", {}, {temporary, 0});
             check(grant.slot.busy && S(grant.slot.phase.load()) == "loading" && grant.slot.failure.empty() &&
                       !grant.slot.retries && !*grant.slot.retry.load().reason && !*grant.slot.retry.load().stage,
                   "reused slot retained recovery state");
@@ -1435,6 +1435,41 @@ static void replacement_admission(const std::shared_ptr<Model>& fixture) {
     auto model = std::make_shared<Model>(*fixture);
     model->entry["id"] = "replacement";
     model->bytes = model->host = 4096;
+    auto& ledger = *shared_memory.data;
+    const auto limit = ledger.device_limit;
+    ledger.device_limit = ledger.expert_size + 8192;
+    model->bytes += 4096;
+    for (uint64_t media : {4096, 6144}) {
+        expect_error(503, "device_memory_limit", [&] {
+            runtime.admit(model, "media", {}, {8192, media + 1}, 100ms);
+        });
+        // With a busy preview the same request must wait, not discard a
+        // fitting warm slot or consume the final byte twice.
+        ledger.preview_device = 1;
+        expect_error(429, "queue_timeout", [&] {
+            runtime.admit(model, "media", {}, {8192, media}, 50ms);
+        });
+        ledger.preview_device = 0;
+        auto grant = runtime.admit(model, "media", {}, {8192, media}, 100ms);
+        auto& allocation = ledger.workers[grant.slot.index];
+        const auto resident = 8192 - media;
+        const auto original_slot = shared_memory.slot;
+        shared_memory.slot = 8;
+        check(!shared_memory.fits(1), "image worker ignored media reservation");
+        shared_memory.slot = grant.slot.index;
+        check(allocation.charge() == model->host + resident + 8192 && allocation.decode_device == media &&
+                  !ledger.can_reserve(1, 1) && shared_memory.fits(resident) && !shared_memory.fits(resident + 1),
+              "media device reservation");
+        shared_memory.slot = original_slot;
+        // Replace the cold estimate with a lower measured value.
+        allocation.current = 2048;
+        grant.healthy = true;
+    }
+    check(ledger.can_reserve(6144, 6144) && ledger.workers[0].charge() == model->host + 2048,
+          "warm media device release");
+    ledger.device_limit = limit;
+    runtime.release();
+    model->bytes = model->host;
     auto other = std::make_shared<Model>(*model);
     other->digest = "independent";
     other->entry["id"] = "independent";
@@ -1455,20 +1490,20 @@ static void replacement_admission(const std::shared_ptr<Model>& fixture) {
                 check(!slot.retries, "unexpected startup retry");
                 // Pause the owner before reading ready, with the second slot free.
                 std::async(std::launch::async, [&] {
-                    auto same = [&] { runtime.admit(model, "second", {}, 0, 200ms); };
+                    auto same = [&] { runtime.admit(model, "second", {}, {}, 200ms); };
                     if (replace) {
                         expect_error(503, "worker_recovering", same);
                     } else {
                         same();
                     }
-                    runtime.admit(other, "independent", {}, 0, 200ms);
+                    runtime.admit(other, "independent", {}, {}, 200ms);
                 }).get();
             }
             return false;
         };
         grant.begin();
         check(sampled && !slot.retries, "missed startup window");
-        runtime.admit(model, "second", {}, 0, 200ms);
+        runtime.admit(model, "second", {}, {}, 200ms);
         grant.healthy = true;
     }
     unsetenv("KS_TEST_STARTUP_REPLY");
@@ -1508,7 +1543,7 @@ static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
         check(std::string_view(slot.phase.load()) == "recovering" && !slot.retries &&
                   std::string_view(slot.retry.load().reason) == "spawn", "first recovery window");
         // A duplicate named session cannot reserve memory, even on a free second slot.
-        expect_error(503, "worker_recovering", [&] { runtime.admit(model, "same-session", {}, 0, 100ms); });
+        expect_error(503, "worker_recovering", [&] { runtime.admit(model, "same-session", {}, {}, 100ms); });
     }
     worker.join();
     opt.exe = executable;

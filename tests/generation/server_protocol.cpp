@@ -1261,7 +1261,7 @@ int main(int argc, char** argv) {
         }
         std::cout << (S(argv[7]) == "paired" ? "[448,192,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,"
                                              : "[448,192,[0,1000000,1000000,2000000,2000000],true,[0,1,1,2,2],1,[1,0,0,1,0,0],0,")
-                  << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << R"(,"sdr-v1",3])" << std::endl;
+                  << (S(argv[6]) == "-1" ? "3000000" : argv[6]) << R"(,"sdr-v1",3,86016])" << std::endl;
         return 0;
     }
     engine::cli::PrefixCacheTest::run();
@@ -1301,30 +1301,33 @@ int main(int argc, char** argv) {
         bad_plan("[32,32,[0],1,[" + counts + "]]", "image", "statistics");
     media_plan({"--media-worker", "fixture", "[32,32,[0],1,[153,18,18,18,135]]", "image", "0", "-1", "statistics"});
     media_plan({"--media-worker", "fixture", "[32,32,[0],1,[8,0,0,8,0]]", "image", "0", "-1", "statistics"});
-    bad_plan("[32,32,[0,1,2,3,4],false,[0,1,2,3,4],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",5]", "video", "paired");
+    bad_plan("[32,32,[0,1,2,3,4],false,[0,1,2,3,4],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",5,1024]", "video", "paired");
     bad_plan("[32,32,[0,600000,600000,1200000,1200000,1800000,1800000,2400000,2400000],true,"
-             "[0,1,1,2,2,3,3,4,4],1,[1,0,0,1,0,0],0,2499999,\"sdr-v1\",5]", "video", "auto");
-    for (S data : {"[32,32,[0],false,[0],1,[],0,10,\"sdr-v1\",1]", "[32,32,[0,1],false,[0],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2]",
-                   "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2]",
-                   "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2]"}) bad_plan(data, "video", "auto");
+             "[0,1,1,2,2,3,3,4,4],1,[1,0,0,1,0,0],0,2499999,\"sdr-v1\",5,1024]", "video", "auto");
+    for (S data : {"[32,32,[0],false,[0],1,[],0,10,\"sdr-v1\",1,1024]", "[32,32,[0,1],false,[0],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2,1024]",
+                   "[32,32,[0,10],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2,1024]",
+                   "[32,32,[2,1],false,[0,1],1,[1,0,0,1,0,0],0,10,\"sdr-v1\",2,1024]"}) bad_plan(data, "video", "auto");
     bad_plan(R"([32,32,[0],false,[0],1,[1,0,0,1,0,0],0,10,"unknown",1])", "video", "auto");
     auto video_plan = [](S matrix) {
-        return "[32,32,[0],false,[0],1,[" + matrix + R"(],0,10,"sdr-v1",1])";
+        return "[32,32,[0],false,[0],1,[" + matrix + R"(],0,10,"sdr-v1",1,1024])";
     };
-    bad_plan(R"([32,32,[0],false,[0],0,[1,0,0,1,0,0],0,10,"sdr-v1",1])", "video", "auto");
-    const S sparsePlan = R"([32,32,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,3000000,"sdr-v1",3])";
+    bad_plan(R"([32,32,[0],false,[0],0,[1,0,0,1,0,0],0,10,"sdr-v1",1,1024])", "video", "auto");
+    const S sparsePlan = R"([32,32,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,3000000,"sdr-v1",3,1024])";
     bad_plan(sparsePlan, "video", "auto");
     auto accept_video = [](S data, S mode = "auto") {
         media_plan({"--media-worker", "fixture", data, "video", "0", "-1", mode});
     };
     accept_video(sparsePlan, "paired");
-    accept_video(R"([4096,4096,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,3000000,"sdr-v1",3])");
-    accept_video(R"([32,32,[0,500000],false,[0,1],1,[1,0,0,1,0,0],0,2000000,"sdr-v1",2])");
+    accept_video(R"([4096,4096,[0,1000000,2000000],false,[0,1,2],1,[1,0,0,1,0,0],0,3000000,"sdr-v1",3,1024])");
+    accept_video(R"([32,32,[0,500000],false,[0,1],1,[1,0,0,1,0,0],0,2000000,"sdr-v1",2,1024])");
     const S capped = R"([32,32,[0,600000,1200000,1800000],false,[0,1,3,4],1,[1,0,0,1,0,0],0,2000000,"sdr-v1",)";
-    accept_video(capped + "5]");
-    for (S count : {"0", "3", "4", "72001", "5.0"}) bad_plan(capped + count + "]", "video", "auto");
+    accept_video(capped + "5,1024]");
+    for (S pixels : {"0", "1.0", "16785409", "null"})
+        bad_plan(capped + "5," + pixels + "]", "video", "auto");
+    bad_plan(capped + "5]", "video", "auto");
+    for (S count : {"0", "3", "4", "72001", "5.0"}) bad_plan(capped + count + ",1024]", "video", "auto");
     bad_plan(R"([32,32,[0,600000,600000,1200000,1200000,1800000,1800000],true,[0,1,1,3,3,4,4],1,)"
-             R"([1,0,0,1,0,0],0,2000000,"sdr-v1",5])", "video", "auto");
+             R"([1,0,0,1,0,0],0,2000000,"sdr-v1",5,1024])", "video", "auto");
     for (S matrix : {"0,0,0,0,0,0", "1,2,2,4,7,8", "0,1,0,2,0,0", "0.1,0.1,0.1,0.1,0,0",
                      "0.1,0.2,0.2,0.4,0,0", "1e200,0,0,1e200,0,0"})
         bad_plan(video_plan(matrix), "video", "auto");
@@ -1598,6 +1601,17 @@ int main(int argc, char** argv) {
     automatic.append(expanded, video_part, false, true);
     video_part["temporal_mode"] = "paired";
     paired.append(standard, video_part, false, true);
+    {
+        auto& pixels = paired.jobs.front().plan.at(11);
+        const auto base = paired.workspace();
+        const auto patch = 14 * 6 * 4 * 1536 * 2;
+        check(base.device == 2 * 448 * 192 * 4 + patch && automatic.workspace().device == base.device,
+              "upload pair and NoCopy patch charged once across groups");
+        pixels = 4096 * 2048;
+        check(paired.reservation() == base.total + 8 * (4096 * 2048 - 448 * 192) &&
+                  paired.workspace().device == base.device, "coded raster independent of display slots");
+        pixels = 448 * 192;
+    }
     check(automatic.resolve("a").size() == 3, "overlapping media digests");
     auto expected = paired.resolve("a");
     expect_control([&] { paired.resolve("a", nullptr, expired); }, 504, "service_timeout");

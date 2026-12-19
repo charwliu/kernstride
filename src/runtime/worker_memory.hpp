@@ -22,9 +22,12 @@ namespace engine::runtime {
 // the time a worker is spawned. No pointers are stored in the shared mapping.
 struct WorkerMemory {
     struct Allocation {
-        uint64_t host, planned, current, peak, denied;
+        uint64_t host, planned, current, peak, denied, decode_device;
+        uint64_t device() const {
+            return std::max(planned, current) + decode_device;
+        }
         uint64_t charge() const {
-            return host + std::max(planned, current);
+            return host + device();
         }
     };
     struct Snapshot {
@@ -120,11 +123,14 @@ struct WorkerMemory {
             if (!device) {
                 return true;
             }
+            return device_reserved() <= device_limit - device;
+        }
+        uint64_t device_reserved() const {
             uint64_t used = preview_device;
             for (const auto& w : workers) {
-                used += std::max(w.current, w.planned);
+                used += w.device();
             }
-            return used <= device_limit - device;
+            return used;
         }
         uint64_t reserved() const {
             uint64_t total = capacity + sizeof(Header) + preview_host + preview_device;
@@ -316,14 +322,12 @@ struct WorkerMemory {
     // reservations until their first request has completed.
     bool fits(uint64_t next) const {
         auto& h = *data;
-        uint64_t others = h.preview_device;
-        for (size_t i = 0; i < std::size(h.workers); ++i) {
-            if (i != slot) {
-                others += std::max(h.workers[i].planned, h.workers[i].current);
-            }
-        }
+        // Replace only this worker's own device estimate. The concurrent
+        // media process keeps its reservation even for the same slot.
         const auto& w = h.workers[slot];
-        auto base = h.reserved() - w.charge() + w.host;
+        const auto own = std::max(w.current, w.planned);
+        const auto others = h.device_reserved() - own;
+        const auto base = h.reserved() - own;
         return others <= h.device_limit && next <= h.device_limit - others && base <= h.budget &&
                next <= h.budget - base;
     }

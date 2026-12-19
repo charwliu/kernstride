@@ -414,8 +414,9 @@ struct Runtime {
         queue.released();
         changed.notify_all();
     }
-    bool evict_language(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {}) {
-        auto idle = std::ranges::find_if(slots, [](const auto& s) { return s.model && !s.busy; });
+    bool evict_language(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {},
+                        const Resident* keep = nullptr) {
+        auto idle = std::ranges::find_if(slots, [keep](const auto& s) { return &s != keep && s.model && !s.busy; });
         if (idle == slots.end()) {
             return false;
         }
@@ -575,7 +576,8 @@ struct Runtime {
                 {
                     SharedMemory::Lease ledger(shared_memory, 0);
                     auto& w = shared_memory.data->workers[slot.index];
-                    w.host -= temporary;
+                    w.host -= temporary - w.decode_device;
+                    w.decode_device = 0;
                     if (w.current) {
                         w.planned = 0;
                     }
@@ -588,7 +590,9 @@ struct Runtime {
                 slot.close();
             } else {
                 SharedMemory::Lease ledger(shared_memory, 0);
-                shared_memory.data->workers[slot.index].host -= temporary;
+                auto& w = shared_memory.data->workers[slot.index];
+                w.host -= temporary - w.decode_device;
+                w.decode_device = 0;
                 slot.phase = "idle";
             }
             slot.last = Clock::now();
@@ -606,16 +610,21 @@ struct Runtime {
         }
     };
     Permit admit(std::shared_ptr<const Model> model, S target = {}, std::function<void()> connected = {},
-                 uint64_t temporary = 0, std::chrono::milliseconds wait = std::chrono::seconds(120),
+                 Media::Workspace workspace = {}, std::chrono::milliseconds wait = std::chrono::seconds(120),
                  S request_id = uid("req_"), Clock::time_point service = Clock::time_point::max()) {
         const auto start = Clock::now();
+        const uint64_t temporary = workspace.total;
         const AdmissionDeadline limits{start + wait, service};
         limits.check_at(start);
         auto& h = *shared_memory.data;
         // The expert pool is permanent. Use the same ceiling for a cold
         // admission and for deciding when to discard an oversized warm slot.
         const auto maximum = h.budget - h.capacity - sizeof(h) - h.workers[10].charge();
-        check(temporary <= maximum && model->bytes <= maximum - temporary, "media memory budget", 503);
+        check(workspace.device <= temporary && temporary <= maximum, "media memory budget", 503);
+        const auto device_limit = h.device_limit - h.expert_size;
+        check_device_budget(workspace.device <= device_limit);
+        const auto cold_device = model->bytes - model->host;
+        const auto available_device = device_limit - workspace.device;
 
         std::unique_lock lock(mutex);
         reap_exited();
@@ -657,12 +666,13 @@ struct Runtime {
                 if (!draining && queue.eligible(id, now, busy)) {
                     Resident* selected = nullptr;
                     uint64_t live = 0;
-                    std::array<uint64_t, max_language_sessions> charge{};
+                    std::array<uint64_t, max_language_sessions> charge{}, devices{};
                     {
                         SharedMemory::Lease ledger(shared_memory, 0);
                         live = h.media_charge();
                         for (size_t i = 0; i < 8; ++i) {
                             charge[i] = h.workers[i].charge();
+                            devices[i] = h.workers[i].device();
                         }
                     }
                     for (int i = 0; i < opt.sessions; i++) {
@@ -675,14 +685,19 @@ struct Runtime {
                             selected = &s;
                         }
                     }
-                    if (selected && selected->model != model) {
-                        check_device_budget(model->bytes - model->host <= h.device_limit - h.expert_size);
-                    }
-                    auto requested = selected && selected->model == model ? charge[selected->index] : model->bytes;
-                    if (selected && selected->model == model && requested > maximum - temporary) {
-                        validate();
-                        close_idle(*selected, lock, id);
-                        continue;
+                    // A warm slot uses its measured allocation. Check the cold
+                    // estimate only when loading or replacing a resident.
+                    const bool warm = selected && selected->model == model;
+                    auto requested = warm ? charge[selected->index] : model->bytes;
+                    if (selected && (!warm || requested > maximum - temporary ||
+                                     devices[selected->index] > available_device)) {
+                        check(model->bytes <= maximum - temporary, "media memory budget", 503);
+                        check_device_budget(cold_device <= available_device);
+                        if (warm) {
+                            validate();
+                            close_idle(*selected, lock, id);
+                            continue;
+                        }
                     }
                     requested += temporary;
                     if (selected && (live > maximum || requested > maximum - live)) {
@@ -710,21 +725,16 @@ struct Runtime {
                             close_idle(*victim, lock, id);
                             continue;
                         }
-                        if (!selected->model) {
+                        if (!warm || workspace.device) {
                             bool shortage;
                             {
                                 SharedMemory::Lease ledger(shared_memory, 0);
-                                auto used = h.preview_device;
-                                for (auto& w : h.workers) {
-                                    used += std::max(w.current, w.planned);
-                                }
-                                const auto device = requested - model->host - temporary;
-                                check_device_budget(device <= h.device_limit - h.expert_size);
-                                shortage = used > h.device_limit - device;
+                                const auto device = workspace.device + (warm ? 0 : cold_device);
+                                shortage = h.device_reserved() > h.device_limit - device;
                             }
                             if (shortage) {
                                 validate();
-                                if (!evict_idle_speech(lock, id) && !evict_language(lock, id)) {
+                                if (!evict_idle_speech(lock, id) && !evict_language(lock, id, selected)) {
                                     wait_for_memory();
                                 }
                                 continue;
@@ -737,8 +747,8 @@ struct Runtime {
                             SharedMemory::Lease ledger(shared_memory, 0);
                             validate();
                             const auto extra = selected->model ? temporary : requested;
-                            const auto device = selected->model ? 0 : requested - model->host - temporary;
-                            if (!h.can_reserve(extra, device)) {
+                            const auto device = warm ? 0 : cold_device;
+                            if (!h.can_reserve(extra, device + workspace.device)) {
                                 return false;
                             }
                             auto& w = h.workers[selected->index];
@@ -748,7 +758,8 @@ struct Runtime {
                                 w.planned = device;
                             }
                             admitted_device = std::max(w.planned, w.current);
-                            w.host += temporary;
+                            w.host += temporary - workspace.device;
+                            w.decode_device = workspace.device;
                             return true;
                         };
                         if (!reserve()) {

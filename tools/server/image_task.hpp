@@ -73,11 +73,7 @@ struct ImageTask {
                 check(plan->bytes <= h.budget - sizeof(h) - h.capacity - h.workers[10].charge(),
                       "image memory budget",
                       503);
-                uint64_t used = h.preview_device;
-                for (auto& w : h.workers) {
-                    used += std::max(w.current, w.planned);
-                }
-                if (h.reserved() <= h.budget - plan->bytes && used <= h.device_limit - plan->bytes) {
+                if (h.can_reserve(plan->bytes, plan->bytes)) {
                     validate();
                     image.planned = plan->bytes;
                     owns = true;

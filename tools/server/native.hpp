@@ -194,7 +194,11 @@ struct Media {
         std::vector<std::vector<S>> digests;
         void verify(const S& scope) const;
     };
-    uint64_t reservation() const;
+    struct Workspace {
+        uint64_t total = 0, device = 0;
+    };
+    Workspace workspace() const;
+    uint64_t reservation() const { return workspace().total; }
     Lease pin(const S& scope);
     struct Source {
         S path, source, raw, mime, detail, temporal;

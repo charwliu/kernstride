@@ -332,13 +332,7 @@ struct SpeechTask {
                 check_device_budget(device <= h.device_limit - h.expert_size);
                 bool fits = h.reserved() - slot.charge() <= h.budget - host - device;
                 if (fits && device) {
-                    auto used = h.preview_device;
-                    for (auto& w : h.workers) {
-                        if (&w != &slot) {
-                            used += std::max(w.current, w.planned);
-                        }
-                    }
-                    fits = used <= h.device_limit - device;
+                    fits = h.device_reserved() - slot.device() <= h.device_limit - device;
                 }
                 if (fits && !replace) {
                     validate();

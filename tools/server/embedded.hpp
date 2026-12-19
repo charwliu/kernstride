@@ -593,7 +593,7 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
                 current();
                 probe();
             },
-            media.reservation())));
+            media.workspace())));
         current();
         lease->permit->media = media.pin(input.model->digest);
         lease->permit->slot.child.cancelled = [current, flag = p->cancelled] {

@@ -1004,6 +1004,27 @@ def check_clean_aperture(base):
     assert (plan[4], plan[2]) == probe(small, True)
 
 
+def check_decode_workspace(base):
+    clip = base / "shrink.mp4"
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=white:s=4096x2048:r=2:d=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", clip)
+    raw = bytearray(clip.read_bytes())
+    movie = child(raw, (0, len(raw)), b"moov")
+    tkhd, _ = child(raw, child(raw, movie, b"trak"), b"tkhd")
+    assert raw[tkhd] == 0
+    struct.pack_into(">ii4xii", raw, tkhd+40, 4096, 0, 0, 4096)
+    clip.write_bytes(raw)
+    args = [clip, "video", "0", "-1", "paired"]
+    plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+    assert plan[:2] == [256, 128] and plan[11] == 4096*2048, plan
+    decoded = subprocess.run([exe, "--media-worker", "decode", *args, "16", "8"],
+                             env=dict(os.environ, KS_VISION_AUDIT="1", KS_VISION_FORCE_UPLOAD="1"),
+                             capture_output=True, text=True, check=True, timeout=45)
+    assert json.loads(decoded.stdout) == plan
+    assert decoded.stderr.count("video raster=4096x2048 ") == 2, decoded.stderr
+    assert "vision uploaded_bytes=262144" in decoded.stderr, decoded.stderr
+
+
 def check_track_display(base):
     from PIL import Image
     from visual_sampling import display_size, probe_data
@@ -1767,6 +1788,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check_mjpeg_ocr(base)
     check_prores_ocr(base)
     check_patch_rollback(base)
+    check_decode_workspace(base)
     check_track_display(base)
     check_changing_formats(base)
     check_png_color_keys(base)
