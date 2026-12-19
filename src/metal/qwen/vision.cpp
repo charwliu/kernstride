@@ -241,7 +241,7 @@ std::vector<std::vector<float>> VisionEncoder::encode(std::span<const VisionInpu
                 memory.sample();
                 {
                     runtime::WorkerMemory::Lease ledger(memory, 0);
-                    memory.data->workers[memory.slot].denied = 0;
+                    memory.data->workers[memory.slot].record_denial(0);
                 }
                 if (std::getenv("KS_VISION_AUDIT"))
                     std::fprintf(stderr, "vision split groups=%zu patches=%u reason=device_budget\n", count, rows);

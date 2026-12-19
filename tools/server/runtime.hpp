@@ -56,7 +56,7 @@ struct Resident {
             std::optional<SharedMemory::Lease> acquired;
             if (!ledger) acquired.emplace(shared_memory, 0);
             auto& w = shared_memory.data->workers[index];
-            denied = w.denied;
+            denied = w.denial();
             w = {};
         }
         model.reset();
@@ -99,7 +99,7 @@ struct Resident {
                     SharedMemory::Lease ledger(shared_memory, 0);
                     auto& w = shared_memory.data->workers[index];
                     w.current = 0;
-                    w.denied = 0;
+                    w.record_denial(0);
                 }
                 auto delay = std::chrono::milliseconds(100 << retries.load());
                 ++retries;
@@ -140,7 +140,8 @@ struct Resident {
             SharedMemory::Lease ledger(shared_memory, 0);
             auto& w = shared_memory.data->workers[index];
             w.planned = std::max(w.current, w.planned);
-            w.current = w.denied = 0;
+            w.current = 0;
+            w.record_denial(0);
         }
         phase = child.fd >= 0 || retries ? "recovering" : "loading";
         child.close();
@@ -989,7 +990,7 @@ struct Runtime {
                                     {"reserved_bytes", charge},
                                     {"device_bytes", w.current},
                                     {"device_peak_bytes", w.peak},
-                                    {"denied_bytes", s.model ? w.denied : s.denied},
+                                    {"denied_bytes", s.model ? w.denial() : s.denied},
                                     {"identity", s.identity},
                                     {"model", s.label},
                                     {"capacity", s.capacity},
@@ -1004,7 +1005,7 @@ struct Runtime {
                                                    {"reserved_bytes", w.charge()},
                                                    {"device_bytes", w.current},
                                                    {"device_peak_bytes", w.peak},
-                                                   {"denied_bytes", w.denied}};
+                                                   {"denied_bytes", w.denial()}};
         }
         return O{{"sessions", sessions},
                  {"media", media},

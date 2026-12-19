@@ -325,6 +325,8 @@ public final class KernstrideRuntime: @unchecked Sendable {
                 if ["response.completed", "response.incomplete", "image.completed", "speech.completed"].contains(type) {
                     done = true
                     reader = nil
+                } else {
+                    try Task.checkCancellation()
                 }
                 return data
             } catch {

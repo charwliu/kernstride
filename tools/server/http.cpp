@@ -247,8 +247,7 @@ namespace {
                 return;
             }
             auto& memory = engine::runtime::memory;
-            engine::runtime::WorkerMemory::Lease ledger(memory, 0);
-            if (memory.data->workers[slot].denied) {
+            if (memory.data->workers[slot].denial()) {
                 failure_code = "device_memory_limit";
                 throw Error("device memory budget", 503, failure_code);
             }

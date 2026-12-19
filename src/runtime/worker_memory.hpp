@@ -26,6 +26,16 @@ namespace engine::runtime {
 struct WorkerMemory {
     struct Allocation {
         uint64_t host, planned, current, peak, denied, decode_device;
+        // A transport failure only needs the owning worker's denial, not a
+        // consistent budget snapshot. Slot reuse still requires the ledger
+        // and happens only after the old transport has been retired.
+        static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+        void record_denial(uint64_t bytes) {
+            std::atomic_ref(denied).store(bytes, std::memory_order_release);
+        }
+        uint64_t denial() {
+            return std::atomic_ref(denied).load(std::memory_order_acquire);
+        }
         uint64_t device() const {
             return std::max(planned, current) + decode_device;
         }
@@ -184,7 +194,7 @@ struct WorkerMemory {
         w.current = exclusive(measure());
         w.peak = std::max(w.peak, w.current);
         if (!fits(w.current)) {
-            w.denied = w.current;
+            w.record_denial(w.current);
             throw std::runtime_error("Metal device budget");
         }
     }

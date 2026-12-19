@@ -470,6 +470,49 @@ static void transport_limits() {
     }
 }
 
+static void failure_priority() {
+    using namespace std::chrono_literals;
+    // The child publishes its denial while retaining the cross-process ledger.
+    // Error classification must not wait for it or for another local allocator.
+    for (auto bytes : {0, 4096}) {
+        Child holder;
+        holder.start({"--ledger-lock"}, {{"SHARED", std::to_string(shared_memory.fd)},
+                                         {"LOCK", std::to_string(shared_memory.lock)},
+                                         {"SLOT", "0"}, {"DENIED", std::to_string(bytes)}});
+        check(holder.line(2000) == "ready", "denial handshake");
+        auto end = AdmissionClock::now() + 1s;
+        for (bool cancel : {false, true}) {
+            Child worker;
+            worker.slot = 0;
+            if (cancel) worker.cancelled = [end] { return AdmissionClock::now() >= end; };
+            else worker.deadline = end;
+            worker.pending = R"({"worker_failure":true})" "\n";
+            expect_error(503, bytes ? "device_memory_limit" : "worker_execution_failed", [&] { worker.receive(); });
+            worker.pending = R"({"worker_failure":true})" "\n";
+            expect_error(503, bytes ? "device_memory_limit" : "invalid_worker_reply",
+                         [&] { worker.receive(Child::ReplyPhase::startup); });
+            int pair[2];
+            check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "denial EOF socket");
+            worker.fd = pair[0];
+            ::close(pair[1]);
+            expect_error(503, bytes ? "device_memory_limit" : "worker_exit", [&] { worker.line(); });
+            expect_error(503, bytes ? "device_memory_limit" : "worker_exit", [&] { worker.require_quiet(); });
+            worker.slot = 9;
+            worker.pending = R"({"type":"speech.error","param":"voice"})" "\n";
+            expect_error(bytes ? 503 : 400, bytes ? "device_memory_limit" : "invalid_request",
+                         [&] { embedded::speech_event(worker); });
+            // An interruption already observed before reading the reply wins.
+            worker.pending = R"({"worker_failure":true})" "\n";
+            if (cancel) worker.cancelled = [] { return true; };
+            else worker.deadline = AdmissionClock::now();
+            expect_error(cancel ? 499 : 504, cancel ? "cancelled" : "service_timeout", [&] { worker.receive(); });
+        }
+        check(AdmissionClock::now() < end, "failure lookup waited for the ledger");
+        holder.close();
+    }
+    for (int i : {0, 9}) shared_memory.data->workers[i].record_denial(0);
+}
+
 static void worker_errors() {
     Child worker;
     worker.slot = 0;
@@ -739,6 +782,51 @@ static void image_failures(const KSModel& model) {
         check(!published, "late image publication");
         ks_generation_close(g);
         ks_permit_close(ticket);
+        released();
+    }
+
+    // The step may complete after cancellation even if it checked at dispatch.
+    for (bool cancel : {false, true}) {
+        KSGeneration pending{};
+        std::binary_semaphore started{0};
+        plan->verify = [] {};
+        plan->execute = [&](engine::image::Callbacks callbacks) -> engine::image::Result {
+            started.release();
+            const auto limit = AdmissionClock::now() + 2s;
+            if (cancel) {
+                while (!callbacks.cancelled() && AdmissionClock::now() < limit) std::this_thread::sleep_for(1ms);
+            } else {
+                std::this_thread::sleep_until(pending.image->service_end);
+            }
+            callbacks.progress(1, 2);
+            throw Error("continued after interrupted progress");
+        };
+        runtime.admit_media(false, 0ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
+            pending.image = std::make_unique<embedded::ImageTask>(plan, validate, verify, evict);
+        });
+        if (!cancel) pending.image->service_end = AdmissionClock::now() + 100ms;
+        std::jthread interrupt([&] {
+            if (cancel && started.try_acquire_for(2s)) ks_cancel(&pending);
+        });
+        check(!ks_next(&pending) && ks_error_code() == (cancel ? 499 : 504), "late progress escaped ks_next");
+        interrupt.join();
+        released();
+    }
+    // Check the actual HTTP emission callback as well as the internal pull.
+    for (bool timeout : {false, true}) {
+        unsigned emitted = 0;
+        plan->execute = [](engine::image::Callbacks callbacks) -> engine::image::Result {
+            std::this_thread::sleep_for(150ms);
+            callbacks.progress(1, 2);
+            callbacks.begin_publish();
+            return {};
+        };
+        auto stream = [&] {
+            run({[] {}, [&](const O&) { ++emitted; }, 1s, timeout ? 50ms : 0ms, true});
+        };
+        if (timeout) expect_error(504, "service_timeout", stream);
+        else stream();
+        check(emitted == (timeout ? 0u : 1u), "wrong progress count on HTTP stream");
         released();
     }
 
@@ -2121,7 +2209,11 @@ int main(int argc, char** argv) try {
     }
     if (argc == 2 && S(argv[1]) == "--ledger-lock") {
         shared_memory.lock = std::stoi(std::getenv("KS_WORKER_LOCK"));
+        shared_memory.attach();
         SharedMemory::Lease ledger(shared_memory, 0);
+        if (auto bytes = std::getenv("KS_WORKER_DENIED")) {
+            for (int i : {0, 9}) shared_memory.data->workers[i].record_denial(std::stoull(bytes));
+        }
         std::cout << "ready" << std::endl;
         pollfd input{STDIN_FILENO, POLLIN, 0};
         poll(&input, 1, 3000);
@@ -2320,6 +2412,7 @@ int main(int argc, char** argv) try {
     contention();
     transport_limits();
     worker_errors();
+    failure_priority();
     speech_formats();
     qwen_speech_options();
     shutdown_locks();

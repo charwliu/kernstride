@@ -94,7 +94,7 @@ struct ImageTask {
             std::optional<SharedMemory::Lease> ledger;
             runtime.cleanup_ledger(admission, ledger);
             auto& slot = shared_memory.data->workers[8];
-            const bool denied = slot.denied != 0;
+            const bool denied = slot.denial() != 0;
             slot = {};
             owns = false;
             runtime.media_busy[0] = false;
@@ -113,6 +113,10 @@ struct ImageTask {
         auto expected = State::running;
         state.compare_exchange_strong(expected, State::cancelled);
         std::lock_guard guard(advance);
+        drain();
+    }
+    // Caller holds advance. Always wake a producer waiting for the next pull.
+    void drain() {
         if (paused) {
             paused = false;
             resume.release();
@@ -122,20 +126,23 @@ struct ImageTask {
         }
         release();
     }
+    void check_running() const {
+        check_media_deadline(service_end);
+        check(!cancelled(), "cancelled", 499);
+    }
     void run() noexcept {
         try {
-            engine::runtime::DeviceTurn::WaitControl waiting([this] {
-                check_media_deadline(service_end);
-                check(!cancelled(), "cancelled", 499);
-            });
+            engine::runtime::DeviceTurn::WaitControl waiting([this] { check_running(); });
             plan->verify();
+            check_running();
             auto result =
                 plan->execute({[this] { return cancelled(); },
                                [this](unsigned i, unsigned n) {
+                                   check_running();
                                    event = serialize(O{{"type", "image.progress"}, {"completed", i}, {"total", n}});
                                    ready.release();
                                    resume.acquire();
-                                   check(!cancelled(), "cancelled", 499);
+                                   check_running();
                                },
                                [this] {
                                    check_media_deadline(service_end);
@@ -172,7 +179,17 @@ struct ImageTask {
         }
         ready.acquire();
         paused = !finished;
-        if (finished) {
+        if (paused) {
+            // Cancellation can win between the producer check and this pull.
+            try {
+                check_running();
+            }
+            catch (...) {
+                state.store(State::cancelled);
+                drain();
+                throw;
+            }
+        } else {
             worker.join();
             const bool denied = release();
             if (error) {

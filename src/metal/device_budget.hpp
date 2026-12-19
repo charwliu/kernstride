@@ -32,7 +32,7 @@ MTL::Buffer* budgeted_buffer(MTL::Device* device, uint64_t length, Allocate allo
     w.current = m.exclusive(device->currentAllocatedSize());
     w.peak = std::max(w.peak, w.current);
     if (length > UINT64_MAX - w.current || !m.fits(w.current + length)) {
-        if constexpr (failure != BudgetFailure::optional) w.denied = length;
+        if constexpr (failure != BudgetFailure::optional) w.record_denial(length);
         if constexpr (failure == BudgetFailure::signal) throw DeviceBudgetExceeded{};
         return nullptr;
     }
@@ -40,7 +40,7 @@ MTL::Buffer* budgeted_buffer(MTL::Device* device, uint64_t length, Allocate allo
     w.current = m.exclusive(device->currentAllocatedSize());
     w.peak = std::max(w.peak, w.current);
     if (result && !m.fits(w.current)) {
-        if constexpr (failure != BudgetFailure::optional) w.denied = result->allocatedSize();
+        if constexpr (failure != BudgetFailure::optional) w.record_denial(result->allocatedSize());
         result->release();
         w.current = m.exclusive(device->currentAllocatedSize());
         if constexpr (failure == BudgetFailure::signal) throw DeviceBudgetExceeded{};
