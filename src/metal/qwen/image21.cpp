@@ -56,7 +56,7 @@ namespace {
     }
     struct Checkpoint : image21::Weights {
         string identity;
-        std::function<void()> verify;
+        image::Verify verify;
         gpu::detail::TensorDispatchPlan dit_plan;
         double load_seconds = 0;
         Checkpoint(const fs::path& root, string id) : Weights(root), identity(std::move(id)) {}
@@ -1806,14 +1806,14 @@ namespace {
           << write << "}}\n";
         f.close();
         cancel(q);
-        model.verify();
+        model.verify([&] { cancel(q); });
         q.begin_publish();
         pub.publish(q.output);
         return result;
     }
 } // namespace
 image::Model
-image::open(const std::filesystem::path& root, std::string id, std::function<void()> verify, double hash_seconds) {
+image::open(const std::filesystem::path& root, std::string id, image::Verify verify, double hash_seconds) {
     auto start = Clock::now();
     auto checkpoint = std::make_shared<Checkpoint>(root, std::move(id));
     checkpoint->verify = verify;
@@ -1822,7 +1822,7 @@ image::open(const std::filesystem::path& root, std::string id, std::function<voi
     return {
         checkpoint->identity, checkpoint->mlx, [checkpoint, tok, verify](kernstride::ImageEditingRequest q, bool edit,
                                                                     const std::function<void()>& probe) {
-            verify();
+            verify(probe);
             if (probe) probe();
             return prepare_image(checkpoint, *tok, std::move(q), edit, probe);
         }};

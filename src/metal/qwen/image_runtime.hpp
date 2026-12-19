@@ -14,11 +14,12 @@ struct Callbacks {
     std::function<void(unsigned, unsigned)> progress;
     std::function<void()> begin_publish;
 };
+using Verify = std::function<void(const std::function<void()>&)>;
 struct Plan {
     unsigned tokens;
     uint64_t bytes;
     std::function<Result(Callbacks)> execute;
-    std::function<void()> verify;
+    Verify verify;
     unsigned steps, latent_tokens, references;
 };
 struct Model {
@@ -26,5 +27,5 @@ struct Model {
     bool quantized;
     std::function<Plan(kernstride::ImageEditingRequest, bool, const std::function<void()>&)> prepare;
 };
-Model open(const std::filesystem::path&, std::string, std::function<void()>, double);
+Model open(const std::filesystem::path&, std::string, Verify, double);
 } // namespace engine::image

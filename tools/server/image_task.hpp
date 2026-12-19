@@ -64,7 +64,7 @@ struct ImageTask {
         for (;;) {
             // Waiting for a slot or evicting a worker can invalidate the snapshot.
             // Check its inventory outside the ledger lock, before charging this task.
-            verify_model(plan->verify);
+            verify_model([&] { plan->verify(validate); });
             {
                 SharedMemory::Lease lock(shared_memory, 0, std::try_to_lock);
                 if (!lock) throw Runtime::LedgerBusy{};
@@ -134,10 +134,13 @@ struct ImageTask {
     void run() noexcept {
         try {
             engine::runtime::DeviceTurn::WaitControl waiting([this] { check_running(); });
-            plan->verify();
+            plan->verify([this] { check_running(); });
             check_running();
             auto result =
-                plan->execute({[this] { return cancelled(); },
+                plan->execute({[this] {
+                                   check_media_deadline(service_end);
+                                   return cancelled();
+                               },
                                [this](unsigned i, unsigned n) {
                                    check_running();
                                    event = serialize(O{{"type", "image.progress"}, {"completed", i}, {"total", n}});

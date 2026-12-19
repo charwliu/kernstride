@@ -1446,7 +1446,7 @@ int main(int argc, char** argv) {
         auto resume = release.get_future().share();
         MediaControl owner;
         owner.cancelled = [&, checks = 0]() mutable {
-            if (++checks == 2) {
+            if (++checks == 6) {
                 entered.set_value();
                 resume.wait_for(std::chrono::seconds(2));
             }

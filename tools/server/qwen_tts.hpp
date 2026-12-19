@@ -102,7 +102,7 @@ struct QwenSpeech {
         runtime.changed.notify_all();
     }
     // Caller holds runtime.mutex. Only idle workers can be replaced.
-    static void evict(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {}) {
+    static void evict(std::unique_lock<std::timed_mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {}) {
         if (resident) {
             // The last model reference can disappear while waiting. Detach the
             // transport under the mutex and keep the slot charged until exit.
@@ -547,7 +547,10 @@ struct QwenSpeech {
         verify(probe);
     }
     void verify(const std::function<void()>& probe = {}) const {
-        check(inventory(root, probe) == mainFiles && inventory(codec, probe) == codecFiles, "Qwen3-TTS snapshot changed", 409);
+        if (probe) probe();
+        const bool same = inventory(root, probe) == mainFiles && inventory(codec, probe) == codecFiles;
+        if (probe) probe();
+        check(same, "Qwen3-TTS snapshot changed", 409);
     }
     S descriptor() const {
         return serialize(O{{"architecture", "Qwen3-TTS"},

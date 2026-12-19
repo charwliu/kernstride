@@ -140,6 +140,7 @@ struct KSPrepared {
     std::stop_source revoke{};
 };
 struct KSPermit {
+    std::function<void()> activation_probe;
     std::shared_ptr<embedded::Slot> slot;
     std::shared_ptr<embedded::Lease> lease;
 #ifdef ENGINE_HAS_METAL_PROJECTION
@@ -224,6 +225,7 @@ media_permit(KSPrepared* p, uint32_t ms, std::chrono::milliseconds wait, const s
         ticket->image->service_end = end;
     }
 #endif
+    ticket->activation_probe = probe;
     ticket->arm(ms, *p, start);
     return {ticket.release(), end};
 }
@@ -361,7 +363,9 @@ KSModel* ks::MediaEndpoints::open_model(const char* executable, const char* chec
             auto files = inventory(root, probe);
             auto identity = sha(serialize(seal(root, files, nullptr, probe)));
             auto verify = [root, files = std::move(files)](const std::function<void()>& check_connection = {}) {
-                check(inventory(root, check_connection) == files, "image artifact changed", 409);
+                const bool same = inventory(root, check_connection) == files;
+                if (check_connection) check_connection();
+                check(same, "image artifact changed", 409);
             };
             auto model =
                 engine::image::open(root,
@@ -644,25 +648,32 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
         check(!*input->cancelled, "cancelled", 499);
         // Consume a matching permit before rechecking the snapshot. Cancellation
         // can then complete without waiting for filesystem I/O under the ticket lock.
-        auto activate = [&](auto verify) {
+        auto activate = [&](auto end, const auto& verify) {
+            auto connected = std::move(ticket->activation_probe);
             consume.unlock();
+            auto probe = [&] {
+                check(!*input->cancelled, "cancelled", 499);
+                check_media_deadline(end);
+                if (connected) connected();
+            };
             try {
-                verify();
+                verify(probe);
             }
             catch (...) {
                 check(!*input->cancelled, "cancelled", 499);
+                check_media_deadline(end);
                 throw;
             }
-            check(!*input->cancelled, "cancelled", 499);
+            probe();
         };
         if (ticket->speech) {
             check(input->speech == ticket->speech->plan, "speech permit mismatch", 409);
             auto g = std::make_unique<KSGeneration>();
             ticket->disarm();
             g->speech = std::move(ticket->speech);
-            activate([&] {
+            activate(g->speech->service_end, [&](const auto& probe) {
                 if (input->speech->qwen) {
-                    input->speech->qwen->verify();
+                    input->speech->qwen->verify(probe);
                 }
             });
             return g.release();
@@ -673,7 +684,7 @@ KSGeneration* ks_begin(KSPrepared* input, KSPermit* ticket) {
             auto g = std::make_unique<KSGeneration>();
             ticket->disarm();
             g->image = std::move(ticket->image);
-            activate(input->image->verify);
+            activate(g->image->service_end, input->image->verify);
             return g.release();
         }
 #endif

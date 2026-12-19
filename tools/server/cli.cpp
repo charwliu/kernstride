@@ -370,7 +370,7 @@ namespace {
             if (failure == "recovering") {
                 // Only a read failure can leave warmup progress during backoff.
                 // Starting the next process clears both progress and the error.
-                check(command.empty() || (attempts && reason != "spawn"), error);
+                check(command.empty() || reason == "worker_exit" || reason == "worker_timeout", error);
                 if (code == "worker_exit" || code == "worker_timeout") {
                     check(code == reason, error);
                 }
@@ -388,13 +388,14 @@ namespace {
                         ((failure == "recovering" && command.empty()) || worker_initializing(failure)))),
                   error);
         }
-        // The event can precede the retry count only while open() is running.
+        // The first interrupted backoff retains the failure event with zero retries.
         if (stage.empty() && reason.empty()) {
             check(!attempts, error);
         } else {
             // The second event is published before the count reaches two.
             // Only the first spawn can have been attempted in loading.
-            check((attempts || (busy && worker_startup(phase))) && (stage != "loading" || attempts < 2) &&
+            check((attempts || (busy && worker_startup(phase)) || failure == "recovering") &&
+                      (stage != "loading" || attempts < 2) &&
                       ((reason == "spawn" && worker_spawning(stage)) ||
                        ((reason == "worker_exit" || reason == "worker_timeout") && worker_initializing(stage))),
                   error);
@@ -1596,18 +1597,27 @@ stream_idle_timeout_ms = 600000
     }
 } // namespace
 
-void atomic(const P& p, const S& s, bool replace) {
+void atomic(const P& p, const S& s, bool replace, const std::function<void()>& probe) {
     fs::create_directories(p.parent_path());
     const auto tmp = p.parent_path() / uid(".tmp-");
     const int fd = open(tmp.c_str(), O_WRONLY | O_EXCL | O_CREAT, 0600);
     check(fd >= 0, "file create");
     size_t i = 0;
-    while (i < s.size()) {
-        auto n = write(fd, s.data() + i, s.size() - i);
-        if (n <= 0) {
-            break;
+    try {
+        while (i < s.size()) {
+            if (probe) probe();
+            const size_t remaining = s.size() - i;
+            auto n = write(fd, s.data() + i, probe ? std::min<size_t>(remaining, 1 << 20) : remaining);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            i += n;
         }
-        i += n;
+        if (probe) probe();
+    }
+    catch (...) {
+        close(fd);
+        unlink(tmp.c_str());
+        throw;
     }
     if (close(fd) || i < s.size() || renamex_np(tmp.c_str(), p.c_str(), replace ? 0 : RENAME_EXCL)) {
         unlink(tmp.c_str());

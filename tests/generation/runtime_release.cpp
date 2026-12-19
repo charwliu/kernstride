@@ -346,7 +346,7 @@ static void contention() {
         int calls = 0;
         control.cancelled = [&] {
             // Pause at the first worker launch, after the cache lookup.
-            if (++calls == 3) {
+            if (++calls == 7) {
                 held.release();
                 check(resume.try_acquire_for(5s), "preview stalled");
             }
@@ -365,7 +365,7 @@ static void contention() {
     opt.home = saved;
     check(reached && completed && available, "preview blocked cache clear or admission");
     MediaControl retry;
-    retry.cancelled = [calls = 0]() mutable { return ++calls == 3; };
+    retry.cancelled = [calls = 0]() mutable { return ++calls == 7; };
     expect_error(499, "cancelled", [&] { probe(retry); }); // A stale cache hit skips the worker.
 }
 
@@ -596,7 +596,7 @@ static void image_failures(const KSModel& model) {
     using Plan = engine::image::Plan;
     auto plan = std::make_shared<Plan>();
     plan->bytes = 4096;
-    plan->verify = [] {};
+    plan->verify = [](const auto&) {};
     auto run = [&](MediaEndpoints::Transfer transfer) {
         auto request = std::make_unique<KSPrepared>();
         request->image = plan;
@@ -609,6 +609,27 @@ static void image_failures(const KSModel& model) {
               "image reservation leaked");
     };
     shared_memory.slot = 8;
+    for (int stage : {1, 2, 3}) {
+        int calls = 0;
+        bool interrupted = false;
+        plan->verify = [&](const auto& probe) {
+            if (++calls != stage) return;
+            std::this_thread::sleep_for(40ms);
+            try {
+                probe();
+            } catch (const Error& e) {
+                interrupted = e.status == (stage == 1 ? 429 : 504);
+                throw;
+            }
+            throw Error("verification ignored deadline");
+        };
+        expect_error(stage == 1 ? 429 : 504, stage == 1 ? "queue_timeout" : "service_timeout", [&] {
+            run({[] {}, {}, stage == 1 ? 20ms : 1s, stage == 1 ? 0ms : 20ms, false});
+        });
+        check(interrupted, "image inventory not interrupted");
+        released();
+    }
+    plan->verify = [](const auto&) {};
     auto blocked_image = [&](bool remote, bool disconnect) {
         std::binary_semaphore waiting{0}, done{0};
         std::atomic<bool> disconnected = false;
@@ -668,7 +689,7 @@ static void image_failures(const KSModel& model) {
     shared_memory.measure = nullptr;
     released();
 
-    plan->verify = [] {
+    plan->verify = [](const auto&) {
         if (runtime.media_busy[0]) {
             std::this_thread::sleep_for(40ms);
             throw Error("changed", 409, "model_changed");
@@ -682,7 +703,7 @@ static void image_failures(const KSModel& model) {
     runtime.media_busy[0] = true;
     int polls = 0;
     bool stale = false;
-    plan->verify = [&] {
+    plan->verify = [&](const auto&) {
         if (stale) {
             check(!image.charge(), "stale model reserved before verification");
             throw Error("changed", 409, "model_changed");
@@ -703,7 +724,7 @@ static void image_failures(const KSModel& model) {
     slot.model = model.model;
     h.workers[0].planned = h.device_limit - 1024;
     for (bool changed : {true, false}) {
-        plan->verify = [changed] {
+        plan->verify = [changed](const auto&) {
             std::this_thread::sleep_for(40ms);
             if (changed) {
                 throw Error("changed", 409, "model_changed");
@@ -731,7 +752,7 @@ static void image_failures(const KSModel& model) {
         runtime.media_busy[1] = false;
         admitted.release();
     });
-    plan->verify = [&] {
+    plan->verify = [&](const auto&) {
         entered.release();
         check(admitted.try_acquire_for(2s), "speech blocked by image verification");
         throw Error("changed", 409, "model_changed");
@@ -746,13 +767,13 @@ static void image_failures(const KSModel& model) {
         KSPrepared request;
         request.image = plan;
         AdmissionClock::time_point verified;
-        plan->verify = [&] {
+        plan->verify = [&](const auto&) {
             std::this_thread::sleep_for(10ms);
             verified = AdmissionClock::now();
         };
         auto ticket = ks_admit(&request, nullptr);
         check(ticket && ticket->limit >= verified + 60s, "image lifetime started before admission");
-        plan->verify = [&] {
+        plan->verify = [&](const auto&) {
             ks_cancel_prepared(&request);
             if (fail) {
                 throw Error("changed", 409, "model_changed");
@@ -767,7 +788,7 @@ static void image_failures(const KSModel& model) {
     {
         KSPrepared request;
         request.image = plan;
-        plan->verify = [] {};
+        plan->verify = [](const auto&) {};
         bool published = false;
         plan->execute = [&](engine::image::Callbacks callbacks) -> engine::image::Result {
             callbacks.begin_publish();
@@ -789,7 +810,7 @@ static void image_failures(const KSModel& model) {
     for (bool cancel : {false, true}) {
         KSGeneration pending{};
         std::binary_semaphore started{0};
-        plan->verify = [] {};
+        plan->verify = [](const auto&) {};
         plan->execute = [&](engine::image::Callbacks callbacks) -> engine::image::Result {
             started.release();
             const auto limit = AdmissionClock::now() + 2s;
@@ -861,7 +882,7 @@ static void image_failures(const KSModel& model) {
     // Hold the worker at the final identity check until cancellation wins.
     std::binary_semaphore verifying{0};
     bool published = false;
-    plan->verify = [] {};
+    plan->verify = [](const auto&) {};
     plan->execute = [&](engine::image::Callbacks callbacks) -> engine::image::Result {
         verifying.release();
         const auto until = AdmissionClock::now() + 2s;
@@ -1328,6 +1349,21 @@ static void speech_boundaries() {
             opt.exe, asr ? KS_SPEECH_RECOGNIZE : KS_SPEECH_SYNTHESIZE,
             asr ? source.c_str() : "hello", "en", asr ? "" : "test", 1, "", nullptr);
         unsetenv("KS_TEST_SPEECH");
+        {
+            KSPrepared input;
+            input.speech = plan;
+            auto permit = ks_admit(&input, nullptr);
+            auto generation = ks_begin(&input, permit);
+            check(generation, "speech permit");
+            // A failed spawn would mask the service deadline with 503.
+            auto executable = std::exchange(plan->worker, (tmp.path / "absent").string());
+            generation->speech->service_end = AdmissionClock::now();
+            check(!ks_next(generation) && ks_error_code() == 504, "expired speech attempted spawn");
+            plan->worker = executable;
+            ks_generation_close(generation);
+            ks_permit_close(permit);
+            check(!runtime.media_busy[1], "expired speech retained slot");
+        }
         for (S scenario : {"active", "timeout", "cancel"}) {
             KSGeneration generation{};
             runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
@@ -1663,6 +1699,18 @@ static void speech_release(const ks::P& root, const KSModel& model) {
         auto bad = terminal;
         bad["worker_generation"] = value;
         reject(bad);
+    }
+    // The reply is valid, but the snapshot has changed and the deadline
+    // elapses before terminal verification. Neither result has committed.
+    for (bool expired : {false, true}) {
+        plan->request["text"] = serialize(terminal);
+        auto task = reserve();
+        check(j::parse(task->next()) == fixture_pcm(3840), "missing pre-terminal audio");
+        auto files = std::exchange(speech->mainFiles, {});
+        if (expired) task->service_end = AdmissionClock::now();
+        expect_error(expired ? 504 : 409, expired ? "service_timeout" : "invalid_request", [&] { task->next(); });
+        speech->mainFiles = std::move(files);
+        check(!runtime.media_busy[1] && !worker.charge() && !speech->completed_generations, "stale speech committed");
     }
     // Hold accounting across the terminal reply. Cancellation must reap the
     // worker, but cannot expose the slot or advance the generation meanwhile.
@@ -2251,6 +2299,23 @@ static void interrupt_verification(const std::shared_ptr<Model>& fixture) {
     handle.model = model;
     auto prepared = ks_prepare(&handle, KS_CHAT, R"({"input":"hello"})", nullptr);
     check(prepared, ks_error_message());
+    for (bool language : {false, true}) {
+        for (bool cancel : {false, true}) {
+            std::unique_lock held(runtime.mutex);
+            auto waiting = std::async(std::launch::async, [&] {
+                auto probe = [&] { if (cancel) throw Error("cancelled", 499, "cancelled"); };
+                expect_error(cancel ? 499 : 429, cancel ? "cancelled" : "queue_timeout", [&] {
+                    auto timeout = cancel ? 5s : 10ms;
+                    if (language) runtime.admit(model, "locked", probe, {}, timeout);
+                    else runtime.admit_media(false, timeout, probe, [](auto&&...) { throw Error("unexpected grant"); });
+                });
+            });
+            const auto result = waiting.wait_for(1s);
+            held.unlock();
+            waiting.get();
+            check(result == std::future_status::ready && !runtime.queue.size(), "blocked before admission");
+        }
+    }
     auto session = embedded::slot(embedded::key(*model, "held"));
     std::unique_lock guard(session->mutex);
     auto waiter = std::async(std::launch::async, [&] {
@@ -2270,6 +2335,25 @@ static void interrupt_verification(const std::shared_ptr<Model>& fixture) {
 
     Temp tmp;
     const auto file = tmp.path / "source";
+    {
+        const S data(MediaLimits::imageTokens * 4 * 1536 * 2, 'x');
+        auto stop = [n = 0]() mutable {
+            if (++n == 4) throw Error("cancelled", 499, "cancelled");
+        };
+        expect_error(499, "cancelled", [&] { atomic(file, data, true, stop); });
+        check(fs::is_empty(tmp.path), "interrupted source left temporary file");
+        expect_error(499, "cancelled", [&] { sha(data, stop); });
+        atomic(file, data);
+        expect_error(499, "cancelled", [&] { hash_patch(file, data.size(), stop); });
+        check(hash_patch(file, data.size(), [] {}) == sha(data), "maximum patch digest");
+        const S short_patch(4 * 1536 * 2, 'y');
+        auto padded = short_patch;
+        padded.resize((padded.size() + getpagesize() - 1) / getpagesize() * getpagesize(), 'z');
+        atomic(file, padded);
+        check(hash_patch(file, short_patch.size(), [] {}) == sha(short_patch), "hashed patch padding");
+        atomic(file, padded + "z");
+        expect_error(503, "media_worker_failed", [&] { hash_patch(file, short_patch.size(), [] {}); });
+    }
     atomic(file, S(4 << 20, 'x'));
     Media media;
     auto& job = media.jobs.emplace_back();
@@ -2566,7 +2650,7 @@ static void ledger_contention(const std::shared_ptr<Model>& fixture) {
 #ifdef ENGINE_HAS_METAL_PROJECTION
     auto image = std::make_shared<engine::image::Plan>();
     image->bytes = 4096;
-    image->verify = [] {};
+    image->verify = [](const auto&) {};
     std::unique_ptr<embedded::ImageTask> task;
     auto generate = [&] {
         runtime.admit_media(false, 50ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
@@ -2598,7 +2682,8 @@ static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
     }
     auto grant = runtime.admit(model, "same-session");
     auto& slot = grant.slot;
-    slot.child.cancelled = [&] { return slot.retries.load() != 0; }; // Stop after the first backoff.
+    std::atomic<bool> cancel = false;
+    slot.child.cancelled = [&] { return cancel.load(); };
     std::exception_ptr failure;
     std::jthread worker;
     {
@@ -2617,13 +2702,14 @@ static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
         }
         check(std::string_view(slot.phase.load()) == "recovering" && !slot.retries &&
                   std::string_view(slot.retry.load().reason) == "spawn", "first recovery window");
+        cancel = true;
         // A duplicate named session cannot reserve memory, even on a free second slot.
         expect_error(503, "worker_recovering", [&] { runtime.admit(model, "same-session", {}, {}, 100ms); });
     }
     worker.join();
     opt.exe = executable;
     if (failure) std::rethrow_exception(failure);
-    check(slot.retries == 1 && !runtime.queue.size(), "first recovery cleanup");
+    check(!slot.retries && !runtime.queue.size(), "cancelled cleanup counted a retry");
 }
 
 static void startup_replies(const std::shared_ptr<Model>& fixture) {

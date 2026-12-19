@@ -9,7 +9,7 @@ enum class Eviction {
     language,
     speech
 };
-bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {});
+bool evict_idle_speech(std::unique_lock<std::timed_mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {});
 struct Resident {
     size_t index = 0;
     uint64_t denied = 0;
@@ -102,6 +102,15 @@ struct Resident {
                     w.record_denial(0);
                 }
                 auto delay = std::chrono::milliseconds(100 << retries.load());
+                const auto until = std::min(child.deadline, std::chrono::steady_clock::now() + delay);
+                for (;;) {
+                    child.check_service();
+                    check_accepting();
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= until) break;
+                    std::this_thread::sleep_until(std::min(until, now + std::chrono::milliseconds(20)));
+                }
+                // Count a retry only when entering the next startup attempt.
                 ++retries;
                 diagnostic(request_id,
                            "recovery model=",
@@ -116,9 +125,6 @@ struct Resident {
                            retries.load(),
                            " delay_ms=",
                            delay.count());
-                std::this_thread::sleep_until(std::min(child.deadline, std::chrono::steady_clock::now() + delay));
-                child.check_service();
-                check_accepting();
             }
         }
     }
@@ -259,8 +265,18 @@ struct Resident {
 };
 struct Runtime {
     using Clock = std::chrono::steady_clock;
-    std::mutex mutex;
-    std::condition_variable changed;
+    std::timed_mutex mutex;
+    std::condition_variable_any changed;
+
+    // Only the initial wait is abandonable. Once enqueued, the owner must
+    // reacquire this lock to retire its ticket and any outstanding reservation.
+    auto admission_lock(Clock::time_point end, const std::function<void()>& validate) {
+        std::unique_lock lock(mutex, std::defer_lock);
+        while (!lock.try_lock_until(std::min(end, Clock::now() + std::chrono::milliseconds(20)))) {
+            validate();
+        }
+        return lock;
+    }
     std::array<Resident, max_language_sessions> slots;
     AdmissionQueue queue;
     bool draining = false, clearing_cache = false;
@@ -269,7 +285,7 @@ struct Runtime {
     double media_queue_ms[2]{}, media_memory_ms[2]{};
     // Cleanup cannot be cancelled. Keep the slot busy and charged while yielding
     // the admission mutex. No thread may reuse it until both locks are held.
-    void cleanup_ledger(std::unique_lock<std::mutex>& lock, std::optional<SharedMemory::Lease>& ledger) {
+    void cleanup_ledger(std::unique_lock<std::timed_mutex>& lock, std::optional<SharedMemory::Lease>& ledger) {
         while (!ledger.emplace(shared_memory, 0, std::try_to_lock)) {
             changed.wait_for(lock, std::chrono::milliseconds(10));
         }
@@ -299,7 +315,7 @@ struct Runtime {
                }));
     }
     struct LedgerBusy {};
-    void wait_ledger(std::unique_lock<std::mutex>& lock, AdmissionQueue::Ticket id, Clock::duration& memory) {
+    void wait_ledger(std::unique_lock<std::timed_mutex>& lock, AdmissionQueue::Ticket id, Clock::duration& memory) {
         const auto start = Clock::now();
         changed.wait_until(lock, std::min(id->expiry, start + std::chrono::milliseconds(10)));
         memory += Clock::now() - start;
@@ -310,13 +326,13 @@ struct Runtime {
                      Reserve reserve) {
         const auto start = Clock::now(), end = wait.count() ? start + wait : Clock::time_point::max();
         const S name = speech ? "@speech" : "@image";
-        std::unique_lock lock(mutex);
         Clock::duration memory{};
         const std::function<void()> validate = [&] {
             connected();
             check_accepting();
             AdmissionDeadline{end, Clock::time_point::max()}.check_at(Clock::now());
         };
+        auto lock = admission_lock(end, validate);
         struct RetryAdmission {};
         const auto verify_model = [&](const std::function<void()>& verify) {
             // Keep this modality’s turn while unrelated queues use the admission mutex.
@@ -408,7 +424,7 @@ struct Runtime {
     }
     // Keep ownership and the ledger charge until the process has exited.
     // Only the transport is accessed without the admission mutex.
-    void stop_worker(Resident& slot, std::unique_lock<std::mutex>& lock,
+    void stop_worker(Resident& slot, std::unique_lock<std::timed_mutex>& lock,
                      std::optional<AdmissionQueue::Ticket> ticket = {}) {
         slot.busy = true;
         slot.discard_on_release = true;
@@ -423,7 +439,7 @@ struct Runtime {
             lock.lock();
         }
     }
-    void close_idle(Resident& slot, std::unique_lock<std::mutex>& lock,
+    void close_idle(Resident& slot, std::unique_lock<std::timed_mutex>& lock,
                     std::optional<AdmissionQueue::Ticket> ticket = {}) {
         stop_worker(slot, lock, ticket);
         std::optional<SharedMemory::Lease> ledger;
@@ -435,7 +451,7 @@ struct Runtime {
         queue.released();
         changed.notify_all();
     }
-    bool evict_language(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {},
+    bool evict_language(std::unique_lock<std::timed_mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket = {},
                         const Resident* keep = nullptr) {
         auto idle = std::ranges::find_if(slots, [keep](const auto& s) { return &s != keep && s.model && !s.busy; });
         if (idle == slots.end()) {
@@ -661,7 +677,6 @@ struct Runtime {
         const auto cold_device = model->bytes - model->host;
         const auto available_device = device_limit - workspace.device;
 
-        std::unique_lock lock(mutex);
         auto label = field(model->entry, "id");
         auto identity = model->digest;
         const auto capacity = model->entry.at("context").to_number<uint64_t>();
@@ -672,6 +687,7 @@ struct Runtime {
             check_accepting();
             limits.check_at(Clock::now());
         };
+        auto lock = admission_lock(limits.expiry(), validate);
         const auto id = queue.push(model->digest, target, limits.expiry(), label);
         bool queued = true;
         Clock::duration memory_wait{};

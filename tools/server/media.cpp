@@ -384,13 +384,14 @@ void Media::append(A& segments, const Source& input, image_grid::VisionProfile p
     const auto& [path, source, raw, mime, detail, temporal, video, start, end] = input;
     S file =
         root.path / (std::to_string(jobs.size()) + (video ? (mime == "video/quicktime" ? ".mov" : ".mp4") : ".img"));
-    atomic(file, raw);
+    auto probe = [&] { control.check_service(); };
+    atomic(file, raw, true, probe);
     std::vector<S> args{
         "--media-worker", "probe", file, video ? "video" : "image", std::to_string(start), std::to_string(end)};
     if (video) {
         args.push_back(temporal);
     }
-    const auto digest = sha(raw);
+    const auto digest = sha(raw, probe);
     const bool adaptive = !video && detail == "auto";
     A plan;
     try {
@@ -656,22 +657,8 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
                 }
                 for (size_t i = 0; i < groups; ++i) {
                     control.check_service();
-                    auto file = patch_file(i);
-                    // PatchMapping pads the file to a VM page for Metal NoCopy.
-                    // Match the worker's logical BF16 span, excluding padding.
                     const uint64_t logical = uint64_t(job.w) * job.h * 4 * 1536 * 2;
-                    const uint64_t page = getpagesize();
-                    const auto padded = (logical + page - 1) / page * page;
-                    std::ifstream input(file, std::ios::binary | std::ios::ate);
-                    if (!input || input.tellg() != std::streamoff(padded)) {
-                        throw Error("media patch size", 503, "media_worker_failed");
-                    }
-                    S data(padded, '\0');
-                    if (!input.seekg(0).read(data.data(), data.size()) || input.peek() != EOF || input.bad()) {
-                        throw Error("media patch read", 503, "media_worker_failed");
-                    }
-                    data.resize(logical);
-                    verified.push_back(sha(data));
+                    verified.push_back(hash_patch(patch_file(i), logical, [&] { control.check_service(); }));
                 }
                 control.check_service();
                 if (!job.patches.empty() && job.patches != verified) {

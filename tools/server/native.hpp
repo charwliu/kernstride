@@ -274,8 +274,10 @@ struct Output {
     void chunk(O, V = nullptr);
     void event(S, O);
 };
-void atomic(const P&, const S&, bool replace = true);
+void atomic(const P&, const S&, bool replace = true, const std::function<void()>& probe = {});
 S sha(const S&);
+S sha(const S&, const std::function<void()>& probe);
+S hash_patch(const P&, uint64_t logical, const std::function<void()>& probe);
 S hash_file(const P&, const std::function<void()>& probe = {});
 
 // Interrupt only the waiter. The owner must finish publication or reset.

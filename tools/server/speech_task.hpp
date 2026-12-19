@@ -331,7 +331,7 @@ struct SpeechTask {
         check(!runtime.media_busy[1], "speech busy", 429);
         for (;;) {
             if (plan->qwen) {
-                verify_model([&] { plan->qwen->verify(); });
+                verify_model([&] { plan->qwen->verify(validate); });
             }
             const bool replace = QwenSpeech::resident && QwenSpeech::resident != plan->qwen.get();
             {
@@ -432,11 +432,12 @@ struct SpeechTask {
         try {
             if (!output) {
                 if (plan->qwen) {
-                    plan->qwen->verify();
+                    plan->qwen->verify([this] { check_active(); });
                 }
                 if (!plan->qwen || plan->qwen->base) {
                     child.deadline = service_end;
                     child.cancelled = [this] { return cancelled.load(); };
+                    check_active();
                     child.start({}, {}, plan->worker);
                     child.send(serialize(plan->request), &cancelled);
                     auto ready = speech_event(child, &cancelled);
@@ -470,6 +471,7 @@ struct SpeechTask {
                     worker.reap_exited();
                     worker.deadline = service_end;
                     if (worker.pid < 0) {
+                        check_active();
                         worker.start({"--qwen-tts-worker"},
                                      {{"SHARED", std::to_string(shared_memory.fd)},
                                       {"LOCK", std::to_string(shared_memory.lock)},
@@ -530,7 +532,7 @@ struct SpeechTask {
                                              plan->qwen->completed_generations != UINT64_MAX &&
                                              result.at("worker_generation").to_number<uint64_t>() ==
                                                  plan->qwen->completed_generations + 1);
-                        plan->qwen->verify();
+                        plan->qwen->verify([this] { check_active(); });
                         SharedMemory::Lease ledger(shared_memory, 0, [this] { check_active(); });
                         auto& slot = shared_memory.data->workers[9];
                         result["device_bytes"] = slot.current;

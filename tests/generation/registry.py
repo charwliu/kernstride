@@ -209,9 +209,9 @@ with tempfile.TemporaryDirectory() as directory:
                            pinned_bytes=0, command="", phase="idle", failure_code="", batch_width=0,
                            recovery_attempts=0, recovery_stage="", recovery_reason="")
             MiB = 1 << 20
-            # WorkerMemory::Header has eight progress records, nine counters, eleven allocations,
+            # WorkerMemory::Header has eight progress records, nine counters, eleven six-word allocations,
             # two expert offsets, eight sets of fourteen counters and 32 snapshot directory entries.
-            header = 8 * (8 + 9 + 11 * 5 + 2 + 8 * 14) + 32 * (4 * 8 + 2 * 64)
+            header = 8 * (8 + 9 + 11 * 6 + 2 + 8 * 14) + 32 * (4 * 8 + 2 * 64)
             page = os.sysconf("SC_PAGE_SIZE")
             aligned_header = (header + page - 1) // page * page
 
@@ -824,6 +824,16 @@ with tempfile.TemporaryDirectory() as directory:
                 for stage, count in (("loading", 1), ("recovering", 2)):
                     spawn = dict(retry, recovery_stage=stage, recovery_reason="spawn", recovery_attempts=count)
                     runtime_status(dict(closed, mode="mtp", sessions=[spawn]), not command)
+
+            # Cancellation during the first backoff retains its cause but no new attempt.
+            for code in ("cancelled", "service_timeout"):
+                for reason, stage in (("spawn", "loading"), ("worker_exit", "warming"), ("worker_timeout", "warming")):
+                    first = dict(failed, failure="recovering", failure_code=code, recovery_attempts=0,
+                                 recovery_stage=stage, recovery_reason=reason)
+                    runtime_status(dict(closed, sessions=[first]), True)
+                    progress = dict(first, command="consume_prefix", batch_width=8)
+                    runtime_status(dict(closed, sessions=[progress]), reason != "spawn")
+                    runtime_status(dict(closed, sessions=[dict(first, failure="warming")]), False)
 
             # The ledger is cleared before backoff. A live snapshot can precede that reset.
             for stage in ("loading", "recovering", "warming"):
