@@ -306,11 +306,8 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
         }
         std::string source;
         for (;;) {
-            {
-                runtime::DeviceTurn turn;
-                runtime::memory.executing(Command::resume);
-                source = cache.resume(session, snapshot, committed);
-            }
+            runtime::memory.executing(Command::resume);
+            source = cache.resume(session, snapshot, committed);
             if (source == "invalid") {
                 cache.discard(snapshot);
             }

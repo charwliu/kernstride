@@ -76,6 +76,147 @@ static void exit_worker(Child& child) {
     check(waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT) == 0, "worker exit fixture");
 }
 
+static volatile sig_atomic_t interrupted = 0;
+static void cleanup_boundaries() {
+    using namespace std::chrono_literals;
+    // Keep the child alive until after the signal so waitpid really blocks.
+    Child waiting;
+    waiting.start({"--stall"});
+    check(waiting.line(2000) == "ready", "wait handshake");
+    const auto pid = waiting.pid;
+    struct sigaction action{}, previous{};
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = [](int) { interrupted = 1; };
+    check(!sigaction(SIGUSR1, &action, &previous), "install interrupt");
+    std::jthread signaler([target = pthread_self(), pid] {
+        std::this_thread::sleep_for(50ms);
+        pthread_kill(target, SIGUSR1);
+        std::this_thread::sleep_for(50ms);
+        kill(pid, SIGKILL);
+    });
+    waiting.wait_for_exit();
+    signaler.join();
+    sigaction(SIGUSR1, &previous, nullptr);
+    check(interrupted && waitpid(pid, nullptr, 0) == -1 && errno == ECHILD, "interrupted reap lost child");
+
+    for (bool speech : {false, true}) {
+        Child child;
+        child.start({"--stall"});
+        check(child.line(2000) == "ready", "stalled worker");
+        const auto started = AdmissionClock::now();
+        if (speech) {
+            child.worker_deadline = started + 100ms;
+            expect_error(503, "worker_timeout", [&] { embedded::finish_speech_worker(child, false); });
+        } else {
+            int pair[2];
+            check(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair), "response socket");
+            int no_pipe = 1;
+            setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &no_pipe, sizeof no_pipe);
+            close(pair[1]);
+            bool closed = false;
+            try {
+                child.deliver_response([&] { send_response(pair[0], "data: partial\n\n"); });
+            }
+            catch (const ResponseClosed&) {
+                closed = true;
+            }
+            close(pair[0]);
+            check(closed && S(child.failure_code) == "cancelled", "response write did not cancel");
+        }
+        child.close();
+        check(AdmissionClock::now() - started < 1s && waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD,
+              "failed worker was not promptly reaped");
+    }
+
+    Temp home;
+    auto saved = std::exchange(opt.home, home.path);
+    fs::create_directories(cache());
+    fs::permissions(cache(), fs::perms::owner_all);
+    Child holder;
+    holder.start({"--cache-lock", cache().string()});
+    check(holder.line(2000) == "ready", "cache lock handshake");
+    std::jthread clear([] { runtime.release({}, true); });
+    bool available;
+    {
+        std::unique_lock lock(runtime.mutex);
+        available = runtime.changed.wait_for(lock, 1s, [] { return runtime.clearing_cache; }) &&
+                    runtime.unavailable("model", "") && !runtime.unavailable("@image", "") &&
+                    !runtime.unavailable("@speech", "");
+    }
+    if (available) runtime.report();
+    holder.close();
+    clear.join();
+    check(available && !runtime.clearing_cache, "disk clear blocked status or media");
+    fs::permissions(cache(), fs::perms::group_read, fs::perm_options::add);
+    expect_error(400, "invalid_request", [] { runtime.release({}, true); });
+    check(!runtime.clearing_cache, "failed clear blocked language");
+    opt.home = saved;
+}
+
+static void snapshot_turn(const char* exe, const char* model) {
+    using namespace std::chrono_literals;
+    Temp tmp;
+    opt.home = tmp.path;
+    opt.disk = 2048;
+    fs::create_directories(cache());
+    fs::permissions(cache(), fs::perms::owner_all);
+    auto m = ks_model_open(exe, model, 2048, "native", "bf16");
+    check(m, ks_error_message());
+    auto body = serialize(O{{"input", "Answer with one word. What color is the sky during a clear summer day at noon?"},
+                            {"max_output_tokens", 32}, {"temperature", 0}});
+    auto p = ks_prepare(m, KS_CHAT, body.c_str(), nullptr);
+    check(p, ks_error_message());
+    for (S source : {"cold", "ssd", "ram"}) {
+        auto ticket = ks_admit(p, nullptr);
+        check(ticket, ks_error_message());
+        auto& slot = ticket->lease->permit->slot;
+        check(slot.pinned_source == source, "unexpected snapshot source");
+        std::optional<SharedMemory::Lease> busy;
+        if (source != "cold") busy.emplace(shared_memory, 1);
+        KSGeneration* g = nullptr;
+        S failure;
+        std::jthread restore([&] {
+            g = ks_begin(p, ticket);
+            if (!g) failure = ks_error_message();
+        });
+        if (busy) {
+            auto& progress = shared_memory.data->progress[slot.index];
+            const auto limit = AdmissionClock::now() + 5s;
+            while (progress.load().command != SharedMemory::Command::resume && AdmissionClock::now() < limit)
+                std::this_thread::sleep_for(1ms);
+            // The competing process cannot complete resume until we release
+            // the RAM ring. Allow the short restore upload to finish first.
+            std::this_thread::sleep_for(700ms);
+            struct flock f{};
+            f.l_type = F_WRLCK;
+            f.l_whence = SEEK_SET;
+            f.l_start = 2;
+            f.l_len = 1;
+            const auto rc = fcntl(shared_memory.lock, F_GETLK, &f);
+            const bool handed_off = rc == 0 && f.l_type == F_UNLCK &&
+                                    progress.load().command == SharedMemory::Command::resume;
+            busy.reset();
+            check(handed_off, "RAM publication or hit accounting held the device");
+        }
+        restore.join();
+        check(g, failure);
+        for (;;) {
+            auto event = ks_next(g);
+            check(event, ks_error_message());
+            if (j::parse(event).at("type") == "response.completed") break;
+        }
+        ks_generation_close(g);
+        ks_permit_close(ticket);
+        runtime.release();
+        if (source == "cold") {
+            SharedMemory::Lease lock(shared_memory, 1);
+            for (auto& entry : shared_memory.data->entries) entry = {};
+        }
+    }
+    ks_prepared_close(p);
+    ks_model_close(m);
+}
+
 static void contention() {
     using namespace std::chrono_literals;
     Child child;
@@ -1728,6 +1869,18 @@ int main(int argc, char** argv) try {
         puts(argc == 7 ? "[288,288,[0],1]" : "[288,288,[0],1,[1000,0,0,0,1000]]");
         return 0;
     }
+    if (argc == 3 && S(argv[1]) == "--cache-lock") {
+        Lock guard(argv[2]);
+        std::cout << "ready" << std::endl;
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        poll(&input, 1, 3000);
+        return 0;
+    }
+    if (argc == 4 && S(argv[1]) == "--snapshot-turn") {
+        ks_test::ModelLock model_lock;
+        snapshot_turn(argv[2], argv[3]);
+        return 0;
+    }
     if (argc == 2 && S(argv[1]) == "--stall") {
         std::cout << "ready" << std::endl;
         std::this_thread::sleep_for(2s);
@@ -1896,6 +2049,7 @@ int main(int argc, char** argv) try {
         runtime.slots[i].index = i;
     }
     opt.exe = fs::canonical(argv[0]).string();
+    cleanup_boundaries();
     contention();
     transport_limits();
     worker_errors();

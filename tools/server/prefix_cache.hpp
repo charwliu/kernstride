@@ -977,6 +977,8 @@ public:
         if (const auto& image = lease.image) {
             committed.reserve(image->ids.size());
             auto restored = [&] {
+                // Host publication and hit accounting may block on the RAM ring.
+                runtime::DeviceTurn turn;
                 Timer timer{metrics.upload_ms};
                 return session.restore(image->ids, image->blocks);
             }();
@@ -999,6 +1001,7 @@ public:
         if (lease.source == "live") {
             return "live";
         }
+        runtime::DeviceTurn turn;
         if (auto reset = session.reset(); !reset) {
             fail_owned(std::move(reset).error());
         }

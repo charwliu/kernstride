@@ -263,7 +263,7 @@ struct Runtime {
     std::condition_variable changed;
     std::array<Resident, max_language_sessions> slots;
     AdmissionQueue queue;
-    bool draining = false;
+    bool draining = false, clearing_cache = false;
     bool media_busy[2]{};
     bool verifying_media[2]{};
     double media_queue_ms[2]{}, media_memory_ms[2]{};
@@ -285,6 +285,7 @@ struct Runtime {
         if (digest == "@image") {
             return media_busy[0] || verifying_media[0];
         }
+        if (clearing_cache) return true;
         auto active = std::span(slots).first(opt.sessions);
         return std::ranges::all_of(active, [](const auto& s) { return s.busy; }) ||
                (!target.empty() && std::ranges::any_of(active, [&](const auto& s) {
@@ -852,7 +853,21 @@ struct Runtime {
                 shared_memory.data->cursor = 0;
             }
             Media::clear();
-            clean(true);
+            // Keep language workers out until all snapshot files are removed.
+            // Disk locks and directory scans must not stall status or media.
+            clearing_cache = true;
+            lock.unlock();
+            std::exception_ptr failure;
+            try {
+                clean(true);
+            }
+            catch (...) {
+                failure = std::current_exception();
+            }
+            lock.lock();
+            clearing_cache = false;
+            changed.notify_all();
+            if (failure) std::rethrow_exception(failure);
         }
     }
     V report() {

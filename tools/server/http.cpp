@@ -191,6 +191,21 @@ namespace {
         AdmissionClock::time_point deadline = AdmissionClock::time_point::max();
         AdmissionClock::time_point worker_deadline = AdmissionClock::time_point::max();
         std::function<bool()> cancelled;
+        void abort_worker(const char* code) {
+            if (pid > 0) kill(pid, SIGKILL);
+            failure_code = code;
+        }
+        template <class Deliver>
+        void deliver_response(Deliver deliver) {
+            try {
+                deliver();
+            }
+            catch (const ResponseClosed&) {
+                // The consumer disappeared while writing HTTP, outside worker I/O.
+                abort_worker("cancelled");
+                throw;
+            }
+        }
         void check_service() {
             // HTTP probes throw on disconnect or shutdown. Embedded probes
             // signal cancellation by returning true. Both must abort blocked I/O.
@@ -200,21 +215,17 @@ namespace {
             }
             catch (const Error& e) {
                 if (e.status == 499 || e.code == "shutdown") {
-                    if (pid > 0) kill(pid, SIGKILL);
-                    failure_code = "cancelled";
+                    abort_worker("cancelled");
                 }
                 throw;
             }
             const auto now = AdmissionClock::now();
             if (worker_deadline < deadline && now >= worker_deadline) {
-                failure_code = "worker_timeout";
+                abort_worker("worker_timeout");
                 throw Error("media worker timeout", 503, failure_code);
             }
             if (now >= deadline) {
-                if (pid > 0) {
-                    kill(pid, SIGKILL);
-                }
-                failure_code = "service_timeout";
+                abort_worker("service_timeout");
                 throw Error("session service timeout", 504, "service_timeout");
             }
         }
@@ -274,7 +285,10 @@ namespace {
                 usleep(10000);
             }
             kill(pid, SIGKILL);
-            waitpid(pid, nullptr, 0);
+            wait_for_exit();
+        }
+        void wait_for_exit() {
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
             pid = -1;
         }
         void start(std::vector<S> args, std::map<S, S> vars = {}, const S& executable = opt.exe) {
@@ -1079,37 +1093,39 @@ namespace {
                     replayable = false;
                     auto& out = output.emplace(Output{r, event, tokens, cached, &descriptor->tokenizer});
                     child.check_service();
-                    if (r.stream) {
-                        write(
-                            "HTTP/1.1 200 OK\r\n" + request_header +
-                            "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-                        streaming = true;
-                    }
-                    out.start();
-                    while (true) {
-                        child.check_service();
-                        if (part.is_array()) {
-                            auto response = out.finish_worker(part.as_array(), prepared.budget, permit.next);
-                            diagnostic(request_id,
-                                       model,
-                                       " input ",
-                                       tokens,
-                                       " cached ",
-                                       cached,
-                                       " output ",
-                                       part.at(0),
-                                       " response_id=",
-                                       out.id);
-                            if (!streaming) {
-                                reply(response);
-                            } else if (chat) {
-                                write("data: [DONE]\n\n");
-                            }
-                            break;
+                    child.deliver_response([&] {
+                        if (r.stream) {
+                            write(
+                                "HTTP/1.1 200 OK\r\n" + request_header +
+                                "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+                            streaming = true;
                         }
-                        out.push(str(part));
-                        part = permit.generation_part();
-                    }
+                        out.start();
+                        while (true) {
+                            child.check_service();
+                            if (part.is_array()) {
+                                auto response = out.finish_worker(part.as_array(), prepared.budget, permit.next);
+                                diagnostic(request_id,
+                                           model,
+                                           " input ",
+                                           tokens,
+                                           " cached ",
+                                           cached,
+                                           " output ",
+                                           part.at(0),
+                                           " response_id=",
+                                           out.id);
+                                if (!streaming) {
+                                    reply(response);
+                                } else if (chat) {
+                                    write("data: [DONE]\n\n");
+                                }
+                                break;
+                            }
+                            out.push(str(part));
+                            part = permit.generation_part();
+                        }
+                    });
                     permit.healthy = true;
                     break;
                 }
