@@ -1127,6 +1127,77 @@ class VisualReferenceTests(unittest.TestCase):
             path.write_bytes(frame+frame[:20])
             self.assertFalse(audit.prores_encoder(path, stream, [2]))
 
+    def test_prores_422_encoder_requires_vendor_specific_matrix(self):
+        frame = bytearray(160)
+        struct.pack_into(">I4sHH4sHHB", frame, 0, len(frame), b"icpf", 148, 0, b"apl0", 448, 192, 0x80)
+        frame[27] = 3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "samples.mov"
+            for tag, profile, weights in (("apco", "0", [4, 7, 9, 11, 13, 14, 63, 63]),
+                                          ("apcs", "1", [4, 5, 6, 7, 9, 11, 13, 15]),
+                                          ("apcn", "2", [4, 4, 5, 5, 6, 7, 7, 9])):
+                stream = dict(codec_tag_string=tag, width=448, height=192,
+                              prores_packets={0: (0, 160), 1: (160, 160)})
+                frame[28:36] = bytes(weights)
+                aw = frame.copy()
+                aw[12:16] = b"fmpg"
+                if tag == "apco":
+                    aw[34] = 15
+                path.write_bytes(frame+aw)
+                self.assertEqual(audit.prores_encoder(path, stream, [0]), ("prores_videotoolbox", profile))
+                self.assertEqual(audit.prores_encoder(path, stream, [1]), ("prores_aw", profile))
+                self.assertIsNone(audit.prores_encoder(path, stream, [0, 1]))
+                frame[34] = 15
+                aw[34] = 63
+                path.write_bytes(frame+aw)
+                for index in (0, 1):
+                    self.assertIsNone(audit.prores_encoder(path, stream, [index]))
+
+    def test_prores_422_error_tracks_pages_centers_and_chroma_guards(self):
+        codes = np.full((2, 24, 9, 320), 512, dtype="<u2")
+        y = np.full((192, 448), 512, dtype="<u2")
+        uv = np.full((2, 192, 224), 512, dtype="<u2")
+        y[0, 15] = 0  # outside the 16-pixel center
+        y[0, 16] -= 3
+        uv[0, 0, 6] += 5  # left guard
+        uv[1, 191, 8*24+17] -= 7  # right guard of the last block
+        uv[1, 191, 8*24+18] = 0
+        frame = y.tobytes()+uv.tobytes()
+        clean = np.full(448*192*2, 512, dtype="<u2").tobytes()
+        expected = np.zeros((2, 216), dtype=int)
+        expected[1, 0], expected[1, -1] = 8, 7
+        for payload in (clean+frame, clean+frame[:-2], clean+frame+clean):
+            with patch.object(audit.subprocess, "run", side_effect=lambda *a, stdout, **kw: stdout.write(payload)):
+                if payload == clean+frame:
+                    np.testing.assert_array_equal(audit.prores_422_error("ramp", codes), expected)
+                else:
+                    with self.assertRaises(ValueError):
+                        audit.prores_422_error("ramp", codes)
+
+    def test_prores_422_alternate_replaces_only_better_blocks(self):
+        fmt = ("yuv422p10le", "tv", None, None, None, None)
+        stream = dict(codec_name="prores", width=16, height=8, source_formats={0: fmt})
+        primary = np.full((1, 216), 1)
+        alternate = primary.copy()
+        alternate[0, :3] = [2, 1, 0]
+        with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(bytes(512))),
+              patch.object(audit, "prores_encoder", return_value=("prores_aw", "1")),
+              patch.object(audit, "prores_ramp"),
+              patch.object(audit, "prores_422_error", side_effect=[primary, alternate])):
+            ramp, pages, *_ = audit.calibration_data(None, 1, Path("."), probe=(stream, ([0], [0], 1)))
+        self.assertEqual(pages, 1)
+        self.assertEqual(np.flatnonzero(ramp.use_alternate).tolist(), [2])
+
+        def swatch(args, **kwargs):
+            from types import SimpleNamespace
+            value = 1 if args[3] == ramp.primary else 2
+            data = audit.base64.b64encode(bytes([value])*(216*128*3))
+            return SimpleNamespace(stdout=data+b"\n")
+
+        with patch.object(audit.subprocess, "run", side_effect=swatch):
+            _, table = audit.read_swatch_profiles("clip", [], ramp, pages, 16)
+        np.testing.assert_array_equal(table[0, :4, 0, 0], [1, 1, 2, 1])
+
     def test_prores_apple_4444_and_xq_require_matching_grade_and_layout(self):
         frame = bytearray(160)
         struct.pack_into(">I4sHH4sHHB", frame, 0, len(frame), b"icpf", 148, 1, b"apl0", 448, 192, 0xc0)

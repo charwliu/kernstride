@@ -304,6 +304,49 @@ def check_mjpeg_ocr(base):
         check_ocr_pixels(folder, codes, ext, check_trim=modes == "012")
 
 
+def check_scaled_prores_422(base, codes, gray, clean):
+    import numpy as np
+
+    # Low-rate profiles blur glyph edges at 448x192. Encode enlarged
+    # glyphs but keep the background pattern in coded pixel coordinates.
+    # Per frame: base Y, luma delta, chroma delta, cell width and height.
+    cases = (
+        ("prores_videotoolbox", 0, 8, ((935, 4, 0, 2, 8), (934, 1, 0, 4, 8), (933, 2, 0, 4, 8))),
+        ("prores_aw", 0, 8, ((934, 2, 0, 8, 4), (934, 0, 3, 4, 8), (934, 3, 0, 4, 8))),
+        ("prores_aw", 1, 4, ((938, 2, 0, 8, 1), (933, 4, 0, 1, 8), (934, 0, 3, 1, 8))),
+        ("prores_aw", 2, 4, ((933, 1, 0, 2, 8), (937, 2, 0, 8, 1), (938, 0, 3, 1, 8))),
+    )
+    row, col = np.indices((16, 16))
+    for encoder, profile, scale, patterns in cases:
+        folder = base / f"scaled-{encoder}-{profile}"
+        folder.mkdir()
+        path = folder / "clip.mp4"
+        width, height = 448*scale, 192*scale
+        with tempfile.TemporaryFile() as raw:
+            for i, (level, delta, tint, w, h) in enumerate(patterns):
+                sign = 1-2*((row//h+col//w) % 2)
+                tile = level + delta*sign
+                luma = np.rint(64+gray[i]*876/255).astype("<u2").repeat(scale, 0).repeat(scale, 1)
+                mask = clean[i].repeat(scale, 0).repeat(scale, 1)
+                np.copyto(luma, np.tile(tile.astype("<u2"), (height//16, width//16)), where=mask)
+                luma.tofile(raw)
+                chroma = np.tile((512+tint*sign).astype("<u2"), (height//16, width//32))
+                chroma[~mask[:, ::2]] = 512
+                chroma.tofile(raw)
+                chroma.tofile(raw)
+            raw.seek(0)
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}",
+                            "-pix_fmt", "yuv422p10le", "-framerate", "1", "-i", "-", "-c:v", encoder,
+                            "-profile:v", str(profile), "-f", "mov", path], stdin=raw, check=True, timeout=45)
+        movie = bytearray(path.read_bytes())
+        moov = child(movie, (0, len(movie)), b"moov")
+        tkhd, _ = child(movie, child(movie, moov, b"trak"), b"tkhd")
+        assert movie[tkhd] == 0
+        struct.pack_into(">ii4xii", movie, tkhd+40, 65536//scale, 0, 0, 65536//scale)
+        path.write_bytes(movie)
+        check_ocr_pixels(folder, codes, "mov")
+
+
 def check_prores_ocr(base):
     import numpy as np
     from PIL import Image
@@ -329,13 +372,14 @@ def check_prores_ocr(base):
     # Each sample must pass the independent OCR and PNG checks first.
     clean = gray.reshape(3, 24, 8, 28, 16).min(axis=(2, 4)) == 255
     clean = clean.repeat(8, 1).repeat(16, 2)
+    check_scaled_prores_422(base, codes, gray, clean)
     y = np.where(clean, 938, np.rint(64+gray*876/255))
     for profile in range(6):
         variants = ([(0, "flat"), (0, "horizontal"), (0, "vertical")] if profile < 4
                     else [(bits, pattern) for bits in (0, 8, 16) for pattern in ("flat", "vertical")])
         variants.append((0, "luma"))
         variants.append((0, "roundtrip"))
-        if profile >= 2:
+        if profile >= 1:
             variants.append((0, "apple"))
         if profile >= 4:
             variants.append((16, "apple"))
@@ -355,11 +399,16 @@ def check_prores_ocr(base):
                         mask = mask*3*(1-2*(np.arange(224) % 2))
                         cb, cr = ((1, -1), (-1, 1), (1, 1))[i]
                     elif (pattern in ("luma", "roundtrip", "aw") or
-                          pattern == "apple" and (profile == 2 or profile >= 4 and i == 1)):
+                          pattern == "apple" and (profile in (1, 2) or profile >= 4 and i == 1)):
                         row, col = np.indices(luma.shape)
                         patterns = (((940, 2, 4, 8), (939, 1, 1, 2), (939, 1, 2, 1)) if pattern == "luma" else
                                     ((932, 2, 2, 1), (934, 4, 1, 2), (936, 2, 4, 8)))
-                        if pattern == "apple":
+                        if pattern == "apple" and profile == 1:
+                            # Keep LT glyph edges within the independent PNG
+                            # tolerance while stressing the white blocks.
+                            luma = luma + np.where(gray[i] > 127, 2, -2)
+                            patterns = ((935, 3, 1, 8), (936, 2, 8, 1), (932, 2, 8, 1))
+                        elif pattern == "apple":
                             patterns = ((932, 2, 1, 8), (934, 4, 1, 2), (936, 2, 4, 8))
                         elif pattern == "aw":
                             patterns = ((934, 4, 2, 2), (934, 4, 1, 4), (934, 4, 4, 8))

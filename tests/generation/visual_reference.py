@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 from collections import Counter
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -630,6 +631,34 @@ def color_tags(space, transfer, primaries, location):
     return tags
 
 
+@dataclass
+class ProResRamps:
+    primary: Path
+    alternate: Path
+    use_alternate: np.ndarray
+
+
+def prores_422_error(path, codes):
+    """Compare decoded swatches with independent source Y, Cb, Cr and guards."""
+    errors = np.empty(codes.shape[:3], dtype=np.int32)
+    with tempfile.TemporaryFile() as decoded:
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-i", path,
+                        "-pix_fmt", "+yuv422p10le", "-f", "rawvideo", "-"], stdout=decoded, check=True)
+        decoded.seek(0)
+        for i, page in enumerate(codes):
+            frame = decoded.read(448*192*4)
+            require(len(frame) == 448*192*4, "short ProRes calibration frame")
+            samples = np.frombuffer(frame, "<u2")
+            y = samples[:448*192].reshape(192, 448)[:, :432].reshape(24, 8, 9, 48)
+            uv = samples[448*192:].reshape(2, 192, 224)[:, :, :216].reshape(2, 24, 8, 9, 24)
+            center = y[..., 16:32].transpose(0, 2, 1, 3).reshape(24, 9, 128)
+            chroma = uv[..., 6:18].transpose(1, 3, 0, 2, 4).reshape(24, 9, 192)
+            actual = np.concatenate((center, chroma), axis=2)
+            errors[i] = np.abs(actual.astype(np.int32)-page).sum(axis=2)
+        require(not decoded.read(1), "extra ProRes calibration frame")
+    return errors.reshape(len(codes), -1)
+
+
 def calibration(clip, count, temp, *, probe=None):
     return calibration_data(clip, count, temp, probe=probe)[:3]
 
@@ -737,6 +766,16 @@ def calibration_data(clip, count, temp, *, probe=None):
         ramp = temp / "ramp.mov"
         encoder = prores_encoder(clip, stream, sources)
         prores_ramp(ramp, codes, sx, tags, alpha is not None, encoder=encoder)
+        if encoder and encoder[0] == "prores_aw" and encoder[1] in ("0", "1", "2"):
+            # Low-rate re-encoding can discard an entire alternating block.
+            # Keep the matching encoder on ties, including exact round trips.
+            error = prores_422_error(ramp, codes)
+            if error.any():
+                alternate = temp / "alternate.mov"
+                prores_ramp(alternate, codes, sx, tags, False, encoder=("prores_videotoolbox", encoder[1]))
+                better = prores_422_error(alternate, codes) < error
+                if better.any():
+                    ramp = ProResRamps(ramp, alternate, better)
         return (ramp, pages+int(alpha is not None), [(planes[i], local) for i in sources],
                 [alpha[i] for i in sources] if alpha is not None else None, block_width)
     if jpeg:
@@ -819,7 +858,9 @@ def prores_encoder(clip, stream, sources):
     """Match the selected progressive ProRes frame headers and luma matrix."""
     packets = stream.get("prores_packets")
     # Encoder profile, frame version, chroma/interlace bits, luma matrix prefix.
-    profiles = {"apcn": ("2", 0, 0x80, bytes([4, 4, 5, 5, 6, 7, 7, 9])),
+    profiles = {"apco": ("0", 0, 0x80, bytes([4, 7, 9, 11, 13, 14, 63, 63])),
+                "apcs": ("1", 0, 0x80, bytes([4, 5, 6, 7, 9, 11, 13, 15])),
+                "apcn": ("2", 0, 0x80, bytes([4, 4, 5, 5, 6, 7, 7, 9])),
                 "apch": ("3", 0, 0x80, bytes([4]*8)),
                 "ap4h": ("4", 1, 0xc0, bytes([4]*8)),
                 "ap4x": ("5", 1, 0xc0, bytes([2]*8))}
@@ -840,15 +881,19 @@ def prores_encoder(clip, stream, sources):
             length, marker, extent, version, vendor, width, height = struct.unpack_from(">I4sHH4sHH", header)
             if (length != size or marker != b"icpf" or extent != 148 or version != expected_version or
                     (width, height) != (stream["width"], stream["height"]) or header[20] & 0xcc != layout or
-                    header[27] & 3 != 3 or header[28:36] != first_row):
+                    header[27] & 3 != 3):
                 return None
+            expected = first_row
             if vendor == b"apl0":
                 encoder = "prores_videotoolbox"
-            elif vendor == b"fmpg" and tag == "apch":
+            elif vendor == b"fmpg" and layout == 0x80:
                 encoder = "prores_aw"
+                if tag == "apco":
+                    # Proxy differs from Apple's luma matrix at column 7.
+                    expected = bytes([4, 7, 9, 11, 13, 14, 15, 63])
             else:
                 return None
-            if selected is not None and selected != encoder:
+            if header[28:36] != expected or (selected is not None and selected != encoder):
                 return None
             selected = encoder
     return (selected, profile) if selected else None
@@ -951,6 +996,10 @@ def prores_srgb(clip, stream, sources, transforms):
 
 
 def read_swatch_profiles(clip, times, ramp, pages, block_width=0):
+    if isinstance(ramp, ProResRamps):
+        profiles, table = read_swatch_profiles(clip, times, ramp.primary, pages, block_width)
+        _, other = read_swatch_profiles(clip, [], ramp.alternate, pages, block_width)
+        return profiles, np.where(ramp.use_alternate[..., None, None], other, table)
     options = ["--prores422"] if block_width == 16 else ["--prores444"] if block_width else []
     result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp, str(pages),
                              *options, *map(str, times)],
