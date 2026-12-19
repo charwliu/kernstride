@@ -1420,12 +1420,20 @@ class VisualReferenceTests(unittest.TestCase):
         blocks = np.stack([3732+sign, 2048+5*sign, 2048-3*sign]).astype("<u2")
         target = np.array([[3733, 3731], [2053, 2043], [2045, 2051]])*16
 
-        def convert(samples, *, reverse=False):
+        grids = []
+
+        def convert(samples, *, reverse=False, depth=10):
             if reverse:
                 np.testing.assert_array_equal(samples[:, 0], target)
                 return np.array([[[0, 65535]]]*3, dtype="<u2")
             self.assertEqual(samples.shape, (3, 343, 2))
-            self.assertEqual((samples.min(), samples.max()), (0, 1023))
+            low = len(grids)
+            grids.append(depth)
+            if depth == 10:
+                self.assertEqual((samples.min(), samples.max()), (0, 1023))
+            else:
+                np.testing.assert_array_equal(samples % 4, low)
+                self.assertEqual((samples.min(), samples.max()), (low, 4092+low))
             # Put the nearest color last in input order, and the next
             # nearest one first. Score all channels, including Cr.
             values = np.full_like(samples, 0, dtype="<u2")
@@ -1436,12 +1444,24 @@ class VisualReferenceTests(unittest.TestCase):
 
         with patch.object(audit, "prores_matrix_samples", side_effect=convert):
             fits = list(audit.prores_709_fits(blocks))
-        self.assertEqual(len(fits), 11)
+        self.assertEqual(grids, [10, 12, 12, 12])
+        self.assertEqual(len(fits), 44)
         np.testing.assert_array_equal(fits[0], blocks*16)
         for proposal, phase in zip(fits[1:3], (1, -1)):
             expected = blocks*16
             expected[2, sign == phase] += 1
             np.testing.assert_array_equal(proposal, expected)
+
+    def test_prores_12bit_matrix_keeps_fractional_codes_and_16bit_output(self):
+        values = np.array([0, 1, 2, 3, 2047, 2048, 2049, 2050, 4092, 4093, 4094, 4095],
+                          dtype="<u2").reshape(3, 1, 4)
+        result = values*16+7
+        with patch.object(audit.subprocess, "check_output", return_value=result.tobytes()) as convert:
+            np.testing.assert_array_equal(audit.prores_matrix_samples(values, depth=12), result)
+        args = convert.call_args.args[0]
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "-pix_fmt"],
+                         ["yuv444p12le", "yuv444p16le"])
+        self.assertEqual(convert.call_args.kwargs["input"], values.tobytes())
 
     def test_prores_alpha_fit_precedes_other_pages_and_requires_three_exact_planes(self):
         raw = np.full((3*24*56, 64), 3733, dtype="<u2")

@@ -367,9 +367,19 @@ def check_scaled_prores(base, codes, gray, clean):
         fixtures.append(("prores_videotoolbox", profile, 8,
                          ((940, 0, -2, -2, 4, 4), (934, 0, 3, 3, 4, 4), (933, 0, 0, 4, 4, 2)),
                          1023, False))
+    # Preserve fractional input codes across the matrix conversion.
+    deep_start = len(fixtures)
+    deep_luma = ((935, -3, 0, 0, 2, 8), (935, -3, 3, -3, 4, 8), (938, -1, 0, 0, 4, 2))
+    deep_chroma = ((938, 0, -1, 0, 2, 1), (938, 0, -1, 0, 1, 2), (938, 0, 4, -1, 1, 1))
+    for profile in (4, 5):
+        for opacity in (1023, 512):
+            fixtures.append(("prores_videotoolbox", profile, 4, deep_luma, opacity, True))
+            fixtures.append(("prores_videotoolbox", profile, 4, deep_chroma, opacity, False))
     for case, (encoder, profile, scale, patterns, opacity, constant_tint) in enumerate(fixtures):
         sx = 2 if profile < 4 else 1
         fmt = "yuv422p10le" if sx == 2 else "yuv444p10le" if opacity is None else "yuva444p10le"
+        if case >= deep_start:
+            fmt = "yuva444p12le"
         folder = base / f"scaled-{encoder}-{profile}-{case}"
         folder.mkdir()
         path = folder / "clip.mp4"
@@ -381,14 +391,21 @@ def check_scaled_prores(base, codes, gray, clean):
                 luma = np.rint(64+gray[i]*876/255).astype("<u2").repeat(scale, 0).repeat(scale, 1)
                 mask = clean[i].repeat(scale, 0).repeat(scale, 1)
                 np.copyto(luma, np.tile(tile.astype("<u2"), (height//16, width//16)), where=mask)
+                if case >= deep_start:
+                    luma = luma*4+1
                 luma.tofile(raw)
                 tint_sign = np.ones_like(sign) if constant_tint else sign
                 for tint in (cb, cr):
                     chroma = np.tile((512+tint*tint_sign).astype("<u2"), (height//16, width//(16*sx)))
                     chroma[~mask[:, ::sx]] = 512
+                    if case >= deep_start:
+                        chroma = chroma*4+1
                     chroma.tofile(raw)
                 if opacity is not None:
-                    np.where(mask, opacity, 1023).astype("<u2").tofile(raw)
+                    alpha = np.where(mask, opacity, 1023).astype("<u2")
+                    if case >= deep_start:
+                        alpha = alpha*4+1
+                    alpha.tofile(raw)
             raw.seek(0)
             options = ["-qscale:v", "1", "-quant_mat", "default"] if encoder == "prores_ks" else []
             if case >= tagged_start:

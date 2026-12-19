@@ -1084,10 +1084,10 @@ def prores_444_levels(blocks):
     return np.minimum(levels, 1023).astype("<u2")
 
 
-def prores_matrix_samples(samples, *, reverse=False):
+def prores_matrix_samples(samples, *, reverse=False, depth=10):
     """Convert planar YUV triples in one batch, retaining the 16-bit result."""
     source, target = ("bt709", "smpte170m") if reverse else ("smpte170m", "bt709")
-    fmt = "yuv444p16le" if reverse else "yuv444p10le"
+    fmt = "yuv444p16le" if reverse else f"yuv444p{depth}le"
     _, height, width = samples.shape
     raw = subprocess.check_output([
         "ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt,
@@ -1113,11 +1113,20 @@ def prores_709_fits(blocks):
     sums = (cells*(pattern > 0)).sum(axis=2)
     targets = np.stack((sums, cells.sum(axis=2)-sums), axis=2).reshape(3, 1, -1)/2
     inverse = prores_matrix_samples(np.rint(targets), reverse=True)
-    centers = (inverse.astype(np.int32)+32)//64
-    # Near the RGB gamut boundary clipping can shift the inverse by three
-    # codes. Rank the local input triples by their forward conversion error.
+    # Preserve the original ten-bit hypotheses first. A twelve-bit
+    # source can retain a common fractional offset in both phases.
+    inverse = inverse.astype(np.int32)
     offsets = (np.indices((7, 7, 7), dtype=np.int32)-3).reshape(3, -1, 1)
-    converted = prores_matrix_samples((centers+offsets).clip(0, 1023))
+    for low in range(4):
+        centers = (inverse-16*low+32)//64
+        codes = (centers+offsets).clip(0, 1023)
+        converted = (prores_matrix_samples(codes*4+low, depth=12) if low else
+                     prores_matrix_samples(codes))
+        yield from prores_color_pairs(converted, targets, pattern, blocks.shape)
+
+
+def prores_color_pairs(converted, targets, pattern, shape):
+    """Rank forward conversions, retrying one phase at a time."""
     cost = np.sum((converted-targets)**2, axis=0)
     columns = np.arange(cost.shape[1])
     # Near clipping several inputs can yield almost identical colors.
@@ -1129,10 +1138,10 @@ def prores_709_fits(blocks):
         cost[index, columns] = np.inf
         if rank == 0:
             best = pair
-            yield np.where(pattern > 0, best[..., :1], best[..., 1:]).reshape(blocks.shape)
+            yield np.where(pattern > 0, best[..., :1], best[..., 1:]).reshape(shape)
         else:
-            yield np.where(pattern > 0, pair[..., :1], best[..., 1:]).reshape(blocks.shape)
-            yield np.where(pattern > 0, best[..., :1], pair[..., 1:]).reshape(blocks.shape)
+            yield np.where(pattern > 0, pair[..., :1], best[..., 1:]).reshape(shape)
+            yield np.where(pattern > 0, best[..., :1], pair[..., 1:]).reshape(shape)
 
 
 def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None, wide=False, alpha=False):
