@@ -15,6 +15,107 @@ static void expect_error(int status, const S& code, F action) {
     throw Error("expected " + code);
 }
 
+static void interrupt_protocol(const engine::QwenTokenizer& tokenizer) {
+    // Split a Unicode scalar across blocks in both JSON passes.
+    S raw = R"({"input":")";
+    raw.resize(65535, 'a');
+    raw += "你好" + S(256 << 10, 'x') + R"(","temperature":0.12345678901234567})";
+    MediaEndpoints media;
+    auto disconnect = [n = 0]() mutable {
+        if (++n == 10) throw ClientDisconnected{};
+    };
+    for (bool text : {false, true}) {
+        auto parse = [&](const S& data, const std::function<void()>& probe = {}) {
+            return text ? Request::parse_body(data, "body", probe) : media.parse_body("", data, probe);
+        };
+        check(parse(raw) == j::parse(raw, {}, {.numbers = j::number_precision::precise}), "split JSON changed");
+        expect_error(499, "cancelled", [&] { parse(raw, disconnect); });
+        expect_error(400, "invalid_request", [&] { parse(raw.substr(0, raw.size() - 1) + R"(,"input":"x"})"); });
+    }
+    expect_error(499, "cancelled", [&] { (void)parse_precise(raw, disconnect, "body"); });
+    expect_error(400, "invalid_request", [&] { (void)parse_precise(raw + S(65536, ' ') + "{}", {}, "body"); });
+
+    S split_number = R"({"temperature":)";
+    split_number.resize(16381, ' ');
+    split_number += "0.12345678901234567}";
+    check(Request::parse_body(split_number, "body").at("temperature") == 0.12345678901234567, "split decimal");
+
+    Request omitted(O{{"model", "fixture"}, {"input", "hello"}}, false, false);
+    Request null_tools(O{{"model", "fixture"}, {"input", "hello"}, {"tools", nullptr}}, false, false);
+    check(null_tools.segments == omitted.segments, "null tools changed the prompt");
+    A messages;
+    O properties;
+    A required;
+    for (int i = 0; i < 2048; ++i) {
+        messages.emplace_back(O{{"role", "user"}, {"content", "hello"}});
+        auto name = "arg" + std::to_string(i);
+        properties[name] = O{{"type", "string"}};
+        required.emplace_back(name);
+    }
+    O schema{{"type", "object"}, {"properties", properties}, {"required", required}, {"additionalProperties", false}};
+    O tool{{"type", "function"}, {"name", "submit"}, {"strict", true}, {"parameters", schema}};
+    O tools{{"model", "fixture"}, {"input", "hi"}, {"tools", A{tool}}};
+    Model model{O{{"context", 131072}}, {}, tokenizer, 0, 0, 0, "fixture"};
+    for (const auto& body : {O{{"model", "fixture"}, {"input", messages}}, tools}) {
+        Request valid(body, false, false);
+        check(model.prepare(valid).budget > 0, "valid request rejected");
+        MediaControl control;
+        control.cancelled = [n = 0]() mutable { return ++n == 10; };
+        expect_error(499, "cancelled", [&] { Request interrupted(body, false, false, {}, control); });
+    }
+    O call{{"type", "function_call"}, {"name", "submit"}, {"call_id", "abc"},
+           {"arguments", serialize(O{{"input", S(256 << 10, 'x')}})}};
+    O result{{"type", "function_call_output"}, {"call_id", "abc"}, {"output", "done"}};
+    O history{{"model", "fixture"}, {"input", A{call, result}}};
+    Request accepted(history, false, false);
+    MediaControl stop;
+    stop.cancelled = [n = 0]() mutable { return ++n == 10; };
+    expect_error(499, "cancelled", [&] { Request interrupted(history, false, false, {}, stop); });
+    // History requires exact decimal replay, unlike sampling controls.
+    history.at("input").at(0).at("arguments") = raw;
+    expect_error(400, "invalid_request", [&] { Request inexact(history, false, false); });
+    for (auto tag : {"<|image_pad|>", "</parameter>"}) {
+        history.at("input").at(0).at("arguments") = serialize(O{{"arg", S(65534, 'x') + tag}});
+        expect_error(400, "invalid_request", [&] { Request invalid(history, false, false); });
+    }
+
+    auto& names = tools.at("tools").at(0).at("parameters").at("required").as_array();
+    for (auto bad : {"unknown", "arg0"}) {
+        names.back() = bad;
+        expect_error(400, "invalid_request", [&] { Request invalid(tools, false, false); });
+    }
+    names.pop_back();
+    expect_error(400, "invalid_request", [&] { Request invalid(tools, false, false); });
+
+    A choices;
+    for (int i = 0; i < 4096; ++i) choices.emplace_back(i);
+    choices.emplace_back("allowed");
+    auto& params = tools.at("tools").at(0).at("parameters");
+    params = O{{"type", "object"}, {"properties", O{{"arg", O{{"type", "string"}, {"enum", choices}}}}},
+               {"required", A{"arg"}}, {"additionalProperties", false}};
+    Request allowed(tools, false, false);
+    stop.cancelled = [n = 0]() mutable { return ++n == 10; };
+    expect_error(499, "cancelled", [&] { Request interrupted(tools, false, false, {}, stop); });
+
+    S text;
+    for (int i = 0; i < 131061; ++i) text += " hello";
+    Request request(O{{"input", text}, {"model", "fixture"}}, false, false);
+    size_t polls = 0;
+    MediaControl control;
+    control.cancelled = [&] { ++polls; return false; };
+    auto prepared = model.prepare(request, control);
+    check(prepared.tokens == 131071 && prepared.budget == 1 && polls > 10, "maximum context");
+    size_t encoding = 0;
+    for (const auto& part : request.segments) {
+        auto ids = tokenizer.encode_interruptibly(part.at(1).as_string(), part.at(0).as_bool(), [&] { ++encoding; });
+        check(bool(ids), "tokenization");
+    }
+    check(polls >= encoding + 32 + prepared.payload.size() / 16384, "missing post-tokenization checks");
+    // Interrupt near the end of worker payload serialization, after tokenization.
+    control.cancelled = [&] { return --polls == 3; };
+    expect_error(499, "cancelled", [&] { model.prepare(request, control); });
+}
+
 static void interrupt_preparation(const engine::QwenTokenizer& tokenizer) {
     using namespace std::chrono_literals;
     auto disconnect = [checks = 0]() mutable {
@@ -1306,6 +1407,31 @@ static void http_delivery_boundaries() {
         }
 
         Request request(body, chat, false);
+        {
+            O event{{"type", "speech.segment"}, {"text", S(1 << 20, 'x')}};
+            auto interrupt = [n = 0]() mutable {
+                if (++n == 3) throw ClientDisconnected{};
+            };
+            Output out{request, [](O) {}, 4, 0};
+            Child worker;
+            expect_error(499, "cancelled", [&] {
+                worker.deliver_response([&] { text_frame(out, event, AdmissionClock::time_point::max(), interrupt); });
+            });
+            check(S(worker.failure_code) == "cancelled" && !out.terminal, "lost encoding disconnect");
+            expect_error(499, "cancelled", [&] { MediaEndpoints::sse(event, interrupt); });
+            int checks = 0;
+            const auto end = AdmissionClock::now() + 20ms;
+            expect_error(504, "service_timeout", [&] {
+                text_frame(out, event, end, [&] {
+                    if (++checks == 2) std::this_thread::sleep_until(end);
+                });
+            });
+            check(checks == 2 && !out.terminal, "continued encoding after timeout");
+            out.terminal = true;
+            auto prefix = chat ? "data: " : "event: speech.segment\ndata: ";
+            check(text_frame(out, event, AdmissionClock::now()) == prefix + serialize(event) + "\n\n",
+                  "changed committed frame");
+        }
         // Move the deadline across each write, including the first and final frames.
         for (int expire = 0; expire <= (chat ? 3 : 8); ++expire) {
             auto deadline = AdmissionClock::time_point::max();
@@ -3104,6 +3230,7 @@ int main(int argc, char** argv) try {
     ks_test::ModelLock model_lock;
     auto tokenizer = engine::QwenTokenizer::load(argv[1]);
     check(bool(tokenizer), "tokenizer");
+    interrupt_protocol(*tokenizer);
     interrupt_preparation(*tokenizer);
     output_minimum(*tokenizer);
     // Exercise byte-level alignment here. CLI reports only allow whole MiB of RAM.

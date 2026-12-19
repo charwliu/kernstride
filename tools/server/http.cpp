@@ -210,8 +210,9 @@ namespace {
                 deliver();
             }
             catch (const Error& e) {
-                // A deadline reached while encoding a response bypasses check_service().
+                // Encoding probes can interrupt a response outside worker I/O.
                 if (e.code == "service_timeout") abort_worker("service_timeout");
+                if (e.status == 499 || e.code == "shutdown") abort_worker("cancelled");
                 throw;
             }
             catch (const ResponseClosed&) {
@@ -912,8 +913,13 @@ namespace {
         }
         throw ClientDisconnected{};
     }
-    S text_frame(const Output& output, const O& data, AdmissionClock::time_point deadline) {
-        auto frame = output.r.chat ? "data: " + serialize(data) + "\n\n" : MediaEndpoints::sse(data);
+    S text_frame(const Output& output, const O& data, AdmissionClock::time_point deadline,
+                 const std::function<void()>& connected = {}) {
+        auto probe = [&] {
+            if (connected) connected();
+            if (!output.terminal) check_text_deadline(deadline);
+        };
+        auto frame = output.r.chat ? serialize_checked(data, probe, "data: ") + "\n\n" : MediaEndpoints::sse(data, probe);
         // Failure events and usage after a committed Chat finish_reason must still go out.
         if (!output.terminal) check_text_deadline(deadline);
         return frame;
@@ -925,8 +931,12 @@ namespace {
         bool streaming = false, chat = false, media_stream = false;
         auto write = [&](const S& x) { send_response(s.native_handle(), x); };
         auto deadline = AdmissionClock::time_point::max();
+        auto connected = [fd = s.native_handle()] { check_client(fd); };
         auto reply = [&](O data, int status = 200) {
-            auto body = serialize(data);
+            auto body = status == 200 ? serialize_checked(data, [&] {
+                connected();
+                check_text_deadline(deadline);
+            }) : serialize(data);
             auto response = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error") +
                             "\r\n" + request_header + "Connection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                             std::to_string(body.size()) + "\r\n\r\n" + body;
@@ -937,7 +947,7 @@ namespace {
         std::optional<Output> output;
         auto event = [&](O data) {
             if (streaming) {
-                write(output ? text_frame(*output, data, deadline) : MediaEndpoints::sse(data));
+                write(output ? text_frame(*output, data, deadline, connected) : MediaEndpoints::sse(data));
             }
         };
         auto fail = [&](const Error& e) {
@@ -1053,7 +1063,6 @@ namespace {
                 write("HTTP/1.1 100 Continue\r\n\r\n");
             }
             read_request(s, buffer, parser, false);
-            auto connected = [fd = s.native_handle()] { check_client(fd); };
             connected();
             if (media_request) {
                 auto input = media.parse_body(boundary, req.body(), connected);
@@ -1081,7 +1090,7 @@ namespace {
                 write(data);
                 return;
             }
-            auto body = Request::parse_body(req.body(), "body");
+            auto body = Request::parse_body(req.body(), "body", connected);
             std::shared_ptr<const Model> descriptor;
             auto resolve = [&](const S& name, const S& first_media) {
                 // A failed vision probe cannot distinguish a damaged snapshot from a text-only model.

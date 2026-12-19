@@ -210,11 +210,16 @@ struct Model {
                     count += int(ids->size());
                     A encoded;
                     if (count <= capacity) {
+                        encoded.reserve(ids->size());
                         for (auto id : *ids) {
+                            if (encoded.size() % 4096 == 0) control.check_service();
                             encoded.emplace_back(id);
                         }
                     }
-                    parts.emplace_back(A{nullptr, std::move(encoded)});
+                    A part;
+                    part.emplace_back(nullptr);
+                    part.emplace_back(std::move(encoded));
+                    parts.emplace_back(std::move(part));
                 }
                 if (count > capacity) {
                     break;
@@ -223,7 +228,13 @@ struct Model {
             check(count > 0, "empty input");
             if (count <= capacity - std::max(1, r.limit)) {
                 const int budget = r.limit ? r.limit : std::min(4096, capacity - count);
-                return {serialize(A{parts, r.limit, r.temperature, r.top, r.reasoning}), count, budget, std::move(visual)};
+                A payload;
+                payload.emplace_back(std::move(parts));
+                payload.emplace_back(r.limit);
+                payload.emplace_back(r.temperature);
+                payload.emplace_back(r.top);
+                payload.emplace_back(r.reasoning);
+                return {serialize_checked(payload, [&] { control.check_service(); }), count, budget, std::move(visual)};
             }
             if (!r.media.compact(r.segments)) {
                 throw Error(r.limit ? r.limit_field : r.chat ? "messages" : "input", 400, "context_length_exceeded");

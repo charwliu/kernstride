@@ -73,12 +73,23 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // Schema equality is recursive. Compare integer storage directly, including
     // when only one side was written with a decimal point or exponent.
-    bool equivalent(const V& a, const V& b) {
+    struct PreparationPoll {
+        std::function<void()> probe;
+        mutable size_t steps = 0;
+
+        void step() const {
+            if (++steps % 128 == 0 && probe) probe();
+        }
+    };
+
+    bool equivalent(const V& a, const V& b, const PreparationPoll& poll = {}) {
+        poll.step();
         if (a.is_number() && b.is_number()) {
             return numeric_order(a, b) == 0;
         }
         if (a.is_array() && b.is_array()) {
-            return std::ranges::equal(a.as_array(), b.as_array(), equivalent);
+            return std::ranges::equal(a.as_array(), b.as_array(),
+                                      [&](const V& x, const V& y) { return equivalent(x, y, poll); });
         }
         if (a.is_object() && b.is_object()) {
             if (a.as_object().size() != b.as_object().size()) {
@@ -86,7 +97,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             }
             for (const auto& [name, value] : a.as_object()) {
                 auto other = b.as_object().if_contains(name);
-                if (!other || !equivalent(value, *other)) {
+                if (!other || !equivalent(value, *other, poll)) {
                     return false;
                 }
             }
@@ -101,26 +112,40 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         static const std::regex pattern("[A-Za-z0-9_.-]{1,128}");
         return std::regex_match(name, pattern);
     }
-    bool safe_argument_text(std::string_view text) {
+    bool contains_marker(std::string_view text, std::string_view marker, const PreparationPoll& poll) {
+        constexpr size_t block = 64 << 10;
+        while (!text.empty()) {
+            if (text.substr(0, block + marker.size() - 1).contains(marker)) return true;
+            if (text.size() <= block) break;
+            text.remove_prefix(block);
+            if (poll.probe) poll.probe();
+        }
+        return false;
+    }
+    bool safe_argument_text(std::string_view text, const PreparationPoll& poll) {
         for (auto tag : {"</parameter>", "</function>", "<tool_call>", "</tool_call>"}) {
-            if (text.contains(tag)) {
+            if (contains_marker(text, tag, poll)) {
                 return false;
             }
         }
         return true;
     }
     // Only direct argument names become tag attributes. Nested keys stay in JSON.
-    bool renderable_literal(const V& value, bool parameters) {
+    bool renderable_literal(const V& value, bool parameters, const PreparationPoll& poll) {
+        poll.step();
         if (parameters && value.is_object()) {
-            return std::ranges::all_of(value.as_object(), [](const auto& field) {
-                return parameter_name(field.key()) && renderable_literal(field.value(), false);
+            return std::ranges::all_of(value.as_object(), [&](const auto& field) {
+                return parameter_name(field.key()) && renderable_literal(field.value(), false, poll);
             });
         }
-        return value.is_string() ? safe_argument_text(value.as_string()) : safe_argument_text(serialize(value));
+        if (value.is_string()) return safe_argument_text(value.as_string(), poll);
+        if (!value.is_object() && !value.is_array()) return true;
+        return safe_argument_text(serialize_checked(value, poll.probe), poll);
     }
-    bool valid(const V&, const O&, const V* knownEnum = nullptr);
-    bool possible(std::vector<const O*>, bool parameters = false, size_t = 0);
-    void spec(O& o, int strict, const S& path, bool parameters = true) {
+    bool valid(const V&, const O&, const V* knownEnum = nullptr, const PreparationPoll& poll = {});
+    bool possible(std::vector<const O*>, const PreparationPoll&, bool parameters = false, size_t = 0);
+    void spec(O& o, int strict, const S& path, const PreparationPoll& poll, bool parameters = true) {
+        poll.step();
         const auto prefix = path + ".";
         for (const auto& [name, value] : o) {
             if (value.is_null()) {
@@ -183,7 +208,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         }
         auto nested = [&](V& child, const S& key, bool top = false) {
             check(child.is_object(), prefix + key);
-            spec(child.as_object(), strict, prefix + key, top);
+            spec(child.as_object(), strict, prefix + key, poll, top);
         };
         A names;
         if (auto props = o.if_contains("properties")) {
@@ -196,12 +221,15 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                 nested(v, "properties." + S(k));
             }
         }
-        auto req = get(o, "required", A{});
+        const V empty = A{};
+        const auto& req = o.contains("required") ? o.at("required") : empty;
         check(req.is_array(), prefix + "required");
         std::set<S> fields;
         size_t index = 0;
         for (auto& x : req.as_array()) {
-            check(contains(names, x) && fields.insert(str(x)).second,
+            poll.step();
+            check(x.is_string() && o.contains("properties") && o.at("properties").as_object().contains(x.as_string()) &&
+                      fields.insert(str(x)).second,
                   prefix + "required[" + std::to_string(index++) + "]");
         }
         if (auto a = o.if_contains("additionalProperties"); a && !a->is_bool()) {
@@ -213,7 +241,8 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             // The wrapper still validates the common constraints. Empty rules in
             // the branches allow those keys without duplicating nested schemas.
             const bool variants =
-                o.contains("anyOf") && std::ranges::all_of(o.at("anyOf").as_array(), [](const V& branch) {
+                o.contains("anyOf") && std::ranges::all_of(o.at("anyOf").as_array(), [&](const V& branch) {
+                    poll.step();
                     return branch.is_object() && (branch.as_object().contains("properties") ||
                                                   contains(get(branch.as_object(), "type"), "object"));
                 });
@@ -224,12 +253,14 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                 } else {
                     o.erase("additionalProperties");
                     for (auto& branch : o.at("anyOf").as_array()) {
+                        poll.step();
                         auto& b = branch.as_object();
                         if (!b.contains("properties")) {
                             b["properties"] = O{};
                         }
                         if (b.at("properties").is_object()) {
                             for (auto& name : names) {
+                                poll.step();
                                 b.at("properties").as_object().emplace(str(name), O{});
                             }
                         }
@@ -238,9 +269,8 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             }
             if (strict > 0) {
                 check(get(o, "additionalProperties") == false, prefix + "additionalProperties");
-                for (auto& k : names) {
-                    check(contains(req, k), prefix + "required");
-                }
+                // Every required name is unique and belongs to properties.
+                check(fields.size() == names.size(), prefix + "required");
             }
         }
         if (auto a = o.if_contains("anyOf")) {
@@ -255,17 +285,18 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             nested(*a, "items");
         }
         if (auto literal = o.if_contains("const")) {
-            check(renderable_literal(*literal, parameters) && valid(*literal, o), prefix + "const");
+            check(renderable_literal(*literal, parameters, poll) && valid(*literal, o, nullptr, poll), prefix + "const");
         } else if (auto values = o.if_contains("enum")) {
             check(std::ranges::any_of(
                       values->as_array(),
-                      [&](const V& v) { return renderable_literal(v, parameters) && valid(v, o, values); }),
+                      [&](const V& v) { return renderable_literal(v, parameters, poll) && valid(v, o, values, poll); }),
                   prefix + "enum");
         } else if (o.contains("anyOf")) {
-            check(possible({&o}, parameters), prefix + "anyOf");
+            check(possible({&o}, poll, parameters), prefix + "anyOf");
         }
     }
-    bool valid(const V& v, const O& o, const V* knownEnum) {
+    bool valid(const V& v, const O& o, const V* knownEnum, const PreparationPoll& poll) {
+        poll.step();
         if (auto k = o.if_contains("type"); k &&
                                             !contains(*k,
                                                       v.is_object()   ? "object"
@@ -279,28 +310,30 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             return false;
         }
         if (auto a = o.if_contains("anyOf");
-            a && !std::ranges::any_of(a->as_array(), [&](auto& x) { return valid(v, x.as_object(), knownEnum); })) {
+            a && !std::ranges::any_of(a->as_array(), [&](auto& x) { return valid(v, x.as_object(), knownEnum, poll); })) {
             return false;
         }
         if (auto a = o.if_contains("enum");
-            a && a != knownEnum && !std::ranges::any_of(a->as_array(), [&](const V& x) { return equivalent(v, x); })) {
+            a && a != knownEnum &&
+            !std::ranges::any_of(a->as_array(), [&](const V& x) { return equivalent(v, x, poll); })) {
             return false;
         }
-        if (auto a = o.if_contains("const"); a && !equivalent(v, *a)) {
+        if (auto a = o.if_contains("const"); a && !equivalent(v, *a, poll)) {
             return false;
         }
         if (v.is_object()) {
             auto props = get(o, "properties", O{}), extra = get(o, "additionalProperties", true),
                  req = get(o, "required", A{});
             for (auto& k : req.as_array()) {
+                poll.step();
                 if (!v.as_object().contains(str(k))) {
                     return false;
                 }
             }
             for (auto& [k, x] : v.as_object()) {
                 auto a = props.as_object().if_contains(k);
-                if (a ? !valid(x, a->as_object())
-                      : extra != true && (!extra.is_object() || !valid(x, extra.as_object()))) {
+                if (a ? !valid(x, a->as_object(), nullptr, poll)
+                      : extra != true && (!extra.is_object() || !valid(x, extra.as_object(), nullptr, poll))) {
                     return false;
                 }
             }
@@ -312,7 +345,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             }
             if (auto a = o.if_contains("items")) {
                 for (auto& x : v.as_array()) {
-                    if (!valid(x, a->as_object())) {
+                    if (!valid(x, a->as_object(), nullptr, poll)) {
                         return false;
                     }
                 }
@@ -327,14 +360,15 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // Intersect each anyOf path with its enclosing constraints. A branch that
     // cannot match is harmless when another branch still admits a value.
-    bool possible(std::vector<const O*> rules, bool parameters, size_t next) {
+    bool possible(std::vector<const O*> rules, const PreparationPoll& poll, bool parameters, size_t next) {
+        poll.step();
         // A finite domain can be checked against all the other rules directly.
         for (auto rule : rules) {
             auto matches = [&](const V& value, const V* known = nullptr) {
-                if (!renderable_literal(value, parameters)) {
+                if (!renderable_literal(value, parameters, poll)) {
                     return false;
                 }
-                return std::ranges::all_of(rules, [&](const O* other) { return valid(value, *other, known); });
+                return std::ranges::all_of(rules, [&](const O* other) { return valid(value, *other, known, poll); });
             };
             if (auto v = rule->if_contains("const")) {
                 return matches(*v);
@@ -349,7 +383,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             if (auto branches = rules[next++]->if_contains("anyOf")) {
                 for (const auto& branch : branches->as_array()) {
                     rules.push_back(&branch.as_object());
-                    if (possible(rules, parameters, next)) {
+                    if (possible(rules, poll, parameters, next)) {
                         return true;
                     }
                     rules.pop_back();
@@ -411,7 +445,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                         items.push_back(&v->as_object());
                     }
                 }
-                if (items.size() < 2 || possible(std::move(items))) {
+                if (items.size() < 2 || possible(std::move(items), poll)) {
                     return true;
                 }
             }
@@ -423,11 +457,13 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         for (auto rule : rules) {
             if (auto keys = rule->if_contains("required")) {
                 for (const auto& key : keys->as_array()) {
+                    poll.step();
                     required.insert(str(key));
                 }
             }
         }
         for (const auto& key : required) {
+            poll.step();
             std::vector<const O*> fields;
             for (auto rule : rules) {
                 auto props = rule->if_contains("properties");
@@ -443,7 +479,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
                 }
                 fields.push_back(&field->as_object());
             }
-            if (fields.size() > 1 && !possible(std::move(fields))) {
+            if (fields.size() > 1 && !possible(std::move(fields), poll)) {
                 return false;
             }
         }
@@ -563,17 +599,19 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
 
     // Construct the field path only on failure.
-    std::optional<S> restore_tool_numbers(V& value, const engine::json::Value& source, ToolNode node) {
+    std::optional<S> restore_tool_numbers(V& value, const engine::json::Value& source, ToolNode node,
+                                          const PreparationPoll& poll = {}) {
+        poll.step();
         if (auto array = value.if_array()) {
             const auto& raw = source.array();
             for (size_t i = 0; i < array->size(); ++i) {
-                if (auto path = restore_tool_numbers((*array)[i], raw.at(i), node)) {
+                if (auto path = restore_tool_numbers((*array)[i], raw.at(i), node, poll)) {
                     return "[" + std::to_string(i) + "]" + *path;
                 }
             }
         } else if (auto object = value.if_object()) {
             for (auto& [key, child] : *object) {
-                if (auto path = restore_tool_numbers(child, source.at(key), tool_child(node, *object, key))) {
+                if (auto path = restore_tool_numbers(child, source.at(key), tool_child(node, *object, key), poll)) {
                     return "." + S(key) + *path;
                 }
             }
@@ -583,25 +621,25 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         }
         return std::nullopt;
     }
-    bool parse_argument(V& value) {
+    bool parse_argument(V& value, const PreparationPoll& poll = {}) {
         if (!value.is_string()) {
             return false;
         }
         const auto text = str(value);
-        auto source = engine::json::parse(text);
+        auto source = engine::json::parse_interruptibly(text, poll.probe);
         if (!source) {
             return false; // Reject duplicate keys before Boost collapses them.
         }
         boost::system::error_code ec;
-        value = j::parse(text, ec, {}, {.numbers = j::number_precision::precise});
+        value = parse_precise(text, poll.probe, ec);
         if (ec) {
             return false;
         }
-        return !restore_tool_numbers(value, *source, ToolNode::literal);
+        return !restore_tool_numbers(value, *source, ToolNode::literal, poll);
     }
-    S render_argument(const V& value, const S& path) {
-        auto text = value.is_string() ? str(value) : serialize(value);
-        check(safe_argument_text(text), path);
+    S render_argument(const V& value, const S& path, const PreparationPoll& poll = {}) {
+        auto text = value.is_string() ? str(value) : serialize_checked(value, poll.probe);
+        check(safe_argument_text(text, poll), path);
         return text;
     }
     // Keep raw strings when the schema permits them. Try each object-level
@@ -693,7 +731,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
     }
     // History metadata is validated but never included in the prompt.
     template <class F>
-    void history_array(const O& part, const S& key, const S& path, F validate) {
+    void history_array(const O& part, const S& key, const S& path, F validate, const PreparationPoll& poll) {
         auto values = part.if_contains(key);
         if (!values) {
             return;
@@ -702,6 +740,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         check(values->is_array(), base);
         size_t i = 0;
         for (auto& value : values->as_array()) {
+            poll.step();
             const auto item = base + "[" + std::to_string(i++) + "]";
             check(value.is_object(), item);
             validate(value.as_object(), item);
@@ -750,9 +789,10 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         size_t i = 0;
         for (const auto& item : value->array()) visit(item, i++);
     }
-    void check_probability_signs(const Json& part, const S& prefix) {
+    void check_probability_signs(const Json& part, const S& prefix, const PreparationPoll& poll = {}) {
         each_raw(part, "logprobs", [&](const Json& token, size_t k) {
             auto validate = [&](const Json& item, size_t top = S::npos) {
+                poll.step();
                 const auto* score = raw_field(item, "logprob");
                 const auto* number = score ? std::get_if<engine::json::Number>(&score->data) : nullptr;
                 if (!number || decimal_order(number->text, 0) <= 0) return;
@@ -764,7 +804,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             each_raw(token, "top_logprobs", validate);
         });
     }
-    void token_probability(const O& item, const S& path, bool top) {
+    void token_probability(const O& item, const S& path, bool top, const PreparationPoll& poll) {
         keys(item, top ? "token logprob bytes" : "token logprob bytes top_logprobs", path + ".");
         check(get(item, "token").is_string(), path + ".token");
         auto score = get(item, "logprob");
@@ -774,24 +814,25 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
             check(bytes->is_array(), path + ".bytes");
             size_t i = 0;
             for (auto& byte : bytes->as_array()) {
+                poll.step();
                 check(nonnegative_integer(byte) && byte.to_number<uint64_t>() <= 255,
                       path + ".bytes[" + std::to_string(i++) + "]");
             }
         }
         if (!top) {
-            history_array(item, "top_logprobs", path, [](const O& v, const S& p) { token_probability(v, p, true); });
+            history_array(item, "top_logprobs", path,
+                          [&](const O& v, const S& p) { token_probability(v, p, true, poll); }, poll);
         }
     }
     constexpr std::string_view media_markers[] = {
         "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"};
     // Adjacent text parts are concatenated. Scan the join as well as the
     // new text, without repeatedly scanning the entire preceding message.
-    void check_media_markers(std::string_view text, const S& path, size_t offset = 0) {
+    void check_media_markers(std::string_view text, const S& path, size_t offset = 0,
+                             const PreparationPoll& poll = {}) {
         for (auto marker : media_markers) {
             auto start = offset >= marker.size() ? offset - marker.size() + 1 : 0;
-            if (text.find(marker, start) != text.npos) {
-                throw Error(path);
-            }
+            if (contains_marker(text.substr(start), marker, poll)) throw Error(path);
         }
     }
     enum class TextContext {
@@ -800,7 +841,7 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
         assistant,
         instruction
     };
-    void append_text(S& text, const O& part, const S& path, TextContext context) {
+    void append_text(S& text, const O& part, const S& path, TextContext context, const PreparationPoll& poll = {}) {
         auto type = get(part, "type");
         check((type == "text" && (context == TextContext::chat || context == TextContext::instruction)) ||
                   (type == "input_text" && context != TextContext::chat) ||
@@ -808,26 +849,28 @@ Use one parameter block per argument. Use raw text for strings and JSON for othe
               path + ".type");
         keys(part, type == "output_text" ? "type text annotations logprobs" : "type text", path + ".");
         if (type == "output_text") {
-            history_array(part, "annotations", path, annotation);
-            history_array(part, "logprobs", path, [](const O& v, const S& p) { token_probability(v, p, false); });
+            history_array(part, "annotations", path, annotation, poll);
+            history_array(part, "logprobs", path,
+                          [&](const O& v, const S& p) { token_probability(v, p, false, poll); }, poll);
         }
         check(get(part, "text").is_string(), path + ".text");
         auto offset = text.size();
         text += part.at("text").as_string();
-        check_media_markers(text, path + ".text", offset);
+        check_media_markers(text, path + ".text", offset, poll);
     }
-    S content(const V& v, const S& path, TextContext context) {
+    S content(const V& v, const S& path, TextContext context, const PreparationPoll& poll = {}) {
         if (v.is_string()) {
-            check_media_markers(v.as_string(), path);
+            check_media_markers(v.as_string(), path, 0, poll);
             return str(v);
         }
         check(v.is_array(), path);
         S s;
         size_t index = 0;
         for (auto& x : v.as_array()) {
+            poll.step();
             auto part = path + "[" + std::to_string(index++) + "]";
             check(x.is_object(), part);
-            append_text(s, x.as_object(), part, context);
+            append_text(s, x.as_object(), part, context, poll);
         }
         return s;
     }
@@ -884,13 +927,14 @@ bool same_json_value(const Json& a, const Json& b) {
     return true; // null
 }
 
-O Request::parse_body(std::string_view body, const char* error) {
+O Request::parse_body(std::string_view body, const char* error, const std::function<void()>& probe) {
+    PreparationPoll poll{probe};
     constexpr std::array fields{"max_output_tokens", "max_completion_tokens", "max_tokens"};
     std::array<bool, fields.size()> unsigned_literal{};
     engine::json::Value tools;
     bool positive_temperature = false;
     {
-        auto parsed = engine::json::parse(body);
+        auto parsed = engine::json::parse_interruptibly(body, probe);
         check(bool(parsed), "JSON");
         check(std::holds_alternative<engine::json::Value::Object>(parsed->data), error);
         auto& object = std::get<engine::json::Value::Object>(parsed->data);
@@ -904,10 +948,13 @@ O Request::parse_body(std::string_view body, const char* error) {
             if (temp) positive_temperature = sign > 0;
         }
         each_raw(*parsed, "input", [&](const Json& message, size_t i) {
+            poll.step();
             each_raw(message, "content", [&](const Json& part, size_t j) {
+                poll.step();
                 const auto* type = raw_field(part, "type");
                 if (type && std::holds_alternative<S>(type->data) && type->string() == "output_text") {
-                    check_probability_signs(part, "input[" + std::to_string(i) + "].content[" + std::to_string(j) + "]");
+                    check_probability_signs(
+                        part, "input[" + std::to_string(i) + "].content[" + std::to_string(j) + "]", poll);
                 }
             });
         });
@@ -920,14 +967,13 @@ O Request::parse_body(std::string_view body, const char* error) {
             unsigned_literal[i] = number && number->text.find_first_not_of("0123456789") == S::npos;
         }
     }
-    boost::system::error_code ec;
-    auto decoded = j::parse(body, ec, {}, {.numbers = j::number_precision::precise});
-    check(!ec && decoded.is_object(), error);
+    auto decoded = parse_precise(body, probe, error);
+    check(decoded.is_object(), error);
     auto& obj = decoded.as_object();
     // An underflowed temperature would silently enable greedy decoding.
     check(!positive_temperature || obj.at("temperature").to_number<double>() > 0, "temperature");
     if (auto definitions = obj.if_contains("tools")) {
-        if (auto path = restore_tool_numbers(*definitions, tools, ToolNode::definition)) {
+        if (auto path = restore_tool_numbers(*definitions, tools, ToolNode::definition, poll)) {
             throw Error("tools" + *path);
         }
     }
@@ -943,6 +989,8 @@ O Request::parse_body(std::string_view body, const char* error) {
 
 Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile profile, const MediaControl& control,
                  const ResolveProfile& resolve) : chat(c) {
+    auto probe = [&] { control.check_service(); };
+    PreparationPoll poll{probe};
     keys(
         b,
         "model stream temperature top_p tools tool_choice parallel_tool_calls store metadata prompt_cache_key user stream_options "s +
@@ -1048,29 +1096,34 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         check(function_name(name) && !tools.contains(name), path + ".name");
         auto schema = get(f, "parameters", O{{"type", "object"}, {"properties", O{}}});
         check(schema.is_object() && get(schema.as_object(), "type") == "object", path + ".parameters");
-        check_media_markers(field(f, "description"), path + ".description");
-        check_media_markers(serialize(schema), path + ".parameters");
-        spec(schema.as_object(), f.contains("strict") ? f.at("strict").as_bool() : chat ? 0 : -1, path + ".parameters");
+        check_media_markers(field(f, "description"), path + ".description", 0, poll);
+        check_media_markers(serialize_checked(schema, probe), path + ".parameters", 0, poll);
+        spec(schema.as_object(), f.contains("strict") ? f.at("strict").as_bool() : chat ? 0 : -1,
+             path + ".parameters", poll);
         if (!ns.empty()) {
             namespaces.insert(name);
         }
-        tools[name] = O{{"name", name}, {"description", field(f, "description")}, {"parameters", schema}};
+        tools[name] = O{{"name", name}, {"description", field(f, "description")}, {"parameters", std::move(schema)}};
     };
-    auto ts = get(b, "tools", A{});
+    const V empty_tools = A{};
+    const auto* definitions = b.if_contains("tools");
+    const auto& ts = definitions && !definitions->is_null() ? *definitions : empty_tools;
     check(ts.is_array(), "tools");
     size_t index = 0;
     for (auto& t : ts.as_array()) {
+        poll.step();
         auto path = "tools[" + std::to_string(index++) + "]";
         if (!chat && t.is_object() && get(t.as_object(), "type") == "namespace") {
             keys(t.as_object(), "type name description tools", path + ".");
             check(get(t.as_object(), "description", "").is_string(), path + ".description");
-            check_media_markers(field(t.as_object(), "description"), path + ".description");
+            check_media_markers(field(t.as_object(), "description"), path + ".description", 0, poll);
             check(get(t.as_object(), "name").is_string(), path + ".name");
             auto ns = str(t.at("name"));
             check(std::regex_match(ns, std::regex("[A-Za-z0-9_-]+")), path + ".name");
             check(t.as_object().contains("tools") && t.at("tools").is_array(), path + ".tools");
             size_t child = 0;
             for (auto& f : t.at("tools").as_array()) {
+                poll.step();
                 add(f, ns + ".", path + ".tools[" + std::to_string(child++) + "]");
             }
         } else {
@@ -1098,13 +1151,14 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     check(!required || !tools.empty(), "tools");
     std::vector<S> sys, func;
     if (auto x = b.if_contains("instructions"); x && !x->is_null()) {
-        sys.push_back(content(*x, "instructions", TextContext::instruction));
+        sys.push_back(content(*x, "instructions", TextContext::instruction, poll));
     }
     for (auto& [key, f] : tools) {
-        func.push_back(serialize(V(O{{"type", "function"}, {"function", f}})));
+        poll.step();
+        func.push_back(serialize_checked(O{{"type", "function"}, {"function", f}}, probe));
     }
     if (!func.empty()) {
-        sys.push_back(S(prompt).replace(prompt.find("{}"), 2, join(func, "\n")));
+        sys.push_back(S(prompt).replace(prompt.find("{}"), 2, join(func, "\n", probe)));
         if (required) {
             sys.push_back(forced.empty() ? "Respond with a tool call using the exact format above."
                                          : "Respond with a call to " + forced + " using the exact format above.");
@@ -1114,12 +1168,14 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         }
     }
     const S inputKey = chat ? "messages" : "input";
-    auto items = get(b, inputKey);
-    const bool string_input = !chat && items.is_string();
+    const auto* items = b.if_contains(inputKey);
+    const bool string_input = !chat && items && items->is_string();
+    V normalized;
     if (string_input) {
-        items = A{O{{"role", "user"}, {"content", items}}};
+        normalized = A{O{{"role", "user"}, {"content", *items}}};
+        items = &normalized;
     }
-    check(items.is_array() && !items.as_array().empty(), inputKey);
+    check(items && items->is_array() && !items->as_array().empty(), inputKey);
     // Keep the original call ordinal even when results arrive out of order.
     // Random protocol IDs must not become part of the model's token history.
     struct PendingCall {
@@ -1144,7 +1200,8 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     };
     std::vector<Turn> turns;
     size_t messageIndex = 0;
-    for (auto& v : items.as_array()) {
+    for (auto& v : items->as_array()) {
+        poll.step();
         const auto path = inputKey + "[" + std::to_string(messageIndex++) + "]";
         check(v.is_object(), path);
         auto& o = v.as_object();
@@ -1168,7 +1225,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             auto call = pending.find(field(o, key));
             check(call != pending.end(), path + "." + key);
             auto result =
-                content(get(o, output), path + "." + output, chat ? TextContext::chat : TextContext::instruction);
+                content(get(o, output), path + "." + output, chat ? TextContext::chat : TextContext::instruction, poll);
             if (groupSize > 1) {
                 result = "Result for tool call #" + std::to_string(call->second.ordinal) + ":\n" + result;
             }
@@ -1209,13 +1266,13 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                            : role == "system"    ? TextContext::instruction
                                                  : TextContext::user;
             if (role == "system" && turns.empty()) {
-                sys.push_back(content(value, path + ".content", context));
+                sys.push_back(content(value, path + ".content", context, poll));
                 continue;
             }
             if (role != "user" || !value.is_array()) {
-                value = content(value, string_input ? inputKey : path + ".content", context);
+                value = content(value, string_input ? inputKey : path + ".content", context, poll);
             }
-            turns.push_back({role, value, {}, path + ".content"});
+            turns.push_back({role, std::move(value), {}, path + ".content"});
             calls = std::move(history.as_array());
         }
         if (pending.empty()) {
@@ -1223,6 +1280,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         }
         size_t callIndex = 0;
         for (auto& call : calls) {
+            poll.step();
             auto base = chat ? path + ".tool_calls[" + std::to_string(callIndex++) + "]" : path;
             check(call.is_object(), base);
             auto& item = call.as_object();
@@ -1250,32 +1308,35 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             check(function_name(name), base + ".name");
             check(get(f, "arguments").is_string(), base + ".arguments");
             V args = f.at("arguments");
-            check(parse_argument(args) && args.is_object(), base + ".arguments");
+            check(parse_argument(args, poll) && args.is_object(), base + ".arguments");
             S body = "<function=" + name + ">\n";
             for (auto& [k, x] : args.as_object()) {
+                poll.step();
                 check(parameter_name(k), base + ".arguments");
-                body += "<parameter=" + S(k) + ">\n" + render_argument(x, base + ".arguments") + "\n</parameter>\n";
+                body += "<parameter=" + S(k) + ">\n" + render_argument(x, base + ".arguments", poll) + "\n</parameter>\n";
             }
-            check_media_markers(body, base + ".arguments");
+            check_media_markers(body, base + ".arguments", 0, poll);
             turns.back().calls.push_back(body + "</function>\n");
         }
     }
     require_results();
     if (!sys.empty()) {
-        turns.insert(turns.begin(), Turn{"system", V(join(sys, "\n\n")), {}});
+        turns.insert(turns.begin(), Turn{"system", V(join(sys, "\n\n", probe)), {}});
     }
     std::vector<std::pair<size_t, Media::Source>> sources;
     auto part = [&](bool special, const S& t) { segments.emplace_back(A{special, t}); };
     for (auto& t : turns) {
+        poll.step();
         part(true, "<|im_start|>" + t.role + "\n" + (t.role == "assistant" ? "<think></think>" : ""));
         if (t.value.is_array()) {
             S buf;
             size_t partIndex = 0;
             for (auto& x : t.value.as_array()) {
+                poll.step();
                 const auto path = t.path + "[" + std::to_string(partIndex++) + "]";
                 check(x.is_object(), path);
                 if (contains(A{"input_text", "text"}, get(x.as_object(), "type"))) {
-                    append_text(buf, x.as_object(), path, chat ? TextContext::chat : TextContext::user);
+                    append_text(buf, x.as_object(), path, chat ? TextContext::chat : TextContext::user, poll);
                 } else {
                     if (!buf.empty()) {
                         part(false, buf);
@@ -1292,6 +1353,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             part(false, str(t.value));
         }
         for (auto& call : t.calls) {
+            poll.step();
             part(true, open + "\n");
             part(false, call);
             part(true, close);
@@ -1317,11 +1379,13 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         size_t cursor = 0;
         for (auto& [offset, input] : sources) {
             while (cursor < offset) {
+                poll.step();
                 segments.push_back(std::move(values[cursor++]));
             }
             media.append(segments, input, profile, control);
         }
         while (cursor < values.size()) {
+            poll.step();
             segments.push_back(std::move(values[cursor++]));
         }
     }

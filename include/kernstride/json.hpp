@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <functional>
 #include <map>
 #include <variant>
 #include <vector>
@@ -124,6 +125,9 @@ struct Limits {
  * @return 解析树，或格式、资源预算及分配失败对应的 Error。
  */
 Result<Value> parse(std::string_view input, Limits limits = {});
+
+/** @brief 在 UTF-8 验证和解析期间周期调用 probe，允许调用方中断处理。 */
+Result<Value> parse_interruptibly(std::string_view input, const std::function<void()>& probe, Limits limits = {});
 /**
  * @brief 检查 UTF-8 编码，拒绝过长编码、代理码点和超出 Unicode 范围的码点。
  * @param input 待检查的字节序列。

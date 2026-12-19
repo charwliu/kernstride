@@ -52,7 +52,15 @@ namespace {
     class Parser {
         std::string_view s;
         Limits limits;
-        size_t pos = 0, nodes = 0;
+        const std::function<void()>& probe;
+        size_t pos = 0, nodes = 0, next_check = 0;
+
+        void poll() {
+            if (pos >= next_check) {
+                next_check = pos + (16 << 10);
+                if (probe) probe();
+            }
+        }
 
         [[nodiscard]]
         char peek() const {
@@ -61,11 +69,13 @@ namespace {
 
         char next() {
             require(pos < s.size(), ErrorCode::invalid_format, "Truncated JSON");
+            poll();
             return s[pos++];
         }
 
         void space() {
             while (peek() == ' ' || peek() == '\r' || peek() == '\n' || peek() == '\t') {
+                poll();
                 ++pos;
             }
         }
@@ -148,6 +158,7 @@ namespace {
             return out;
         }
         Value value(size_t depth) {
+            poll();
             require(depth <= limits.max_depth && ++nodes <= limits.max_nodes,
                     ErrorCode::resource_limit,
                     "JSON depth/node limit");
@@ -218,6 +229,7 @@ namespace {
                 ++pos;
             } else {
                 while (digit()) {
+                    poll();
                     ++pos;
                 }
             }
@@ -225,6 +237,7 @@ namespace {
                 ++pos;
                 require(digit(), ErrorCode::invalid_format, "JSON fraction missing");
                 while (digit()) {
+                    poll();
                     ++pos;
                 }
             }
@@ -235,6 +248,7 @@ namespace {
                 }
                 require(digit(), ErrorCode::invalid_format, "JSON exponent missing");
                 while (digit()) {
+                    poll();
                     ++pos;
                 }
             }
@@ -248,7 +262,8 @@ namespace {
          * @param input 在解析结束前保持有效的 UTF-8 文档。
          * @param lim 节点和嵌套深度限制，字节及 UTF-8 检查由外层 parse 完成。
          */
-        Parser(std::string_view input, Limits lim) : s(input), limits(lim) {
+        Parser(std::string_view input, Limits lim, const std::function<void()>& check)
+            : s(input), limits(lim), probe(check) {
         }
         /**
          * @brief 读取唯一根值，并要求其后仅有 JSON 空白。
@@ -371,9 +386,13 @@ const Value* Value::find(std::string_view key) const {
     auto it = obj.find(key);
     return it == obj.end() ? nullptr : &it->second;
 }
-bool valid_utf8(std::string_view s) noexcept {
-    size_t i = 0;
+static bool valid_utf8_impl(std::string_view s, const std::function<void()>& probe) {
+    size_t i = 0, next_check = 0;
     while (i < s.size()) {
+        if (i >= next_check) {
+            next_check = i + (64 << 10);
+            if (probe) probe();
+        }
         auto c = static_cast<unsigned char>(s[i++]);
         if (c < 128) {
             continue;
@@ -411,11 +430,19 @@ bool valid_utf8(std::string_view s) noexcept {
     }
     return true;
 }
+bool valid_utf8(std::string_view s) noexcept {
+    return valid_utf8_impl(s, {});
+}
 Result<Value> parse(std::string_view input, Limits limits) {
+    return parse_interruptibly(input, {}, limits);
+}
+Result<Value> parse_interruptibly(std::string_view input, const std::function<void()>& probe, Limits limits) {
     return attempt([&] {
         require(input.size() <= limits.max_bytes, ErrorCode::resource_limit, "JSON size limit");
-        require(valid_utf8(input), ErrorCode::invalid_format, "Invalid JSON UTF-8");
-        return Parser(input, limits).parse_all();
+        require(valid_utf8_impl(input, probe), ErrorCode::invalid_format, "Invalid JSON UTF-8");
+        auto result = Parser(input, limits, probe).parse_all();
+        if (probe) probe();
+        return result;
     });
 }
 std::string dump(const Value& v) {

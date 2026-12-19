@@ -245,16 +245,14 @@ struct MediaEndpoints {
         if (boundary.empty()) {
             {
                 if (probe) probe();
-                auto parsed = engine::json::parse(body);
+                auto parsed = engine::json::parse_interruptibly(body, probe);
                 check(parsed && std::holds_alternative<engine::json::Value::Object>(parsed->data), "JSON");
                 for (auto key : {"guidance", "speed"}) {
                     if (auto value = parsed->find(key)) validate(key, *value);
                 }
             }
-            boost::system::error_code ec;
-            if (probe) probe();
-            auto value = j::parse(body, ec, {}, {.numbers = j::number_precision::precise});
-            check(!ec && value.is_object(), "JSON");
+            auto value = parse_precise(body, probe, "JSON");
+            check(value.is_object(), "JSON");
             if (probe) probe();
             check_speed(value.as_object());
             return std::move(value.as_object());
@@ -343,14 +341,12 @@ struct MediaEndpoints {
                 result[key] = base64(value, false, probe);
             } else if (key == "steps" || key == "seed" || key == "n" || key == "guidance" || key == "speed" ||
                        key == "stream") {
-                boost::system::error_code ec;
                 if (key == "guidance" || key == "speed") {
-                    auto parsed = engine::json::parse(value);
+                    auto parsed = engine::json::parse_interruptibly(value, probe);
                     check(bool(parsed), key);
                     validate(key, *parsed);
                 }
-                result[key] = j::parse(value, ec, {}, {.numbers = j::number_precision::precise});
-                check(!ec, key);
+                result[key] = parse_precise(value, probe, key);
             } else {
                 check(engine::json::valid_utf8(value), key);
                 result[key] = value;
@@ -365,8 +361,8 @@ struct MediaEndpoints {
         }
         return result;
     }
-    static S sse(const O& event) {
-        return "event: " + field(event, "type") + "\ndata: " + serialize(event) + "\n\n";
+    static S sse(const O& event, const std::function<void()>& probe = {}) {
+        return serialize_checked(event, probe, "event: " + field(event, "type") + "\ndata: ") + "\n\n";
     }
     struct Transfer {
         std::function<void()> connected;
@@ -423,7 +419,7 @@ struct MediaEndpoints {
             connected();
             check(type == "image.progress" || type == "speech.segment" || type == "speech.audio", "media event", 500);
             if (transfer.stream) {
-                auto frame = sse(event);
+                auto frame = sse(event, connected);
                 // The post-pull connection probe and SSE encoding can outlast the service budget.
                 check_media_deadline(end);
                 transfer.emit(frame);
@@ -452,13 +448,7 @@ struct MediaEndpoints {
             event["type"] = type;
             data = "event: "s + type + "\ndata: ";
         }
-        j::serializer writer;
-        writer.reset(&event);
-        std::vector<char> block(64 << 10);
-        while (!writer.done()) {
-            transfer.connected();
-            data.append(writer.read(block.data(), block.size()));
-        }
+        data = serialize_checked(event, transfer.connected, std::move(data));
         if (transfer.stream) data += "\n\n";
         transfer.connected();
         return {transfer.stream ? "text/event-stream" : "application/json", std::move(data)};

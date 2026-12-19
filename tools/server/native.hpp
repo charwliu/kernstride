@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <boost/json.hpp>
 #include <chrono>
 #include <filesystem>
@@ -67,6 +69,38 @@ inline void check(bool yes, S field, int status = 400) {
         throw Error(field, status);
     }
 }
+inline V parse_precise(std::string_view body, const std::function<void()>& probe, boost::system::error_code& ec) {
+    j::stream_parser parser(j::storage_ptr{}, j::parse_options{.numbers = j::number_precision::precise});
+    while (!body.empty()) {
+        if (probe) probe();
+        auto block = body.substr(0, 16 << 10);
+        parser.write(block.data(), block.size(), ec);
+        if (ec) return {};
+        body.remove_prefix(block.size());
+    }
+    parser.finish(ec);
+    if (ec) return {};
+    if (probe) probe();
+    return parser.release();
+}
+inline V parse_precise(std::string_view body, const std::function<void()>& probe, const S& error) {
+    boost::system::error_code ec;
+    auto result = parse_precise(body, probe, ec);
+    check(!ec, error);
+    return result;
+}
+template <class T>
+S serialize_checked(const T& value, const std::function<void()>& probe, S result = {}) {
+    j::serializer writer;
+    writer.reset(&value);
+    std::array<char, 16384> block;
+    while (!writer.done()) {
+        if (probe) probe();
+        result.append(writer.read(block.data(), block.size()));
+    }
+    if (probe) probe();
+    return result;
+}
 inline void check_device_budget(bool fits) {
     if (!fits) {
         throw Error("device memory budget", 503, "device_memory_limit");
@@ -107,13 +141,22 @@ inline S read(const P& p) {
 inline O object(const P& p) {
     return j::parse(read(p)).as_object();
 }
-inline S join(const std::vector<S>& a, S sep) {
+inline S join(const std::vector<S>& a, S sep, const std::function<void()>& probe = {}) {
     S r;
+    size_t pending = 0;
     for (auto& x : a) {
         if (!r.empty()) {
             r += sep;
         }
-        r += x;
+        constexpr size_t block = 64 << 10;
+        for (size_t offset = 0; offset < x.size(); offset += block) {
+            if (pending >= block && probe) {
+                probe();
+                pending = 0;
+            }
+            r.append(x, offset, block);
+            pending += std::min(block, x.size() - offset);
+        }
     }
     return r;
 }
@@ -242,7 +285,7 @@ struct Request {
     S limit_field;
     int limit;
     double temperature, top;
-    static O parse_body(std::string_view body, const char* error);
+    static O parse_body(std::string_view body, const char* error, const std::function<void()>& probe = {});
     // The second argument identifies the first media part, or is empty for text.
     using ResolveProfile = std::function<image_grid::VisionProfile(const S&, const S&)>;
     Request(const O&, bool, bool, image_grid::VisionProfile = {}, const MediaControl& = {}, const ResolveProfile& = {});
