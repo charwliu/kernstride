@@ -15,6 +15,7 @@ import tempfile
 import zlib
 
 import numpy as np
+from visual_edits import prores_matrix
 from visual_sampling import display_geometry, probe_data, probe_plan
 
 CASES = ("image", "video", "paired", "frames")
@@ -765,6 +766,13 @@ def calibration_data(clip, count, temp, *, probe=None):
     codes = np.resize(colors, (pages, 24, columns, colors.shape[1]))
     full = color_range == "pc" or fmt.startswith("yuvj")
     tags = ["-color_range", "pc" if full else "tv"]
+    # AVFoundation defaults untagged ProRes to 709 above SD. The
+    # 448x192 calibration movie would otherwise default to 601.
+    if prores:
+        if "id" in stream:
+            space = prores_matrix(clip, int(stream["id"], 0), space)
+        if space is None and (width > 704 or height > 576):
+            space = "bt709"
     tags.extend(color_tags(space, transfer, primaries, location))
     if prores:
         ramp = temp / "ramp.mov"
@@ -911,6 +919,37 @@ def prores_input(raw, sx):
     return np.minimum((raw+2) >> 2, 1023) if sx == 1 else raw
 
 
+def prores_patterns():
+    axis = 1-2*((np.arange(8)//np.array([8, 4, 2, 1])[:, None]) % 2)
+    return (axis[:, None, :, None]*axis[None, :, None, :]).reshape(16, 64)[1:]
+
+
+def prores_lt_candidates(samples):
+    """LT quantization can reverse signs or collapse two levels to a smaller pair."""
+    span = np.ptp(samples, axis=1)
+    rows = np.flatnonzero((span > 0) & (span <= 16))
+    if not len(rows):
+        return (), rows
+    blocks = samples[rows].astype(np.int32)
+    patterns = prores_patterns()
+    scores = blocks @ patterns.T
+    best = np.argmax(abs(scores), axis=1)
+    peak = scores[np.arange(len(rows)), best]
+    keep = peak != 0
+    rows = rows[keep]
+    if not len(rows):
+        return (), rows
+    blocks = blocks[keep]
+    pattern = np.sign(peak[keep, None])*patterns[best[keep]]
+    center = np.rint(blocks.mean(axis=1, keepdims=True)).astype(np.int32)
+    pages = []
+    for amplitude in range(1, 5):
+        page = samples.copy()
+        page[rows] = (center+amplitude*pattern).clip(0, 1023)
+        pages.append(page)
+    return tuple(pages), rows
+
+
 def prores_candidates(blocks):
     """Propose two-level 8x8 tiles, with periodic completion of missing signs."""
     lo = blocks.min(axis=1, keepdims=True)
@@ -925,8 +964,7 @@ def prores_candidates(blocks):
     signs = np.sign(delta)
     # Row correlation cannot resolve an entire row or column of midpoints.
     # Try aligned dyadic stripes and checkerboards, widest cells first.
-    axis = 1-2*((np.arange(8)//np.array([8, 4, 2, 1])[:, None]) % 2)
-    patterns = (axis[:, None, :, None]*axis[None, :, None, :]).reshape(16, 64)[1:]
+    patterns = prores_patterns()
     scores = signs @ patterns.T
     best = np.argmax(abs(scores), axis=1)
     score = scores[np.arange(len(rows)), best]
@@ -975,7 +1013,7 @@ def prores_bytes(tiles, sx):
     return y.tobytes()+uv.tobytes()
 
 
-def prores_422_page(raw, codec, folder):
+def prores_422_page(raw, codec, folder, *, lt=False):
     """Verify Y, Cb and Cr candidates in their own planes and slice positions."""
     y = raw[..., :128].reshape(24, 9, 8, 16).transpose(0, 2, 1, 3)
     y = np.pad(y.reshape(192, 9, 16), ((0, 0), (0, 0), (16, 16)), mode="edge")
@@ -983,13 +1021,17 @@ def prores_422_page(raw, codec, folder):
     uv = raw[..., 128:].reshape(24, 9, 2, 8, 24).transpose(2, 0, 3, 1, 4)
     uv = np.pad(uv.reshape(2, 192, 216), ((0, 0), (0, 0), (0, 8)), mode="edge")
     blocks = prores_tiles(np.concatenate((y.ravel(), uv.ravel())), 2)
-    return verified_prores_page(blocks, 2, codec, folder)
+    return verified_prores_page(blocks, 2, codec, folder, lt=lt)
 
 
-def verified_prores_page(blocks, sx, codec, folder):
+def verified_prores_page(blocks, sx, codec, folder, *, lt=False):
     """Keep a candidate only if all 64 decoded codes match at source precision."""
     samples = prores_input(blocks, sx)
     candidates, rows = prores_candidates(samples)
+    if lt:
+        extra, lt_rows = prores_lt_candidates(samples)
+        candidates += extra
+        rows = np.union1d(rows, lt_rows)
     if not len(rows):
         return prores_bytes(samples, sx)
     fmt = "yuv422p10le" if sx == 2 else "yuv444p10le"
@@ -1020,7 +1062,7 @@ def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
     with tempfile.TemporaryFile() as data:
         for raw in codes:
             if sx == 2:
-                data.write(prores_422_page(raw, codec, ramp.parent))
+                data.write(prores_422_page(raw, codec, ramp.parent, lt=encoder == ("prores_aw", "1")))
                 continue
             blocks = raw.reshape(24, 56, 3, 64).transpose(2, 0, 1, 3).reshape(-1, 64)
             data.write(verified_prores_page(blocks, sx, codec, ramp.parent))
@@ -1032,8 +1074,10 @@ def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
             tiles = np.resize(np.arange(1024, dtype="<u2"), (24, 56))
             data.write(tiles.repeat(8, 0).repeat(8, 1).tobytes())
         data.seek(0)
+        # AVFoundation can ignore a matrix present only in the frame header.
+        mov = ["-movflags", "write_colr"] if "-colorspace" in tags else []
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt,
-                        "-s", "448x192", "-framerate", "1", *tags, "-i", "-", *codec, *tags, ramp],
+                        "-s", "448x192", "-framerate", "1", *tags, "-i", "-", *codec, *tags, *mov, ramp],
                        stdin=data, check=True)
 
 

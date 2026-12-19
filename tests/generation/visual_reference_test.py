@@ -1211,6 +1211,57 @@ class VisualReferenceTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         audit.prores_422_error("ramp", codes)
 
+    def test_prores_matrix_uses_coded_dimensions_and_respects_explicit_tags(self):
+        for w, h, space, expected in ((704, 576, None, None), (706, 576, None, "bt709"),
+                                      (704, 578, None, "bt709"), (1792, 768, "smpte170m", "smpte170m")):
+            # FFprobe reports the same frame header regardless of the MOV declaration.
+            fmt = ("yuv422p10le", "tv", "smpte170m", None, None, None)
+            stream = dict(id="0x7", codec_name="prores", width=w, height=h, source_formats={0: fmt})
+            geometry = (448, 192), (0, 0, 448, 192), (1, 0, 0, 1)
+            with (self.subTest(w=w, h=h, space=space),
+                  patch.object(audit, "prores_matrix", return_value=space) as matrix,
+                  patch.object(audit, "display_geometry", return_value=geometry),
+                  patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(bytes(w*h*4))),
+                  patch.object(audit.subprocess, "run") as encode):
+                audit.calibration_data(None, 1, Path("."), probe=(stream, ([0], [0], 1)))
+                matrix.assert_called_once_with(None, 7, "smpte170m")
+                args = encode.call_args.args[0]
+                if expected:
+                    self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "-colorspace"],
+                                     [expected, expected])
+                    self.assertEqual(args[args.index("-movflags")+1], "write_colr")
+                else:
+                    self.assertNotIn("-colorspace", args)
+                    self.assertNotIn("-movflags", args)
+
+    def test_prores_lt_reconstructs_attenuated_and_inverted_samples(self):
+        row, col = np.indices((8, 8))
+        sign = 1-2*((row+col//2) % 2)
+        noisy = 935+2*sign
+        noisy[0, :4] = [934, 940, 936, 930]
+        stripe = 1-2*(col % 2)
+        samples = np.stack([noisy, 933-3*stripe, 512+0*sign, 935+9*sign]).astype("<u2").reshape(-1, 64)
+        pages, rows = audit.prores_lt_candidates(samples)
+        np.testing.assert_array_equal(rows, [0, 1])
+        self.assertEqual(len(pages), 4)
+        np.testing.assert_array_equal(pages[-1][:2].reshape(2, 8, 8), [935+4*sign, 933-4*stripe])
+        np.testing.assert_array_equal(pages[-1][2:], samples[2:])
+
+    def test_prores_lt_rejects_a_single_wrong_code_in_each_proposal(self):
+        blocks = np.zeros((24*56*2, 64), dtype="<u2")
+        blocks[:2] = [936, 930]*32
+        wrong = blocks.copy()
+        wrong[:2, -1] += 1
+        last = wrong.copy()
+        last[0] = blocks[0]
+        raw = audit.prores_bytes(wrong, 2)*3+audit.prores_bytes(last, 2)
+        with (patch.object(audit.subprocess, "run"),
+              patch.object(audit.subprocess, "check_output", return_value=raw)):
+            data = audit.verified_prores_page(blocks.copy(), 2, [], Path("."), lt=True)
+        tiles = audit.prores_tiles(np.frombuffer(data, "<u2"), 2)
+        np.testing.assert_array_equal(tiles[0], [937, 929]*32)
+        np.testing.assert_array_equal(tiles[1:], blocks[1:])
+
     def test_prores_422_alternate_replaces_only_better_blocks(self):
         fmt = ("yuv422p10le", "tv", None, None, None, None)
         stream = dict(codec_name="prores", width=16, height=8, source_formats={0: fmt})
@@ -1549,6 +1600,16 @@ class VisualReferenceTests(unittest.TestCase):
                 self.assertEqual(read(2, first+second, version),
                                  ((160, 128), (40, 96, Fraction(-1, 2), 0), 2, (0, 65536, -65536, 0),
                                   (0x80000001, 0x00800002)))
+            # An isolated frame header does not set AVFoundation's matrix.
+            read(1, first)
+            self.assertIsNone(audit.prores_matrix(path, 2, "bt709"))
+            for kind, extra in ((b"nclc", b""), (b"nclx", b"\0")):
+                colr = box(b"colr", kind+struct.pack(">HHH", 2, 2, 6)+extra)
+                declared = box(b"apcn", rgb+crop+wide+colr)
+                read(2, declared+declared)
+                self.assertEqual(audit.prores_matrix(path, 2, "bt709"), "smpte170m")
+                read(2, declared+first)
+                self.assertEqual(audit.prores_matrix(path, 2, "bt709"), "bt709")
             with self.assertRaisesRegex(ValueError, "description count"):
                 read(1, first+second)
             for dimension in (24, 26):

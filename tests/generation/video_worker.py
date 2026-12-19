@@ -326,10 +326,16 @@ def check_scaled_prores(base, codes, gray, clean):
         ("prores_aw", 2, 4, ((938, 1, 0, 0, 8, 1), (938, 0, 2, -2, 1, 8), (938, 0, 1, -1, 8, 1))),
     )
     row, col = np.indices((16, 16))
-    fixtures = [(encoder, profile, scale, patterns, None) for encoder, profile, scale, patterns in cases]
-    fixtures.extend(("prores_ks", profile, 4, full_chroma, opacity)
+    fixtures = [(encoder, profile, scale, patterns, None, False) for encoder, profile, scale, patterns in cases]
+    fixtures.extend(("prores_ks", profile, 4, full_chroma, opacity, False)
                     for profile in (4, 5) for opacity in (None, 1023, 512))
-    for case, (encoder, profile, scale, patterns, opacity) in enumerate(fixtures):
+    # Keep chroma constant while varying the coded luma pattern. A small
+    # matrix error can survive downsampling even on a near-white field.
+    lt = (((933, 4, 0, 0, 1, 8), (940, 4, -4, -4, 1, 8), (935, 4, -4, -4, 2, 1)),
+          ((936, 4, -4, -4, 1, 4), (937, 1, 1, 1, 8, 4), (933, 4, 4, 4, 2, 1)),
+          ((940, 4, -4, -4, 1, 2), (936, 4, -4, -4, 2, 1), (940, 4, -4, -4, 1, 8)))
+    fixtures.extend(("prores_aw", 1, scale, patterns, None, True) for scale in (4, 8) for patterns in lt)
+    for case, (encoder, profile, scale, patterns, opacity, constant_tint) in enumerate(fixtures):
         sx = 2 if profile < 4 else 1
         fmt = "yuv422p10le" if sx == 2 else "yuv444p10le" if opacity is None else "yuva444p10le"
         folder = base / f"scaled-{encoder}-{profile}-{case}"
@@ -344,8 +350,9 @@ def check_scaled_prores(base, codes, gray, clean):
                 mask = clean[i].repeat(scale, 0).repeat(scale, 1)
                 np.copyto(luma, np.tile(tile.astype("<u2"), (height//16, width//16)), where=mask)
                 luma.tofile(raw)
+                tint_sign = np.ones_like(sign) if constant_tint else sign
                 for tint in (cb, cr):
-                    chroma = np.tile((512+tint*sign).astype("<u2"), (height//16, width//(16*sx)))
+                    chroma = np.tile((512+tint*tint_sign).astype("<u2"), (height//16, width//(16*sx)))
                     chroma[~mask[:, ::sx]] = 512
                     chroma.tofile(raw)
                 if opacity is not None:

@@ -136,22 +136,48 @@ def sample_geometry(path, track_id):
         matrix = struct.unpack_from(">9i", data, offset)
         extent = struct.unpack_from(">II", data, offset+36)  # unsigned 16.16
         transform = matrix[0], matrix[1], matrix[3], matrix[4]
-        table = child(data, child(data, child(data, track, b"mdia"), b"minf"), b"stbl")
-        start, end = child(data, table, b"stsd")
-        if end-start < 8:
-            raise ValueError("media_invalid: short sample description table")
-        count, = struct.unpack_from(">I", data, start+4)
         geometry = None
-        seen = 0
-        for a, z in boxes(data, start+8, end, None):
+        for a, z in video_entries(data, track):
             current = entry_geometry(data, a, z)
             if geometry is not None and current != geometry:
                 raise ValueError("media_invalid: variable sample geometry")
             geometry = current
-            seen += 1
-        if not seen or seen != count:
-            raise ValueError("media_invalid: sample description count")
         return (*geometry, transform, extent)
+
+
+def video_entries(data, track):
+    table = child(data, child(data, child(data, track, b"mdia"), b"minf"), b"stbl")
+    start, end = child(data, table, b"stsd")
+    if end-start < 8:
+        raise ValueError("media_invalid: short sample description table")
+    count, = struct.unpack_from(">I", data, start+4)
+    seen = 0
+    for entry in boxes(data, start+8, end, None):
+        seen += 1
+        yield entry
+    if not seen or seen != count:
+        raise ValueError("media_invalid: sample description count")
+
+
+def prores_matrix(path, track_id, fallback):
+    """Distinguish a MOV matrix declaration from FFprobe's frame header."""
+    with open(path, "rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
+        movie = child(data, (0, len(data)), b"moov")
+        track = video_track(data, movie, track_id)
+        matrices = set()
+        for start, end in video_entries(data, track):
+            # ProRes is direct color, with no QuickTime palette.
+            colr = child(data, (start+78, end), b"colr", optional=True)
+            if not colr:
+                matrices.add(None)
+                continue
+            a, z = colr
+            if z-a < 10 or data[a:a+4] not in (b"nclc", b"nclx"):
+                return fallback
+            code, = struct.unpack_from(">H", data, a+8)
+            matrices.add({1: "bt709", 2: None, 5: "bt470bg", 6: "smpte170m",
+                          9: "bt2020nc"}.get(code, fallback))
+        return matrices.pop() if len(matrices) == 1 else fallback
 
 
 def read_edits(path, track_id):
