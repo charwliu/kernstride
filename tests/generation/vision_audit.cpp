@@ -266,5 +266,31 @@ int main(int argc, char** argv) {
                "Segment isolation");
     }
     printf("mixed grid and batch split exact\n");
+    // One 336-patch segment needs about 6 MiB, two cannot fit in 8 MiB.
+    auto& memory = engine::runtime::memory;
+    const auto baseline = t.device->currentAllocatedSize();
+    memory.create("/tmp", baseline + (64ULL << 20), baseline + (8ULL << 20), 0);
+    auto& ledger = *memory.data;
+    auto matches = [&](const auto& output) {
+        if (output.size() != ref.size()) return false;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (output[i].size() != ref[i].size() ||
+                memcmp(output[i].data(), ref[i].data(), ref[i].size() * sizeof(float))) return false;
+        }
+        return true;
+    };
+    auto limited = tower.encode(inputs);
+    ensure(!ledger.workers[0].denied && matches(limited), "Budget split changed outputs or leaked denial");
+    ledger.device_limit = baseline + 1;
+    try {
+        (void)tower.encode(inputs);
+        throw std::runtime_error("Oversized single group accepted");
+    } catch (const DeviceBudgetExceeded&) {
+        ensure(ledger.workers[0].denied, "Lost final device denial");
+    }
+    ledger.workers[0].denied = 0;
+    ledger.device_limit = baseline + (64ULL << 20);
+    ensure(matches(tower.encode(inputs)), "Failed batch contaminated subsequent encoding");
+    printf("workspace split, rejection and recovery passed\n");
     return !exact;
 }

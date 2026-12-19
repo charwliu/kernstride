@@ -6,7 +6,10 @@ namespace engine::gpu {
 // Serialize check + allocation + reconciliation across the server's workers.
 // The driver counter includes retained/in-flight resources and counts reused
 // buffers only once. Standalone tools keep the original allocation path.
-template <class Allocate>
+struct DeviceBudgetExceeded : std::runtime_error {
+    DeviceBudgetExceeded() : std::runtime_error("Metal device budget") {}
+};
+template <bool signal_denial = false, class Allocate>
 MTL::Buffer* budgeted_buffer(MTL::Device* device, uint64_t length, Allocate allocate) {
     auto& m = runtime::memory;
     if (!m.data) {
@@ -27,6 +30,7 @@ MTL::Buffer* budgeted_buffer(MTL::Device* device, uint64_t length, Allocate allo
     w.peak = std::max(w.peak, w.current);
     if (length > UINT64_MAX - w.current || !m.fits(w.current + length)) {
         w.denied = length;
+        if constexpr (signal_denial) throw DeviceBudgetExceeded{};
         return nullptr;
     }
     auto* result = allocate();
@@ -36,6 +40,7 @@ MTL::Buffer* budgeted_buffer(MTL::Device* device, uint64_t length, Allocate allo
         w.denied = result->allocatedSize();
         result->release();
         w.current = m.exclusive(device->currentAllocatedSize());
+        if constexpr (signal_denial) throw DeviceBudgetExceeded{};
         return nullptr;
     }
     return result;

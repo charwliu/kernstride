@@ -1195,6 +1195,12 @@ int main(int argc, char** argv) {
     // Stand in for AVFoundation so the protocol test can check the exact
     // token scaffolding, cache identity and budget without a media fixture.
     if (argc > 1 && S(argv[1]) == "--media-worker") {
+        if (S(argv[2]) == "device") {
+            if (!std::getenv("KS_WORKER_MEDIA_DEVICE") || S(std::getenv("KS_WORKER_MEDIA_DEVICE")) != "8192")
+                return 1;
+            puts("media_device_limit");
+            return 3;
+        }
         if (S(argv[2]) == "resource") { puts("media_unavailable"); return 3; }
         if (S(argv[2]) == "exit") return 1;
         if (S(argv[2]) == "invalid") { puts("media_invalid"); return 2; }
@@ -1268,7 +1274,7 @@ int main(int argc, char** argv) {
     opt.exe = fs::canonical(argv[0]);
     auto worker_error = [](S action, MediaControl control, int expected, S code) {
         try {
-            media_plan({"--media-worker", action, "unused", "image", "0", "-1"}, control);
+            media_plan({"--media-worker", action, "unused", "image", "0", "-1"}, control, 8192);
         } catch (const Error& e) {
             check(e.status == expected && e.code == code, "media error classification");
             check(waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD, "unreaped media process");
@@ -1276,6 +1282,7 @@ int main(int argc, char** argv) {
         }
         throw Error("expected media error");
     };
+    worker_error("device", {}, 503, "device_memory_limit");
     worker_error("resource", {}, 503, "media_worker_failed");
     worker_error("exit", {}, 503, "media_worker_failed");
     worker_error("invalid", {}, 400, "invalid_request");
@@ -1605,12 +1612,18 @@ int main(int argc, char** argv) {
         auto& pixels = paired.jobs.front().plan.at(11);
         const auto base = paired.workspace();
         const auto patch = 14 * 6 * 4 * 1536 * 2;
-        check(base.device == 2 * 448 * 192 * 4 + patch && automatic.workspace().device == base.device,
+        check(base.device == 2 * 448 * 192 * 4 + patch + 4 * getpagesize() && automatic.workspace().device == base.device,
               "upload pair and NoCopy patch charged once across groups");
         pixels = 4096 * 2048;
         check(paired.reservation() == base.total + 8 * (4096 * 2048 - 448 * 192) &&
                   paired.workspace().device == base.device, "coded raster independent of display slots");
         pixels = 448 * 192;
+        auto& plan = paired.jobs.front().plan;
+        plan[0] = 4160;
+        plan[1] = 65;
+        check(paired.workspace().device >= 2 * 4160 * 128 * 4 + patch, "upload tile height rounding");
+        plan[0] = 448;
+        plan[1] = 192;
     }
     check(automatic.resolve("a").size() == 3, "overlapping media digests");
     auto expected = paired.resolve("a");

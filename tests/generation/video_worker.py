@@ -1025,6 +1025,52 @@ def check_decode_workspace(base):
     assert "vision uploaded_bytes=262144" in decoded.stderr, decoded.stderr
 
 
+def check_media_device_limit(base):
+    from PIL import Image
+
+    def execute(args, cap, force, reject=False):
+        result = subprocess.run([exe, "--media-worker", *args], capture_output=True, text=True, timeout=45,
+                                env=dict(os.environ, KS_VISION_AUDIT="1", KS_VISION_FORCE_UPLOAD=str(force),
+                                         KS_WORKER_MEDIA_DEVICE=str(cap)))
+        if reject:
+            assert result.returncode == 3 and result.stdout.strip() == "media_device_limit", result
+            return
+        assert result.returncode == 0, result
+        records = [dict(field.split("=") for field in line.split()[1:])
+                   for line in result.stderr.splitlines() if line.startswith("vision stage=")]
+        assert records and all(float(r["gpu_ms"]) >= 0 and 0 < int(r["workspace_peak_bytes"]) <= cap
+                               and r["groups"] == "1" for r in records), result
+        return records
+
+    image = base / "wide.png"
+    Image.new("RGB", (4160, 65), "white").save(image)
+    preview = ["probe", image, "image", "0", "-1", "statistics"]
+    execute(preview, 1, 1, True)
+    assert execute(preview, 16 << 20, 1)[0]["stage"] == "preview"
+    decode = ["decode", image, "image", "0", "-1", "4", "4"]
+    execute(decode, 4160*65*4, 1, True)
+    assert not Path(f"{image}.patches").exists()
+    assert execute(decode, 3 << 20, 1)[0]["patches"] == "16"
+
+    clip = base / "overlap.mp4"
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=448x192:r=1:d=5",
+        "-c:v", "libx264", clip)
+    decode = ["decode", clip, "video", "0", "-1", "auto", "28", "12"]
+    # Two textures fit. Binding the NoCopy output must fail and roll back.
+    execute(decode, 1 << 20, 0, True)
+    assert not list(base.glob("overlap.mp4.patches.*"))
+    previous = None
+    for force in (0, 1):
+        records = execute(decode, 2 << 20, force)
+        assert len(records) == 5 and all(r["stage"] == "patch" and r["patches"] == "336" for r in records)
+        files = [Path(f"{clip}.patches.{i}") for i in range(5)]
+        groups = [f.read_bytes() for f in files]
+        assert len(set(groups)) == 5 and (previous is None or previous == groups)
+        previous = groups
+        for f in files:
+            f.unlink()
+
+
 def check_track_display(base):
     from PIL import Image
     from visual_sampling import display_size, probe_data
@@ -1789,6 +1835,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check_prores_ocr(base)
     check_patch_rollback(base)
     check_decode_workspace(base)
+    check_media_device_limit(base)
     check_track_display(base)
     check_changing_formats(base)
     check_png_color_keys(base)

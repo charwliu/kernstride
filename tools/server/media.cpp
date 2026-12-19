@@ -211,11 +211,12 @@ namespace {
         using Memory = engine::runtime::WorkerMemory;
         Memory& memory = engine::runtime::memory;
         std::unique_lock<std::timed_mutex>& gate;
+        static constexpr uint64_t device = 16ull << 20;
         PreviewLease(uint64_t pixels, std::unique_lock<std::timed_mutex>& gate) : gate(gate) {
             check(memory.data && pixels && pixels <= 16777216, "preview admission", 503);
             Memory::Lease lock(memory, 0);
             auto& h = *memory.data;
-            const uint64_t host = pixels * 8 + (8ull << 20), device = 16ull << 20;
+            const uint64_t host = pixels * 8 + (8ull << 20);
             if (h.preview_device || !h.can_reserve(host + device, device)) {
                 ++h.preview_denials;
                 throw Error("preview memory budget", 503, "preview_memory_limit");
@@ -267,7 +268,7 @@ namespace {
         auto metadata = media_plan(args, control);
         PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>(), gate);
         args.emplace_back("statistics");
-        auto plan = media_plan(args, control);
+        auto plan = media_plan(args, control, PreviewLease::device);
         if (plan.size() != 5 || metadata.size() != 4 || !std::equal(metadata.begin(), metadata.end(), plan.begin())) {
             throw Error("preview plan changed", 503, "media_worker_failed");
         }
@@ -565,12 +566,18 @@ Media::Workspace Media::workspace() const {
         const uint64_t source = plan.size() == 12 ? plan.at(11).as_int64() : w * h;
         const uint64_t slots = plan.at(2).as_array().size() > 1 ? 2 : 1;
         const auto raster = aligned(aligned(w * 4, 256) * h, page);
+        // Upload textures are tiled, unlike the linear IOSurface. Estimate
+        // 64x64 tiles with metadata and page padding. The child checks the
+        // actual Metal layout before dispatch, including on other devices.
+        const auto tiled = aligned(w, 64) * aligned(h, 64) * 4;
+        const auto texture = aligned(tiled + tiled / 64, page);
+        const auto overhead = 2 * page;
         const auto patch = aligned(uint64_t(job.w) * job.h * 4 * 1536 * 2, page);
         peak = std::max(peak, patch);
-        scratch = std::max(scratch, 8 * std::max(source, w * h) + slots * (2 * raster - w * h * 4));
+        scratch = std::max(scratch, overhead + 8 * std::max(source, w * h) + slots * (raster + texture - w * h * 4));
         // The mapped patch is already charged in the total. Shared Metal
         // textures and the NoCopy buffer also consume the device allowance.
-        device = std::max(device, slots * raster + patch);
+        device = std::max(device, overhead + slots * texture + patch);
     }
     return {bytes + rows * (4 * 1536 * 2 + 2048 * 4 * 2) + peak + 16 * 8 * page + scratch, device};
 }
@@ -604,6 +611,7 @@ void Media::Lease::verify(const S& scope) const {
 }
 A Media::resolve(const S& scope, const A* missing, const MediaControl& control) {
     A result;
+    const auto device = workspace().device;
     size_t cursor = 0;
     for (auto& job : jobs) {
         control.check_service();
@@ -636,7 +644,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
                         throw Error("media patch cleanup", 503, "media_worker_failed");
                     }
                 }
-                if (media_plan(args, control) != job.plan) {
+                if (media_plan(args, control, device) != job.plan) {
                     throw Error("media plan changed", 503, "media_worker_failed");
                 }
                 for (size_t i = 0; i < groups; ++i) {

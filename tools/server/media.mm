@@ -62,9 +62,17 @@ namespace {
         }
     };
     struct Converter {
-        gpu::PatchEncoder patches;
+        static uint64_t device_limit() {
+            const auto value = std::getenv("KS_WORKER_MEDIA_DEVICE");
+            return value ? std::stoull(value) : UINT64_MAX;
+        }
+        const uint64_t limit = device_limit();
+        gpu::PatchEncoder patches{limit};
         id<MTLDevice> device = (__bridge id<MTLDevice>)patches.device();
         CVMetalTextureCacheRef cache = nullptr;
+        // write() waits for GPU completion. Only the other half of an
+        // outstanding pair can still reference a slot when raster() starts.
+        std::shared_ptr<Frame> slots[2];
         size_t uploaded = 0;
         Converter() {
             const auto force = std::getenv("KS_VISION_FORCE_UPLOAD");
@@ -101,14 +109,18 @@ namespace {
             ensure(crop || (width == std::round(source.width) && height == std::round(source.height)) ||
                        (width == std::round(unscaled.width) && height == std::round(unscaled.height)),
                    "Raster extent");
-            auto f = std::make_shared<Frame>();
-            NSDictionary* props = @{
-                (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
-                (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES
-            };
-            require_resource(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA,
-                                                 (__bridge CFDictionaryRef)props, &f->pixels) == kCVReturnSuccess,
-                             "Pixel allocation");
+            auto& f = slots[slots[0].use_count() > 1];
+            require_resource(f.use_count() <= 1, "Frame still in use");
+            if (!f) {
+                f = std::make_shared<Frame>();
+                NSDictionary* props = @{
+                    (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+                    (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES
+                };
+                require_resource(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA,
+                                                     (__bridge CFDictionaryRef)props, &f->pixels) == kCVReturnSuccess,
+                                 "Pixel allocation");
+            }
             auto pixels = f->pixels;
             require_resource(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel lock");
             auto stride = CVPixelBufferGetBytesPerRow(pixels);
@@ -147,7 +159,15 @@ namespace {
             }
             CGContextRelease(context);
             require_resource(CVPixelBufferUnlockBaseAddress(pixels, 0) == kCVReturnSuccess, "Pixel unlock");
-            if (cache &&
+            uint64_t remaining = limit;
+            for (const auto& other : slots) {
+                if (other && other != f) {
+                    if (other->texture.allocatedSize > remaining) throw gpu::PatchEncoder::DeviceLimit{};
+                    remaining -= other->texture.allocatedSize;
+                }
+            }
+            if (uint64_t(w) * h * 4 > remaining) throw gpu::PatchEncoder::DeviceLimit{};
+            if (!f->texture && cache &&
                 CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, pixels, nullptr, MTLPixelFormatBGRA8Unorm, w,
                                                           h, 0, &f->mapped) == kCVReturnSuccess)
                 f->texture = CVMetalTextureGetTexture(f->mapped);
@@ -157,7 +177,16 @@ namespace {
                                                                               height:h
                                                                            mipmapped:NO];
                 desc.storageMode = MTLStorageModeShared;
+                if ([device heapTextureSizeAndAlignWithDescriptor:desc].size > remaining)
+                    throw gpu::PatchEncoder::DeviceLimit{};
                 f->texture = [device newTextureWithDescriptor:desc];
+                if (f->mapped) {
+                    CFRelease(f->mapped);
+                    f->mapped = nullptr;
+                }
+            }
+            if (f->texture.allocatedSize > remaining) throw gpu::PatchEncoder::DeviceLimit{};
+            if (!f->mapped) {
                 require_resource(f->texture && CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) ==
                                                    kCVReturnSuccess,
                                  "Pixel upload");
@@ -931,6 +960,7 @@ namespace {
                                 CGImageGetHeight(img.get()), (long long)samples[slots[i]].us,
                                 (long long)micros(actual));
                     ensure(img && CMTimeCompare(actual, t) == 0, "Sample time mismatch");
+                    current.reset(); // previous retains the first half of an unfinished pair.
                     current = converter->raster(img.get(), w, h, unscaled, applyTransform ? nullptr : &drawing);
                 }
                 if (i % 2 == 0)
@@ -986,6 +1016,10 @@ int media_command(int argc, char** argv) {
                          std::stoll(argv[5]), std::stoll(argv[6]), count == 8 && !strcmp(argv[7], "paired"),
                          decode ? std::stoul(argv[count]) : 0, decode ? std::stoul(argv[count + 1]) : 0,
                          !decode && count == 8 && !strcmp(argv[7], "statistics"));
+        }
+        catch (const gpu::PatchEncoder::DeviceLimit&) {
+            puts("media_device_limit");
+            return 3;
         }
         catch (const MediaLimit&) {
             puts("media_limit");

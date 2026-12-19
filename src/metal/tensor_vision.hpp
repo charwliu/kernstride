@@ -81,17 +81,18 @@ struct VisionTensor {
         ensure(library.get(), error ? error->localizedDescription()->utf8String() : "Missing vision library");
     }
     Buffer buffer(size_t bytes) {
-        auto b = NS::TransferPtr(budgeted_buffer(
+        auto b = NS::TransferPtr(budgeted_buffer<true>(
             device.get(), bytes, [&] { return device->newBuffer(bytes, MTL::ResourceStorageModeShared); }));
         ensure(b.get(), "Vision buffer allocation failed");
         return b;
     }
-    std::array<unsigned, 4> image_statistics(MTL::Texture* texture) {
+    std::array<unsigned, 4> image_statistics(MTL::Texture* texture, Buffer out = {}) {
         ensure(texture && texture->width() && texture->height() && texture->width() <= UINT32_MAX / texture->height(),
                "Invalid statistics texture");
         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         std::array<unsigned, 4> counts{};
-        auto out = buffer(sizeof(counts));
+        if (!out) out = buffer(sizeof(counts));
+        ensure(out->length() >= sizeof(counts) && out->contents(), "Invalid statistics output");
         std::memcpy(out->contents(), counts.data(), sizeof(counts));
         begin();
         run("image_statistics",
@@ -110,9 +111,13 @@ struct VisionTensor {
         commands = queue->commandBuffer();
         ensure(commands, "No command buffer");
     }
+    double gpu_ms = 0;
     void finish() {
         commands->commit();
         wait_for_completion(commands);
+        if (std::getenv("KS_VISION_AUDIT")) {
+            gpu_ms = 1000 * (commands->GPUEndTime() - commands->GPUStartTime());
+        }
         commands = nullptr;
     }
     static void wait_for_completion(MTL::CommandBuffer* commands) {

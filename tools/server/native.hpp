@@ -282,6 +282,6 @@ V control(S, S = "");
 int main_cli(int, char**);
 bool run_on_server(engine::cli::GenerationRequest&);
 int serve();
-A media_plan(const std::vector<S>&, const MediaControl& = {});
+A media_plan(const std::vector<S>&, const MediaControl& = {}, uint64_t device = 0);
 
 } // namespace ks

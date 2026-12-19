@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -14,7 +15,8 @@ class PatchEncoder {
     std::unique_ptr<Impl> impl;
 
 public:
-    PatchEncoder();
+    explicit PatchEncoder(uint64_t limit = UINT64_MAX);
+    struct DeviceLimit {};
     ~PatchEncoder();
     void* device() const;
     std::array<unsigned, 4> statistics(void* texture);

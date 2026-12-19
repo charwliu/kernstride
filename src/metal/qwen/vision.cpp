@@ -44,7 +44,7 @@ namespace {
                 unlink(pending.c_str());
         }
         Buffer bind(VisionTensor& t) {
-            auto b = NS::TransferPtr(budgeted_buffer(t.device.get(), length, [&] {
+            auto b = NS::TransferPtr(budgeted_buffer<true>(t.device.get(), length, [&] {
                 return t.device->newBuffer(data, length, MTL::ResourceStorageModeShared, nullptr);
             }));
             ensure(b.get(), "Metal patch mapping");
@@ -52,24 +52,53 @@ namespace {
         }
     };
 } // namespace
-struct PatchEncoder::Impl : VisionTensor {};
-PatchEncoder::PatchEncoder() : impl(std::make_unique<Impl>()) {
+struct PatchEncoder::Impl : VisionTensor {
+    const uint64_t baseline = device->currentAllocatedSize();
+    uint64_t limit, peak = 0;
+    explicit Impl(uint64_t bytes) : limit(bytes) {}
+    // IOSurface and NoCopy resources need not appear in the driver counter.
+    // Count distinct live resources as well, without adding them twice.
+    void check(uint64_t resources) {
+        const uint64_t current = device->currentAllocatedSize();
+        peak = std::max({peak, resources, current - std::min(current, baseline)});
+        if (peak > limit) throw DeviceLimit{};
+    }
+    void report(const char* stage, unsigned rows) {
+        check(0);
+        if (std::getenv("KS_VISION_AUDIT"))
+            std::fprintf(stderr, "vision stage=%s groups=1 patches=%u gpu_ms=%.6f workspace_peak_bytes=%llu\n",
+                         stage, rows, gpu_ms, (unsigned long long)peak);
+    }
+};
+PatchEncoder::PatchEncoder(uint64_t limit) : impl(std::make_unique<Impl>(limit)) {
 }
 PatchEncoder::~PatchEncoder() = default;
 void* PatchEncoder::device() const {
     return impl->device.get();
 }
 std::array<unsigned, 4> PatchEncoder::statistics(void* texture) {
-    return impl->image_statistics(static_cast<MTL::Texture*>(texture));
+    auto image = static_cast<MTL::Texture*>(texture);
+    ensure(image, "Statistics texture");
+    const auto bytes = image->allocatedSize();
+    impl->check(bytes + 4 * sizeof(unsigned));
+    auto out = impl->buffer(4 * sizeof(unsigned));
+    impl->check(bytes + out->allocatedSize());
+    auto counts = impl->image_statistics(image, out);
+    impl->report("preview", 0);
+    return counts;
 }
 void PatchEncoder::encode(const VisionInput& v, void* first, void* second) {
     PatchMapping output(v, true);
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     auto a = static_cast<MTL::Texture*>(first), b = static_cast<MTL::Texture*>(second);
     ensure(a && b && a->width() == b->width() && a->height() == b->height(), "Texture pair");
+    const auto textures = a->allocatedSize() + (a == b ? 0 : b->allocatedSize());
+    impl->check(textures + output.length);
+    auto mapped = output.bind(*impl);
+    impl->check(textures + std::max<size_t>(output.length, mapped->allocatedSize()));
     impl->begin();
     impl->run("patches",
-              {output.bind(*impl)},
+              {mapped},
               {unsigned(a->width()), unsigned(a->height()), v.w * 16, v.h * 16},
               checkedRows(v) * 512,
               128,
@@ -77,6 +106,7 @@ void PatchEncoder::encode(const VisionInput& v, void* first, void* second) {
               0,
               {a, b});
     impl->finish();
+    impl->report("patch", checkedRows(v));
     output.pending.clear();
 }
 struct VisionEncoder::Impl : ImageTensor {
@@ -184,7 +214,38 @@ std::vector<std::vector<float>> VisionEncoder::encode(std::span<const VisionInpu
             rows += inputs[count].h * inputs[count].w;
             ++count;
         }
-        impl->execute(inputs.first(count), result);
+        // The ledger checks the actual allocations, including padding, while
+        // other slots may be allocating. Retry only a pre-submit budget denial.
+        for (;;) {
+            const auto before = impl->device->currentAllocatedSize();
+            impl->metal_sampled_peak_bytes = 0;
+            try {
+                impl->execute(inputs.first(count), result);
+                if (std::getenv("KS_VISION_AUDIT")) {
+                    const auto peak = impl->metal_sampled_peak_bytes;
+                    std::fprintf(stderr, "vision stage=vit groups=%zu patches=%u gpu_ms=%.6f workspace_peak_bytes=%llu\n",
+                                 count, rows, impl->gpu_ms, (unsigned long long)(peak - std::min<uint64_t>(peak, before)));
+                }
+                break;
+            }
+            catch (const DeviceBudgetExceeded&) {
+                // All grid mappings and the unsubmitted command buffer have
+                // unwound. Drop arena leases before measuring the next attempt.
+                impl->commands = nullptr;
+                impl->arena->clear();
+                if (count == 1) throw;
+                auto& memory = runtime::memory;
+                memory.sample();
+                {
+                    runtime::WorkerMemory::Lease ledger(memory, 0);
+                    memory.data->workers[memory.slot].denied = 0;
+                }
+                if (std::getenv("KS_VISION_AUDIT"))
+                    std::fprintf(stderr, "vision split groups=%zu patches=%u reason=device_budget\n", count, rows);
+                const auto smaller = (count + 1) / 2;
+                while (count > smaller) rows -= checkedRows(inputs[--count]);
+            }
+        }
         inputs = inputs.subspan(count);
     }
     return result;

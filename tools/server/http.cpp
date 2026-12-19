@@ -1216,16 +1216,18 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
     // worker's exact spacing and raster rules to the unexpanded timestamps.
     return samples < source || video_slots(pts, end - start, args[6] == "paired", max_groups).size() == times.size();
 }
-A media_plan(const std::vector<S>& args, const MediaControl& control) {
+A media_plan(const std::vector<S>& args, const MediaControl& control, uint64_t device) {
     Child p;
     p.deadline = std::min(control.deadline, AdmissionClock::now() + std::chrono::seconds(45));
     p.cancelled = control.cancelled;
     p.check_service();
     S result;
     try {
-        p.start(args);
+        std::map<S, S> vars;
+        if (device) vars["MEDIA_DEVICE"] = std::to_string(device);
+        p.start(args, vars);
         result = p.line();
-        p.finish_media(result == "media_limit" || result == "media_invalid" ? 2 : 0);
+        p.finish_media(result == "media_device_limit" ? 3 : result == "media_limit" || result == "media_invalid" ? 2 : 0);
     }
     catch (const Error& e) {
         if (p.pid > 0) {
@@ -1236,6 +1238,7 @@ A media_plan(const std::vector<S>& args, const MediaControl& control) {
         }
         throw;
     }
+    check_device_budget(result != "media_device_limit");
     check(result != "media_limit", "media size", 413);
     check(result != "media_invalid", "media decode");
     boost::system::error_code ec;
