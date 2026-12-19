@@ -166,6 +166,12 @@ inline void keys(const O& o, S list, const S& prefix = {}) {
         check(!k.empty() && k.find(' ') == S::npos && allowed.contains(" " + S(k) + " "), prefix + S(k));
     }
 }
+inline bool tool_schema_keyword(std::string_view key) {
+    constexpr std::string_view allowed =
+        " type properties description required enum items additionalProperties title default minimum maximum "
+        "minItems maxItems anyOf const examples ";
+    return !key.empty() && !key.contains(' ') && allowed.contains(" " + S(key) + " ");
+}
 inline constexpr unsigned default_verify_rows = 8;
 struct Options {
     int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = default_verify_rows, ram = 512, disk = 0,

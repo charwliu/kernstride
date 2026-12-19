@@ -2999,6 +2999,35 @@ int main(int argc, char** argv) {
         check(valid_array(exact, "[1,2]"), "maximum array length is inclusive");
         rejects([&] { valid_array(exact, "[1,2,3]"); });
     }
+    {
+        auto prepare = [](const S& schema) {
+            O input{{"model", "fixture"}, {"input", "hi"},
+                    {"tools", A{O{{"type", "function"}, {"name", "f"}, {"strict", false}, {"parameters", schema}}}}};
+            const auto* wire = ks_foundation_request_json(serialize(input).c_str(), "kernstrideDispatchCredential");
+            check(bool(wire), "original untyped schema");
+            return Request(Request::parse_body(wire, "original schema"), false, false);
+        };
+        auto call_with = [](const Request& request, const S& value) {
+            return request.calls("<tool_call><function=f><parameter=x>" + value +
+                                 "</parameter></function></tool_call>");
+        };
+        const auto scalar = prepare(R"({"type":"object","properties":{"x":{"minItems":2,"maxItems":2}},
+                                        "required":["x"],"additionalProperties":false})");
+        check(call_with(scalar,"[1,2,3]").at(0).at("arguments") == R"({"x":"[1,2,3]"})",
+              "length does not impose an array type");
+        const auto array = prepare(R"({"type":"object","properties":{"x":{"minItems":2,"maxItems":2}},
+                                       "required":["x"],"additionalProperties":false,
+                                       "anyOf":[{"properties":{"x":{"type":"array","items":{"type":"integer"}}}}]})");
+        check(call_with(array,"[1,2]").at(0).at("arguments") == R"({"x":[1,2]})",
+              "length applies once argument is an array");
+        rejects([&] { call_with(array,"[1]"); });
+        rejects([&] { call_with(array,"[1,2,3]"); });
+
+        const auto numeric = prepare(R"({"type":"object","properties":{"x":{"minItems":2,"maxItems":2}},
+                                         "anyOf":[{"properties":{"x":{"type":"integer"}}}]})");
+        check(call_with(numeric,"42").at(0).at("arguments") == R"({"x":42})",
+              "length does not constrain a converted integer");
+    }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
     auto repaired = collect(r, missing).at("output").at(0).as_object();

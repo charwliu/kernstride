@@ -164,6 +164,27 @@ public:
 // inline declaration when assembling the native request.
 inline constexpr std::string_view foundation_inline_required = "KernstrideToolSchemaRequiresInline";
 
+// Inspect the original tree before any projection can discard assertions.
+// Property names and literal JSON values are data, not schema keywords.
+inline void validate_foundation_schema_keywords(const engine::json::Value& schema, const S& path) {
+    using Json = engine::json::Value;
+    for (const auto& [key, value] : schema.object()) {
+        const auto field = path + "." + key;
+        check(tool_schema_keyword(key), field);
+        if (key == "properties") {
+            for (const auto& [name, child] : value.object()) validate_foundation_schema_keywords(child, field + "." + name);
+        } else if (key == "items" || (key == "additionalProperties" && !std::holds_alternative<bool>(value.data))) {
+            validate_foundation_schema_keywords(value, field);
+        } else if (key == "anyOf") {
+            size_t index = 0;
+            for (const auto& child : value.array()) {
+                validate_foundation_schema_keywords(child, field + "[" + std::to_string(index++) + "]");
+            }
+        }
+    }
+}
+
+
 inline engine::json::Value foundation_value_shape(const engine::json::Value& value);
 
 inline engine::json::Value foundation_shapes(const engine::json::Value::Array& values) {
@@ -338,6 +359,18 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
             object->erase(type);
             for (auto& [key, child] : shape) object->try_emplace(key, std::move(child));
         }
+    }
+    if (!object->contains("type") && !object->contains("anyOf") && !object->contains("const") &&
+        (object->contains("minItems") || object->contains("maxItems"))) {
+        // Length only constrains arrays in the source schema. Keep the other
+        // JSON kinds in the SDK shape, with the original required for validation.
+        Json::Array kinds;
+        for (std::string_view name : {"array", "string", "number", "boolean", "null", "object"}) {
+            kinds.emplace_back(S(name));
+        }
+        object->emplace("type", Json(std::move(kinds)));
+        project_foundation_types(*object);
+        needs_inline = true;
     }
     const auto declared_type = object->find("type");
     const auto* declared_name = declared_type == object->end() ? nullptr : std::get_if<S>(&declared_type->second.data);

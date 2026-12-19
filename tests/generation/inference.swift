@@ -351,6 +351,56 @@ func foundationProjectionConstraints() throws {
     }
 }
 
+@available(macOS 27.2, *)
+func foundationOriginalKeywordsAndLengthShape() throws {
+    let unknown = ["format", "minLength", "maxLength", "uniqueItems", "prefixItems", "contains",
+                   "multipleOf", "exclusiveMinimum", "exclusiveMaximum", "maxProperties",
+                   "minProperties", "dependentRequired", "dependentSchemas", "patternProperties",
+                   "propertyNames", "oneOf", "allOf", "not", "if", "then", "else",
+                   "unevaluatedItems", "unevaluatedProperties", "pattern", "minContains", "maxContains"]
+    for keyword in unknown {
+        let probes: [(String, String)] = [
+            (#"{"type":"object","properties":{"x":{"type":"string",""# + keyword + #"":"ignored"}}}"#,
+             "parameters.properties.x." + keyword),
+            (#"{"type":"object","properties":{"x":{"type":"array","items":{"const":"x",""# + keyword + #"":"ignored"}}}}"#,
+             "parameters.properties.x.items." + keyword),
+            (#"{"type":"object","properties":{"x":{"anyOf":[{"type":"string",""# + keyword + #"":"ignored"}]}}}"#,
+             "parameters.properties.x.anyOf[0]." + keyword),
+            (#"{"type":"object","additionalProperties":{"type":"string",""# + keyword + #"":"ignored"}}"#,
+             "parameters.additionalProperties." + keyword),
+        ]
+        for (source,path) in probes {
+            do {
+                _ = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:Data(source.utf8))
+                throw InferenceError("SDK accepted unsupported original keyword",code:500)
+            } catch let error as InferenceError where error.code == 400 {
+                guard error.description == path else { throw error }
+            }
+        }
+    }
+    let values = #"{"type":"object","additionalProperties":false,"properties":{"format":{"const":"ok"},"x":{"const":{"format":"literal","not":"literal"}}}}"#
+    _ = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:Data(values.utf8))
+
+    let source = Data(#"{"type":"object","additionalProperties":false,"properties":{"x":{"minItems":2,"maxItems":2}}}"#.utf8)
+    let sdk = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:source)
+    let data = String(decoding:try JSONEncoder().encode(sdk),as:UTF8.self)
+    guard data.contains(#""type":"array""#), data.contains(#""type":"string""#), data.contains(#""minItems":2"#)
+    else { throw InferenceError("Untyped length projection lost value shapes") }
+    var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+    let tool = Transcript.ToolDefinition(name:"read",description:"Read",parameters:sdk)
+    request.tools = [try KernstrideExecutor.tool(tool,originalSchema:nil)]
+    do {
+        _ = try request.encode()
+        throw InferenceError("Untyped length projection accepted without source",code:500)
+    } catch let error as InferenceError where error.code == 400 {
+        guard error.description.contains("requires the original inline schema") else { throw error }
+    }
+    request.tools = [try KernstrideExecutor.tool(tool,originalSchema:source)]
+    let wire = String(decoding:try request.encode(),as:UTF8.self)
+    guard wire.contains(#""x":{"maxItems":2,"minItems":2}"#)
+    else { throw InferenceError("Original untyped length constraint changed") }
+}
+
 @main
 struct LocalInferenceAudit {
     static func main() async throws {
@@ -358,6 +408,7 @@ struct LocalInferenceAudit {
         try await exactToolHistoryAndSchema()
         try foundationDefinitionNames()
         try foundationProjectionConstraints()
+        try foundationOriginalKeywordsAndLengthShape()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),

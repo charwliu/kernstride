@@ -164,14 +164,11 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         poll.step();
         const auto prefix = path + ".";
         for (const auto& [name, value] : o) {
+            check(tool_schema_keyword(name), prefix + S(name));
             if (value.is_null()) {
                 check(name == "const" || name == "default", prefix + S(name));
             }
         }
-        keys(o,
-             "type properties description required enum items additionalProperties title default minimum maximum "
-             "minItems maxItems anyOf const examples",
-             prefix);
         for (auto key : {"title", "description"}) {
             if (auto v = o.if_contains(key)) {
                 check(v->is_string(), prefix + key);
