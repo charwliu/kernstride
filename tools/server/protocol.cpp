@@ -37,6 +37,7 @@ PARAMETER_VALUE
 </tool_call>
 Use one parameter block per argument. Use raw text for strings and JSON for other values.)TOOLS";
     const S open(engine::cli::OutputParser::tool), close(engine::cli::OutputParser::tool_end);
+    constexpr std::string_view tool_space = " \t\r\n";
     bool contains(const V& set, const V& v) {
         if (!set.is_array()) {
             return set == v;
@@ -1427,7 +1428,7 @@ A Request::calls(std::string_view raw, const std::function<void()>& probe) const
     size_t repaired = 0;
     std::string_view rest(raw);
     auto ws = [&] {
-        while (!rest.empty() && isspace((unsigned char)rest.front())) {
+        while (!rest.empty() && tool_space.find(rest.front()) != std::string_view::npos) {
             if (rest.size() % 65536 == 0 && probe) probe();
             rest.remove_prefix(1);
         }
@@ -1459,7 +1460,7 @@ A Request::calls(std::string_view raw, const std::function<void()>& probe) const
             rest.remove_prefix(1);
         } else {
             check(rest.starts_with("<parameter=") || rest.starts_with("</function>"), "function");
-            while (!name.empty() && std::string_view(" \t\r\n").find(name.back()) != S::npos) {
+            while (!name.empty() && tool_space.find(name.back()) != S::npos) {
                 name.pop_back();
             }
             ++repaired;
@@ -1474,10 +1475,15 @@ A Request::calls(std::string_view raw, const std::function<void()>& probe) const
             auto k = take(">");
             check(parameter_name(k) && !rawArgs.contains(k), "arguments");
             auto value = take("</parameter>");
-            if (value.starts_with('\n')) {
-                value.erase(0, 1);
+            // The opening line break identifies CRLF framing. With LF framing,
+            // a trailing CR can be the last byte of the original string.
+            const bool crlf = value.starts_with("\r\n");
+            if (crlf || value.starts_with('\n')) {
+                value.erase(0, crlf ? 2 : 1);
             }
-            if (value.ends_with('\n')) {
+            if (crlf && value.ends_with("\r\n")) {
+                value.resize(value.size() - 2);
+            } else if (value.ends_with('\n')) {
                 value.pop_back();
             }
             rawArgs[k] = std::move(value);

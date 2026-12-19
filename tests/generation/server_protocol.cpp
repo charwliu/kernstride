@@ -2850,6 +2850,55 @@ int main(int argc, char** argv) {
     auto statusItem = collect(Request(status, false, false), statusCall).at("output").at(0).as_object();
     check(statusItem.at("name") == "readTaskStatus" && statusItem.at("arguments") == "{\"task\":\"test\"}",
           "oQ4e tool opener");
+    Request status_request(status, false, false);
+    auto wire_call = [](bool missing_end, const S& gap, const S& bytes) {
+        return "<tool_call>" + gap + "<function=readTaskStatus" + (missing_end ? "" : ">") +
+               gap + "<parameter=task>" + bytes + "</parameter>" + gap + "</function>" +
+               gap + "</tool_call>";
+    };
+    auto task_argument = [](const O& response) {
+        const auto& item = response.at("output").at(0);
+        return str(j::parse(str(item.at("arguments"))).at("task"));
+    };
+    for (bool missing_end : {false, true}) {
+        for (const S gap : {"", " ", "\t", "\r", "\n", "\r\n", " \t\r\n"}) {
+            for (const S framing : {"\n", "\r\n"}) {
+                for (const S original : {""s, "test"s, "\r"s, "\r\n"s, "\n"s, " \tf\r\nx \t\r"s}) {
+                    auto response = collect(status_request, wire_call(missing_end, gap, framing + original + framing));
+                    check(task_argument(response) == original, "argument structure changed original bytes");
+                }
+            }
+        }
+        for (const S gap : {"\v", "\f", "\xc2\xa0"}) {
+            for (const auto& position : {S("<tool_call>"), S("readTaskStatus") + (missing_end ? "" : ">"),
+                                         S("</parameter>"), S("</function>"), S("</tool_call>")}) {
+                auto bytes = wire_call(missing_end, "\n", "\ntest\n");
+                bytes.insert(bytes.find(position) + position.size(), gap);
+                rejects([&] { collect(status_request, bytes); });
+            }
+        }
+        check(task_argument(collect(status_request, wire_call(missing_end, "\r\n", "\r\ntest\n"))) == "test",
+              "CRLF opener with an LF terminator");
+        O exact = status;
+        exact.at("tools").at(0).at("parameters").at("properties").at("task").as_object()["const"] = "test";
+        check(task_argument(collect(Request(exact, false, false), wire_call(missing_end, "\r\n", "\r\ntest\r\n"))) ==
+                  "test", "CRLF structural line breaks must pass string const validation");
+    }
+    // Replay through the history template, which frames arguments with LF.
+    for (const S original : {"\r"s, "\r\n"s, "\nstart\r\nend\r"s, " \v\f\t "s}) {
+        auto confirmed = collect(status_request, wire_call(false, "\n", "\n" + original + "\n"));
+        auto input = confirmed.at("output").as_array();
+        input.emplace_back(O{{"type", "function_call_output"}, {"call_id", input[0].at("call_id")}, {"output", "ok"}});
+        auto history = status;
+        history["input"] = std::move(input);
+        Request replayed(history, false, false);
+        const auto fn = std::ranges::find_if(replayed.segments, [](const V& v) {
+            return !v.at(0).as_bool() && str(v.at(1)).starts_with("<function=readTaskStatus>");
+        });
+        check(fn != replayed.segments.end(), "rendered historical function");
+        auto result = collect(status_request, "<tool_call>\n" + str(fn->at(1)) + "</tool_call>");
+        check(task_argument(result) == original, "argument bytes changed through history replay");
+    }
     auto forced = body;
     forced.at("tools").as_array().emplace_back(O{{"type", "function"}, {"name", "ping"}});
     forced["tool_choice"] = O{{"type", "function"}, {"name", "ping"}};
