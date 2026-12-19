@@ -332,7 +332,13 @@ def check_prores_ocr(base):
     y = np.where(clean, 938, np.rint(64+gray*876/255))
     for profile in range(6):
         variants = ([(0, "flat"), (0, "horizontal"), (0, "vertical")] if profile < 4
-                    else [(bits, "flat") for bits in (0, 8, 16)])
+                    else [(bits, pattern) for bits in (0, 8, 16) for pattern in ("flat", "vertical")])
+        variants.append((0, "luma"))
+        variants.append((0, "roundtrip"))
+        if profile in (2, 3):
+            variants.append((0, "apple"))
+        if profile == 3:
+            variants.append((0, "aw"))
         for bits, pattern in variants:
             folder = base / f"prores-tint-{profile}-{bits}-{pattern}"
             folder.mkdir()
@@ -346,7 +352,19 @@ def check_prores_ocr(base):
                         # interpolation varies with the DCT block position.
                         mask = mask*3*(1-2*(np.arange(224) % 2))
                         cb, cr = ((1, -1), (-1, 1), (1, 1))[i]
-                    elif pattern == "vertical":
+                    elif pattern in ("luma", "roundtrip", "aw") or (pattern == "apple" and profile == 2):
+                        row, col = np.indices(luma.shape)
+                        patterns = (((940, 2, 4, 8), (939, 1, 1, 2), (939, 1, 2, 1)) if pattern == "luma" else
+                                    ((932, 2, 2, 1), (934, 4, 1, 2), (936, 2, 4, 8)))
+                        if pattern == "apple":
+                            patterns = ((932, 2, 1, 8), (934, 4, 1, 2), (936, 2, 4, 8))
+                        elif pattern == "aw":
+                            patterns = ((934, 4, 2, 2), (934, 4, 1, 4), (934, 4, 4, 8))
+                        level, delta, w, h = patterns[i]
+                        sign = 1-2*((row//h+col//w) % 2)
+                        luma = np.where(clean[i], level+delta*sign, luma)
+                        cb = cr = 0
+                    elif pattern in ("vertical", "apple"):
                         luma = np.where(clean[i], 935, y[i])
                         row, col = np.indices(mask.shape)
                         sign = (row//(1, 4, 1)[i] + (col//8 if i < 2 else 0)) % 2
@@ -356,9 +374,12 @@ def check_prores_ocr(base):
                         plane.astype("<u2").tofile(output)
                     if bits:
                         np.where(clean[i], (1023, 896, 512)[i], 1023).astype("<u2").tofile(output)
+            encoder = {"apple": "prores_videotoolbox", "aw": "prores_aw"}.get(pattern)
+            codec = (["-c:v", encoder, "-profile:v", str(profile)] if encoder else
+                     ["-c:v", "prores_ks", "-profile:v", str(profile), "-alpha_bits", str(bits),
+                      "-qscale:v", "1", "-quant_mat", "default"])
             run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", "448x192", "-pix_fmt", fmt,
-                "-framerate", "1", "-i", folder / "tint.yuv", "-c:v", "prores_ks", "-profile:v", str(profile),
-                "-alpha_bits", str(bits), "-qscale:v", "1", "-quant_mat", "default", "-f", "mov", folder / "clip.mp4")
+                "-framerate", "1", "-i", folder / "tint.yuv", *codec, "-f", "mov", folder / "clip.mp4")
             check_ocr_pixels(folder, codes, "mov")
 
     for profile in (4, 5):

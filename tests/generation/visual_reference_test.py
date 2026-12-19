@@ -988,12 +988,13 @@ class VisualReferenceTests(unittest.TestCase):
               patch.object(audit, "prores_ramp") as encode):
             _, pages, planes, alpha, block = audit.calibration_data(None, 2, Path("."), probe=probe)
             self.assertEqual(pages, 2)
-            self.assertFalse(block)
+            self.assertEqual(block, 8)
             self.assertIs(planes[0][0], planes[1][0])
             self.assertIs(alpha[0], alpha[1])
             np.testing.assert_array_equal(alpha[0], [[896, 900, 1023]])
-            codes = encode.call_args.args[1].reshape(-1, 3)
-            np.testing.assert_array_equal(codes[planes[0][0][0]//4],
+            codes = encode.call_args.args[1].reshape(-1, 3, 64)
+            np.testing.assert_array_equal(codes[0, :, :3], raw[:3])
+            np.testing.assert_array_equal(audit.prores_input(codes[0, :, :3], 1).T,
                                           [[932, 512, 512], [938, 513, 511], [1023, 512, 512]])
 
     def test_prores_422_preserves_colored_neighbors_and_phase(self):
@@ -1006,32 +1007,32 @@ class VisualReferenceTests(unittest.TestCase):
             self.assertEqual(pages, 1)
             self.assertIsNone(alpha)
             indexes = planes[0][0][0]
-            self.assertTrue(block)
+            self.assertEqual(block, 16)
             np.testing.assert_array_equal(indexes, [0, 1, 2, 3])
-            codes = encode.call_args.args[1].reshape(-1, 193)
-            np.testing.assert_array_equal(codes[0, 1:13], [512]*3+[513]*9)
-            np.testing.assert_array_equal(codes[0, 97:], [512]*96)
+            codes = encode.call_args.args[1].reshape(-1, 320)
+            np.testing.assert_array_equal(codes[0, 128:140], [512]*3+[513]*9)
+            np.testing.assert_array_equal(codes[0, 224:], [512]*96)
 
     def test_prores_422_crop_keeps_block_origin_and_both_guards(self):
         # The visible region starts mid-block and ends on an odd raster edge.
         raw = np.array([938]*35+list(range(18))+list(range(50, 68)), dtype="<u2")
-        values, inverse, phase = next(audit.calibration_blocks(
-            raw, 35, 1, 2, 1, (13, 0, 22, 1), prores422=True))
+        values, inverse, phase = next(audit.prores_blocks(
+            raw, 35, 1, 2, (13, 0, 22, 1)))
         np.testing.assert_array_equal(phase[0], np.arange(13, 35) % 16)
         keys = values[inverse[0]]
-        np.testing.assert_array_equal(keys[0, 1:13], [0, 0]+list(range(10)))
-        np.testing.assert_array_equal(keys[3, 1:13], np.arange(6, 18))
-        np.testing.assert_array_equal(keys[-1, 97:109], [64, 65, 66]+[67]*9)
+        np.testing.assert_array_equal(keys[0, 128:140], [0, 0]+list(range(10)))
+        np.testing.assert_array_equal(keys[3, 128:140], np.arange(6, 18))
+        np.testing.assert_array_equal(keys[-1, 224:236], [64, 65, 66]+[67]*9)
 
     def test_prores_422_crop_keeps_vertical_phase_and_partial_bottom_block(self):
         cb = np.arange(9).repeat(8)
         raw = np.concatenate([np.full(16*9, 938), cb, 512+cb]).astype("<u2")
-        values, inverse, phase = next(audit.calibration_blocks(
-            raw, 16, 9, 2, 1, (1, 6, 1, 3), prores422=True))
+        values, inverse, phase = next(audit.prores_blocks(
+            raw, 16, 9, 2, (1, 6, 1, 3)))
         np.testing.assert_array_equal(phase[:, 0], [97, 113, 1])
         keys = values[inverse[:, 0]]
-        np.testing.assert_array_equal(keys[0, 1:97:12], np.arange(8))
-        np.testing.assert_array_equal(keys[-1, 97::12], [520]*8)
+        np.testing.assert_array_equal(keys[0, 128:224:12], np.arange(8))
+        np.testing.assert_array_equal(keys[-1, 224::12], [520]*8)
 
     def test_prores_422_strip_break_does_not_reset_block_position(self):
         width, height = 449, 304
@@ -1039,7 +1040,7 @@ class VisualReferenceTests(unittest.TestCase):
         luma = (x+y) % 1024
         cb = (x[:, ::2]+3*y[:, ::2]) % 1024
         raw = np.concatenate([luma.ravel(), cb.ravel(), (1023-cb).ravel()]).astype("<u2")
-        strips = audit.calibration_blocks(raw, width, height, 2, 1, (1, 1, 448, 303), prores422=True)
+        strips = audit.prores_blocks(raw, width, height, 2, (1, 1, 448, 303))
         row = 1
         for values, inverse, phase in strips:
             for offset in (0, len(phase)-1):
@@ -1047,8 +1048,8 @@ class VisualReferenceTests(unittest.TestCase):
                     source_row = row+offset
                     key = values[inverse[offset, col-1]]
                     self.assertEqual(phase[offset, col-1], (source_row % 8)*16 + col % 16)
-                    self.assertEqual(key[0], luma[source_row, col])
-                    cells = key[1:].reshape(2, 8, 12)
+                    self.assertEqual(key[phase[offset, col-1]], luma[source_row, col])
+                    cells = key[128:].reshape(2, 8, 12)
                     expected = cb[source_row, col//2]
                     np.testing.assert_array_equal(cells[:, source_row % 8, col//2 % 8+2],
                                                   [expected, 1023-expected])
@@ -1056,8 +1057,8 @@ class VisualReferenceTests(unittest.TestCase):
         self.assertEqual(row, height)
 
     def test_prores_422_ramp_keeps_the_entire_chroma_row(self):
-        page = np.zeros((1, 24, 9, 193), dtype="<u2")
-        page[0, 0, 0] = [938]+[515, 509]*48+list(range(96))
+        page = np.zeros((1, 24, 9, 320), dtype="<u2")
+        page[0, 0, 0] = [938]*128+[515, 509]*48+list(range(96))
         page[0, 0, 1] = 999
 
         def capture(args, *, stdin, check):
@@ -1076,17 +1077,69 @@ class VisualReferenceTests(unittest.TestCase):
 
     def test_prores_422_page_boundary_does_not_split_chroma_blocks(self):
         fmt = ("yuv422p10le", "tv", None, None, None, None)
-        stream = dict(codec_name="prores", width=34, height=40, source_formats={0: fmt})
-        y = np.minimum(np.arange(680), 216).repeat(2)
-        raw = np.concatenate([y, np.full(680, 513), np.full(680, 512)]).astype("<u2")
+        stream = dict(codec_name="prores", width=256, height=112, source_formats={0: fmt})
+        y = np.minimum(np.arange(224), 216).reshape(14, 16).repeat(8, 0).repeat(16, 1).ravel()
+        raw = np.concatenate([y, np.full(y.size//2, 513), np.full(y.size//2, 512)]).astype("<u2")
         with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(raw.tobytes())),
               patch.object(audit, "prores_ramp") as encode):
             _, pages, planes, _, _ = audit.calibration_data(None, 1, Path("."), probe=(stream, ([0], [0], 1)))
             self.assertEqual(pages, 2)
-            codes = encode.call_args.args[1].reshape(-1, 193)
+            codes = encode.call_args.args[1].reshape(-1, 320)
             indexes = planes[0][0].ravel()
-            np.testing.assert_array_equal(codes[indexes//128, 0], y)
-            np.testing.assert_array_equal(indexes[-2:], [216*128+112, 216*128+113])
+            np.testing.assert_array_equal(codes[indexes//128, indexes % 128], y)
+            np.testing.assert_array_equal(indexes[-2:], [216*128+126, 216*128+127])
+
+    def test_prores_444_crop_keeps_luma_and_both_chroma_blocks(self):
+        raw = np.arange(3*9*17, dtype="<u2")
+        values, inverse, phase = next(audit.prores_blocks(raw, 17, 9, 1, (6, 3, 11, 6)))
+        self.assertEqual(values.shape, (6, 192))
+        decoded = values.reshape(-1, 3, 64)[inverse, :, phase]
+        np.testing.assert_array_equal(decoded, raw.reshape(3, 9, 17)[:, 3:, 6:].transpose(1, 2, 0))
+        np.testing.assert_array_equal(values[-1, :64], [152]*64)
+
+    def test_prores_checks_selected_frame_headers_not_encoder_labels(self):
+        frame = bytearray(160)
+        struct.pack_into(">I4sHH4sHHB", frame, 0, len(frame), b"icpf", 148, 0, b"apl0", 448, 192, 128)
+        frame[27] = 3
+        frame[28:36] = bytes([4]*8)
+        stream = dict(codec_tag_string="apch", width=448, height=192, encoder="other",
+                      prores_packets={0: (0, 160), 2: (160, 160)})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "samples.mov"
+            for offset in (3, 4, 9, 11, 12, 17, 19, 20, 27, 30):
+                changed = frame.copy()
+                changed[offset] ^= 128 if offset == 20 else 1
+                path.write_bytes(changed+frame)
+                self.assertEqual(audit.prores_encoder(path, stream, [2, 2]), ("prores_videotoolbox", "3"))
+                self.assertFalse(audit.prores_encoder(path, stream, [2, 0]))
+            self.assertFalse(audit.prores_encoder(path, stream, [1]))
+            self.assertFalse(audit.prores_encoder(path, dict(stream, codec_tag_string="apcn"), [2]))
+            other = frame.copy()
+            other[12:16] = b"fmpg"
+            path.write_bytes(frame+other)
+            self.assertIsNone(audit.prores_encoder(path, stream, [0, 2]))
+            self.assertEqual(audit.prores_encoder(path, stream, [2]), ("prores_aw", "3"))
+            frame[28:36] = bytes([4, 4, 5, 5, 6, 7, 7, 9])
+            path.write_bytes(frame*2)
+            self.assertEqual(audit.prores_encoder(path, dict(stream, codec_tag_string="apcn"), [2]),
+                             ("prores_videotoolbox", "2"))
+            self.assertIsNone(audit.prores_encoder(path, stream, [0]))
+            path.write_bytes(frame+frame[:20])
+            self.assertFalse(audit.prores_encoder(path, stream, [2]))
+
+    def test_prores_two_level_candidate_requires_exact_source_precision(self):
+        # Same proposed two-level input, but only the first decoded block
+        # agrees at every position before the 12-to-10-bit conversion.
+        raw = np.tile(np.array([3720, 3736]*32, dtype="<u2"), (2, 1))
+        raw[:, 0] += 4
+        raw[1, 1] -= 1
+        decoded = np.zeros((3, 192, 448), dtype="<u2")
+        decoded[0, :8, :8] = raw[0].reshape(8, 8)
+        with (patch.object(audit.subprocess, "run"),
+              patch.object(audit.subprocess, "check_output", return_value=decoded.tobytes())):
+            restored = audit.recover_luma(raw, 1, [], Path("."))
+            np.testing.assert_array_equal(restored[0], [930, 934]*32)
+            np.testing.assert_array_equal(restored[1], audit.prores_input(raw[1], 1))
 
     def test_prores_calibration_only_considers_selected_sources(self):
         fmt = ("yuva444p12le", "tv", "bt709", "bt709", "bt709", "left")
@@ -1102,12 +1155,12 @@ class VisualReferenceTests(unittest.TestCase):
 
     def test_prores_alpha_uses_last_page_after_color_lookup(self):
         geometry = (2, 1), (0, 0, 2, 1), (1, 0, 0, 1)
-        planes = [(np.array([[0, 1344*4]]), geometry)]
-        table = np.zeros((3, 1344, 4, 4), dtype=np.uint8)
+        planes = [(np.array([[0, 1344*64]]), geometry)]
+        table = np.zeros((3, 1344, 64, 4), dtype=np.uint8)
         table[1, 0, 0, :3] = [255, 0, 128]
         table[2, [896, 1023], 0, 3] = [224, 255]
         with (patch.object(audit, "probe_data", return_value=({}, ([0], [0], 1))),
-              patch.object(audit, "calibration_data", return_value=("ramp", 3, planes, [np.array([[896, 1023]])], False)),
+              patch.object(audit, "calibration_data", return_value=("ramp", 3, planes, [np.array([[896, 1023]])], 8)),
               patch.object(audit, "read_swatch_profiles", return_value=([], table))):
             rgb = audit.video_profiles(None, [0])[0][1]
             np.testing.assert_array_equal(rgb[0], [[31]*3, [255, 0, 128]])

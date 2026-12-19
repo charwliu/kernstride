@@ -123,7 +123,7 @@ def probe_data(path, *, check_rasters=False):
     fields = "pts,duration"
     if check_rasters:
         fields += ",width,height,pkt_pos,pkt_size," + ",".join(color_fields)
-    data = ffprobe(path, f"frame={fields}:stream=id,codec_name,time_base,sample_aspect_ratio"
+    data = ffprobe(path, f"frame={fields}:stream=id,codec_name,codec_tag_string,time_base,sample_aspect_ratio"
                          ":stream_side_data=crop_left,crop_right,crop_top,crop_bottom,displaymatrix", "-ignore_editlist", "1")
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
@@ -180,6 +180,9 @@ def probe_data(path, *, check_rasters=False):
         elif len({tuple(f.get(k) for k in raster_fields) for f in frames}) > 1:
             stream["changing_rasters"] = True
             stream["changing_size"] = any((f.get("width"), f.get("height")) != coded for f in frames)
+        if stream.get("codec_name") == "prores" and stream.get("codec_tag_string") in ("apcn", "apch"):
+            stream["prores_packets"] = {i: (int(frames[i].get("pkt_pos", -1)), int(frames[i].get("pkt_size", 0)))
+                                        for i in set(clock[0])}
         stream["source_formats"] = {}
         for index in set(clock[0]):
             frame = frames[index]
