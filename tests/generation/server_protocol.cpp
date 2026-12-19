@@ -2879,6 +2879,31 @@ int main(int argc, char** argv) {
                   "default strict object-only literal or nested alternative");
         }
     }
+    {
+        struct EnumCase { const char* rule; const char* allowed; const char* denied; };
+        for (const auto& item : {
+                 EnumCase{R"({"type":"integer","enum":[1,2]})", "1", "3"},
+                 EnumCase{R"({"type":"boolean","enum":[true]})", "true", "false"},
+                 EnumCase{R"({"type":"array","items":{"type":"integer"},"enum":[[1],[2]]})", "[1]", "[3]"},
+                 EnumCase{R"({"const":{"k":1}})", R"({"k":1})", R"({"k":2})"},
+                 EnumCase{R"({"type":"integer","const":9007199254740993.0})", "9007199254740993", "9007199254740992"},
+                 EnumCase{R"({"type":"integer","maximum":18446744073709551615.0})",
+                          "18446744073709551615", "18446744073709551616"},
+             }) {
+            const S original = R"({"type":"object","properties":{"x":)"s + item.rule +
+                               R"(},"required":["x"],"additionalProperties":false})";
+            O body{{"model", "fixture"}, {"input", "hi"},
+                   {"tools", A{O{{"type", "function"}, {"name", "f"}, {"strict", false},
+                                 {"parameters", original}}}}};
+            const auto native = ks_foundation_request_json(serialize(body).c_str(), "kernstrideDispatchCredential");
+            check(bool(native), "prepare original Foundation tool schema");
+            Request request(Request::parse_body(native, "original schema"), false, false);
+            const S open = "<tool_call><function=f><parameter=x>";
+            const S close = "</parameter></function></tool_call>";
+            check(request.calls(open + item.allowed + close).size() == 1, "original constraint accepted valid argument");
+            rejects([&] { request.calls(open + item.denied + close); });
+        }
+    }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
     auto repaired = collect(r, missing).at("output").at(0).as_object();

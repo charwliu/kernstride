@@ -182,6 +182,25 @@ func foundationDefinitionNames() throws {
     let same = ambiguous.replacingOccurrences(of:#"{"type":"integer"}"#,with:#"{"type":"string"}"#)
     _ = try encode(FunctionTool(name:"read",description:"Read",foundationSchema:same))
 
+    for (ref,key) in [("#/$defs/a%20b","a b"), ("#/%24defs/%C3%A9","é"),
+                      ("#/$defs/a%7E1b","a/b"), ("#/$defs/a%2520b","a%20b"),
+                      ("#/$defs/a%zzb","a%zzb"), ("#/$defs/a%2Fb","a%2Fb")] {
+        let source: Object = ["type":"object","properties":["x":["$ref":ref]],
+                              "$defs":[key:["type":"integer"]]]
+        let raw = String(decoding:try JSONSerialization.data(withJSONObject:source),as:UTF8.self)
+        let schema = try encode(FunctionTool(name:"read",description:"Read",foundationSchema:raw))
+        guard let fields = schema["properties"] as? Object, let x = fields["x"] as? Object,
+              x["type"] as? String == "integer" else { throw InferenceError("URI definition not resolved") }
+    }
+    let percentConflict = ##"{"type":"object","properties":{"x":{"$ref":"#/$defs/a%20b"}},"$defs":{"a b":{"type":"string"},"a%20b":{"type":"integer"}}}"##
+    try expectRejection(FunctionTool(name:"read",description:"Read",foundationSchema:percentConflict),
+                        message:"Ambiguous Foundation schema definition reference")
+    let percentSame = percentConflict.replacingOccurrences(of:#"{"type":"integer"}"#,with:#"{"type":"string"}"#)
+    _ = try encode(FunctionTool(name:"read",description:"Read",foundationSchema:percentSame))
+    let percentSeparator = ##"{"type":"object","properties":{"x":{"$ref":"#/$defs/a%2Fb"}},"$defs":{"a/b":{"type":"string"}}}"##
+    try expectRejection(FunctionTool(name:"read",description:"Read",foundationSchema:percentSeparator),
+                        message:"Unknown Foundation schema definition")
+
     let nested = object(["a.properties.b":first, "a":object(["b":second])])
     let array = object(["a.items":first, "a":["type":"array","items":second]])
     for original in [nested,array] {
@@ -231,12 +250,67 @@ func foundationDefinitionNames() throws {
     }
 }
 
+@available(macOS 27.2, *)
+func foundationProjectionConstraints() throws {
+    let rules = [
+        #"{"type":"integer","enum":[1,2]}"#,
+        #"{"type":"boolean","enum":[true]}"#,
+        #"{"type":"array","items":{"type":"integer"},"enum":[[1],[2]]}"#,
+        #"{"enum":[1,false]}"#,
+        #"{"type":"integer","enum":["1"]}"#,
+        #"{"type":"string","const":"a","enum":["b"]}"#,
+        #"{"title":"Choice","anyOf":[{"type":"string"},{"type":"number"}],"enum":["a"]}"#,
+        #"{"type":"integer","minimum":1.5}"#,
+        #"{"const":9007199254740993}"#,
+        #"{"const":true}"#,
+        #"{"const":null}"#,
+        #"{"const":{"x":"value"}}"#,
+        #"{"type":"array","const":[1,false]}"#,
+        #"{"type":"integer","maximum":18446744073709551615}"#,
+        #"{"type":"integer","maximum":18446744073709551615.0}"#,
+        #"{"type":"integer","minimum":-9223372036854775809}"#
+    ]
+    for rule in rules {
+        let original = #"{"type":"object","properties":{"x":"# + rule + #"},"required":["x"],"additionalProperties":false}"#
+        let bytes = Data(original.utf8)
+        let parameters = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:bytes)
+        let definition = Transcript.ToolDefinition(name:"read",description:"Read",parameters:parameters)
+        var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+        request.tools = [try KernstrideExecutor.tool(definition,originalSchema:nil)]
+        do {
+            _ = try request.encode()
+            throw InferenceError("Projected schema accepted without its original",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description.contains("requires the original inline schema") else { throw error }
+        }
+        request.tools = [try KernstrideExecutor.tool(definition,originalSchema:bytes)]
+        let wire = String(decoding:try request.encode(),as:UTF8.self)
+        // Engine JSON preserves numeric lexemes even when the SDK cannot
+        // represent them. Inspect the encoded bytes before Foundation parses them.
+        for token in ["9007199254740993", "18446744073709551615.0", "18446744073709551615",
+                      "-9223372036854775809"] where rule.contains(token) {
+            guard wire.contains(token) else { throw InferenceError("Original numeric schema constraint lost") }
+        }
+        if rule.contains("enum") && !wire.contains("\"enum\"") {
+            throw InferenceError("Original enum not passed to the native request")
+        }
+    }
+    let data = Data(#"{"type":"object","properties":{"x":{"type":"string","enum":["a","b"]}}}"#.utf8)
+    let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data)
+    let definition = Transcript.ToolDefinition(name:"read",description:"Read",parameters:schema)
+    var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+    request.tools = [try KernstrideExecutor.tool(definition,originalSchema:nil)]
+    guard String(decoding:try request.encode(),as:UTF8.self).contains(#""enum":["a","b"]"#)
+    else { throw InferenceError("SDK-compatible string enum dropped") }
+}
+
 @main
 struct LocalInferenceAudit {
     static func main() async throws {
         try ChatEvents.mutations()
         try await exactToolHistoryAndSchema()
         try foundationDefinitionNames()
+        try foundationProjectionConstraints()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),

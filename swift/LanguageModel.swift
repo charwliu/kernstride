@@ -16,8 +16,9 @@ public struct KernstrideLanguageModel: LanguageModel {
     public let ledger: KernstrideToolLedger?
     fileprivate let toolHistory = ToolHistory()
     fileprivate let inlineToolSchemas: [String: Data]
-    /// Build the framework's schema with unique definition names. Pass the same
-    /// original bytes in inlineToolSchemas to retain native constraints.
+    /// Build an SDK-compatible projection with unique definition names.
+    /// When a constraint cannot be represented by the SDK, pass the same
+    /// original bytes in inlineToolSchemas for native validation.
     public static func foundationToolSchema(fromInlineJSON data: Data) throws -> GenerationSchema {
         guard let json = String(data:data, encoding:.utf8), !json.utf8.contains(0) else {
             throw InferenceError("Invalid inline tool schema")

@@ -32,15 +32,41 @@ class FoundationSchema {
         return key;
     }
 
+    static std::optional<S> uri_fragment(std::string_view ref) {
+        if (!ref.starts_with('#')) return std::nullopt;
+        auto hex = [](char c) {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            return -1;
+        };
+        S result;
+        for (size_t i = 1; i < ref.size(); ++i) {
+            if (ref[i] != '%') {
+                result += ref[i];
+                continue;
+            }
+            if (i + 2 >= ref.size()) return std::nullopt;
+            const int high = hex(ref[i + 1]), low = hex(ref[i + 2]);
+            if (high < 0 || low < 0) return std::nullopt;
+            result += static_cast<char>((high << 4) | low);
+            i += 2;
+        }
+        if (!engine::json::valid_utf8(result)) return std::nullopt;
+        return result;
+    }
+
     const Object::value_type& target(std::string_view ref) const {
-        constexpr std::string_view prefix = "#/$defs/";
-        check(ref.starts_with(prefix), "Only local Foundation schema definitions are supported");
-        ref.remove_prefix(prefix.size());
+        constexpr std::string_view literal_prefix = "#/$defs/", pointer_prefix = "/$defs/";
+        const bool literal = ref.starts_with(literal_prefix);
+        const auto fragment = uri_fragment(ref);
+        const bool pointer = fragment && fragment->starts_with(pointer_prefix);
+        check(literal || pointer, "Only local Foundation schema definitions are supported");
         const auto defs = root.find("$defs");
         check(defs != root.end(), "Missing Foundation schema definitions");
         const auto& object = defs->second.object();
-        auto raw = object.find(ref);
-        const auto key = pointer_key(ref);
+        auto raw = literal ? object.find(ref.substr(literal_prefix.size())) : object.end();
+        const auto key = pointer ? pointer_key(std::string_view(*fragment).substr(pointer_prefix.size())) : std::nullopt;
         const auto decoded = key ? object.find(*key) : object.end();
         check(raw == object.end() || decoded == object.end() || raw == decoded ||
                   engine::json::dump(raw->second) == engine::json::dump(decoded->second),
@@ -134,13 +160,124 @@ public:
         return value;
     }
 };
-// Give each inline schema a distinct SDK identifier before GenerationSchema
-// builds $defs. Keep the original inline schema separately for native validation.
-inline void unique_foundation_titles(engine::json::Value& value, size_t& serial) {
+// This title survives GenerationSchema encoding and requires the original
+// inline declaration when assembling the native request.
+inline constexpr std::string_view foundation_inline_required = "KernstrideToolSchemaRequiresInline";
+
+inline engine::json::Value foundation_value_shape(const engine::json::Value& value);
+
+inline engine::json::Value foundation_shapes(const engine::json::Value::Array& values) {
+    using Json = engine::json::Value;
+    Json::Array alternatives;
+    std::set<S> seen;
+    for (const auto& value : values) {
+        auto shape = foundation_value_shape(value);
+        if (seen.insert(engine::json::dump(shape)).second) alternatives.push_back(std::move(shape));
+    }
+    if (alternatives.empty()) return Json(Json::Object{{"type", Json(S("null"))}});
+    if (alternatives.size() == 1) return std::move(alternatives.front());
+    return Json(Json::Object{{"anyOf", Json(std::move(alternatives))}});
+}
+
+inline engine::json::Value foundation_value_shape(const engine::json::Value& value) {
+    using Json = engine::json::Value;
+    if (const auto* object = std::get_if<Json::Object>(&value.data)) {
+        Json::Object properties;
+        Json::Array required;
+        for (const auto& [name, child] : *object) {
+            properties.emplace(name, foundation_value_shape(child));
+            required.emplace_back(name);
+        }
+        return Json(Json::Object{{"type", Json(S("object"))}, {"properties", Json(std::move(properties))},
+                                 {"required", Json(std::move(required))}, {"additionalProperties", Json(false)}});
+    }
+    if (const auto* array = std::get_if<Json::Array>(&value.data)) {
+        return Json(Json::Object{{"type", Json(S("array"))}, {"items", foundation_shapes(*array)}});
+    }
+    const S type = std::holds_alternative<bool>(value.data) ? "boolean" :
+                   std::holds_alternative<engine::json::Number>(value.data) ? "number" :
+                   std::holds_alternative<S>(value.data) ? "string" : "null";
+    return Json(Json::Object{{"type", Json(type)}});
+}
+
+inline bool foundation_bound_supported(const engine::json::Number& number, bool integer_schema) {
+    const auto begin = number.text.data(), end = begin + number.text.size();
+    int64_t integer;
+    const auto exact = std::from_chars(begin, end, integer);
+    if (exact.ec == std::errc{} && exact.ptr == end) return true;
+    if (integer_schema) return false;
+    double decimal;
+    const auto parsed = std::from_chars(begin, end, decimal);
+    return parsed.ec == std::errc{} && parsed.ptr == end && decimal > -0x1p63 && decimal < 0x1p63;
+}
+
+// Keep only SDK-representable constraints in the Foundation copy. The native
+// declaration remains authoritative for enums, literals and numeric bounds.
+inline void project_foundation_schema(engine::json::Value& value, size_t& serial, bool& needs_inline) {
     using Json = engine::json::Value;
     auto* object = std::get_if<Json::Object>(&value.data);
     check(bool(object), "Expected an inline Foundation tool schema");
     check(!object->contains("$ref") && !object->contains("$defs"), "Use an inline schema to construct Foundation tools");
+    Json::Array finite;
+    if (auto literal = object->find("const"); literal != object->end() && !std::holds_alternative<S>(literal->second.data)) {
+        finite.push_back(literal->second);
+        object->erase(literal);
+        needs_inline = true;
+    }
+    if (auto enumerated = object->find("enum"); enumerated != object->end()) {
+        const auto& domain = enumerated->second.array();
+        check(!domain.empty(), "Empty Foundation enum");
+        const auto type = object->find("type");
+        const auto* name = type == object->end() ? nullptr : std::get_if<S>(&type->second.data);
+        const bool sdk_string = (type == object->end() || (name && *name == "string")) &&
+                                !object->contains("const") && !object->contains("anyOf") &&
+                                std::ranges::all_of(domain, [](const Json& candidate) {
+                                    return std::holds_alternative<S>(candidate.data);
+                                });
+        if (!sdk_string) {
+            if (finite.empty()) finite = domain;
+            object->erase(enumerated);
+            needs_inline = true;
+        } else if (!object->contains("type") && !object->contains("const") && !object->contains("anyOf")) {
+            object->emplace("type", Json(S("string")));
+        }
+    }
+    if (!finite.empty()) {
+        auto inferred = foundation_shapes(finite);
+        auto& shape = std::get<Json::Object>(inferred.data);
+        if (!object->contains("type") && !object->contains("anyOf") && !object->contains("const")) {
+            for (auto& [key, child] : shape) object->try_emplace(key, std::move(child));
+        } else if (auto type = object->find("type"); type != object->end() &&
+                   std::get_if<S>(&type->second.data) && type->second.string() == "array" &&
+                   !object->contains("items")) {
+            Json::Array elements;
+            for (auto& entry : finite) {
+                if (auto* array = std::get_if<Json::Array>(&entry.data)) {
+                    for (auto& child : *array) elements.push_back(std::move(child));
+                }
+            }
+            object->emplace("items", foundation_shapes(elements));
+        } else if (type != object->end() && std::get_if<S>(&type->second.data) &&
+                   type->second.string() == "object" && !object->contains("properties")) {
+            // Foundation closes object types without a property declaration.
+            // Use the literal object shapes for its copy instead.
+            object->erase(type);
+            for (auto& [key, child] : shape) object->try_emplace(key, std::move(child));
+        }
+    }
+    const auto declared_type = object->find("type");
+    const auto* declared_name = declared_type == object->end() ? nullptr : std::get_if<S>(&declared_type->second.data);
+    const bool integer_schema = declared_name && *declared_name == "integer";
+    for (auto key : {"minimum", "maximum"}) {
+        if (auto bound = object->find(key); bound != object->end()) {
+            const auto* number = std::get_if<engine::json::Number>(&bound->second.data);
+            if (number && !foundation_bound_supported(*number, integer_schema)) {
+                object->erase(bound);
+                needs_inline = true;
+            }
+        }
+    }
+
     const auto type = object->find("type");
     const bool is_object = type != object->end() && std::get_if<S>(&type->second.data) &&
                            type->second.string() == "object";
@@ -150,18 +287,18 @@ inline void unique_foundation_titles(engine::json::Value& value, size_t& serial)
     if (auto fields = object->find("properties"); fields != object->end()) {
         auto* properties = std::get_if<Json::Object>(&fields->second.data);
         check(bool(properties), "Invalid inline schema properties");
-        for (auto& [name, field] : *properties) unique_foundation_titles(field, serial);
+        for (auto& [name, field] : *properties) project_foundation_schema(field, serial, needs_inline);
     }
     for (auto key : {"items", "additionalProperties"}) {
         if (auto child = object->find(key); child != object->end() &&
             std::holds_alternative<Json::Object>(child->second.data)) {
-            unique_foundation_titles(child->second, serial);
+            project_foundation_schema(child->second, serial, needs_inline);
         }
     }
     if (auto alternatives = object->find("anyOf"); alternatives != object->end()) {
         auto* branches = std::get_if<Json::Array>(&alternatives->second.data);
         check(bool(branches), "Invalid inline schema alternatives");
-        for (auto& branch : *branches) unique_foundation_titles(branch, serial);
+        for (auto& branch : *branches) project_foundation_schema(branch, serial, needs_inline);
     }
 }
 

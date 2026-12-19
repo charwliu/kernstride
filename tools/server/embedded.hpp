@@ -324,6 +324,11 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
             if (std::holds_alternative<std::string>(parameters.data)) {
                 const auto source = engine::json::parse(parameters.string());
                 ks::check(bool(source), "Invalid Foundation schema");
+                if (const auto* title = source->find("title")) {
+                    const auto* name = std::get_if<ks::S>(&title->data);
+                    ks::check(!name || *name != ks::foundation_inline_required,
+                              "Foundation tool projection requires the original inline schema");
+                }
                 parameters = ks::FoundationSchema(*source).inline_schema(*source, host_key);
             }
         }
@@ -340,7 +345,12 @@ const char* ks_foundation_unique_titles_json(const char* input) {
         auto value = engine::json::parse(input);
         ks::check(bool(value), "Invalid Foundation tool schema");
         size_t serial = 0;
-        ks::unique_foundation_titles(*value, serial);
+        bool needs_inline = false;
+        ks::project_foundation_schema(*value, serial, needs_inline);
+        if (needs_inline) {
+            using Json = engine::json::Value;
+            std::get<Json::Object>(value->data).insert_or_assign("title", Json(ks::S(ks::foundation_inline_required)));
+        }
         thread_local ks::S result;
         result = engine::json::dump(*value);
         return result.c_str();
