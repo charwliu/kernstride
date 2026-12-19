@@ -310,6 +310,44 @@ const char* ks_tool_history_json(const char* input, const char* host_key) {
     });
 }
 
+const char* ks_tool_payload_json(const char* input, const char* host_key, const char* credential) {
+    return embedded::boundary<const char*>([&] {
+        using Json = engine::json::Value;
+        ks::check(input && host_key && credential, "Invalid tool payload");
+        auto value = engine::json::parse(input);
+        ks::check(bool(value), "Invalid tool payload");
+        auto* fields = std::get_if<Json::Object>(&value->data);
+        ks::check(fields && fields->emplace(host_key, Json(ks::S(credential))).second, "Invalid tool payload");
+        thread_local ks::S result;
+        result = engine::json::dump(*value);
+        return result.c_str();
+    });
+}
+
+const char* ks_tool_payload_credential(const char* input, const char* host_key) {
+    return embedded::boundary<const char*>([&] {
+        ks::check(input && host_key, "Invalid tool payload");
+        const auto value = engine::json::parse(input);
+        ks::check(bool(value), "Invalid tool payload");
+        const auto* field = value->find(host_key);
+        const auto* credential = field ? std::get_if<ks::S>(&field->data) : nullptr;
+        ks::check(credential && !credential->contains('\0'), "Missing tool credential");
+        thread_local ks::S result;
+        result = *credential;
+        return result.c_str();
+    });
+}
+
+int ks_tool_payload_equal(const char* left, const char* right) {
+    return embedded::boundary<int>([&] {
+        ks::check(left && right, "Invalid tool payload");
+        const auto a = engine::json::parse(left);
+        const auto b = engine::json::parse(right);
+        ks::check(a && b, "Invalid tool payload");
+        return int(ks::same_json_value(*a, *b));
+    });
+}
+
 const char* ks_foundation_request_json(const char* input, const char* host_key) {
     return embedded::boundary<const char*>([&] {
         ks::check(input && host_key, "Invalid Foundation request");

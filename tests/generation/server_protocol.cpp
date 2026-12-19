@@ -3041,6 +3041,27 @@ int main(int argc, char** argv) {
         rejects([&] { call_with(typed_items,R"([1,"two"])"); });
         check(call_with(typed_items,"42").at(0).at("arguments") == R"({"x":42})",
               "items does not constrain a converted integer");
+
+        const auto bound = prepare(R"({"type":"object","properties":{"x":{"minimum":2,"maximum":3}},
+                                       "anyOf":[{"properties":{"x":{"type":"number"}}}]})");
+        check(call_with(bound,"2.5").at(0).at("arguments") == R"({"x":2.5E0})",
+              "untyped bounds apply to a converted number");
+        rejects([&] { call_with(bound,"1"); });
+        rejects([&] { call_with(bound,"4"); });
+        const auto map = prepare(R"({"type":"object","properties":{"x":{"required":["a"],"additionalProperties":{"type":"integer"}}},
+                                     "anyOf":[{"properties":{"x":{"type":"object"}}}]})");
+        check(call_with(map,R"({"a":3})").at(0).at("arguments") == R"({"x":{"a":3}})",
+              "untyped object assertions apply to a converted object");
+        rejects([&] { call_with(map,"{}"); });
+        rejects([&] { call_with(map,R"({"a":"x"})"); });
+
+        const auto distinct = prepare(R"({"type":"object","properties":{"café":{"type":"integer"},"cafe\u0301":{"type":"string"}},
+                                          "required":["café","cafe\u0301"],"additionalProperties":false})");
+        const auto distinct_call = distinct.calls("<tool_call><function=f><parameter=café>3</parameter>"
+                                                 "<parameter=cafe\u0301>text</parameter></function></tool_call>");
+        const auto args = j::parse(distinct_call.at(0).at("arguments").as_string());
+        check(args.as_object().size() == 2 && args.at("café") == 3 && args.at("cafe\u0301") == "text",
+              "raw schema validates byte-distinct Unicode properties");
     }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);

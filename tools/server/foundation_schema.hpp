@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 
 namespace ks {
 // Translate the finite local references emitted by GenerationSchema. Values in
@@ -281,6 +284,28 @@ inline void project_foundation_siblings(engine::json::Value::Object& object, boo
     }
 }
 
+#ifdef __APPLE__
+inline S foundation_property_identity(const S& name) {
+    if (std::ranges::all_of(name, [](unsigned char byte) { return byte < 128; })) return name;
+    const auto source = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(name.data()),
+                                                name.size(), kCFStringEncodingUTF8, false);
+    check(source, "Invalid Foundation property name");
+    const auto normalized = CFStringCreateMutableCopy(nullptr, 0, source);
+    CFRelease(source);
+    check(normalized, "Cannot normalize Foundation property name");
+    CFStringNormalize(normalized, kCFStringNormalizationFormC);
+    const auto count = CFStringGetLength(normalized);
+    S result(CFStringGetMaximumSizeForEncoding(count, kCFStringEncodingUTF8), '\0');
+    CFIndex written = 0;
+    const auto read = CFStringGetBytes(normalized, CFRangeMake(0, count), kCFStringEncodingUTF8, 0, false,
+                                       reinterpret_cast<UInt8*>(result.data()), result.size(), &written);
+    CFRelease(normalized);
+    check(read == count, "Cannot normalize Foundation property name");
+    result.resize(written);
+    return result;
+}
+#endif
+
 // Keep only SDK-representable constraints in the Foundation copy. The native
 // declaration remains authoritative for enums, literals and numeric bounds.
 inline void project_foundation_schema(engine::json::Value& value, size_t& serial, bool& needs_inline) {
@@ -340,10 +365,9 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
             for (auto& [key, child] : shape) object->try_emplace(key, std::move(child));
         }
     }
-    if (!object->contains("type") && !object->contains("anyOf") && !object->contains("const") &&
-        (object->contains("items") || object->contains("minItems") || object->contains("maxItems"))) {
-        // These keywords only constrain arrays in the source schema. Keep the other
-        // JSON kinds in the SDK shape, with the original required for validation.
+    if (!object->contains("type") && !object->contains("anyOf") && !object->contains("const")) {
+        // Native assertions apply by actual value kind. Keep each kind and
+        // project the assertions that apply to it into the corresponding branch.
         Json::Array kinds;
         for (std::string_view name : {"array", "string", "number", "boolean", "null", "object"}) {
             kinds.emplace_back(S(name));
@@ -374,19 +398,29 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
         }
     }
 
-    auto type = object->find("type");
-    if (type == object->end() && object->contains("properties") && !object->contains("anyOf") &&
-        !object->contains("const")) {
-        type = object->emplace("type", Json(S("object"))).first;
-        needs_inline = true;
+    const auto* name = declared_name;
+#ifdef __APPLE__
+    if (auto fields = object->find("properties"); fields != object->end()) {
+        // Swift's String keys use canonical equivalence. Pick a stable SDK
+        // representative and require the byte-exact source for native use.
+        auto& properties = std::get<Json::Object>(fields->second.data);
+        std::set<S> names;
+        for (auto field = properties.begin(); field != properties.end();) {
+            if (names.insert(foundation_property_identity(field->first)).second) {
+                ++field;
+            } else {
+                field = properties.erase(field);
+                needs_inline = true;
+            }
+        }
     }
-    const auto* name = type == object->end() ? nullptr : std::get_if<S>(&type->second.data);
+#endif
     const bool is_object = name && *name == "object";
     if (is_object) {
         const auto extra = object->find("additionalProperties");
         const auto* flag = extra == object->end() ? nullptr : std::get_if<bool>(&extra->second.data);
         const auto* rule = extra == object->end() ? nullptr : std::get_if<Json::Object>(&extra->second.data);
-        if (extra == object->end() || (flag && *flag) || (rule && rule->empty())) {
+        if (extra == object->end() || (flag && *flag)) {
             // The SDK encodes an open object as closed. The narrower SDK shape
             // is suitable only when native validation still sees the source.
             object->insert_or_assign("additionalProperties", Json(false));
@@ -414,9 +448,7 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
             needs_inline |= count != names->size();
         }
     } else if (name && *name == "array") {
-        const auto items = object->find("items");
-        const auto* rule = items == object->end() ? nullptr : std::get_if<Json::Object>(&items->second.data);
-        if (items == object->end() || (rule && rule->empty())) {
+        if (!object->contains("items")) {
             // GenerationSchema needs an item shape even for an unrestricted array.
             object->insert_or_assign("items", Json(Json::Object{{"type", Json(S("null"))}}));
             needs_inline = true;

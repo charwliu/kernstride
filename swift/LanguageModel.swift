@@ -14,7 +14,7 @@ public struct KernstrideLanguageModel: LanguageModel {
     public let namedTools: Bool
     public let runtime: KernstrideRuntime
     public let ledger: KernstrideToolLedger?
-    fileprivate let toolHistory = ToolHistory()
+    let toolHistory = ToolHistory()
     fileprivate let inlineToolSchemas: [String: Data]
     /// Build an SDK-compatible projection with unique definition names.
     /// When a constraint cannot be represented by the SDK, pass the same
@@ -64,6 +64,8 @@ actor ToolHistory {
         let name: String, arguments: String, projected: String
     }
     private var calls: [String: Entry] = [:]
+    private var inFlight = Set<UUID>()
+    private var pruningRequest: UUID?
 
     static func arguments(_ json: String) throws -> String {
         guard !json.utf8.contains(0), let raw = ks_tool_history_json(json, KernstrideToolLedger.field) else {
@@ -80,14 +82,27 @@ actor ToolHistory {
     func replay(id: String, name: String, arguments: String) throws -> String {
         let projected = try Self.arguments(arguments)
         guard let entry = calls[id] else { return projected }
-        guard entry.name == name, entry.projected == projected else {
+        guard entry.name.utf8.elementsEqual(name.utf8), entry.projected.utf8.elementsEqual(projected.utf8) else {
             throw InferenceError("Modified tool history arguments")
         }
         return entry.arguments
     }
 
-    func retain(_ ids: Set<String>) {
-        calls = calls.filter { ids.contains($0.key) }
+    func beginRequest() -> UUID {
+        let id = UUID()
+        // Overlapping requests can replay different transcript branches.
+        pruningRequest = inFlight.isEmpty ? id : nil
+        inFlight.insert(id)
+        return id
+    }
+
+    func endRequest(_ request: UUID, retaining ids: Set<String>? = nil) {
+        inFlight.remove(request)
+        guard pruningRequest == request else { return }
+        pruningRequest = nil
+        if let ids {
+            calls = calls.filter { ids.contains($0.key) }
+        }
     }
 }
 
@@ -128,7 +143,8 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         return FunctionTool(name:definition.name,description:definition.description,foundationSchema:json)
     }
 
-    static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws -> ChatRequest {
+    static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws
+        -> (body: ChatRequest, historyIDs: Set<String>) {
         guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
         var input = [ChatItem]()
         var historyIDs = Set<String>()
@@ -157,7 +173,6 @@ public struct KernstrideExecutor: LanguageModelExecutor {
             default: throw InferenceError("Unsupported transcript entry")
             }
         }
-        await model.toolHistory.retain(historyIDs)
         let tools = try request.enabledToolDefinitions.map { definition in
             try tool(definition,originalSchema:model.inlineToolSchemas[definition.name])
         }
@@ -183,15 +198,30 @@ public struct KernstrideExecutor: LanguageModelExecutor {
             }
             if mode == .disallowed { body.toolChoice = .none }
         }
-        return body
+        return (body, historyIDs)
     }
 
     public func respond(to request: LanguageModelExecutorGenerationRequest, model: Model,
                         streamingInto channel: LanguageModelExecutorGenerationChannel) async throws {
+        let history = model.ledger == nil ? model.toolHistory : nil
+        let id = await history?.beginRequest()
+        do {
+            let retained = try await stream(request, model:model, channel:channel)
+            if let id { await history?.endRequest(id, retaining:retained) }
+        } catch {
+            if let id { await history?.endRequest(id) }
+            throw error
+        }
+    }
+
+    private func stream(_ request: LanguageModelExecutorGenerationRequest, model: Model,
+                        channel: LanguageModelExecutorGenerationChannel) async throws -> Set<String>? {
+        try Task.checkCancellation()
         let allowed = Set(request.enabledToolDefinitions.map(\.name))
         let entry = request.id.uuidString
         var seen = Set<String>()
-        for try await bytes in model.runtime.events(.chat(try await Self.render(request, model:model)), session: session.uuidString) {
+        let (body, historyIDs) = try await Self.render(request, model:model)
+        for try await bytes in model.runtime.events(.chat(body), session: session.uuidString) {
             try Task.checkCancellation()
             guard let event = try JSONSerialization.jsonObject(with: bytes) as? Object else {
                 throw InferenceError("Invalid event")
@@ -225,10 +255,12 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 let o = LanguageModelExecutorGenerationChannel.Usage.Output(totalTokenCount:output,reasoningTokenCount:(usage["output_tokens_details"] as? Object)?["reasoning_tokens"] as? Int ?? 0)
                 if seen.isEmpty { await channel.send(.response(entryID:entry,action:.updateUsage(input:i,output:o))) }
                 else { await channel.send(.toolCalls(entryID:entry+"-tools",action:.updateUsage(input:i,output:o))) }
-                return
+                try Task.checkCancellation()
+                return event["type"] as? String == "response.completed" ? historyIDs.union(seen) : nil
             default: continue
             }
         }
+        try Task.checkCancellation()
         throw InferenceError("Interrupted generation")
     }
 }

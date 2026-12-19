@@ -108,6 +108,30 @@ func exactToolHistoryAndSchema() async throws {
         _ = try await history.replay(id:"exact",name:"read",arguments:#"{"n":0}"#)
         throw InferenceError("Modified tool history accepted",code:500)
     } catch let error as InferenceError where error.code == 400 {}
+    for (original, changed) in [
+        ("{\"caf\u{00e9}\":1}", "{\"cafe\u{0301}\":1}"),
+        ("{\"name\":\"caf\u{00e9}\"}", "{\"name\":\"cafe\u{0301}\"}"),
+    ] {
+        try await history.remember(id:"unicode",name:"read",arguments:original,delivered:original)
+        let projected = try GeneratedContent(json:original).jsonString
+        let saved = try await history.replay(id:"unicode",name:"read",arguments:projected)
+        guard saved.utf8.elementsEqual(original.utf8),
+              (try? await history.replay(id:"unicode",name:"read",arguments:changed)) == nil else {
+            throw InferenceError("Tool history accepted different UTF-8")
+        }
+    }
+    let first = await history.beginRequest()
+    let second = await history.beginRequest()
+    await history.endRequest(first,retaining:[])
+    await history.endRequest(second,retaining:[])
+    let afterOverlap = try await history.replay(id:"exact",name:"read",arguments:framework)
+    guard args.utf8.elementsEqual(afterOverlap.utf8) else {
+        throw InferenceError("Concurrent transcript lost exact history")
+    }
+    let completed = await history.beginRequest()
+    await history.endRequest(completed,retaining:["exact"])
+    let pruned = try await history.replay(id:"unicode",name:"read",arguments:#"{"name":"new"}"#)
+    guard pruned == #"{"name":"new"}"# else { throw InferenceError("Obsolete history was retained") }
     var request = ChatRequest(input:[.message(.user,[.text("hi")]),
                                      .callJSON(id:"exact",name:"read",arguments:args),
                                      .result(id:"exact",output:"ok")])
@@ -448,6 +472,102 @@ func foundationOriginalValidationAndArrayShape() throws {
     }
 }
 
+@available(macOS 27.2, *)
+func untypedAndUnicodeToolSchemas() throws {
+    let shapedRules = [
+        "{}", #"{"title":"Label","description":"Value","default":null,"examples":[1]}"#,
+        #"{"minimum":1,"maximum":9}"#,
+        #"{"required":["a"]}"#, #"{"additionalProperties":false}"#,
+        #"{"required":["a"],"additionalProperties":{"type":"integer"}}"#,
+        #"{"properties":{"a":{}},"required":["a"],"additionalProperties":false}"#,
+        #"{"type":"array","items":{"description":"Free text or another kind"}}"#,
+        #"{"type":"object","additionalProperties":{"description":"Any value"}}"#,
+        #"{"anyOf":[{"minimum":1},{"type":"string"}]}"#,
+        #"{"anyOf":[{"description":"Any value"},{"type":"array"}]}"#,
+        #"{"minimum":1,"items":{"type":"integer"},"additionalProperties":{"type":"string"}}"#,
+    ]
+    let objectWithDistinctKeys = #"{"type":"object","required":["café","café"],"properties":{"café":{"type":"integer"},"café":{"type":"string"}},"additionalProperties":false}"#
+    let collidingRules = [objectWithDistinctKeys,
+                          #"{"type":"array","items":"# + objectWithDistinctKeys + "}",
+                          #"{"type":"object","additionalProperties":"# + objectWithDistinctKeys + "}",
+                          #"{"anyOf":[{"type":"null"},"# + objectWithDistinctKeys + "]}"]
+    let wrapped = (shapedRules + collidingRules).map {
+        #"{"type":"object","additionalProperties":false,"properties":{"x":"# + $0 + "}}"
+    }
+    for json in wrapped + [objectWithDistinctKeys] {
+        let original = Data(json.utf8)
+        let sdk = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:original)
+        let tool = Transcript.ToolDefinition(name:"read",description:"Read",parameters:sdk)
+        var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+        request.tools = [try KernstrideExecutor.tool(tool,originalSchema:nil)]
+        do {
+            _ = try request.encode()
+            throw InferenceError("Projected schema accepted without its original",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description.contains("requires the original inline schema") else { throw error }
+        }
+
+        request.tools = [try KernstrideExecutor.tool(tool,originalSchema:original)]
+        let wire = try request.encode()
+        if json.contains("café") {
+            guard wire.range(of:Data(#""café":{"type":"integer"}"#.utf8)) != nil,
+                  wire.range(of:Data("\"cafe\u{0301}\":{\"type\":\"string\"}".utf8)) != nil
+            else { throw InferenceError("Original property keys were merged") }
+        }
+    }
+}
+
+@available(macOS 27.2, *)
+func historyCleanupAtTerminal(_ runtime: KernstrideRuntime) async throws {
+    let model = try KernstrideLanguageModel(runtime:runtime,inlineToolSchemas:["invalid":Data([0xff])])
+    let executor = try KernstrideExecutor(configuration:model.executorConfiguration)
+    let exact = #"{"count":18446744073709551615}"#
+    let framework = try GeneratedContent(json:exact).jsonString
+    try await model.toolHistory.remember(id:"exact",name:"read",arguments:exact,delivered:exact)
+    let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:
+        Data(#"{"type":"object","properties":{},"additionalProperties":false}"#.utf8))
+    let malformed = Transcript.ToolDefinition(name:"invalid",description:"Invalid inline schema",parameters:schema)
+    let transcript = Transcript(entries:[.prompt(.init(segments:[.text(.init(content:"Reply only with OK."))]))])
+    func request(_ max: Int, _ tools: [Transcript.ToolDefinition] = []) -> LanguageModelExecutorGenerationRequest {
+        .init(id:UUID(),transcript:transcript,enabledTools:tools,
+              generationOptions:.init(maximumResponseTokens:max),contextOptions:.init(),metadata:[:])
+    }
+    func retained() async throws {
+        let replay = try await model.toolHistory.replay(id:"exact",name:"read",arguments:framework)
+        guard replay.utf8.elementsEqual(exact.utf8) else { throw InferenceError("Lost exact tool history") }
+    }
+    func respond(_ limit: Int) async throws {
+        let channel = LanguageModelExecutorGenerationChannel()
+        let reader = Task {
+            for try await _ in channel {}
+        }
+        defer { reader.cancel() }
+        try await executor.respond(to:request(limit),model:model,streamingInto:channel)
+    }
+    do {
+        try await executor.respond(to:request(8,[malformed]),model:model,streamingInto:.init())
+        throw InferenceError("Invalid inline tool schema accepted")
+    } catch let e as InferenceError where e.description == "Invalid inline tool schema" {}
+    try await retained()
+
+    let cancelledRequest = request(8)
+    let cancelled = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        try await executor.respond(to:cancelledRequest,model:model,streamingInto:.init())
+    }
+    do {
+        try await cancelled.value
+        throw InferenceError("Cancelled executor request succeeded")
+    } catch is CancellationError {}
+    try await retained()
+
+    try await respond(1)
+    try await retained()
+    try await respond(48)
+    let pruned = try await model.toolHistory.replay(id:"exact",name:"read",arguments:#"{"count":1}"#)
+    guard pruned == #"{"count":1}"# else { throw InferenceError("Obsolete history survived completion") }
+}
+
 @main
 struct LocalInferenceAudit {
     static func main() async throws {
@@ -456,6 +576,7 @@ struct LocalInferenceAudit {
         try foundationDefinitionNames()
         try foundationProjectionConstraints()
         try foundationOriginalValidationAndArrayShape()
+        try untypedAndUnicodeToolSchemas()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),
@@ -514,6 +635,37 @@ struct LocalInferenceAudit {
                   try await ledger.originalPayload(name:tool.name,callID:"large",generated:generated.jsonString) == large,
                   try await ledger.historyPayload(name:tool.name,callID:"large",generated:generated.jsonString) == numbers
             else { throw InferenceError("Lost 64-bit tool arguments") }
+            let distinct = #"{"café":"second","café":1,"nested":[{"café":2,"café":"first"}]}"#
+            let exact = try ToolHistory.arguments(distinct)
+            let both = try await ledger.authorize(callID:"unicode",name:tool.name,arguments:distinct)
+            let sdkArgs = try GeneratedContent(json:both)
+            let dispatch = try await numericTool.call(arguments:sdkArgs)
+            let replay = try await ledger.historyPayload(name:tool.name,callID:"unicode",generated:sdkArgs.jsonString)
+            let resumed = try await ledger.resume(callID:"unicode",target:"tasks/v1") { _ in
+                throw InferenceError("Completed call was dispatched again")
+            }
+            guard [dispatch,replay,resumed].allSatisfy({ $0.utf8.elementsEqual(exact.utf8) }) else {
+                throw InferenceError("Lost Unicode keys during tool dispatch, replay or resume")
+            }
+            let oldArguments = #"{"a":"/sample","z":2}"#
+            let oldPayload = try await ledger.authorize(callID:"legacy-bytes",name:tool.name,arguments:oldArguments)
+            let oldKey = try KernstrideToolLedger.arguments(Data(oldPayload.utf8))[KernstrideToolLedger.field] as! String
+            let oldFile = root.appendingPathComponent(id.uuidString).appendingPathComponent(oldKey + ".json")
+            var oldRecord = try KernstrideToolLedger.arguments(Data(contentsOf:oldFile))
+            var oldBinding = oldRecord["invocation"] as! [String:Any]
+            let legacyBytes = try JSONSerialization.data(
+                withJSONObject:KernstrideToolLedger.arguments(Data(oldArguments.utf8)),options:.sortedKeys)
+            oldBinding["arguments"] = legacyBytes.base64EncodedString()
+            oldRecord["invocation"] = oldBinding
+            oldRecord.removeValue(forKey:"nativeArguments")
+            try JSONSerialization.data(withJSONObject:oldRecord).write(to:oldFile,options:.atomic)
+            let oldAgain = try await ledger.authorize(callID:"legacy-bytes",name:tool.name,arguments:oldArguments)
+            let oldProjected = try GeneratedContent(json:oldAgain)
+            guard try await numericTool.call(arguments:oldProjected) == String(decoding:legacyBytes,as:UTF8.self),
+                  try await ledger.historyPayload(name:tool.name,callID:"legacy-bytes",
+                                                  generated:oldProjected.jsonString) == oldArguments else {
+                throw InferenceError("Legacy ledger arguments failed to replay")
+            }
             let changed = try GeneratedContent(json:large.replacingOccurrences(of:"9007199254740993",with:"7"))
             guard (try? await numericTool.call(arguments:changed)) == nil,
                   (try? await ledger.resume(callID:"large",target:"tasks/v2") { _ in "other" }) == nil else {
@@ -643,6 +795,11 @@ struct LocalInferenceAudit {
         }
         let runtime = try KernstrideRuntime(executable:executable,checkpoint:args[2],
                                             context:8192,mode:args[3])
+        if ProcessInfo.processInfo.environment["KS_TEST_HISTORY_ONLY"] == "1" {
+            try await historyCleanupAtTerminal(runtime)
+            print("Foundation Models history terminal checks passed")
+            return
+        }
         var query = ChatRequest(input:[.message(.user,[.text("List the planets in order.")])])
         query.maxOutputTokens = 24
         let prepared = try runtime.prepare(.chat(query))

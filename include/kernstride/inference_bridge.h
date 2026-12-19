@@ -16,6 +16,10 @@ int ks_error_code(void);
 int ks_validate_json(const void* bytes, size_t length);
 // Copy each result before the next call on the same thread. NULL reports a bridge error.
 const char* ks_tool_history_json(const char* input, const char* host_key);
+const char* ks_tool_payload_json(const char* input, const char* host_key, const char* credential);
+const char* ks_tool_payload_credential(const char* input, const char* host_key);
+// Compare JSON values using byte-exact strings and exact decimal equality.
+int ks_tool_payload_equal(const char* left, const char* right);
 const char* ks_foundation_request_json(const char* input, const char* host_key);
 const char* ks_foundation_unique_titles_json(const char* input);
 KSModel* ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv);
