@@ -317,8 +317,10 @@ KSPrepared* ks_prepare_voice_clone(const KSModel* m, const char* text, const cha
     return ks::MediaEndpoints::prepare_speech(m, KS_SPEECH_SYNTHESIZE, text, locale, "", 1., output, {},
                                                reference ? reference : "", transcript);
 }
-KSModel*
-ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv) {
+} // extern "C"
+
+KSModel* ks::MediaEndpoints::open_model(const char* executable, const char* checkpoint, uint32_t context,
+                                         const char* mode, const char* kv, const std::function<void()>& probe) {
     using namespace ks;
     return embedded::boundary<KSModel*>([&] {
         check(checkpoint && *checkpoint, "checkpoint");
@@ -346,7 +348,7 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
                 embedded::initialize_memory();
                 auto m = std::make_unique<KSModel>();
                 m->speech = worker.string();
-                m->qwenSpeech = std::make_shared<embedded::QwenSpeech>(root, cfg, fs::canonical(executable).string());
+                m->qwenSpeech = std::make_shared<embedded::QwenSpeech>(root, cfg, fs::canonical(executable).string(), probe);
                 m->description = m->qwenSpeech->descriptor();
                 return m.release();
             }
@@ -356,17 +358,17 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
             check(mode && S(mode) == "native", "image model requires native mode and context 0");
             embedded::initialize_memory();
             const auto start = std::chrono::steady_clock::now();
-            auto files = inventory(root);
-            auto identity = sha(serialize(seal(root, files)));
-            auto verify = [root, files = std::move(files)] {
-                check(inventory(root) == files, "image artifact changed", 409);
+            auto files = inventory(root, probe);
+            auto identity = sha(serialize(seal(root, files, nullptr, probe)));
+            auto verify = [root, files = std::move(files)](const std::function<void()>& check_connection = {}) {
+                check(inventory(root, check_connection) == files, "image artifact changed", 409);
             };
             auto model =
                 engine::image::open(root,
                                     identity,
                                     verify,
                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-            verify();
+            verify(probe);
             auto desc = serialize(O{{"architecture", "Qwen-Image-2.1"},
                                     {"identity", model.identity},
                                     {"backend", "metal"},
@@ -440,6 +442,12 @@ ks_model_open(const char* executable, const char* checkpoint, uint32_t context, 
         bound = true;
         return opened;
     });
+}
+
+extern "C" {
+KSModel*
+ks_model_open(const char* executable, const char* checkpoint, uint32_t context, const char* mode, const char* kv) {
+    return ks::MediaEndpoints::open_model(executable, checkpoint, context, mode, kv, {});
 }
 const char* ks_model_descriptor(const KSModel* model) {
     return model ? model->description.c_str() : "";

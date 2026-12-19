@@ -6,6 +6,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -275,7 +276,22 @@ struct Output {
 };
 void atomic(const P&, const S&, bool replace = true);
 S sha(const S&);
-S hash_file(const P&);
+S hash_file(const P&, const std::function<void()>& probe = {});
+
+// Only the caller waiting for this lock observes its own connection. A shared
+// loader already holding the lock remains responsible for its publication.
+inline std::unique_lock<std::timed_mutex> lock_model(std::timed_mutex& mutex, const std::function<void()>& probe) {
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!probe) {
+        lock.lock();
+    } else {
+        do {
+            probe();
+        } while (!lock.try_lock_for(std::chrono::milliseconds(20)));
+        probe();
+    }
+    return lock;
+}
 bool has_registration(const S& name);
 O registered_model(const S& name);
 O models();

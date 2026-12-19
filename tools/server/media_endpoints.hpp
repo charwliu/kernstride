@@ -17,7 +17,7 @@ struct MediaEndpoints {
     struct Entry {
         S architecture;
         P path;
-        std::mutex mutex;
+        std::timed_mutex mutex;
         ModelPtr model;
         std::atomic<bool> loaded{false};
     };
@@ -49,22 +49,28 @@ struct MediaEndpoints {
             load(name);
         }
     }
-    ModelPtr load(const S& name) {
+    static KSModel* open_model(const char*, const char*, uint32_t, const char*, const char*, const std::function<void()>&);
+    ModelPtr load(const S& name, const std::function<void()>& probe = {}) try {
         auto& e = registry.at(name);
-        std::lock_guard guard(e.mutex);
+        auto guard = lock_model(e.mutex, probe);
         if (!e.model) {
             ModelPtr m(checked(e.architecture == "system"
                                    ? ks_speech_open(opt.exe.c_str())
-                                   : ks_model_open(opt.exe.c_str(), e.path.c_str(), 0, "native", "bf16")),
+                                   : open_model(opt.exe.c_str(), e.path.c_str(), 0, "native", "bf16", probe)),
                        ks_model_close);
             if (e.architecture != "system") {
                 check(str(j::parse(ks_model_descriptor(m.get())).at("architecture")) == e.architecture,
                       "media architecture");
             }
+            if (probe) probe();
             e.model = std::move(m);
             e.loaded = true;
         }
         return e.model;
+    }
+    catch (...) {
+        if (probe) probe();
+        throw;
     }
     static O locked_status(const Entry& e) {
         return O{{"architecture", e.architecture}, {"loaded", bool(e.model)}, {"busy", e.model.use_count() > 1}};
@@ -436,7 +442,7 @@ struct MediaEndpoints {
             check(field(body, "response_format", "json") == "json", "response_format");
             auto input = save(field(body, "file"), "audio", "file");
             resolve();
-            auto selected = load(id);
+            auto selected = load(id, transfer.connected);
             auto result = run(prepare_speech(selected.get(), KS_SPEECH_RECOGNIZE, input.c_str(), locale.c_str(),
                                              nullptr, 1, nullptr, transfer.connected), transfer);
             return {"application/json", serialize(O{{"text", result.at("text")}})};
@@ -466,7 +472,7 @@ struct MediaEndpoints {
             check(system || speed == 1, "speed");
             const auto* destination = transfer.stream ? nullptr : output.c_str();
             check(reference.empty() || !system, "reference_audio");
-            auto selected = load(id);
+            auto selected = load(id, transfer.connected);
             auto terminal = run(prepare_speech(selected.get(), KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(),
                                                voice.c_str(), speed, destination, transfer.connected,
                                                reference.empty() ? nullptr : reference.c_str(), transcript.c_str()),
@@ -541,7 +547,7 @@ struct MediaEndpoints {
             r.image_count = filenames.size();
         }
         resolve();
-        auto selected = load(id);
+        auto selected = load(id, transfer.connected);
         auto* prepared = prepare_image(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, r, transfer.connected);
         if (!prepared && edit && !body.at("image").is_array() && ks_error_code() == 400 &&
             std::string_view(ks_error_message()) == "image[0]") {

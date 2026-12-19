@@ -19,13 +19,15 @@ S sha(const S& s) {
     return hex(b);
 }
 
-S hash_file(const P& p) {
+S hash_file(const P& p, const std::function<void()>& probe) {
+    if (probe) probe();
     std::ifstream f(p, std::ios::binary);
     std::vector<char> b(1024 * 1024);
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     while (f) {
         f.read(b.data(), static_cast<uint32_t>(b.size()));
+        if (probe) probe();
         CC_SHA256_Update(&ctx, b.data(), static_cast<CC_LONG>(f.gcount()));
     }
     check(f.eof(), "file hash");

@@ -1302,7 +1302,13 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     // Validate every part before registry access. Probing and grid selection require the resolved model.
     if (resolve) {
         control.check_service();
-        profile = resolve(model, sources.empty() ? S{} : sources.front().second.path);
+        try {
+            profile = resolve(model, sources.empty() ? S{} : sources.front().second.path);
+        }
+        catch (...) {
+            control.check_service();
+            throw;
+        }
         control.check_service();
     }
     if (!sources.empty()) {

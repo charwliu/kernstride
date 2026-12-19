@@ -134,7 +134,7 @@ struct SpeechPlan {
             } else {
                 voice = qwen->options.voice(voice);
             }
-            qwen->verify();
+            qwen->verify(connected);
             request["model"] = qwen->root.string();
             request["language"] = qwen->options.language(locale);
         } else {

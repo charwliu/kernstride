@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -28,8 +29,9 @@ inline std::vector<std::string> artifact_directories(bool image) {
 }
 
 // Use lexical names in the manifest. HF snapshots may symlink into a blob store.
-inline ArtifactFiles artifact_inventory(const std::filesystem::path& root) {
+inline ArtifactFiles artifact_inventory(const std::filesystem::path& root, const std::function<void()>& probe = {}) {
     namespace fs = std::filesystem;
+    if (probe) probe();
     ArtifactFiles files;
     auto add = [&](const fs::path& p, std::string name) {
         struct stat st{};
@@ -54,6 +56,7 @@ inline ArtifactFiles artifact_inventory(const std::filesystem::path& root) {
                 continue;
             }
             for (auto& f : fs::directory_iterator(root / dir)) {
+                if (probe) probe();
                 if (is_model_artifact(f.path()) && f.is_regular_file()) {
                     add(f.path(), f.path().lexically_relative(root).string());
                 }

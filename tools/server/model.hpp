@@ -27,21 +27,25 @@ inline bool canonical_checkpoint(const P& root) {
     return resolved && fs::canonical(*resolved, ec) == root && !ec;
 }
 
-inline Files inventory(const P& root) {
+inline Files inventory(const P& root, const std::function<void()>& probe = {}) {
     try {
-        return engine::cli::artifact_inventory(root);
+        return engine::cli::artifact_inventory(root, probe);
+    }
+    catch (const Error&) {
+        throw;
     }
     catch (const std::runtime_error& e) {
         throw Error(e.what(), 503);
     }
 }
-inline O seal(const P& root, const Files& files, const O* expected = nullptr) {
+inline O seal(const P& root, const Files& files, const O* expected = nullptr,
+              const std::function<void()>& probe = {}) {
     A main, draft;
     for (auto& [name, stamp] : files) {
         auto file = fs::is_directory(root) ? root / name : root;
         const bool external = name.starts_with("dflash2/");
         auto& list = external ? draft : main;
-        list.emplace_back(A{name, stamp.at(0), hash_file(file)});
+        list.emplace_back(A{name, stamp.at(0), hash_file(file, probe)});
         if (expected) {
             auto& known = expected->at(external ? "draft" : "files").as_array();
             if (known.size() < list.size() || known[list.size() - 1] != list.back()) {
@@ -49,7 +53,7 @@ inline O seal(const P& root, const Files& files, const O* expected = nullptr) {
             }
         }
     }
-    check(inventory(root) == files, "artifact changed", 503);
+    check(inventory(root, probe) == files, "artifact changed", 503);
     return {{"files", main},
             {"draft", draft},
             {"draft_root", draft.empty() ? S{} : fs::canonical(root / "dflash2").string()}};
@@ -225,30 +229,30 @@ struct Model {
             }
         }
     }
-    bool unchanged() const {
+    bool unchanged(const std::function<void()>& probe = {}) const {
         P root = field(entry, "path");
         auto& manifest = entry.at("manifest");
-        return canonical_checkpoint(root) && inventory(root) == files &&
+        return canonical_checkpoint(root) && inventory(root, probe) == files &&
                (manifest.at("draft").as_array().empty() ||
                 fs::canonical(root / "dflash2").string() == str(manifest.at("draft_root")));
     }
-    static std::shared_ptr<const Model> resolve(const O& m) {
-        static std::mutex mutex;
+    static std::shared_ptr<const Model> resolve(const O& m, const std::function<void()>& probe = {}) {
+        static std::timed_mutex mutex;
         // Slots and in-flight requests own descriptors. Do not keep stopped models alive.
         static std::vector<std::weak_ptr<const Model>> descriptors;
-        std::lock_guard guard(mutex);
+        auto guard = lock_model(mutex, probe);
         P root = field(m, "path");
         std::erase_if(descriptors, [](const auto& ref) { return ref.expired(); });
         for (const auto& ref : descriptors) {
-            if (auto current = ref.lock(); current && current->entry == m && current->unchanged()) {
+            if (auto current = ref.lock(); current && current->entry == m && current->unchanged(probe)) {
                 return current;
             }
         }
-        auto files = inventory(root);
+        auto files = inventory(root, probe);
         check(m.contains("manifest"), "missing artifact identity, re-register model", 503);
         auto& manifest = m.at("manifest").as_object();
         // Verify the snapshot before parsing expert planes or estimating admission costs.
-        if (seal(root, files, &manifest) != manifest) {
+        if (seal(root, files, &manifest, probe) != manifest) {
             throw Error("artifact identity", 503, "invalid_registration");
         }
         check(opt.mode != "dflash2" || !manifest.at("draft").as_array().empty(), "missing DFlash2");
@@ -294,16 +298,19 @@ struct Model {
                   effective_ram_bytes() + sizeof(engine::runtime::WorkerMemory::Header) <= maximum - bytes,
               "memory budget",
               503);
+        if (probe) probe();
         auto description = describe(root);
         if (!matches_descriptor(m, description)) {
             throw Error("model descriptor", 503, "invalid_registration");
         }
         check(opt.mode != "mtp" || description.at("mtp").as_bool(), "MTP unavailable");
         check(opt.mode != "dflash2" || description.at("dflash2_backend").as_bool(), "DFlash2 unavailable");
+        if (probe) probe();
         auto tokenizer = engine::QwenTokenizer::load(root);
-        check(bool(tokenizer) && files == inventory(root), "tokenizer identity", 503);
+        check(bool(tokenizer) && files == inventory(root, probe), "tokenizer identity", 503);
         auto current = std::make_shared<Model>(
             Model{m, files, std::move(*tokenizer), bytes, host, state, sha(serialize(A{manifest, engine_identity()}))});
+        if (probe) probe();
         descriptors.push_back(current);
         return current;
     }

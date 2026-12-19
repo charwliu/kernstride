@@ -465,9 +465,9 @@ struct QwenSpeech {
         check_transformer(decoder, engine::gpu::speech_decoder, "silu");
     }
 
-    QwenSpeech(P model, const O& config, S binary) :
+    QwenSpeech(P model, const O& config, S binary, const std::function<void()>& probe = {}) :
         root(fs::canonical(model)), codec(root / "speech_tokenizer"), executable(std::move(binary)),
-        mainFiles(inventory(root)), codecFiles(inventory(codec)), base(is_base(config)),
+        mainFiles(inventory(root, probe)), codecFiles(inventory(codec, probe)), base(is_base(config)),
         options(talker_config(config), base) {
         require_value(config, "model_type", "qwen3_tts");
         require_value(config, "tts_model_size", "1b7");
@@ -526,14 +526,28 @@ struct QwenSpeech {
         }
         deviceBytes += (512ULL + 256ULL) << 20;
         // Hash the two independent bundles concurrently, preserving manifest order.
-        auto codecSeal = std::async(std::launch::async, [this] { return seal(codec, codecFiles); });
-        auto mainSeal = seal(root, mainFiles);
-        identity = sha(serialize(A{std::move(mainSeal), codecSeal.get()}));
+        // Only the request thread probes the connection. Interrupt the sibling
+        // before joining it on cancellation or a failed main manifest.
+        std::atomic<bool> stop{false};
+        auto codecSeal = std::async(std::launch::async, [&] {
+            return seal(codec, codecFiles, nullptr, [&] {
+                if (stop.load()) throw Error("cancelled", 499, "cancelled");
+            });
+        });
+        try {
+            auto mainSeal = seal(root, mainFiles, nullptr, probe);
+            while (probe && codecSeal.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) probe();
+            identity = sha(serialize(A{std::move(mainSeal), codecSeal.get()}));
+        }
+        catch (...) {
+            stop = true;
+            throw;
+        }
         check(config_object(root / "config.json") == config, "Qwen3-TTS config changed", 409);
-        verify();
+        verify(probe);
     }
-    void verify() const {
-        check(inventory(root) == mainFiles && inventory(codec) == codecFiles, "Qwen3-TTS snapshot changed", 409);
+    void verify(const std::function<void()>& probe = {}) const {
+        check(inventory(root, probe) == mainFiles && inventory(codec, probe) == codecFiles, "Qwen3-TTS snapshot changed", 409);
     }
     S descriptor() const {
         return serialize(O{{"architecture", "Qwen3-TTS"},

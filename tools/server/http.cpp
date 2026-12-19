@@ -1067,7 +1067,7 @@ namespace {
             std::shared_ptr<const Model> descriptor;
             auto resolve = [&](const S& name, const S& first_media) {
                 // A failed vision probe cannot distinguish a damaged snapshot from a text-only model.
-                descriptor = Model::resolve(registration_for_load(name));
+                descriptor = Model::resolve(registration_for_load(name), connected);
                 return request_profile(descriptor->entry, first_media);
             };
             MediaControl probe;

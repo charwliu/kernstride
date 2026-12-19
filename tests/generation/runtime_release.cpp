@@ -1036,6 +1036,87 @@ static int speech_worker(const S& scenario) {
     return scenario == "exit" ? 1 : 0;
 }
 
+static void model_load_boundaries() {
+    using namespace std::chrono_literals;
+    Temp tmp;
+    auto file = tmp.path / "model.safetensors";
+    atomic(file, S(4 << 20, 'x'));
+    auto cancel = [] { throw Error("disconnected", 499, "cancelled"); };
+    auto files = inventory(tmp.path);
+    unsigned checks = 0;
+    expect_error(499, "cancelled", [&] {
+        inventory(tmp.path, [&] { if (++checks == 2) cancel(); });
+    });
+    checks = 0;
+    expect_error(499, "cancelled", [&] {
+        hash_file(file, [&] { if (++checks == 3) cancel(); });
+    });
+    auto manifest = seal(tmp.path, files);
+    check(manifest == seal(tmp.path, files, &manifest, [] {}), "probe changed checkpoint identity");
+
+    // Keep the owner inside the global descriptor lock until the waiter has left.
+    std::binary_semaphore held{0}, release{0};
+    auto owner = std::async(std::launch::async, [&] {
+        unsigned calls = 0;
+        expect_error(499, "cancelled", [&] {
+            Model::resolve({{"path", tmp.path.string()}}, [&] {
+                if (++calls == 2) {
+                    held.release();
+                    check(release.try_acquire_for(3s), "descriptor owner stuck");
+                    cancel();
+                }
+            });
+        });
+    });
+    check(held.try_acquire_for(2s), "descriptor lock not acquired");
+    auto wait = [&](auto load, auto unlock) {
+        auto waiter = std::async(std::launch::async, [&] {
+            unsigned calls = 0;
+            expect_error(499, "cancelled", [&] { load([&] { if (++calls >= 2) cancel(); }); });
+        });
+        const bool exited = waiter.wait_for(1s) == std::future_status::ready;
+        unlock(); // A failing regression must not block the future destructor.
+        check(exited, "disconnect waited for model lock");
+        waiter.get();
+    };
+    wait([&](auto probe) { Model::resolve({}, probe); }, [&] { release.release(); });
+    owner.get();
+
+    MediaEndpoints media;
+    auto& entry = media.registry["fixture"];
+    entry.architecture = "Qwen-Image-2.1";
+    entry.path = tmp.path;
+    for (bool warm : {false, true}) {
+        if (warm) entry.model = std::make_shared<KSModel>();
+        auto original = entry.model;
+        std::unique_lock guard(entry.mutex);
+        wait([&](auto probe) { media.load("fixture", probe); }, [&] { guard.unlock(); });
+        check(entry.model == original, "waiter changed shared model");
+        if (warm) check(media.load("fixture") == original, "warm model lost");
+    }
+    entry.model.reset();
+    // A broken checkpoint must not hide a disconnect during the failing open.
+    checks = 0;
+    expect_error(499, "cancelled", [&] {
+        media.load("fixture", [&] { if (++checks >= 3) cancel(); });
+    });
+    check(!entry.loaded && !entry.model, "published failed load");
+    expect_error(400, "invalid_request", [&] { media.load("fixture"); });
+
+    for (bool connected : {false, true}) {
+        MediaControl control;
+        bool resolved = false;
+        control.cancelled = [&] { return !connected && resolved; };
+        expect_error(connected ? 503 : 499, connected ? "invalid_registration" : "cancelled", [&] {
+            Request r({{"model", "fixture"}, {"input", "hi"}}, false, false, {}, control,
+                      [&](const S&, const S&) -> image_grid::VisionProfile {
+                          resolved = true;
+                          throw Error("snapshot", 503, "invalid_registration");
+                      });
+        });
+    }
+}
+
 static void http_delivery_boundaries() {
     using namespace std::chrono_literals;
     for (bool chat : {false, true}) {
@@ -1301,6 +1382,19 @@ static void speech_boundaries() {
 // Keep the real header and offsets but use a sparse payload. Opening a bad
 // snapshot must fail on the schema before hashing or running any weights.
 static void speech_snapshot_checks(const P& root) {
+    MediaEndpoints media;
+    auto& entry = media.registry["voice"];
+    entry.path = root;
+    entry.architecture = "Qwen3-TTS";
+    const auto caller = std::this_thread::get_id();
+    unsigned checks = 0;
+    expect_error(499, "cancelled", [&] {
+        media.load("voice", [&] {
+            check(std::this_thread::get_id() == caller, "connection probed from codec thread");
+            if (++checks >= 256) throw Error("disconnected", 499, "cancelled");
+        });
+    });
+    check(!entry.loaded && !entry.model, "published interrupted speech manifest");
     Temp tmp;
     for (const auto& file : fs::directory_iterator(fs::absolute(root))) {
         const auto name = file.path().filename();
@@ -2803,6 +2897,7 @@ int main(int argc, char** argv) try {
     check(acquired.try_acquire_for(2s), "local device turn not released");
     contender.join();
     check(!held(), "outer turn not released");
+    model_load_boundaries();
     http_delivery_boundaries();
     client_boundaries();
     speech_boundaries();
