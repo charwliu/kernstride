@@ -978,6 +978,33 @@ class VisualReferenceTests(unittest.TestCase):
                 np.testing.assert_array_equal(plane[y-sy+1:y+sy, x-sx+1:x+sx], expected)
                 self.assertEqual(np.count_nonzero(plane), 64//(sx*sy))
 
+    def test_prores_transforms_source_rgb_before_white_compositing(self):
+        from PIL import Image, ImageCms
+        stream = dict(width=3, height=1, source_formats={2: ("yuva444p12le",), 5: ("yuva444p12le",)})
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {i: Path(tmp) / f"{i}.png" for i in (2, 5)}
+            for index, path in paths.items():
+                image = Image.new("RGBA", (3, 1))
+                image.putdata([(10, 20, 30, 0), (index, 20, 30, 128), (40, 50, 60, 255)])
+                image.save(path)
+
+            def transform(image, offset):
+                self.assertEqual(image.mode, "RGB")
+                return image.point(lambda x: x+offset)
+
+            with (patch.object(audit, "source_pngs", return_value=paths),
+                  patch.object(ImageCms, "applyTransform", side_effect=transform)):
+                # Repeated source 5 has a different ICC transform at its
+                # second presentation. The white backing stays white.
+                frames = audit.prores_srgb(None, stream, [5, 2, 5], [10, 20, 30])
+                for rgb, red, offset in zip(frames, [135, 138, 145], [10, 20, 30], strict=True):
+                    np.testing.assert_array_equal(rgb[0, 0], [255]*3)
+                    self.assertEqual(rgb[0, 1, 0], red)
+                    np.testing.assert_array_equal(rgb[0, 2], np.array([40, 50, 60])+offset)
+                Image.new("RGB", (3, 1)).save(paths[2])
+                with self.assertRaisesRegex(ValueError, "missing ProRes alpha"):
+                    audit.prores_srgb(None, stream, [2], [10])
+
     def test_fractional_crop_interpolates_srgb_after_lookup(self):
         table = np.array([[0]*3, [255]*3, [80]*3], dtype=np.uint8)
         indexes = np.array([[0, 2, 1]])

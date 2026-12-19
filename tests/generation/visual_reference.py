@@ -268,16 +268,8 @@ def decode_sources(clip, stream, ordered, args, **kwargs):
                        stdin=data, check=True, **kwargs)
 
 
-def clip_frames(directory, count, temp):
-    """Decode each required source once, then follow the full unsampled movie clock."""
-    clip = directory / "clip.mp4"
-    from PIL import Image
-    stream, (sources, _, _) = probe_data(clip, check_rasters=True)
-    geometry = display_geometry(stream)
-    require(min(geometry[0]) > 0, "empty display raster")
-    coded = stream["width"], stream["height"]
-    transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
-    require(len(sources) == count and count > 0, "wrong presentation frame count")
+def source_pngs(clip, stream, sources, temp):
+    """Decode unique coded rasters, retaining alpha and raw source indexes."""
     ordered = sorted(set(sources))
     if stream.get("changing_rasters") and stream.get("codec_name") != "png":
         # Preserve later alpha without quantizing high-depth sources through
@@ -299,6 +291,20 @@ def clip_frames(directory, count, temp):
         if folder != temp:
             for i, source in enumerate(indexes, 1):
                 (folder / f"{i}.png").rename(decoded[source])
+    return decoded
+
+
+def clip_frames(directory, count, temp):
+    """Decode each required source once, then follow the full unsampled movie clock."""
+    clip = directory / "clip.mp4"
+    from PIL import Image
+    stream, (sources, _, _) = probe_data(clip, check_rasters=True)
+    geometry = display_geometry(stream)
+    require(min(geometry[0]) > 0, "empty display raster")
+    coded = stream["width"], stream["height"]
+    transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
+    require(len(sources) == count and count > 0, "wrong presentation frame count")
+    decoded = source_pngs(clip, stream, sources, temp)
     for path in decoded.values():
         with Image.open(path) as image:
             require(image.size == coded, "wrong decoded raster")
@@ -587,9 +593,9 @@ def jpeg_420(raw, width, height, sx, sy):
     return np.concatenate((raw[:size], ((total+n//2)//n).astype(np.uint8).ravel()))
 
 
-def calibration(clip, count, temp):
+def calibration(clip, count, temp, *, probe=None):
     """Read independent YUV codes, preserving the raw source indexes."""
-    stream, (sources, _, _) = probe_data(clip, check_rasters=True)
+    stream, (sources, _, _) = probe if probe is not None else probe_data(clip, check_rasters=True)
     require(len(sources) == count, "wrong color profile count")
     width, height = stream["width"], stream["height"]
     geometry = display_geometry(stream)
@@ -690,41 +696,75 @@ def calibration(clip, count, temp):
 
 def calibrated_frames(table, planes):
     """Render calibrated samples without using pixels from the platform decoder."""
-    from PIL import Image
     for indexes, geometry in planes:
         require(geometry == planes[0][1] and indexes.shape == planes[0][0].shape, "inconsistent calibration geometry")
         require(0 <= indexes.min() and indexes.max() < len(table), "invalid calibration index")
-    size, crop, matrix = planes[0][1]
+    return display_srgb((table[indexes] for indexes, _ in planes), planes[0][1], planes[0][0].shape, len(planes))
+
+
+def display_srgb(frames, geometry, shape, count):
+    """Apply the display mapping after converting coded samples to sRGB."""
+    from PIL import Image
+    size, crop, matrix = geometry
     a, b, c, d = matrix
+    if geometry == (size, (0, 0, *size), (1, 0, 0, 1)) and shape == size[::-1]:
+        return list(frames)
     if sorted(map(abs, matrix)) == [0, 0, 1, 1] and abs(a*d-b*c) == 1:
-        return [np.asarray(display_frame(Image.fromarray(table[indexes]), geometry))
-                for indexes, geometry in planes]
+        return [np.asarray(display_frame(Image.fromarray(rgb), geometry)) for rgb in frames]
 
     # Core Graphics chooses different filters even for one 16.16 tick of
     # scale difference. Submit the exact mapping, not a rounded resize.
     width, height = size
-    rows, columns = planes[0][0].shape
+    rows, columns = shape
     left, top, w, h = map(float, crop)
     a, b, c, d = map(float, matrix)
     config = dict(width=width, height=height, columns=columns, rows=rows, left=left, top=top,
-                  cropWidth=w, cropHeight=h, a=a, b=b, c=c, d=d, count=len(planes))
-    bgra = np.empty((len(table), 4), dtype=np.uint8)
-    bgra[:, :3], bgra[:, 3] = table[:, ::-1], 255
+                  cropWidth=w, cropHeight=h, a=a, b=b, c=c, d=d, count=count)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "display.json").write_text(json.dumps(config))
-        for i, (indexes, _) in enumerate(planes):
-            bgra[indexes].tofile(root / f"{i}.bgra")
+        # Stage BGRA in bounded strips, without a second full coded raster.
+        stride = min(rows, max(1, 131072//columns))
+        bgra = np.empty((stride, columns, 4), dtype=np.uint8)
+        bgra[..., 3] = 255
+        for i, rgb in enumerate(frames):
+            with (root / f"{i}.bgra").open("wb") as output:
+                for row in range(0, rows, stride):
+                    part = rgb[row:row+stride]
+                    bgra[:len(part), :, :3] = part[..., ::-1]
+                    bgra[:len(part)].tofile(output)
         data = subprocess.check_output(["swift", Path(__file__).with_name("video_display.swift"), root], timeout=90)
-    rendered = np.frombuffer(data, np.uint8).reshape(len(planes), height, width, 4)
+    rendered = np.frombuffer(data, np.uint8).reshape(count, height, width, 4)
     return list(rendered[:, :, :, 2::-1])
+
+
+def prores_srgb(clip, stream, sources, transforms):
+    """Convert straight RGB before compositing on the sRGB white backing."""
+    from PIL import Image, ImageCms
+
+    def frames(decoded):
+        for index, transform in zip(sources, transforms, strict=True):
+            with Image.open(decoded[index]) as image:
+                require(image.size == (stream["width"], stream["height"]), "wrong decoded raster")
+                rgb = ImageCms.applyTransform(image.convert("RGB"), transform)
+                if (stream["source_formats"][index][0] or "").startswith("yuva"):
+                    require("A" in image.getbands(), "missing ProRes alpha")
+                    rgb.putalpha(image.getchannel("A"))
+                yield np.asarray(visible_rgb(rgb))
+
+    geometry = display_geometry(stream)
+    with tempfile.TemporaryDirectory() as temp:
+        decoded = source_pngs(clip, stream, sources, Path(temp))
+        return display_srgb(frames(decoded), geometry, (stream["height"], stream["width"]), len(sources))
 
 
 def video_profiles(clip, times):
     """Build source-to-sRGB transforms without reading native patch data."""
     from PIL import ImageCms
+    probe = probe_data(clip, check_rasters=True)
+    stream, (sources, _, _) = probe
     with tempfile.TemporaryDirectory() as temp:
-        ramp, pages, planes = calibration(clip, len(times), Path(temp))
+        ramp, pages, planes = calibration(clip, len(times), Path(temp), probe=probe)
         result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp, str(pages),
                                  *map(str, times)], check=True, stdout=subprocess.PIPE, timeout=90)
     profiles = result.stdout.splitlines()
@@ -738,6 +778,10 @@ def video_profiles(clip, times):
     for profile in set(profiles):
         source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
         transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
+    if stream.get("codec_name") == "prores" and any(
+            (stream["source_formats"][i][0] or "").startswith("yuva") for i in sources):
+        frames = prores_srgb(clip, stream, sources, [transforms[p] for p in profiles])
+        return [(None, rgb) for rgb in frames]
     return [(transforms[p], None) for p in profiles]
 
 

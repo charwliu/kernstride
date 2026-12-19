@@ -275,7 +275,7 @@ def trim_seconds(path, total, skip, keep):
 def check_mjpeg_ocr(base):
     import numpy as np
     from PIL import Image
-    from visual_reference import render_code, verify_codes, verify_pixels, video_profiles
+    from visual_reference import render_code
 
     codes = ["KS1", "KS2", "KS3"]
     cases = [(str(sub)*3, ext, pattern) for sub in range(3)
@@ -301,43 +301,74 @@ def check_mjpeg_ocr(base):
         folder.mkdir()
         path = folder / "clip.mp4"  # Fixed fixture name for both container formats.
         mux_jpegs(path, frames, 1, ext)
-        with tempfile.TemporaryDirectory() as tmp:
-            for frame in clip_frames(folder, 3, Path(tmp)):
-                (folder / frame.name).write_bytes(frame.read_bytes())
-        verify_codes(folder, codes)
-        verify_clip(folder, 3)
-        profiles = video_profiles(path, [0, 1000000, 2000000])
-        assert all(rgb is not None for _, rgb in profiles), folder
-        seen = {}
-        for mode in ("paired", "auto"):
-            # Each decode needs a fresh patch destination.
-            movie = folder / f"{mode}.{ext}"
-            movie.write_bytes(path.read_bytes())
-            args = [movie, "video", "0", "-1", mode]
-            plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
-            sources, times, indexes = fixture_plan(folder, 3, mode == "paired")
-            assert plan[:2] == [448, 192] and (plan[4], plan[2]) == (sources, times), movie
-            assert json.loads(run(exe, "--media-worker", "decode", *args, "28", "12").stdout) == plan
-            groups = (len(indexes)+1)//2
-            raw = np.concatenate([np.fromfile(f"{movie}.patches.{i}", dtype="<u2") for i in range(groups)])
-            patches = (raw.astype("<u4") << 16).view("<f4").reshape(groups*336, 2, 16, 16, 3)
-            actual = dict(grid=[[0, 6, 14]]*groups, slots=sources, patches=patches)
-            padded = indexes + indexes[-1:]*(len(indexes)%2)
-            verify_pixels(actual, folder, iter(padded), seen, profiles)
+        check_ocr_pixels(folder, codes, ext, check_trim=modes == "012")
 
-        if modes == "012":
-            # Skip the first sample across a format change. FFmpeg select=n
-            # would restart at zero on each frame of this particular movie.
-            trim_seconds(path, 3, 1, 2)
-            assert probe_data(path)[1][0] == [1, 2]
-            with tempfile.TemporaryDirectory() as tmp:
-                for i, frame in enumerate(clip_frames(folder, 2, Path(tmp)), 2):
-                    assert frame.read_bytes() == (folder / f"{i}.png").read_bytes()
-            # Removing swatches changes JPEG tile packing. Check the new
-            # profiles against the same native planes and pixel tolerances.
-            edited = video_profiles(path, [0, 1000000])
-            assert all(rgb is not None for _, rgb in edited)
-            verify_pixels(actual, folder, iter(padded), seen, [profiles[0], *edited])
+
+def check_prores_ocr(base):
+    from PIL import Image
+    from visual_reference import render_code
+
+    codes = ["KS1", "KS2", "KS3"]
+    for profile in (4, 5):
+        for bits in (8, 16):
+            folder = base / f"prores-{profile}-{bits}"
+            folder.mkdir()
+            for i, code in enumerate(codes):
+                # Black at alpha 4 gives 251 on white. Applying ICC to
+                # the flattened PNG instead raises the background to 252.
+                frame = Image.new("RGBA", (448, 192), "black")
+                frame.putalpha(render_code(code).convert("L").point(lambda y: max(4, 255-y)))
+                if i:
+                    frame.paste((48, 90, 156, 4), (0, 0, 64, 192))
+                frame.save(folder / f"source{i}.png")
+            run("ffmpeg", "-loglevel", "error", "-framerate", "1", "-i", folder / "source%d.png",
+                "-c:v", "prores_ks", "-profile:v", str(profile), "-alpha_bits", str(bits),
+                "-pix_fmt", "yuva444p10le", "-f", "mov", folder / "clip.mp4")
+            check_ocr_pixels(folder, codes, "mov", check_trim=True)
+
+
+def check_ocr_pixels(folder, codes, ext, check_trim=False):
+    import numpy as np
+    from visual_reference import verify_codes, verify_pixels, video_profiles
+
+    path = folder / "clip.mp4"
+    with tempfile.TemporaryDirectory() as tmp:
+        for frame in clip_frames(folder, 3, Path(tmp)):
+            (folder / frame.name).write_bytes(frame.read_bytes())
+    verify_codes(folder, codes)
+    verify_clip(folder, 3)
+    profiles = video_profiles(path, [0, 1000000, 2000000])
+    assert all(rgb is not None for _, rgb in profiles), folder
+    seen = {}
+    for mode in ("paired", "auto"):
+        # Each decode needs a fresh patch destination.
+        movie = folder / f"{mode}.{ext}"
+        movie.write_bytes(path.read_bytes())
+        args = [movie, "video", "0", "-1", mode]
+        plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+        sources, times, indexes = fixture_plan(folder, 3, mode == "paired")
+        assert plan[:2] == [448, 192] and (plan[4], plan[2]) == (sources, times), movie
+        assert json.loads(run(exe, "--media-worker", "decode", *args, "28", "12").stdout) == plan
+        groups = (len(indexes)+1)//2
+        raw = np.concatenate([np.fromfile(f"{movie}.patches.{i}", dtype="<u2") for i in range(groups)])
+        patches = (raw.astype("<u4") << 16).view("<f4").reshape(groups*336, 2, 16, 16, 3)
+        actual = dict(grid=[[0, 6, 14]]*groups, slots=sources, patches=patches)
+        padded = indexes + indexes[-1:]*(len(indexes)%2)
+        verify_pixels(actual, folder, iter(padded), seen, profiles)
+
+    if check_trim:
+        # Skip the first sample. Preserve source indexing across MJPEG
+        # format changes and ProRes color conversion before compositing.
+        trim_seconds(path, 3, 1, 2)
+        assert probe_data(path)[1][0] == [1, 2]
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, frame in enumerate(clip_frames(folder, 2, Path(tmp)), 2):
+                assert frame.read_bytes() == (folder / f"{i}.png").read_bytes()
+        # Check the edited profiles against the same native planes.
+        # Removing swatches can change JPEG tile packing.
+        edited = video_profiles(path, [0, 1000000])
+        assert all(rgb is not None for _, rgb in edited)
+        verify_pixels(actual, folder, iter(padded), seen, [profiles[0], *edited])
 
 
 def check_patch_rollback(base):
@@ -1517,6 +1548,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     check_clean_aperture(base)
     check_mjpeg_ocr(base)
+    check_prores_ocr(base)
     check_patch_rollback(base)
     check_track_display(base)
     check_changing_formats(base)
