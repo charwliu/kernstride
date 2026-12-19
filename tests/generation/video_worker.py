@@ -1,5 +1,6 @@
 """Run with a Metal build directory and ffmpeg with libx264 and libx265, NumPy and Pillow."""
 from fractions import Fraction
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -183,6 +184,115 @@ def check_color_calibration(base, aperture):
             baseline = data
         if name == "outside":
             assert np.array_equal(data, baseline)
+
+
+def gray_jpeg(luma, chroma):
+    """Constant 192x128 baseline JPEG. Only the SOF factors vary within a sampling ratio."""
+    def segment(marker, payload):
+        return struct.pack(">BBH", 255, marker, len(payload)+2) + payload
+
+    # Each block contains a zero DC difference and EOB. Both Huffman
+    # tables assign the single symbol 0 a one-bit code 0.
+    table = bytes([1]) + bytes(16)
+    quant = segment(0xdb, bytes([0]) + bytes([1])*64)
+    huffman = segment(0xc4, b"\x00"+table+b"\x10"+table)
+    components = bytes([1, luma, 0, 2, chroma, 0, 3, chroma, 0])
+    frame = segment(0xc0, struct.pack(">BHHB", 8, 128, 192, 3) + components)
+    scan = segment(0xda, bytes([3, 1, 0, 2, 0, 3, 0, 0, 63, 0]))
+    y_blocks = (luma >> 4)*(luma & 15)
+    c_blocks = (chroma >> 4)*(chroma & 15)
+    mcus = 192*128//(64*y_blocks)
+    blocks = mcus*(y_blocks+2*c_blocks)
+    assert blocks % 4 == 0
+    return b"\xff\xd8"+quant+frame+huffman+scan+bytes(blocks//4)+b"\xff\xd9"
+
+
+def mux_jpegs(path, frames, rate, container):
+    # Stream copy keeps the exact SOF and progressive scans under test.
+    data = b"".join(frames)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "mjpeg", "-framerate", str(rate),
+                    "-i", "-", "-c:v", "copy", "-f", container, path], input=data, check=True, timeout=45)
+    packets = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-i", path, "-c:v", "copy",
+                                       "-f", "mjpeg", "-"], timeout=45)
+    assert packets == data, path
+
+
+def encode_jpeg(image, subsampling, quality, progressive=False):
+    from PIL import Image, JpegImagePlugin
+
+    buf = BytesIO()
+    image.save(buf, "JPEG", quality=quality, subsampling=subsampling, progressive=progressive)
+    data = buf.getvalue()
+    with Image.open(BytesIO(data)) as decoded:
+        assert JpegImagePlugin.get_sampling(decoded) == subsampling
+        assert bool(decoded.info.get("progressive")) == progressive
+    return data
+
+
+def mjpeg_variants(base):
+    from PIL import Image
+    from visual_reference import render_code
+
+    frames = {}
+    # SOF bytes pack horizontal and vertical factors in the high/low nibble.
+    for ratio, y, c in (("420", 0x22, 0x11), ("422", 0x21, 0x11), ("422", 0x22, 0x12),
+                        ("444", 0x11, 0x11), ("444", 0x12, 0x12), ("444", 0x21, 0x21),
+                        ("440", 0x12, 0x11), ("411", 0x41, 0x11)):
+        data = gray_jpeg(y, c)
+        with Image.open(BytesIO(data)) as image:
+            assert image.getextrema() == ((128, 128),)*3
+        frames[f"{ratio}-{y:02x}-{c:02x}"] = data
+
+    source = render_code("KS1").resize((192, 128))
+    for subsampling, ratio in enumerate(("444", "422", "420")):
+        baseline = encode_jpeg(source, subsampling, 90)
+        progressive = encode_jpeg(source, subsampling, 90, progressive=True)
+        with Image.open(BytesIO(baseline)) as a, Image.open(BytesIO(progressive)) as b:
+            assert a.tobytes() == b.tobytes()
+        frames[f"{ratio}-baseline"] = baseline
+        frames[f"{ratio}-progressive"] = progressive
+
+    for name, data in frames.items():
+        for ext in ("mov", "mp4"):
+            path = base / f"mjpeg-{name}.{ext}"
+            mux_jpegs(path, [data, data], 25, ext)
+            yield path, (192, 128)
+
+
+def check_mjpeg_ocr(base):
+    import numpy as np
+    from visual_reference import render_code, verify_codes, verify_pixels, video_profiles
+
+    codes = ["KS1", "KS2", "KS3"]
+    for subsampling, ratio in enumerate(("444", "422", "420")):
+        frames = [encode_jpeg(render_code(code), subsampling, 100) for code in codes]
+        for ext in ("mov", "mp4"):
+            folder = base / f"ocr-{ratio}-{ext}"
+            folder.mkdir()
+            path = folder / "clip.mp4"  # Fixed fixture name for both container formats.
+            mux_jpegs(path, frames, 1, ext)
+            with tempfile.TemporaryDirectory() as tmp:
+                for frame in clip_frames(folder, 3, Path(tmp)):
+                    (folder / frame.name).write_bytes(frame.read_bytes())
+            verify_codes(folder, codes)
+            verify_clip(folder, 3)
+            profiles = video_profiles(path, [0, 1000000, 2000000])
+            seen = {}
+            for mode in ("paired", "auto"):
+                # Each decode needs a fresh patch destination.
+                movie = folder / f"{mode}.{ext}"
+                movie.write_bytes(path.read_bytes())
+                args = [movie, "video", "0", "-1", mode]
+                plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+                sources, times, indexes = fixture_plan(folder, 3, mode == "paired")
+                assert plan[:2] == [448, 192] and (plan[4], plan[2]) == (sources, times), movie
+                assert json.loads(run(exe, "--media-worker", "decode", *args, "28", "12").stdout) == plan
+                groups = (len(indexes)+1)//2
+                raw = np.concatenate([np.fromfile(f"{movie}.patches.{i}", dtype="<u2") for i in range(groups)])
+                patches = (raw.astype("<u4") << 16).view("<f4").reshape(groups*336, 2, 16, 16, 3)
+                actual = dict(grid=[[0, 6, 14]]*groups, slots=sources, patches=patches)
+                padded = indexes + indexes[-1:]*(len(indexes)%2)
+                verify_pixels(actual, folder, iter(padded), seen, profiles)
 
 
 def check_clean_aperture(base):
@@ -496,7 +606,7 @@ def check_clean_aperture(base):
 
     # Probe all tracks regardless of available system decoders. Compare
     # worker decoding with direct platform access on the same fixtures.
-    fixtures = []
+    fixtures = {}
     for codec, tag in (("dpx", b"dpx "), ("tiff", b"tiff"), ("h263p", b"H263"),
                        ("png", b"png "), ("mpeg1video", b"m1v ")):
         path = base / f"{codec}-probe.mov"
@@ -510,26 +620,32 @@ def check_clean_aperture(base):
         data[pos-4:pos] = b"free"
         struct.pack_into(">II", data, header+76, 176 << 16, 144 << 16)
         path.write_bytes(data)
-        fixtures.append(path)
+        fixtures[path] = (176, 144)
     for ext in ("mov", "mp4"):
         for fmt in ("420", "422", "444"):
             path = base / f"mjpeg-{fmt}.{ext}"
             run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=176x144:rate=25",
                 "-frames:v", "2", "-c:v", "mjpeg", "-pix_fmt", f"yuvj{fmt}p", path)
-            fixtures.append(path)
+            fixtures[path] = (176, 144)
+    variants = dict(mjpeg_variants(base))
+    fixtures.update(variants)
     support = run("swift", Path(__file__).with_name("video_decode_support.swift"), *fixtures).stdout.splitlines()
     for path, status in zip(fixtures, support, strict=True):
         args = [path, "video", "0", "-1", "paired"]
         plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
-        assert tuple(plan[:2]) == display_size(probe_data(path)[0]) == (176, 144), path
+        assert tuple(plan[:2]) == display_size(probe_data(path)[0]) == fixtures[path], path
         assert (plan[4], plan[2]) == probe(path, True), path
         result = subprocess.run([exe, "--media-worker", "decode", *args, "4", "4"],
                                 capture_output=True, text=True, timeout=45)
         if status == "decoded":
             assert result.returncode == 0 and json.loads(result.stdout) == plan, (path, result)
+            if path in variants:
+                # Both timestamps carry the identical JPEG packet.
+                first, second = decoded_planes(path, plan[4])
+                assert first == second, path
         else:
             assert status == "unavailable" and (result.returncode, result.stdout) == (2, "media_invalid\n"), path
-            assert not Path(f"{path}.patches.0").exists(), path
+            assert not list(path.parent.glob(f"{path.name}.patches.*")), path
 
     large = base / "large-coded.mp4"
     run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",
@@ -1166,6 +1282,7 @@ def check_edits(base):
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     check_clean_aperture(base)
+    check_mjpeg_ocr(base)
     check_track_display(base)
     check_reference_rasters(base)
     check_small_avc(base)

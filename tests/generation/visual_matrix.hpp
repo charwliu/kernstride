@@ -355,7 +355,7 @@ void visual_matrix(const char* const* argv, bool full) {
             (*image)["detail"] = "original";
         }
     }
-    O clip{{"type", "input_video"}, {"video_data", "data:video/mp4;base64," + base64(read(argv[7]), false)}};
+    O clip{{"type", "input_video"}, {"video_data", video_data(argv[7])}};
     O question{{"type", "input_text"}, {"text", "Read all visible codes in order. Return only the codes."}};
     std::vector<VisualInput> samples{{"image", {a, question}}, {"video", {clip, question}, true}};
     if (full && !long_matrix) {

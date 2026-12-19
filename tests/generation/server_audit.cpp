@@ -138,12 +138,18 @@ V post(const S& url, const S& body, long expected = 200, bool stream = false, S*
     }
     return stream ? V(reply) : j::parse(reply);
 }
+S video_data(const P& file) {
+    // The Python fixture layout uses clip.mp4 even for QuickTime samples.
+    const auto bytes = read(file);
+    const bool mov = bytes.size() >= 12 && bytes.compare(4, 8, "ftypqt  ") == 0;
+    return (mov ? "data:video/quicktime;base64," : "data:video/mp4;base64,") + base64(bytes, false);
+}
 Record ask(S sample, S origin, S feature = {}) {
-    const bool video = images && P(sample).extension() == ".mp4";
+    const bool video = images && (P(sample).extension() == ".mp4" || P(sample).extension() == ".mov");
     S url = "http://" + host + (video ? "/kernstride" : "") + "/v1/responses";
     O req{{"model", "audit"}, {"max_output_tokens", images ? video ? 22 : 12 : 36}};
     if (images) {
-        S data = (video ? "data:video/mp4;base64," : "data:image/png;base64,") + base64(read(sample), false);
+        S data = video ? video_data(sample) : "data:image/png;base64," + base64(read(sample), false);
         O media{{"type", video ? "input_video" : "input_image"}, {video ? "video_data" : "image_url", data}};
         O text{{"type", "input_text"},
                {"text",
