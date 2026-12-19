@@ -1084,16 +1084,58 @@ def prores_444_levels(blocks):
     return np.minimum(levels, 1023).astype("<u2")
 
 
+def prores_matrix_samples(samples, *, reverse=False):
+    """Convert planar YUV triples in one batch, retaining the 16-bit result."""
+    source, target = ("bt709", "smpte170m") if reverse else ("smpte170m", "bt709")
+    fmt = "yuv444p16le" if reverse else "yuv444p10le"
+    _, height, width = samples.shape
+    raw = subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt,
+        "-s", f"{width}x{height}", "-colorspace", source, "-i", "-", "-colorspace", target,
+        "-pix_fmt", "yuv444p16le", "-f", "rawvideo", "-"], input=samples.astype("<u2", copy=False).tobytes())
+    return np.frombuffer(raw, "<u2").reshape(samples.shape)
+
+
 def prores_709_page(levels):
     """Try a BT.601 to BT.709 conversion without truncating its output."""
-    raw = subprocess.check_output([
-        "ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv444p10le",
-        "-s", "448x192", "-colorspace", "smpte170m", "-i", "-", "-colorspace", "bt709",
-        "-pix_fmt", "yuv444p16le", "-f", "rawvideo", "-"], input=prores_bytes(levels, 1))
-    return prores_tiles(np.frombuffer(raw, "<u2"), 1)
+    samples = np.frombuffer(prores_bytes(levels, 1), "<u2").reshape(3, 192, 448)
+    return prores_tiles(prores_matrix_samples(samples).ravel(), 1)
 
 
-def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None, wide=False):
+def prores_709_fits(blocks):
+    """Recover a pair of colors on the input grid before matrix conversion."""
+    cells = blocks.reshape(3, -1, 64).astype(np.int32)
+    patterns = prores_patterns()
+    scores = cells @ patterns.T
+    # A matrix mixes the planes, so use one pattern for all three.
+    pattern = patterns[np.argmax((scores**2).sum(axis=0), axis=1)]
+    # Each phase contains 32 samples. Scale their 12-bit averages by 16.
+    sums = (cells*(pattern > 0)).sum(axis=2)
+    targets = np.stack((sums, cells.sum(axis=2)-sums), axis=2).reshape(3, 1, -1)/2
+    inverse = prores_matrix_samples(np.rint(targets), reverse=True)
+    centers = (inverse.astype(np.int32)+32)//64
+    # Near the RGB gamut boundary clipping can shift the inverse by three
+    # codes. Rank the local input triples by their forward conversion error.
+    offsets = (np.indices((7, 7, 7), dtype=np.int32)-3).reshape(3, -1, 1)
+    converted = prores_matrix_samples((centers+offsets).clip(0, 1023))
+    cost = np.sum((converted-targets)**2, axis=0)
+    columns = np.arange(cost.shape[1])
+    # Near clipping several inputs can yield almost identical colors.
+    # Hold one phase fixed while retrying the other, bounding the page
+    # count to 11 instead of taking the Cartesian product.
+    for rank in range(6):
+        index = cost.argmin(axis=0)
+        pair = converted[:, index, columns].reshape(3, -1, 2)
+        cost[index, columns] = np.inf
+        if rank == 0:
+            best = pair
+            yield np.where(pattern > 0, best[..., :1], best[..., 1:]).reshape(blocks.shape)
+        else:
+            yield np.where(pattern > 0, pair[..., :1], best[..., 1:]).reshape(blocks.shape)
+            yield np.where(pattern > 0, best[..., :1], pair[..., 1:]).reshape(blocks.shape)
+
+
+def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None, wide=False, alpha=False):
     """Keep a candidate only if all 64 decoded codes match at source precision."""
     samples = prores_input(blocks, sx)
     candidates, rows = prores_candidates(samples)
@@ -1101,7 +1143,7 @@ def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None, wid
         extra, extra_rows = prores_lt_candidates(samples, means)
         candidates += extra
         rows = np.union1d(rows, extra_rows)
-    independent = len(candidates)
+    joint = [None]*len(candidates)
     if wide:
         levels = prores_444_levels(blocks)
         # Flat chroma has no phase to recover. Different matrix inputs
@@ -1111,6 +1153,13 @@ def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None, wid
         samples = samples << 6
         candidates = tuple(page << 6 for page in (*candidates, levels))
         candidates += (prores_709_page(levels),)
+        joint.extend([alternating, alternating])
+        if alpha:
+            # With alpha, FFmpeg can feed 16-bit converted YUV to the
+            # encoder. Try the complete triple before per-plane matches.
+            fits = tuple(prores_709_fits(blocks))
+            candidates = fits+candidates
+            joint = [np.ones_like(alternating)]*len(fits)+joint
         rows = np.arange(len(blocks))
     if not len(rows):
         return prores_bytes(samples, sx)
@@ -1125,13 +1174,13 @@ def verified_prores_page(blocks, sx, codec, folder, *, lt=False, means=None, wid
                                            "-pix_fmt", "+"+decoded_fmt, "-f", "rawvideo", "-"])
         dc = list(decoded_means(ramp)) if means is not None else [None]*len(candidates)
     frames = np.frombuffer(decoded, "<u2").reshape(len(candidates), blocks.size)
-    for index, (page, frame, recovered) in enumerate(zip(candidates, frames, dc, strict=True)):
+    for page, frame, recovered, eligible in zip(candidates, frames, dc, joint, strict=True):
         verified = prores_tiles(frame, sx)
-        if index >= independent:
+        if eligible is not None:
             # A matrix conversion couples the three planes. Partial matches
             # can shift sRGB rounding even with one exact chroma block.
             matched = np.all(verified == blocks, axis=1).reshape(3, -1)
-            exact = np.tile(alternating & matched.all(axis=0), 3)[rows]
+            exact = np.tile(eligible & matched.all(axis=0), 3)[rows]
         else:
             exact = np.all(verified[rows] == blocks[rows], axis=1)
         if means is not None:
@@ -1157,7 +1206,7 @@ def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
                 data.write(prores_422_page(raw, codec, ramp.parent, lt=encoder == ("prores_aw", "1")))
                 continue
             blocks = raw.reshape(24, 56, 3, 64).transpose(2, 0, 1, 3).reshape(-1, 64)
-            data.write(verified_prores_page(blocks, sx, codec, ramp.parent, wide=wide))
+            data.write(verified_prores_page(blocks, sx, codec, ramp.parent, wide=wide, alpha=alpha))
             if alpha:
                 data.write(opaque.tobytes())
         if alpha:

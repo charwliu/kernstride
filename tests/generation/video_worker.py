@@ -356,6 +356,17 @@ def check_scaled_prores(base, codes, gray, clean):
                 fixtures.append(("prores_videotoolbox", profile, scale, patterns, opacity, False))
     for profile, level, cb in ((4, 932, 1), (5, 934, -1)):
         fixtures.append(("prores_videotoolbox", profile, 1, ((level, 0, cb, 1, 8, 4),)*3, 1023, True))
+    # Matrix conversion can clip one phase near white. Keep both signs
+    # of the tint and unequal chroma amplitudes in the alpha fixtures.
+    luma = ((939, 2, -2, -2, 8, 1), (936, 1, 4, -4, 8, 1), (940, 4, -4, -4, 2, 1))
+    chroma = ((937, 0, 1, 2, 2, 2), (939, 0, -1, 3, 2, 4), (938, 0, 0, 4, 2, 4))
+    for profile in (4, 5):
+        for opacity in (1023, 512):
+            fixtures.append(("prores_videotoolbox", profile, 4, luma, opacity, True))
+            fixtures.append(("prores_videotoolbox", profile, 4, chroma, opacity, False))
+        fixtures.append(("prores_videotoolbox", profile, 8,
+                         ((940, 0, -2, -2, 4, 4), (934, 0, 3, 3, 4, 4), (933, 0, 0, 4, 4, 2)),
+                         1023, False))
     for case, (encoder, profile, scale, patterns, opacity, constant_tint) in enumerate(fixtures):
         sx = 2 if profile < 4 else 1
         fmt = "yuv422p10le" if sx == 2 else "yuv444p10le" if opacity is None else "yuva444p10le"

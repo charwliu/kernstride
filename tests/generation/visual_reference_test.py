@@ -1414,6 +1414,61 @@ class VisualReferenceTests(unittest.TestCase):
             np.testing.assert_array_equal(tiles[offset+1], 59714)
             np.testing.assert_array_equal(tiles[offset+2], 933 << 6)
 
+    def test_prores_709_fit_uses_shared_phase_and_retries_one_color_at_a_time(self):
+        row, col = np.indices((8, 8))
+        sign = (1-2*((row//2+col//4) % 2)).ravel()
+        blocks = np.stack([3732+sign, 2048+5*sign, 2048-3*sign]).astype("<u2")
+        target = np.array([[3733, 3731], [2053, 2043], [2045, 2051]])*16
+
+        def convert(samples, *, reverse=False):
+            if reverse:
+                np.testing.assert_array_equal(samples[:, 0], target)
+                return np.array([[[0, 65535]]]*3, dtype="<u2")
+            self.assertEqual(samples.shape, (3, 343, 2))
+            self.assertEqual((samples.min(), samples.max()), (0, 1023))
+            # Put the nearest color last in input order, and the next
+            # nearest one first. Score all channels, including Cr.
+            values = np.full_like(samples, 0, dtype="<u2")
+            values[:, -1] = target
+            values[:, 0] = target
+            values[2, 0] += 1
+            return values
+
+        with patch.object(audit, "prores_matrix_samples", side_effect=convert):
+            fits = list(audit.prores_709_fits(blocks))
+        self.assertEqual(len(fits), 11)
+        np.testing.assert_array_equal(fits[0], blocks*16)
+        for proposal, phase in zip(fits[1:3], (1, -1)):
+            expected = blocks*16
+            expected[2, sign == phase] += 1
+            np.testing.assert_array_equal(proposal, expected)
+
+    def test_prores_alpha_fit_precedes_other_pages_and_requires_three_exact_planes(self):
+        raw = np.full((3*24*56, 64), 3733, dtype="<u2")
+        first = raw.copy()
+        first[-24*56, -1] -= 1
+        payload = b"".join(audit.prores_bytes(page, 1) for page in (first, raw, raw, raw))
+        fits = (np.full_like(raw, 59711), np.full_like(raw, 59716))
+        with (patch.object(audit, "prores_709_fits", return_value=fits),
+              patch.object(audit, "prores_709_page", return_value=raw),
+              patch.object(audit.subprocess, "run"),
+              patch.object(audit.subprocess, "check_output", return_value=payload)):
+            result = audit.verified_prores_page(raw, 1, [], Path("."), wide=True, alpha=True)
+        tiles = audit.prores_tiles(np.frombuffer(result, "<u2"), 1).reshape(3, -1, 64)
+        np.testing.assert_array_equal(tiles[:, 0], 59716)
+        np.testing.assert_array_equal(tiles[:, 1], 59711)
+
+    def test_prores_inverse_matrix_uses_full_precision_and_rejects_malformed_output(self):
+        values = np.arange(12, dtype="<u2").reshape(3, 1, 4)
+        with patch.object(audit.subprocess, "check_output", return_value=values.tobytes()) as convert:
+            np.testing.assert_array_equal(audit.prores_matrix_samples(values, reverse=True), values)
+        args = convert.call_args.args[0]
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "-colorspace"],
+                         ["bt709", "smpte170m"])
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "-pix_fmt"], ["yuv444p16le"]*2)
+        with patch.object(audit.subprocess, "check_output", return_value=bytes(26)), self.assertRaises(ValueError):
+            audit.prores_matrix_samples(values, reverse=True)
+
     def test_prores_709_page_preserves_color_planes_and_rejects_short_output(self):
         levels = np.repeat(np.array([933, 511, 513], dtype="<u2"), 448*192).reshape(-1, 64)
         output = np.repeat(np.array([59708, 32710, 32827], dtype="<u2"), 448*192).tobytes()
