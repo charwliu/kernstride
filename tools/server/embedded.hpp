@@ -239,6 +239,21 @@ ks::MediaEndpoints::admit(KSPrepared* p, const Transfer& transfer) {
     return media_permit(p, 60000, transfer.wait, transfer.connected, transfer.service);
 }
 
+KSPrepared* ks::MediaEndpoints::prepare_image(const KSModel* m, KSTask task, const KSImageRequest& image,
+                                               const std::function<void()>& connected) {
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    return embedded::boundary<KSPrepared*>([&] {
+        check(m && m->image, "expected image model");
+        if (connected) connected();
+        auto plan = std::make_shared<engine::image::Plan>(embedded::prepare_image(*m->image, task, image, connected));
+        if (connected) connected();
+        return new KSPrepared{nullptr, std::move(plan)};
+    });
+#else
+    return ks_prepare(m, task, nullptr, &image);
+#endif
+}
+
 KSPrepared* ks::MediaEndpoints::prepare_speech(const KSModel* m, KSTask task, const char* input, const char* locale,
                                                 const char* voice, double speed, const char* output,
                                                 const std::function<void()>& connected, const char* reference,
@@ -453,8 +468,7 @@ KSPrepared* ks_prepare(const KSModel* m, KSTask task, const char* body, const KS
 #ifdef ENGINE_HAS_METAL_PROJECTION
         if (m && m->image) {
             check(image && !body, "expected image request");
-            return new KSPrepared{
-                nullptr, std::make_shared<engine::image::Plan>(embedded::prepare_image(*m->image, task, *image))};
+            return MediaEndpoints::prepare_image(m, task, *image, {});
         }
 #endif
         check(m && m->model && body && !image && task == KS_CHAT, "expected chat request");

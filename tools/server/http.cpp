@@ -884,25 +884,36 @@ namespace {
         }
         throw Error("disconnected", 499, "cancelled");
     }
+    void check_text_deadline(AdmissionClock::time_point end) {
+        if (AdmissionClock::now() >= end) throw Error("session service timeout", 504, "service_timeout");
+    }
+    S text_frame(const Output& output, const O& data, AdmissionClock::time_point deadline) {
+        auto frame = output.r.chat ? "data: " + serialize(data) + "\n\n" : MediaEndpoints::sse(data);
+        // Failure events and usage after a committed Chat finish_reason must still go out.
+        if (!output.terminal) check_text_deadline(deadline);
+        return frame;
+    }
     void handle(Socket s, MediaEndpoints& media) {
         const auto request_id = uid("req_");
         const auto request_header = "X-Request-ID: " + request_id + "\r\n";
         timeout(s.native_handle(), 30);
         bool streaming = false, chat = false, media_stream = false;
         auto write = [&](const S& x) { send_response(s.native_handle(), x); };
+        auto deadline = AdmissionClock::time_point::max();
         auto reply = [&](O data, int status = 200) {
             auto body = serialize(data);
+            if (status == 200) check_text_deadline(deadline);
             write("HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error") + "\r\n" + request_header +
                   "Connection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                   std::to_string(body.size()) + "\r\n\r\n" + body);
         };
-        auto event = [&](O data) {
-            if (streaming) {
-                write((chat ? S{} : "event: " + field(data, "type") + "\n") + "data: " + serialize(data) + "\n\n");
-            }
-        };
         std::optional<Request> request;
         std::optional<Output> output;
+        auto event = [&](O data) {
+            if (streaming) {
+                write(output ? text_frame(*output, data, deadline) : MediaEndpoints::sse(data));
+            }
+        };
         auto fail = [&](const Error& e) {
             diagnostic(request_id, "request failed status=", e.status, " code=", e.code);
             O error{{"code", e.code},
@@ -1017,6 +1028,7 @@ namespace {
             }
             read_request(s, buffer, parser, false);
             auto connected = [fd = s.native_handle()] { check_client(fd); };
+            connected();
             if (media_request) {
                 auto input = media.parse_body(boundary, req.body());
                 if (auto stream = input.if_contains("stream")) {
@@ -1059,8 +1071,7 @@ namespace {
             };
             auto& r = request.emplace(body, chat, video, image_grid::VisionProfile{}, probe, resolve);
             const auto& model = r.model;
-            const auto prepared = descriptor->prepare(r);
-            auto deadline = AdmissionClock::time_point::max();
+            const auto prepared = descriptor->prepare(r, probe);
             for (unsigned attempt = 0;; ++attempt) {
                 bool replayable = false;
                 try {

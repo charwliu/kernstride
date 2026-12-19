@@ -348,6 +348,7 @@ struct MediaEndpoints {
         std::chrono::milliseconds wait, service;
         bool stream;
     };
+    static KSPrepared* prepare_image(const KSModel*, KSTask, const KSImageRequest&, const std::function<void()>&);
     static KSPrepared* prepare_speech(const KSModel*, KSTask, const char* input, const char* locale,
                                       const char* voice, double speed, const char* output,
                                       const std::function<void()>& connected, const char* reference = nullptr,
@@ -397,7 +398,7 @@ struct MediaEndpoints {
             }
         }
     }
-    std::pair<S, S> handle(const S& path, const O& body, const Transfer& connected) {
+    std::pair<S, S> handle(const S& path, const O& body, const Transfer& transfer) {
         Temp temp;
         auto save = [&](S encoded, S name, const S& key) {
             S data;
@@ -408,6 +409,7 @@ struct MediaEndpoints {
                 throw Error(key, e.status, e.code);
             }
             check(!data.empty(), key);
+            if (transfer.connected) transfer.connected();
             P file = temp.path / name;
             atomic(file, data);
             return file;
@@ -421,6 +423,7 @@ struct MediaEndpoints {
         auto id = field(body, "model");
         check(!id.empty(), "model");
         auto resolve = [&] {
+            if (transfer.connected) transfer.connected();
             if (!enabled(path, id)) {
                 throw Error("model", 404, "model_not_found");
             }
@@ -435,12 +438,12 @@ struct MediaEndpoints {
             resolve();
             auto selected = load(id);
             auto result = run(prepare_speech(selected.get(), KS_SPEECH_RECOGNIZE, input.c_str(), locale.c_str(),
-                                             nullptr, 1, nullptr, connected.connected), connected);
+                                             nullptr, 1, nullptr, transfer.connected), transfer);
             return {"application/json", serialize(O{{"text", result.at("text")}})};
         }
         if (path == "/v1/audio/speech") {
             keys(body, "model stream input voice speed language response_format reference_audio reference_text");
-            const auto* format = connected.stream ? "pcm" : "wav";
+            const auto* format = transfer.stream ? "pcm" : "wav";
             check(field(body, "response_format", format) == format, "response_format");
             auto text = field(body, "input"), voice = field(body, "voice");
             auto output = temp.path / "speech.wav";
@@ -461,14 +464,14 @@ struct MediaEndpoints {
             resolve();
             const bool system = registry.at(id).architecture == "system";
             check(system || speed == 1, "speed");
-            const auto* destination = connected.stream ? nullptr : output.c_str();
+            const auto* destination = transfer.stream ? nullptr : output.c_str();
             check(reference.empty() || !system, "reference_audio");
             auto selected = load(id);
             auto terminal = run(prepare_speech(selected.get(), KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(),
-                                               voice.c_str(), speed, destination, connected.connected,
+                                               voice.c_str(), speed, destination, transfer.connected,
                                                reference.empty() ? nullptr : reference.c_str(), transcript.c_str()),
-                                connected);
-            if (connected.stream) {
+                                transfer);
+            if (transfer.stream) {
                 return {"application/json", serialize(terminal)};
             }
             return {"audio/wav", read(output)};
@@ -539,12 +542,12 @@ struct MediaEndpoints {
         }
         resolve();
         auto selected = load(id);
-        auto* prepared = ks_prepare(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, nullptr, &r);
+        auto* prepared = prepare_image(selected.get(), edit ? KS_IMAGE_EDIT : KS_IMAGE_GENERATE, r, transfer.connected);
         if (!prepared && edit && !body.at("image").is_array() && ks_error_code() == 400 &&
             std::string_view(ks_error_message()) == "image[0]") {
             throw Error("image");
         }
-        auto result = run(prepared, connected);
+        auto result = run(prepared, transfer);
         return {"application/json",
                 serialize(O{{"created", time(nullptr)},
                             {"data", A{O{{"b64_json", base64(read(field(result, "png")), false)}}}}})};

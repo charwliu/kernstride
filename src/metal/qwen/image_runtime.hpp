@@ -24,7 +24,7 @@ struct Plan {
 struct Model {
     std::string identity;
     bool quantized;
-    std::function<Plan(kernstride::ImageEditingRequest, bool)> prepare;
+    std::function<Plan(kernstride::ImageEditingRequest, bool, const std::function<void()>&)> prepare;
 };
 Model open(const std::filesystem::path&, std::string, std::function<void()>, double);
 } // namespace engine::image

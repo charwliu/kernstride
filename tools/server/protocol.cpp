@@ -1301,7 +1301,9 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     part(true, reasoning ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
     // Validate every part before registry access. Probing and grid selection require the resolved model.
     if (resolve) {
+        control.check_service();
         profile = resolve(model, sources.empty() ? S{} : sources.front().second.path);
+        control.check_service();
     }
     if (!sources.empty()) {
         A values = std::move(segments);
@@ -1401,8 +1403,9 @@ A Request::calls(S raw) const {
 }
 void Output::event(S k, O data) {
     data["type"] = "response." + k;
-    data["sequence_number"] = seq++;
+    data["sequence_number"] = seq;
     emit(data);
+    ++seq;
 }
 O Output::chat(A choices, V usage, bool chunk) {
     O o{{"id", id},
@@ -1591,6 +1594,10 @@ void Output::failed(O error) {
         emit({{"error", std::move(error)}});
         return;
     }
+    if (text.empty() && !items.empty() && items[0].at("type") == "message") {
+        // The first delta never made it to the client.
+        items.clear();
+    }
     if (!text.empty()) {
         items[0].at("status") = "incomplete";
         items[0].at("content").at(0).at("text") = text;
@@ -1711,8 +1718,8 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
             msg["tool_calls"] = tc;
         }
         V reason = !stopped ? "length" : tc.empty() ? "stop" : "tool_calls";
-        terminal = true;
         chunk({}, reason);
+        terminal = true;
         if (r.usage) {
             emit(chat({}, usage));
         }
@@ -1747,12 +1754,12 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
               {{"item_id", key}, {"output_index", i}, {"arguments", args}, {"name", f.at("name")}});
         f["arguments"] = args;
         f["status"] = "completed";
-        items.emplace_back(f);
         event("output_item.done", {{"output_index", i}, {"item", f}});
+        items.emplace_back(f);
     }
     auto result = response(status, usage);
-    terminal = true;
     event(status, {{"response", result}});
+    terminal = true;
     return result;
 }
 } // namespace ks

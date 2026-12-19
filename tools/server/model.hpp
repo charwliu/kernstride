@@ -180,13 +180,14 @@ struct Model {
     engine::QwenTokenizer tokenizer;
     uint64_t bytes, host, restore_budget;
     S digest;
-    PreparedRequest prepare(Request& r) const {
+    PreparedRequest prepare(Request& r, const MediaControl& control = {}) const {
         const int capacity = entry.at("context").to_number<int>();
         for (;;) {
             int count = 0;
             std::vector<PreparedRequest::VisualSpan> visual;
             A parts;
             for (auto& segment : r.segments) {
+                control.check_service();
                 auto& v = segment.at(1);
                 if (v.is_array()) {
                     const auto start = count;
@@ -199,6 +200,7 @@ struct Model {
                     parts.emplace_back(segment);
                 } else {
                     auto ids = tokenizer.encode(str(v), segment.at(0).as_bool());
+                    control.check_service();
                     check(bool(ids), "tokenization");
                     count += int(ids->size());
                     A encoded;

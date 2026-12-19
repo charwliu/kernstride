@@ -1503,7 +1503,7 @@ namespace {
         ImageResult operator()(image::Callbacks callbacks) const;
     };
     image::Plan prepare_image(shared_ptr<Checkpoint> checkpoint, const QwenTokenizer& tok,
-                              kernstride::ImageEditingRequest request, bool editing) {
+                              kernstride::ImageEditingRequest request, bool editing, const std::function<void()>& probe) {
         auto selector = [](const char* name, initializer_list<string_view> allowed) {
             if (const auto value = std::getenv(name)) {
                 check(find(allowed.begin(), allowed.end(), string_view(value)) != allowed.end(),
@@ -1535,17 +1535,19 @@ namespace {
         }
         auto steps = schedule(q);
         auto noise = initial_noise(q);
-        cancel(q);
+        if (probe) probe();
         vector<Media> images;
         if (edit) {
             check(edit->reference_resolution >= 256 && edit->reference_resolution <= 1344,
                   "Expected 1-8 references and resolution 256-1344");
             for (auto& f : edit->images) {
                 images.push_back(load_image(f, edit->reference_resolution, images.size()));
+                if (probe) probe();
             }
         }
         vector<Prompt> prompts;
         prompts.emplace_back(tok, q.prompt, images);
+        if (probe) probe();
         if (q.guidance > 1) {
             prompts.emplace_back(tok, q.negative_prompt, images);
         }
@@ -1631,7 +1633,7 @@ namespace {
         require(budget < uint64_t(sysconf(_SC_PHYS_PAGES)) * sysconf(_SC_PAGESIZE),
                 ErrorCode::resource_limit,
                 "Insufficient memory for image model");
-        cancel(q);
+        if (probe) probe();
         const auto prepared_seconds = elapsed(start);
         const auto step_count = unsigned(steps.size() - 1), latent_tokens = q.width * q.height / 256,
                    reference_count = unsigned(images.size());
@@ -1818,9 +1820,11 @@ image::open(const std::filesystem::path& root, std::string id, std::function<voi
     auto tok = std::make_shared<QwenTokenizer>(take(QwenTokenizer::load_qwen3_vl(root / "processor")));
     checkpoint->load_seconds = hash_seconds + elapsed(start);
     return {
-        checkpoint->identity, checkpoint->mlx, [checkpoint, tok, verify](kernstride::ImageEditingRequest q, bool edit) {
+        checkpoint->identity, checkpoint->mlx, [checkpoint, tok, verify](kernstride::ImageEditingRequest q, bool edit,
+                                                                    const std::function<void()>& probe) {
             verify();
-            return prepare_image(checkpoint, *tok, std::move(q), edit);
+            if (probe) probe();
+            return prepare_image(checkpoint, *tok, std::move(q), edit, probe);
         }};
 }
 } // namespace engine

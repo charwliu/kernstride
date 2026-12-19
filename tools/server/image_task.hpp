@@ -4,7 +4,8 @@
 
 namespace embedded {
 using namespace ks;
-inline engine::image::Plan prepare_image(const engine::image::Model& model, KSTask task, const KSImageRequest& r) {
+inline engine::image::Plan prepare_image(const engine::image::Model& model, KSTask task, const KSImageRequest& r,
+                                         const std::function<void()>& probe = {}) {
     bool edit = task == KS_IMAGE_EDIT;
     check((edit || task == KS_IMAGE_GENERATE) && r.output && r.prompt && r.image_count <= 8 && r.sigma_count <= 1001 &&
               (edit ? r.image_count && r.images : r.image_count == 0) && (!r.sigma_count || r.sigmas),
@@ -32,7 +33,7 @@ inline engine::image::Plan prepare_image(const engine::image::Model& model, KSTa
         check(r.images[i], "image path");
         q.images.emplace_back(r.images[i]);
     }
-    return model.prepare(std::move(q), edit);
+    return model.prepare(std::move(q), edit, probe);
 }
 
 // Keep image execution single-flight. Progress is a rendezvous, so cancelling

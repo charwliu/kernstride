@@ -1036,6 +1036,100 @@ static int speech_worker(const S& scenario) {
     return scenario == "exit" ? 1 : 0;
 }
 
+static void http_delivery_boundaries() {
+    using namespace std::chrono_literals;
+    for (bool chat : {false, true}) {
+        O body{{"model", "fixture"}, {"stream", true}};
+        if (chat) {
+            body["messages"] = A{O{{"role", "user"}, {"content", "hello"}}};
+            body["stream_options"] = O{{"include_usage", true}};
+        } else {
+            body["input"] = "hello";
+        }
+        for (bool during : {false, true}) {
+            bool resolved = false;
+            MediaControl control;
+            control.cancelled = [&] { return !during || resolved; };
+            expect_error(499, "cancelled", [&] {
+                Request request(body, chat, false, {}, control, [&](const S&, const S&) {
+                    resolved = true;
+                    return image_grid::VisionProfile{};
+                });
+            });
+            check(resolved == during, "resolution continued after disconnect");
+        }
+
+        Request request(body, chat, false);
+        // Move the deadline across each write, including the first and final frames.
+        for (int expire = 0; expire <= (chat ? 3 : 8); ++expire) {
+            auto deadline = AdmissionClock::time_point::max();
+            A sent;
+            Output out{request, [&](O data) {
+                if (int(sent.size()) == expire) deadline = AdmissionClock::now();
+                auto frame = text_frame(out, data, deadline);
+                check(frame.ends_with("\n\n"), "bad SSE frame");
+                if (!chat) check(data.at("sequence_number").to_number<size_t>() == sent.size(), "SSE sequence gap");
+                sent.emplace_back(std::move(data));
+            }, 4, 0};
+            auto deliver = [&] {
+                out.start();
+                out.push("hello");
+                out.finish(2, true);
+            };
+            if (chat && expire == 3) {
+                deliver();
+                out.failed({});
+                check(out.terminal && sent.size() == 4 && sent.back().at("choices").as_array().empty(),
+                      "lost usage after committed finish_reason");
+                continue;
+            }
+            expect_error(504, "service_timeout", deliver);
+            check(!out.terminal && int(sent.size()) == expire, "late SSE frame");
+            out.failed({{"code", "service_timeout"}});
+            out.failed({});
+            check(out.terminal && int(sent.size()) == expire + 1, "missing or duplicate failure");
+            if (chat) {
+                check(sent.back().at("error").at("code") == "service_timeout", "Chat failure");
+            } else {
+                auto& response = sent.back().at("response");
+                check(response.at("status") == "failed", "Responses failure");
+                auto& items = response.at("output").as_array();
+                check(expire < 5 ? items.empty() : items.size() == 1 && items.at(0).at("status") == "incomplete" &&
+                          items.at(0).at("content").at(0).at("text") == "hello", "failed response text");
+            }
+        }
+    }
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    MediaEndpoints media;
+    auto& entry = media.registry["fixture"];
+    entry.architecture = "Qwen-Image-2.1";
+    entry.model = std::make_shared<KSModel>();
+    auto& image = entry.model->image.emplace();
+    for (bool edit : {false, true}) {
+        for (bool during : {false, true}) {
+            bool started = false, finished = false;
+            image.prepare = [&](auto, bool editing, const auto& probe) {
+                check(editing == edit, "image mode");
+                started = true;
+                probe();
+                finished = true;
+                return engine::image::Plan{};
+            };
+            O body{{"model", "fixture"}, {"prompt", "test"}};
+            if (edit) body["image"] = "AAA=";
+            auto connected = [&] {
+                if (!during || started) throw Error("disconnected", 499, "cancelled");
+            };
+            expect_error(499, "cancelled", [&] {
+                media.handle(edit ? "/v1/images/edits" : "/v1/images/generations", body, {connected, {}, 1s, 1s, false});
+            });
+            check(started == during && !finished && !runtime.media_busy[0] && !shared_memory.data->workers[8].charge(),
+                  "disconnected image preparation");
+        }
+    }
+#endif
+}
+
 static void client_boundaries() {
     using namespace std::chrono_literals;
     int pair[2];
@@ -2707,6 +2801,7 @@ int main(int argc, char** argv) try {
     check(acquired.try_acquire_for(2s), "local device turn not released");
     contender.join();
     check(!held(), "outer turn not released");
+    http_delivery_boundaries();
     client_boundaries();
     speech_boundaries();
     install();
