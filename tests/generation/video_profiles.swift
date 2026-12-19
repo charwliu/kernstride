@@ -34,7 +34,7 @@ func generator(_ url: URL, composition: Bool) async throws -> AVAssetImageGenera
 
 let args = CommandLine.arguments
 let source = try await generator(URL(fileURLWithPath: args[1]), composition: false)
-for value in args.dropFirst(3) {
+for value in args.dropFirst(4) {
     guard let us = Int64(value) else { throw ProfileError.invalidTime }
     let time = CMTime(value: us, timescale: 1_000_000)
     let (image, actual) = try await source.image(at: time)
@@ -44,18 +44,23 @@ for value in args.dropFirst(3) {
 }
 if args[2] != "-" {
     let ramp = try await generator(URL(fileURLWithPath: args[2]), composition: true)
-    let (image, _) = try await ramp.image(at: .zero)
-    let w = 448, h = 192
-    guard image.width == w, image.height == h, let space = CGColorSpace(name: CGColorSpace.sRGB),
-          let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
-                              bytesPerRow: 4*w, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-          let bytes = ctx.data else { throw ProfileError.ramp }
-    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-    var table = Data()
-    for y in stride(from: 0, to: h, by: 8) {
-        for x in stride(from: 0, to: w, by: 8) {
-            table.append(Data(bytes: bytes + 4*(y*w+x), count: 3))
+    guard let pages = Int(args[3]), pages > 0 else { throw ProfileError.ramp }
+    for page in 0..<pages {
+        let time = CMTime(value: Int64(page), timescale: 1)
+        let (image, actual) = try await ramp.image(at: time)
+        guard actual == time else { throw ProfileError.invalidTime }
+        let w = 448, h = 192
+        guard image.width == w, image.height == h, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: 4*w, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let bytes = ctx.data else { throw ProfileError.ramp }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var table = Data()
+        for y in stride(from: 4, to: h, by: 8) {
+            for x in stride(from: 4, to: w, by: 8) {
+                table.append(Data(bytes: bytes + 4*(y*w+x), count: 3))
+            }
         }
+        print(table.base64EncodedString())
     }
-    print(table.base64EncodedString())
 }

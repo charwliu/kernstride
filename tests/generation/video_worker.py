@@ -59,10 +59,15 @@ def check_color_calibration(base, aperture):
     for name, fmt, matrix, transfer in (
             ("crop", "420", 6, None), ("outside", "420", 6, None), ("inside", "420", 6, None),
             ("fcc", "422", 4, None), ("240m", "444", 7, None), ("2020", "420", 9, None),
-            ("pq", "420", 9, 16), ("hlg", "420", 9, 18), ("hevc", "420", 1, None)):
+            ("pq", "420", 9, 16), ("hlg", "420", 9, 18), ("hevc", "420", 1, None),
+            ("half", "420", 6, None), ("tint", "422", 6, None), ("tint10", "420", 1, None),
+            ("full-pq", "420", 9, 16), ("full-hlg", "420", 9, 18),
+            ("full-pq10", "420", 9, 16), ("full-hlg10", "420", 9, 18),
+            ("pages", "444", 6, None)):
         cropped = name in ("crop", "outside")
         w, h = (480, 224) if cropped else (448, 192)
-        depth = 10 if name == "hevc" else 8
+        full = name.startswith("full-")
+        depth = 10 if name == "hevc" or name.endswith("10") else 8
         pix = f"yuv{fmt}p" + ("10le" if depth == 10 else "")
         count = w*h
         factor = 1 << (depth-8)
@@ -71,11 +76,22 @@ def check_color_calibration(base, aperture):
         chroma = np.full(count*2//{"420": 4, "422": 2, "444": 1}[fmt], 128*factor)
         if name in ("outside", "inside"):
             chroma[0] += 1
+        if name == "half":
+            chroma[:len(chroma)//4] += 1
+        if name.startswith("tint"):
+            chroma[len(chroma)//2:] += factor
+        if name == "pages":
+            # 192 x 8 distinct triplets span two calibration frames.
+            y[:] = np.arange(h)[:, None]+16
+            chroma[:count].reshape(h, w)[:] += np.arange(w)//56
         raw.write_bytes(np.concatenate((y.ravel(), chroma)).astype("<u2" if depth == 10 else "u1").tobytes()*2)
         tags = ["-colorspace", str(matrix)]
+        if full:
+            tags.extend(["-color_range", "pc"])
         if transfer:
             tags.extend(["-color_trc", str(transfer), "-color_primaries", "9"])
-        codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "lossless=1:pools=1:log-level=error"]
+        params = "lossless=1:pools=1:log-level=error" + (":range=full" if full else "")
+        codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
                  if depth == 10 else ["-c:v", "libx264", "-qp", "0"])
         path = folder / f"{name}.mp4"
         run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix, "-s", f"{w}x{h}",
@@ -92,8 +108,12 @@ def check_color_calibration(base, aperture):
         patches = (data.astype("<u4") << 16).view("<f4").reshape(336, 2, 16, 16, 3)
         actual = dict(grid=[[0, 6, 14]], slots=plan[4], patches=patches)
         profiles = video_profiles(path, plan[2])
-        for _, (_, luma) in profiles:
-            assert np.count_nonzero(luma < 0) == (4 if name == "inside" else 0), name
+        for _, (table, indexes) in profiles:
+            assert indexes.min() == 0 and indexes.max() < len(table), name
+            if name == "pages":
+                assert indexes.max() == 1535 and len(table) == 2688
+            if name == "inside":
+                assert np.count_nonzero(indexes != indexes[-1, -1]) == 16*w+4
         verify_pixels(actual, folder, iter([0, 1]), profiles=profiles)
         if name == "crop":
             baseline = data

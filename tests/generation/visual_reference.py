@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import zlib
@@ -45,6 +46,25 @@ def render_code(code):
     return image
 
 
+def check_png_data(compressed, interlaced, error):
+    # The fixed dimensions are multiples of eight, so every Adam7 pass
+    # has integral dimensions and one filter byte per scanline.
+    passes = ((8, 8), (8, 8), (4, 8), (4, 4), (2, 4), (2, 2), (1, 2)) if interlaced else ((1, 1),)
+    rows = [(448//dx*3+1, 192//dy) for dx, dy in passes]
+    expected = sum(stride*count for stride, count in rows)
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(compressed, expected+1)
+    except zlib.error as exc:
+        raise ValueError(error) from exc
+    require(decoder.eof and not decoder.unused_data and len(raw) == expected, error)
+    pos = 0
+    for stride, count in rows:
+        end = pos+stride*count
+        require(max(raw[pos:end:stride]) <= 4, error)
+        pos = end
+
+
 def fixture_png(path, code):
     """Read a single untransformed RGB8 PNG with the generated fixture's color semantics."""
     from PIL import Image
@@ -52,9 +72,11 @@ def fixture_png(path, code):
     error = f"frame {path.stem} does not show {code}"
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), error)
     # Pillow can expose 16-bit RGB as RGB8 and omit unsupported or late
-    # metadata. Check the chunk headers too, without scanning compressed data.
+    # metadata. It may also stop reading before the end of the IDAT stream.
     pos = 8
-    seen_exif = False
+    seen_exif = seen_palette = seen_data = False
+    compressed = bytearray()
+    previous = None
     while pos < len(data):
         size = int.from_bytes(data[pos:pos+4], "big")
         kind = data[pos+4:pos+8]
@@ -70,15 +92,27 @@ def fixture_png(path, code):
             require(not seen_exif, error)
             seen_exif = True
         if pos == 8:
-            require(kind == b"IHDR" and size == 13 and data[pos+16:pos+18] == b"\x08\x02", error)
+            require(kind == b"IHDR" and size == 13 and
+                    data[pos+8:pos+20] == struct.pack(">IIBBBB", 448, 192, 8, 2, 0, 0), error)
+            interlaced = data[pos+20]
+            require(interlaced in (0, 1), error)
         else:
             require(kind not in (b"IHDR", b"acTL", b"fcTL", b"fdAT", b"tRNS", b"iCCP", b"gAMA", b"cHRM",
                                  b"cICP", b"mDCV", b"cLLI"), error)
+        if kind == b"PLTE":
+            require(not seen_palette and not seen_data and 0 < size <= 768 and size % 3 == 0, error)
+            seen_palette = True
+        if kind == b"IDAT":
+            require(not seen_data or previous == b"IDAT", error)
+            seen_data = True
+            compressed.extend(data[pos+8:pos+8+size])
+        previous = kind
         pos += size+12
         if kind == b"IEND":
             require(size == 0, error)
             break
-    require(pos > 8 and pos == len(data) and kind == b"IEND", error)
+    require(seen_data and pos == len(data) and previous == b"IEND", error)
+    check_png_data(compressed, interlaced, error)
     with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
         require(image.format == "PNG" and image.n_frames == 1 and image.mode == "RGB" and
                 image.size == (448, 192), error)
@@ -398,21 +432,21 @@ def normalized_bytes():
 
 
 def calibration(clip, count, temp):
-    """Read independent Y and neutral coverage, preserving the raw source indexes."""
+    """Read independent YUV codes, preserving the raw source indexes."""
     from PIL import Image
     stream, (sources, _, _) = probe_data(clip, check_rasters=True)
     require(len(sources) == count, "wrong color profile count")
     width, height = stream["width"], stream["height"]
     geometry = display_geometry(stream)
     _, crop, (a, b, c, d) = geometry
-    fallback = "-", [None]*count
+    fallback = "-", 0, [None]*count
     formats = {stream["source_formats"][i] for i in sources}
     if (len(formats) != 1 or width % 2 or height % 2 or any(int(x) != x for x in crop)
             or sorted(map(abs, (a, b, c, d))) != [0, 0, 1, 1] or abs(a*d-b*c) != 1):
         return fallback
     fmt, color_range, space, transfer, primaries = formats.pop()
-    match = re.fullmatch(r"yuv(420|422|444)p(10le)?", fmt or "")
-    if not match or color_range not in (None, "tv"):
+    match = re.fullmatch(r"yuvj?(420|422|444)p(10le)?", fmt or "")
+    if not match or color_range not in (None, "tv", "pc"):
         return fallback
     sx, sy = {"420": (2, 2), "422": (2, 1), "444": (1, 1)}[match[1]]
     levels, dtype = (1024, "<u2") if match[2] else (256, "u1")
@@ -428,42 +462,54 @@ def calibration(clip, count, temp):
         for i in ordered:
             raw = np.frombuffer(output.read(length), dtype)
             chroma = raw[size:].reshape(2, height//sy, width//sx)
-            neutral = np.all(chroma == levels//2, axis=0)
-            # Map exact luma codes and chroma coverage together. A colored
-            # sample outside the clean aperture cannot change visible pixels.
-            y = raw[:size].reshape(height, width).astype(np.int32)
-            y[~neutral.repeat(sy, 0).repeat(sx, 1)] = -1
-            planes[i] = np.asarray(display_frame(Image.fromarray(y), geometry, nearest=True))
-    if not any(np.any(y >= 0) for y in planes.values()):
-        return fallback
+            # Three 10-bit codes fit in a signed 32-bit Pillow plane. Transform
+            # the indices without interpolating or mixing distinct colors.
+            packed = raw[:size].reshape(height, width).astype(np.int32)
+            for component in chroma:
+                packed *= levels
+                packed += component.repeat(sy, 0).repeat(sx, 1)
+            planes[i] = np.asarray(display_frame(Image.fromarray(packed), geometry, nearest=True))
 
-    # Encode only synthetic swatches. Use the OCR raster size because the
-    # platform HDR path can round differently for smaller compositions.
+    colors, inverse = np.unique(np.stack(list(planes.values())), return_inverse=True)
+    require(colors[0] >= 0, "invalid calibration geometry")
+    indexes = dict(zip(planes, inverse.reshape(len(planes), *geometry[0][::-1])))
+    # Each synthetic frame holds 56 x 24 constant 8x8 swatches. Sample
+    # their centers so adjacent swatches cannot bleed into the lookup.
     ramp = temp / "ramp.mp4"
-    luma = np.resize(np.arange(levels), (24, 56)).repeat(8, 0).repeat(8, 1)
-    data = np.concatenate((luma.ravel(), np.full(luma.size//(sx*sy)*2, levels//2))).astype(dtype)
-    tags = []
+    pages = (len(colors)+1343)//1344
+    codes = np.resize(colors, (pages, 24, 56))
+    data = []
+    for page in codes:
+        for component, dx, dy in ((page//(levels*levels), 1, 1), (page//levels % levels, sx, sy),
+                                  (page % levels, sx, sy)):
+            data.append(component.repeat(8//dy, 0).repeat(8//dx, 1).astype(dtype).tobytes())
+    full = color_range == "pc" or fmt.startswith("yuvj")
+    tags = ["-color_range", "pc" if full else "tv"]
     for option, value in (("-colorspace", space), ("-color_trc", transfer), ("-color_primaries", primaries)):
         if value:
             tags.extend([option, value])
-    codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "lossless=1:pools=1:log-level=error"]
+    params = "lossless=1:pools=1:log-level=error" + (":range=full" if full else "")
+    codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
              if match[2] else ["-c:v", "libx264", "-qp", "0"])
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", "448x192",
-                    *tags, "-i", "-", *codec, "-pix_fmt", "+"+fmt, *tags, ramp], input=data.tobytes(), check=True)
-    return ramp, [planes[i] for i in sources]
+                    "-framerate", "1", *tags, "-i", "-", *codec, "-g", "1", "-pix_fmt", "+"+fmt, *tags, ramp],
+                   input=b"".join(data), check=True)
+    return ramp, pages, [indexes[i] for i in sources]
 
 
 def video_profiles(clip, times):
     """Build source-to-sRGB transforms without reading native patch data."""
     from PIL import ImageCms
     with tempfile.TemporaryDirectory() as temp:
-        ramp, planes = calibration(clip, len(times), Path(temp))
-        result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp,
+        ramp, pages, planes = calibration(clip, len(times), Path(temp))
+        result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp, str(pages),
                                  *map(str, times)], check=True, stdout=subprocess.PIPE, timeout=90)
     profiles = result.stdout.splitlines()
-    require(len(profiles) == len(times)+(ramp != "-"), "missing video color profile")
-    if ramp != "-":
-        table = np.frombuffer(base64.b64decode(profiles.pop(), validate=True), np.uint8).reshape(24*56, 3)
+    require(len(profiles) == len(times)+pages, "missing video color profile")
+    if pages:
+        raw = b"".join(base64.b64decode(line, validate=True) for line in profiles[len(times):])
+        table = np.frombuffer(raw, np.uint8).reshape(pages*24*56, 3)
+        profiles = profiles[:len(times)]
     srgb = ImageCms.createProfile("sRGB")
     transforms = {}
     for profile in set(profiles):
@@ -478,12 +524,8 @@ def srgb_pixels(image, profile):
     transform, calibration_data = profile
     if calibration_data is None:
         return np.asarray(ImageCms.applyTransform(image, transform))
-    table, y = calibration_data
-    result = table[y]
-    colored = y < 0
-    if np.any(colored):
-        result[colored] = np.asarray(ImageCms.applyTransform(image, transform))[colored]
-    return result
+    table, indexes = calibration_data
+    return table[indexes]
 
 
 def verify_pixels(actual, directory, indexes, seen=None, profiles=None):

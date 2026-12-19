@@ -729,6 +729,50 @@ class VisualReferenceTests(unittest.TestCase):
             image.save(path, pnginfo=info)
             audit.verify_codes(root, ["KS1"], "image")
 
+    def test_png_palette_and_compressed_stream(self):
+        import zlib
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data))+kind+data+struct.pack(">I", zlib.crc32(kind+data))
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "1.png"
+            image = audit.render_code("KS1")
+            image.save(path)
+            src = path.read_bytes()
+            head, tail = src[:33], src[-12:]
+            raw = b"".join(b"\0"+row.tobytes() for row in np.asarray(image))
+            compressed = zlib.compress(raw)
+            palette = chunk(b"PLTE", bytes(768))
+            start = chunk(b"IDAT", compressed[:5])
+            end = chunk(b"IDAT", compressed[5:])
+            empty = chunk(b"IDAT", b"")
+            path.write_bytes(head+palette+start+empty+end+tail)
+            audit.verify_codes(root, ["KS1"])
+            for body in (chunk(b"PLTE", b"")+start+end, chunk(b"PLTE", b"x")+start+end,
+                         chunk(b"PLTE", bytes(771))+start+end, palette*2+start+end,
+                         start+end+palette, start+chunk(b"tEXt", b"Comment\0split")+end,
+                         start+end+chunk(b"IDAT", b"junk"), start+end+start+end,
+                         chunk(b"IDAT", compressed[:-1]), chunk(b"IDAT", zlib.compress(raw+b"x")),
+                         chunk(b"IDAT", compressed[:-1]+bytes([compressed[-1] ^ 1])),
+                         chunk(b"IDAT", zlib.compress(raw[:-1])),
+                         chunk(b"IDAT", zlib.compress(b"\x05"+raw[1:]))):
+                path.write_bytes(head+body+tail)
+                with self.assertRaisesRegex(ValueError, "frame 1"):
+                    audit.verify_codes(root, ["KS1"])
+
+            # A valid Adam7 image can also split its zlib stream across chunks.
+            rgb = np.asarray(image)
+            rows = []
+            for x, y, dx, dy in ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+                                 (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)):
+                rows.extend(b"\0"+row.tobytes() for row in rgb[y::dy, x::dx])
+            stream = zlib.compress(b"".join(rows))
+            header = chunk(b"IHDR", src[16:28]+b"\1")
+            path.write_bytes(src[:8]+header+chunk(b"IDAT", stream[:5])+chunk(b"IDAT", stream[5:])+tail)
+            audit.verify_codes(root, ["KS1"])
+
     def test_strict_video_mean_after_color_conversion(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as temp:
