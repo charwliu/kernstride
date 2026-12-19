@@ -304,13 +304,18 @@ def check_mjpeg_ocr(base):
         check_ocr_pixels(folder, codes, ext, check_trim=modes == "012")
 
 
-def check_scaled_prores_422(base, codes, gray, clean):
+def check_scaled_prores(base, codes, gray, clean):
     import numpy as np
 
     # Low-rate profiles blur glyph edges at 448x192. Encode enlarged
     # glyphs but keep the background pattern in coded pixel coordinates.
     # Per frame: base Y, luma delta, Cb/Cr deltas, cell width and height.
+    full_chroma = ((934, 1, 0, 0, 2, 1), (935, 0, 2, 2, 4, 1), (940, 0, 2, -2, 1, 1))
     cases = (
+        ("prores_aw", 2, 4, ((940, 3, 0, 0, 1, 8), (937, 3, 0, 0, 1, 4), (938, 0, 2, 2, 8, 1))),
+        ("prores_aw", 2, 4, ((938, 1, 0, 0, 4, 1), (934, 1, 0, 0, 8, 1), (935, 4, 0, 0, 4, 1))),
+        ("prores_aw", 2, 4, ((938, 0, 1, 1, 4, 1), (934, 0, 1, 1, 8, 1), (938, 0, 1, -1, 4, 1))),
+        ("prores_videotoolbox", 2, 4, ((939, 1, 0, 0, 4, 8), (934, 1, 0, 0, 2, 2), (938, 3, 0, 0, 1, 1))),
         *(("prores_ks", profile, 4, ((938, 1, 0, 0, 2, 1),)*3) for profile in range(4)),
         ("prores_videotoolbox", 2, 4, ((938, 0, 2, -2, 1, 8), (938, 0, 2, 2, 1, 8), (934, 0, 2, -2, 1, 8))),
         ("prores_aw", 2, 4, ((934, 1, 0, 0, 8, 4), (934, 4, 0, 0, 2, 1), (938, 3, 0, 0, 8, 1))),
@@ -321,7 +326,12 @@ def check_scaled_prores_422(base, codes, gray, clean):
         ("prores_aw", 2, 4, ((938, 1, 0, 0, 8, 1), (938, 0, 2, -2, 1, 8), (938, 0, 1, -1, 8, 1))),
     )
     row, col = np.indices((16, 16))
-    for case, (encoder, profile, scale, patterns) in enumerate(cases):
+    fixtures = [(encoder, profile, scale, patterns, None) for encoder, profile, scale, patterns in cases]
+    fixtures.extend(("prores_ks", profile, 4, full_chroma, opacity)
+                    for profile in (4, 5) for opacity in (None, 1023, 512))
+    for case, (encoder, profile, scale, patterns, opacity) in enumerate(fixtures):
+        sx = 2 if profile < 4 else 1
+        fmt = "yuv422p10le" if sx == 2 else "yuv444p10le" if opacity is None else "yuva444p10le"
         folder = base / f"scaled-{encoder}-{profile}-{case}"
         folder.mkdir()
         path = folder / "clip.mp4"
@@ -335,13 +345,17 @@ def check_scaled_prores_422(base, codes, gray, clean):
                 np.copyto(luma, np.tile(tile.astype("<u2"), (height//16, width//16)), where=mask)
                 luma.tofile(raw)
                 for tint in (cb, cr):
-                    chroma = np.tile((512+tint*sign).astype("<u2"), (height//16, width//32))
-                    chroma[~mask[:, ::2]] = 512
+                    chroma = np.tile((512+tint*sign).astype("<u2"), (height//16, width//(16*sx)))
+                    chroma[~mask[:, ::sx]] = 512
                     chroma.tofile(raw)
+                if opacity is not None:
+                    np.where(mask, opacity, 1023).astype("<u2").tofile(raw)
             raw.seek(0)
             options = ["-qscale:v", "1", "-quant_mat", "default"] if encoder == "prores_ks" else []
+            if sx == 1:
+                options.extend(["-alpha_bits", "0" if opacity is None else "16"])
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}",
-                            "-pix_fmt", "yuv422p10le", "-framerate", "1", "-i", "-", "-c:v", encoder,
+                            "-pix_fmt", fmt, "-framerate", "1", "-i", "-", "-c:v", encoder,
                             "-profile:v", str(profile), *options, "-f", "mov", path], stdin=raw, check=True, timeout=45)
         movie = bytearray(path.read_bytes())
         moov = child(movie, (0, len(movie)), b"moov")
@@ -377,7 +391,7 @@ def check_prores_ocr(base):
     # Each sample must pass the independent OCR and PNG checks first.
     clean = gray.reshape(3, 24, 8, 28, 16).min(axis=(2, 4)) == 255
     clean = clean.repeat(8, 1).repeat(16, 2)
-    check_scaled_prores_422(base, codes, gray, clean)
+    check_scaled_prores(base, codes, gray, clean)
     y = np.where(clean, 938, np.rint(64+gray*876/255))
     for profile in range(6):
         variants = ([(0, "flat"), (0, "horizontal"), (0, "vertical")] if profile < 4

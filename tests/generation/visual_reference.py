@@ -911,33 +911,65 @@ def prores_input(raw, sx):
     return np.minimum((raw+2) >> 2, 1023) if sx == 1 else raw
 
 
-def prores_422_candidates(samples):
-    """Propose two-level 8x8 tiles, resolving midpoints by row correlation."""
-    blocks = samples.reshape(-1, 64)
+def prores_candidates(blocks):
+    """Propose two-level 8x8 tiles, with periodic completion of missing signs."""
     lo = blocks.min(axis=1, keepdims=True)
     hi = blocks.max(axis=1, keepdims=True)
     distance = np.minimum(blocks-lo, hi-blocks).max(axis=1)
-    rows = np.flatnonzero((distance > 0) & (distance <= 2))
+    rows = np.flatnonzero((distance > 0) & (distance <= 4))
     candidate = blocks.copy()
-    if len(rows):
-        # Other rows can repeat the same transition or its inverse.
-        # Each votes at tied positions in proportion to its signed
-        # agreement with the known positions of the row being filled.
-        signs = np.sign(2*blocks[rows].astype(np.int32)-lo[rows]-hi[rows]).reshape(-1, 8, 8)
-        votes = (signs @ signs.transpose(0, 2, 1)) @ signs
-        high = np.where(signs == 0, votes, signs).reshape(-1, 64) >= 0
-        candidate[rows] = np.where(high, hi[rows], lo[rows])
-    return candidate.reshape(samples.shape), rows
+    if not len(rows):
+        return (), rows
+
+    delta = 2*blocks[rows].astype(np.int32)-lo[rows]-hi[rows]
+    signs = np.sign(delta)
+    # Row correlation cannot resolve an entire row or column of midpoints.
+    # Try aligned dyadic stripes and checkerboards, widest cells first.
+    axis = 1-2*((np.arange(8)//np.array([8, 4, 2, 1])[:, None]) % 2)
+    patterns = (axis[:, None, :, None]*axis[None, :, None, :]).reshape(16, 64)[1:]
+    scores = signs @ patterns.T
+    best = np.argmax(abs(scores), axis=1)
+    score = scores[np.arange(len(rows)), best]
+    matched = abs(score) == np.count_nonzero(signs, axis=1)
+    periodic = rows[matched]
+    pattern = np.sign(score[matched, None])*patterns[best[matched]]
+    candidate[periodic] = np.where(pattern > 0, hi[periodic], lo[periodic])
+
+    # For nonperiodic near-binary blocks, weight each row by signed
+    # agreement with the known positions of the row being filled.
+    other = ~matched & (distance[rows] <= 2)
+    if other.any():
+        known = signs[other].reshape(-1, 8, 8)
+        votes = (known @ known.transpose(0, 2, 1)) @ known
+        high = np.where(known == 0, votes, known).reshape(-1, 64) >= 0
+        indexes = rows[other]
+        candidate[indexes] = np.where(high, hi[indexes], lo[indexes])
+    # Try the original endpoints first. Ringing can spread them farther
+    # apart, so also test the median excursion from the block midpoint.
+    eligible = rows[matched | other]
+    if len(periodic):
+        amplitude = np.maximum(1, np.rint(np.median(abs(delta[matched]), axis=1)/2))
+        middle = (lo[periodic].astype(np.int32)+hi[periodic])/2
+        estimate = np.rint(middle+amplitude[:, None]*pattern).clip(0, 1023)
+        if not np.array_equal(estimate, candidate[periodic]):
+            alternate = candidate.copy()
+            alternate[periodic] = estimate
+            return (candidate, alternate), eligible
+    return (candidate,), eligible
 
 
-def prores_422_tiles(frame):
-    """Expose all three 10-bit planes as complete 8x8 tiles."""
+def prores_tiles(frame, sx):
+    """Expose all three color planes as complete 8x8 tiles."""
+    if sx == 1:
+        return frame.reshape(3, 24, 8, 56, 8).transpose(0, 1, 3, 2, 4).reshape(-1, 64)
     y = frame[:448*192].reshape(24, 8, 56, 8).transpose(0, 2, 1, 3)
     uv = frame[448*192:].reshape(2, 24, 8, 28, 8).transpose(0, 1, 3, 2, 4)
     return np.concatenate((y.reshape(-1, 64), uv.reshape(-1, 64)))
 
 
-def prores_422_bytes(tiles):
+def prores_bytes(tiles, sx):
+    if sx == 1:
+        return tiles.reshape(3, 24, 56, 8, 8).transpose(0, 1, 3, 2, 4).tobytes()
     y = tiles[:24*56].reshape(24, 56, 8, 8).transpose(0, 2, 1, 3)
     uv = tiles[24*56:].reshape(2, 24, 28, 8, 8).transpose(0, 1, 3, 2, 4)
     return y.tobytes()+uv.tobytes()
@@ -950,52 +982,32 @@ def prores_422_page(raw, codec, folder):
     y = np.pad(y.reshape(192, 432), ((0, 0), (0, 16)), mode="edge")
     uv = raw[..., 128:].reshape(24, 9, 2, 8, 24).transpose(2, 0, 3, 1, 4)
     uv = np.pad(uv.reshape(2, 192, 216), ((0, 0), (0, 0), (0, 8)), mode="edge")
-    blocks = prores_422_tiles(np.concatenate((y.ravel(), uv.ravel())))
-    candidate, rows = prores_422_candidates(blocks)
-    if len(rows):
-        with tempfile.TemporaryDirectory(dir=folder) as temp:
-            ramp = Path(temp) / "tiles.mov"
-            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv422p10le",
-                            "-s", "448x192", "-framerate", "1", "-i", "-", *codec, ramp],
-                           input=prores_422_bytes(candidate), check=True)
-            decoded = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-xerror", "-i", ramp,
-                                               "-pix_fmt", "+yuv422p10le", "-f", "rawvideo", "-"])
-        verified = prores_422_tiles(np.frombuffer(decoded, "<u2"))
-        exact = rows[np.all(verified[rows] == blocks[rows], axis=1)]
-        blocks[exact] = candidate[exact]
-    return prores_422_bytes(blocks)
+    blocks = prores_tiles(np.concatenate((y.ravel(), uv.ravel())), 2)
+    return verified_prores_page(blocks, 2, codec, folder)
 
 
-def recover_4444_luma(raw, codec, folder):
-    """Accept a two-level reconstruction only after exact independent decoding."""
-    samples = prores_input(raw, 1)
-    lo = samples.min(axis=1, keepdims=True)
-    hi = samples.max(axis=1, keepdims=True)
-    candidate = np.where(samples-lo < hi-samples, lo, hi)
-    # Small quantization errors can change a second DCT even when the
-    # rounded samples stay identical. Test only near-binary blocks.
-    error = abs(candidate.astype(np.int32)-samples)
-    rows = np.flatnonzero(error.max(axis=1) == 1)
+def verified_prores_page(blocks, sx, codec, folder):
+    """Keep a candidate only if all 64 decoded codes match at source precision."""
+    samples = prores_input(blocks, sx)
+    candidates, rows = prores_candidates(samples)
     if not len(rows):
-        return samples
-    tiles, inverse = np.unique(candidate[rows], axis=0, return_inverse=True)
-    # One swatch page contains at most 1344 luma blocks.
-    require(len(tiles) <= 1344, "too many candidate luma blocks")
-    fmt = "yuv444p10le"
-    page = np.resize(tiles, (24, 56, 8, 8)).transpose(0, 2, 1, 3)
-    chroma = np.full(448*192*2, 512, dtype="<u2")
+        return prores_bytes(samples, sx)
+    fmt = "yuv422p10le" if sx == 2 else "yuv444p10le"
+    decoded_fmt = "yuv422p10le" if sx == 2 else "yuv444p12le"
     with tempfile.TemporaryDirectory(dir=folder) as temp:
-        ramp = Path(temp) / "luma.mov"
+        ramp = Path(temp) / "tiles.mov"
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt,
                         "-s", "448x192", "-framerate", "1", "-i", "-", *codec, ramp],
-                       input=page.tobytes()+chroma.tobytes(), check=True)
-        decoded = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-i", ramp, "-f", "rawvideo", "-"])
-    frame = np.frombuffer(decoded, "<u2").reshape(3, 192, 448)
-    recovered = frame[0].reshape(24, 8, 56, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
-    exact = rows[np.all(recovered[inverse.ravel()] == raw[rows], axis=1)]
-    result = samples.copy()
-    result[exact] = candidate[exact]
-    return result
+                       input=b"".join(prores_bytes(page, sx) for page in candidates), check=True)
+        decoded = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-xerror", "-i", ramp,
+                                           "-pix_fmt", "+"+decoded_fmt, "-f", "rawvideo", "-"])
+    frames = np.frombuffer(decoded, "<u2").reshape(len(candidates), blocks.size)
+    for page, frame in zip(candidates, frames, strict=True):
+        verified = prores_tiles(frame, sx)
+        exact = np.all(verified[rows] == blocks[rows], axis=1)
+        samples[rows[exact]] = page[rows[exact]]
+        rows = rows[~exact]
+    return prores_bytes(samples, sx)
 
 
 def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
@@ -1010,11 +1022,8 @@ def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
             if sx == 2:
                 data.write(prores_422_page(raw, codec, ramp.parent))
                 continue
-            page = prores_input(raw, sx)
-            luma = raw[..., :64].reshape(-1, 64)
-            page[..., :64] = recover_4444_luma(luma, codec, ramp.parent).reshape(24, 56, 64)
-            for component in page.reshape(24, 56, 3, 8, 8).transpose(2, 0, 3, 1, 4):
-                data.write(component.tobytes())
+            blocks = raw.reshape(24, 56, 3, 64).transpose(2, 0, 1, 3).reshape(-1, 64)
+            data.write(verified_prores_page(blocks, sx, codec, ramp.parent))
             if alpha:
                 data.write(opaque.tobytes())
         if alpha:

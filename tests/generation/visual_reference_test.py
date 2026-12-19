@@ -1153,14 +1153,16 @@ class VisualReferenceTests(unittest.TestCase):
                 for index in (0, 1):
                     self.assertIsNone(audit.prores_encoder(path, stream, [index]))
 
-    def test_prores_422_midpoints_follow_matching_and_inverted_rows(self):
-        signs = np.array([[1, 1, -1, -1]*2, [-1, -1, 1, 1]*2]*4)
+    def test_prores_nonperiodic_midpoints_follow_matching_and_inverted_rows(self):
+        # Unequal runs cannot match a periodic stripe or checkerboard.
+        line = np.array([1, 1, 1, -1, -1, 1, -1, -1])
+        signs = np.stack([line, -line]*4)
         target = (938+signs).astype("<u2")
         raw = target.copy()
         raw[[0, 7], 1] = raw[[0, 7], 6] = 938
-        candidate, rows = audit.prores_422_candidates(raw.reshape(1, 64))
+        candidate, rows = audit.prores_candidates(raw.reshape(1, 64))
         np.testing.assert_array_equal(rows, [0])
-        np.testing.assert_array_equal(candidate.reshape(8, 8), target)
+        np.testing.assert_array_equal(candidate[0].reshape(8, 8), target)
 
     def test_prores_422_recovery_checks_each_plane_and_guard_independently(self):
         # The same two-level input is proposed for Y, Cb and Cr. One
@@ -1254,19 +1256,80 @@ class VisualReferenceTests(unittest.TestCase):
                     path.write_bytes(changed)
                     self.assertIsNone(audit.prores_encoder(path, stream, [0]))
 
-    def test_prores_two_level_candidate_requires_exact_source_precision(self):
-        # Same proposed two-level input, but only the first decoded block
-        # agrees at every position before the 12-to-10-bit conversion.
-        raw = np.tile(np.array([3720, 3736]*32, dtype="<u2"), (2, 1))
-        raw[:, 0] += 4
-        raw[1, 1] -= 1
-        decoded = np.zeros((3, 192, 448), dtype="<u2")
-        decoded[0, :8, :8] = raw[0].reshape(8, 8)
+    def test_prores_periodic_completion_preserves_known_signs_and_inverse(self):
+        # Only the four central rows carry any contrast. The two end
+        # pairs of columns distinguish the wide cells from a flat block.
+        row, col = np.indices((8, 8))
+        sign = 1-2*((row+col//4) % 2)
+        partial = sign.copy()
+        partial[[0, 1, 6, 7]] = 0
+        partial[:, 2:6] = 0
+        samples = np.stack((938+partial, 512-partial)).astype("<u2").reshape(2, 64)
+        proposed, rows = audit.prores_candidates(samples)
+        np.testing.assert_array_equal(rows, [0, 1])
+        np.testing.assert_array_equal(proposed[0].reshape(2, 8, 8), [938+sign, 512-sign])
+
+    def test_prores_periodic_estimate_ignores_isolated_ringing(self):
+        row, col = np.indices((8, 8))
+        target = 938+3*(1-2*((row+col) % 2))
+        samples = target.copy()
+        samples[0, :4] = [939, 935, 942, 934]
+        samples[0, -1] = 937
+        proposed, rows = audit.prores_candidates(samples.astype("<u2").reshape(1, 64))
+        np.testing.assert_array_equal(rows, [0])
+        np.testing.assert_array_equal(proposed[1].reshape(8, 8), target)
+        # A conflicting sign rules out the periodic proposal. A distance
+        # of three codes also excludes the near-binary correlation path.
+        samples[1, 0] = 941
+        proposed, rows = audit.prores_candidates(samples.astype("<u2").reshape(1, 64))
+        self.assertEqual(len(rows), 0)
+        np.testing.assert_array_equal(proposed[0].reshape(8, 8), samples)
+
+    def test_prores_proposals_choose_first_exact_match_per_block(self):
+        # Both reconstructions match block zero, only the median matches
+        # block one, and neither matches block two.
+        source = np.zeros((24*56*2, 64), dtype="<u2")
+        source[:3] = [943, 937, 942, 938, 942, 938, 943, 937]*8
+        first, second = source.copy(), source.copy()
+        first[1:3, -1] += 1
+        second[2, 0] -= 1
+        decoded = audit.prores_bytes(first, 2)+audit.prores_bytes(second, 2)
         with (patch.object(audit.subprocess, "run"),
-              patch.object(audit.subprocess, "check_output", return_value=decoded.tobytes())):
-            restored = audit.recover_4444_luma(raw, [], Path("."))
-            np.testing.assert_array_equal(restored[0], [930, 934]*32)
-            np.testing.assert_array_equal(restored[1], audit.prores_input(raw[1], 1))
+              patch.object(audit.subprocess, "check_output", return_value=decoded)):
+            data = audit.verified_prores_page(source.copy(), 2, [], Path("."))
+        tiles = audit.prores_tiles(np.frombuffer(data, "<u2"), 2)
+        np.testing.assert_array_equal(tiles[0], [943, 937]*32)
+        np.testing.assert_array_equal(tiles[1], [942, 938]*32)
+        np.testing.assert_array_equal(tiles[2], source[2])
+
+    def test_prores_periodic_recovery_rejects_missing_and_extra_pages(self):
+        blocks = np.zeros((24*56*3, 64), dtype="<u2")
+        blocks[0] = [3720, 3736]*32
+        blocks[0, 0] += 4
+        frame = audit.prores_bytes(blocks, 1)
+        for data in (frame[:-2], frame+frame):
+            with (patch.object(audit.subprocess, "run"),
+                  patch.object(audit.subprocess, "check_output", return_value=data),
+                  self.assertRaises(ValueError)):
+                audit.verified_prores_page(blocks, 1, [], Path("."))
+
+    def test_prores_two_level_candidate_requires_exact_source_precision(self):
+        # All planes have the same rounded input. Reject only the tile
+        # whose decoded 12-bit sample differs, even by a single low bit.
+        raw = np.zeros((3, 24, 56, 64), dtype="<u2")
+        raw[:, 0, :2] = [3720, 3736]*32
+        raw[:, 0, :2, 0] += 4
+        decoded = raw.copy()
+        decoded[:, 0, 1, 1] -= 1
+        pixels = decoded.reshape(3, 24, 56, 8, 8).transpose(0, 1, 3, 2, 4)
+        with (patch.object(audit.subprocess, "run") as encode,
+              patch.object(audit.subprocess, "check_output", return_value=pixels.tobytes())):
+            data = audit.verified_prores_page(raw.reshape(-1, 64), 1, [], Path("."))
+        proposed = np.frombuffer(encode.call_args.kwargs["input"], "<u2").reshape(3, 192, 448)
+        np.testing.assert_array_equal(proposed[:, 0, :16], np.tile([930, 934]*8, (3, 1)))
+        restored = np.frombuffer(data, "<u2").reshape(3, 192, 448)
+        np.testing.assert_array_equal(restored[:, 0, :8], np.tile([930, 934]*4, (3, 1)))
+        np.testing.assert_array_equal(restored[:, 0, 8:16], audit.prores_input(raw[:, 0, 1, :8], 1))
 
     def test_prores_calibration_only_considers_selected_sources(self):
         fmt = ("yuva444p12le", "tv", "bt709", "bt709", "bt709", "left")
