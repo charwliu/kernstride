@@ -542,7 +542,7 @@ def prores_blocks(raw, width, height, sx, bounds):
     """Keep complete coded DCT blocks, including positions outside the crop."""
     x0, y0, cols, rows = bounds
     span = 8*sx
-    guard = 2 if sx == 2 else 0
+    guard = 8 if sx == 2 else 0
     cw = (width+sx-1)//sx
     bottom = (-height) % 8
     luma = np.pad(raw[:width*height].reshape(height, width), ((0, bottom), (0, (-width) % span)), mode="edge")
@@ -654,7 +654,11 @@ def prores_422_error(path, codes):
             center = y[..., 16:32].transpose(0, 2, 1, 3).reshape(24, 9, 128)
             chroma = uv[..., 6:18].transpose(1, 3, 0, 2, 4).reshape(24, 9, 192)
             actual = np.concatenate((center, chroma), axis=2)
-            errors[i] = np.abs(actual.astype(np.int32)-page).sum(axis=2)
+            # Only two guard samples on either side enter interpolation.
+            # The remaining samples keep the guard DCT blocks intact.
+            neighbors = page[..., 128:].reshape(24, 9, 2, 8, 24)[..., 6:18]
+            target = np.concatenate((page[..., :128], neighbors.reshape(24, 9, 192)), axis=2)
+            errors[i] = np.abs(actual.astype(np.int32)-target).sum(axis=2)
         require(not decoded.read(1), "extra ProRes calibration frame")
     return errors.reshape(len(codes), -1)
 
@@ -907,9 +911,64 @@ def prores_input(raw, sx):
     return np.minimum((raw+2) >> 2, 1023) if sx == 1 else raw
 
 
-def recover_luma(raw, sx, codec, folder):
+def prores_422_candidates(samples):
+    """Propose two-level 8x8 tiles, resolving midpoints by row correlation."""
+    blocks = samples.reshape(-1, 64)
+    lo = blocks.min(axis=1, keepdims=True)
+    hi = blocks.max(axis=1, keepdims=True)
+    distance = np.minimum(blocks-lo, hi-blocks).max(axis=1)
+    rows = np.flatnonzero((distance > 0) & (distance <= 2))
+    candidate = blocks.copy()
+    if len(rows):
+        # Other rows can repeat the same transition or its inverse.
+        # Each votes at tied positions in proportion to its signed
+        # agreement with the known positions of the row being filled.
+        signs = np.sign(2*blocks[rows].astype(np.int32)-lo[rows]-hi[rows]).reshape(-1, 8, 8)
+        votes = (signs @ signs.transpose(0, 2, 1)) @ signs
+        high = np.where(signs == 0, votes, signs).reshape(-1, 64) >= 0
+        candidate[rows] = np.where(high, hi[rows], lo[rows])
+    return candidate.reshape(samples.shape), rows
+
+
+def prores_422_tiles(frame):
+    """Expose all three 10-bit planes as complete 8x8 tiles."""
+    y = frame[:448*192].reshape(24, 8, 56, 8).transpose(0, 2, 1, 3)
+    uv = frame[448*192:].reshape(2, 24, 8, 28, 8).transpose(0, 1, 3, 2, 4)
+    return np.concatenate((y.reshape(-1, 64), uv.reshape(-1, 64)))
+
+
+def prores_422_bytes(tiles):
+    y = tiles[:24*56].reshape(24, 56, 8, 8).transpose(0, 2, 1, 3)
+    uv = tiles[24*56:].reshape(2, 24, 28, 8, 8).transpose(0, 1, 3, 2, 4)
+    return y.tobytes()+uv.tobytes()
+
+
+def prores_422_page(raw, codec, folder):
+    """Verify Y, Cb and Cr candidates in their own planes and slice positions."""
+    y = raw[..., :128].reshape(24, 9, 8, 16).transpose(0, 2, 1, 3)
+    y = np.pad(y.reshape(192, 9, 16), ((0, 0), (0, 0), (16, 16)), mode="edge")
+    y = np.pad(y.reshape(192, 432), ((0, 0), (0, 16)), mode="edge")
+    uv = raw[..., 128:].reshape(24, 9, 2, 8, 24).transpose(2, 0, 3, 1, 4)
+    uv = np.pad(uv.reshape(2, 192, 216), ((0, 0), (0, 0), (0, 8)), mode="edge")
+    blocks = prores_422_tiles(np.concatenate((y.ravel(), uv.ravel())))
+    candidate, rows = prores_422_candidates(blocks)
+    if len(rows):
+        with tempfile.TemporaryDirectory(dir=folder) as temp:
+            ramp = Path(temp) / "tiles.mov"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv422p10le",
+                            "-s", "448x192", "-framerate", "1", "-i", "-", *codec, ramp],
+                           input=prores_422_bytes(candidate), check=True)
+            decoded = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-xerror", "-i", ramp,
+                                               "-pix_fmt", "+yuv422p10le", "-f", "rawvideo", "-"])
+        verified = prores_422_tiles(np.frombuffer(decoded, "<u2"))
+        exact = rows[np.all(verified[rows] == blocks[rows], axis=1)]
+        blocks[exact] = candidate[exact]
+    return prores_422_bytes(blocks)
+
+
+def recover_4444_luma(raw, codec, folder):
     """Accept a two-level reconstruction only after exact independent decoding."""
-    samples = prores_input(raw, sx)
+    samples = prores_input(raw, 1)
     lo = samples.min(axis=1, keepdims=True)
     hi = samples.max(axis=1, keepdims=True)
     candidate = np.where(samples-lo < hi-samples, lo, hi)
@@ -920,18 +979,18 @@ def recover_luma(raw, sx, codec, folder):
     if not len(rows):
         return samples
     tiles, inverse = np.unique(candidate[rows], axis=0, return_inverse=True)
-    # One swatch page contains at most 1344 luma blocks (432 for 422).
+    # One swatch page contains at most 1344 luma blocks.
     require(len(tiles) <= 1344, "too many candidate luma blocks")
-    fmt = "yuv422p10le" if sx == 2 else "yuv444p10le"
+    fmt = "yuv444p10le"
     page = np.resize(tiles, (24, 56, 8, 8)).transpose(0, 2, 1, 3)
-    chroma = np.full(448*192*2//sx, 512, dtype="<u2")
+    chroma = np.full(448*192*2, 512, dtype="<u2")
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         ramp = Path(temp) / "luma.mov"
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt,
                         "-s", "448x192", "-framerate", "1", "-i", "-", *codec, ramp],
                        input=page.tobytes()+chroma.tobytes(), check=True)
         decoded = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-i", ramp, "-f", "rawvideo", "-"])
-    frame = np.frombuffer(decoded, "<u2").reshape(1+2//sx, 192, 448)
+    frame = np.frombuffer(decoded, "<u2").reshape(3, 192, 448)
     recovered = frame[0].reshape(24, 8, 56, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
     exact = rows[np.all(recovered[inverse.ravel()] == raw[rows], axis=1)]
     result = samples.copy()
@@ -948,20 +1007,12 @@ def prores_ramp(ramp, codes, sx, tags, alpha, *, encoder=None):
               "-alpha_bits", "16" if alpha else "0", "-qscale:v", "1", "-quant_mat", "default"])
     with tempfile.TemporaryFile() as data:
         for raw in codes:
-            page = prores_input(raw, sx) if sx == 1 else raw.copy()
-            luma = raw[..., :64*sx].reshape(-1, 8, sx, 8).transpose(0, 2, 1, 3)
-            recovered = recover_luma(luma.reshape(-1, 64), sx, codec, ramp.parent)
-            page[..., :64*sx] = recovered.reshape(luma.shape).transpose(0, 2, 1, 3).reshape(24, -1, 64*sx)
             if sx == 2:
-                # Nine 48-pixel swatches fit across a page. The center
-                # block is sampled, the flanking blocks supply its edges.
-                y = page[..., :128].reshape(24, 9, 8, 16).transpose(0, 2, 1, 3)
-                y = np.pad(y.reshape(192, 9, 16), ((0, 0), (0, 0), (16, 16)), mode="edge")
-                data.write(np.pad(y.reshape(192, 432), ((0, 0), (0, 16)), mode="edge").tobytes())
-                for component in page[..., 128:].reshape(24, 9, 2, 8, 12).transpose(2, 0, 3, 1, 4):
-                    cells = np.pad(component.reshape(192, 9, 12), ((0, 0), (0, 0), (6, 6)), mode="edge")
-                    data.write(np.pad(cells.reshape(192, 216), ((0, 0), (0, 8)), mode="edge").tobytes())
+                data.write(prores_422_page(raw, codec, ramp.parent))
                 continue
+            page = prores_input(raw, sx)
+            luma = raw[..., :64].reshape(-1, 64)
+            page[..., :64] = recover_4444_luma(luma, codec, ramp.parent).reshape(24, 56, 64)
             for component in page.reshape(24, 56, 3, 8, 8).transpose(2, 0, 3, 1, 4):
                 data.write(component.tobytes())
             if alpha:

@@ -311,6 +311,9 @@ def check_scaled_prores_422(base, codes, gray, clean):
     # glyphs but keep the background pattern in coded pixel coordinates.
     # Per frame: base Y, luma delta, Cb/Cr deltas, cell width and height.
     cases = (
+        *(("prores_ks", profile, 4, ((938, 1, 0, 0, 2, 1),)*3) for profile in range(4)),
+        ("prores_videotoolbox", 2, 4, ((938, 0, 2, -2, 1, 8), (938, 0, 2, 2, 1, 8), (934, 0, 2, -2, 1, 8))),
+        ("prores_aw", 2, 4, ((934, 1, 0, 0, 8, 4), (934, 4, 0, 0, 2, 1), (938, 3, 0, 0, 8, 1))),
         ("prores_videotoolbox", 0, 8, ((935, 4, 0, 0, 2, 8), (934, 1, 0, 0, 4, 8), (933, 2, 0, 0, 4, 8))),
         ("prores_aw", 0, 8, ((934, 2, 0, 0, 8, 4), (934, 0, 3, 3, 4, 8), (934, 3, 0, 0, 4, 8))),
         ("prores_aw", 1, 4, ((938, 2, 0, 0, 8, 1), (933, 4, 0, 0, 1, 8), (934, 0, 3, 3, 1, 8))),
@@ -336,9 +339,10 @@ def check_scaled_prores_422(base, codes, gray, clean):
                     chroma[~mask[:, ::2]] = 512
                     chroma.tofile(raw)
             raw.seek(0)
+            options = ["-qscale:v", "1", "-quant_mat", "default"] if encoder == "prores_ks" else []
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}",
                             "-pix_fmt", "yuv422p10le", "-framerate", "1", "-i", "-", "-c:v", encoder,
-                            "-profile:v", str(profile), "-f", "mov", path], stdin=raw, check=True, timeout=45)
+                            "-profile:v", str(profile), *options, "-f", "mov", path], stdin=raw, check=True, timeout=45)
         movie = bytearray(path.read_bytes())
         moov = child(movie, (0, len(movie)), b"moov")
         tkhd, _ = child(movie, child(movie, moov, b"trak"), b"tkhd")
