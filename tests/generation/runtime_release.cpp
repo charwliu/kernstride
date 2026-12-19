@@ -1314,7 +1314,21 @@ static void speech_release(const ks::P& root, const KSModel& model) {
         runtime.queue.pressure(ticket, now);
         if (unload) {
             plan.reset();
-            speech.reset();
+            std::future<void> unload_voice;
+            {
+                SharedMemory::Lease ledger(shared_memory, 0);
+                unload_voice = std::async(std::launch::async, [&] { speech.reset(); });
+                std::unique_lock lock(runtime.mutex);
+                check(runtime.changed.wait_for(lock, 1s, [&] { return runtime.media_busy[1]; }),
+                      "speech unload missed busy state");
+                lock.unlock();
+                check(unload_voice.wait_for(450ms) == std::future_status::timeout, "early speech unload");
+                const auto until = AdmissionClock::now() + 200ms;
+                while (!lock.try_lock() && AdmissionClock::now() < until) std::this_thread::sleep_for(1ms);
+                check(lock.owns_lock(), "speech cleanup blocked admission");
+                check(runtime.media_busy[1] && worker.charge(), "speech became available before ledger cleanup");
+            }
+            unload_voice.get();
         } else {
             std::jthread evict([] {
                 std::unique_lock lock(runtime.mutex);
@@ -1891,6 +1905,111 @@ static void replacement_admission(const std::shared_ptr<Model>& fixture) {
     runtime.release();
 }
 
+static void ledger_contention(const std::shared_ptr<Model>& fixture) {
+    using namespace std::chrono_literals;
+    auto model = std::make_shared<Model>(*fixture);
+    model->entry["id"] = "ledger";
+    model->host = model->bytes = 4096;
+    auto held = [](auto action) {
+        std::binary_semaphore acquired{0}, resume{0};
+        std::jthread blocker([&] {
+            SharedMemory::Lease ledger(shared_memory, 0);
+            acquired.release();
+            (void)resume.try_acquire_for(2s);
+        });
+        acquired.acquire();
+        const auto start = AdmissionClock::now();
+        action();
+        resume.release();
+        check(AdmissionClock::now() - start < 1s, "ledger contention delayed cancellation or admission");
+    };
+    auto chat = [&] { return runtime.admit(model, "ledger", {}, {}, 50ms); };
+    held([&] {
+        expect_error(429, "queue_timeout", [&] { chat(); });
+        for (bool speech : {false, true}) {
+            expect_error(429, "queue_timeout", [&] {
+                runtime.admit_media(speech, 50ms, [] {}, [](const auto&, const auto&, const auto&) {});
+            });
+        }
+        check(!runtime.queue.size(), "expired ledger waiter remained queued");
+        MediaControl control;
+        auto end = AdmissionClock::now() + 150ms;
+        control.cancelled = [end] { return AdmissionClock::now() >= end; };
+        Media media;
+        A segments;
+        expect_error(499, "cancelled", [&] {
+            media.append(segments, O{{"type", "input_image"}, {"image_url", "data:image/png;base64,iVBORw0KGgo="}},
+                         false, false, {}, "content", control);
+        });
+        check(!shared_memory.data->preview_host && !shared_memory.data->preview_device, "cancelled preview charged");
+    });
+    Child holder;
+    holder.start({"--ledger-lock"}, {{"LOCK", std::to_string(shared_memory.lock)}});
+    check(holder.line(2000) == "ready", "ledger lock handshake");
+    const auto start = AdmissionClock::now();
+    expect_error(429, "queue_timeout", [&] { chat(); });
+    expect_error(503, "shutdown", [&] {
+        int polls = 0;
+        runtime.admit_media(true, 1s, [&] { if (++polls == 2) stopping = true; },
+                            [](const auto&, const auto&, const auto&) {});
+    });
+    stopping = false;
+    check(AdmissionClock::now() - start < 1s, "cross-process ledger ignored deadline");
+    holder.close();
+    auto cleanup = [&](size_t index, auto release, auto duplicate) {
+        std::future<void> result;
+        held([&] {
+            const auto charge = shared_memory.data->workers[index].charge();
+            check(charge, "expected original reservation");
+            result = std::async(std::launch::async, release);
+            check(result.wait_for(50ms) == std::future_status::timeout, "released without ledger");
+            {
+                std::lock_guard guard(runtime.mutex);
+                check(index < 8 ? runtime.slots[index].busy : runtime.media_busy[index - 8], "slot released early");
+                check(shared_memory.data->workers[index].charge() == charge, "charge released early");
+            }
+            expect_error(429, "queue_timeout", duplicate);
+        });
+        result.get();
+        check(!shared_memory.data->workers[index].charge() &&
+                  !(index < 8 ? runtime.slots[index].busy : runtime.media_busy[index - 8]),
+              "cleanup retained charge or ownership");
+    };
+    auto permit = std::unique_ptr<Runtime::Permit>(new Runtime::Permit(chat()));
+    cleanup(permit->slot.index, [&] { permit.reset(); }, [&] { chat(); });
+    {
+        auto warm = chat();
+        warm.healthy = true;
+    }
+    cleanup(0, [] { runtime.release("ledger"); }, [&] { chat(); });
+
+    check(!setenv("KS_TEST_SPEECH", "ok", 1), "speech fixture");
+    auto plan = std::make_shared<embedded::SpeechPlan>(
+        opt.exe, KS_SPEECH_SYNTHESIZE, "hello", "en", "test", 1, "", nullptr);
+    unsetenv("KS_TEST_SPEECH");
+    std::unique_ptr<embedded::SpeechTask> voice;
+    auto speech = [&] {
+        runtime.admit_media(true, 50ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
+            voice = std::make_unique<embedded::SpeechTask>(plan, validate, verify, evict);
+        });
+    };
+    speech();
+    cleanup(9, [&] { voice.reset(); }, speech);
+#ifdef ENGINE_HAS_METAL_PROJECTION
+    auto image = std::make_shared<engine::image::Plan>();
+    image->bytes = 4096;
+    image->verify = [] {};
+    std::unique_ptr<embedded::ImageTask> task;
+    auto generate = [&] {
+        runtime.admit_media(false, 50ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
+            task = std::make_unique<embedded::ImageTask>(image, validate, verify, evict);
+        });
+    };
+    generate();
+    cleanup(8, [&] { task.reset(); }, generate);
+#endif
+}
+
 static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
     using namespace std::chrono_literals;
     // Preserve the executable digest but force posix_spawn to fail.
@@ -1902,6 +2021,13 @@ static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
     opt.exe = blocked;
     auto model = std::make_shared<Model>(*fixture);
     model->entry["id"] = "recovery";
+    {
+        auto interrupted = runtime.admit(model, "interrupted");
+        stopping = true;
+        expect_error(503, "shutdown", [&] { interrupted.begin(); });
+        stopping = false;
+        check(!interrupted.slot.retries, "retried startup during shutdown");
+    }
     auto grant = runtime.admit(model, "same-session");
     auto& slot = grant.slot;
     slot.child.cancelled = [] { return true; }; // Stop after the first backoff.
@@ -1991,6 +2117,14 @@ int main(int argc, char** argv) try {
     using namespace std::chrono_literals;
     if ((argc == 7 || argc == 8) && S(argv[1]) == "--media-worker" && S(argv[2]) == "probe") {
         puts(argc == 7 ? "[288,288,[0],1]" : "[288,288,[0],1,[1000,0,0,0,1000]]");
+        return 0;
+    }
+    if (argc == 2 && S(argv[1]) == "--ledger-lock") {
+        shared_memory.lock = std::stoi(std::getenv("KS_WORKER_LOCK"));
+        SharedMemory::Lease ledger(shared_memory, 0);
+        std::cout << "ready" << std::endl;
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        poll(&input, 1, 3000);
         return 0;
     }
     if (argc == 3 && S(argv[1]) == "--cache-lock") {
@@ -2331,6 +2465,7 @@ int main(int argc, char** argv) try {
         slot.model.reset();
     }
     replacement_admission(fixture);
+    ledger_contention(fixture);
     first_recovery_admission(fixture);
     prefix_replies(fixture);
     prefix_boundaries(fixture);

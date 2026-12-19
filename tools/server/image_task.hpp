@@ -65,7 +65,8 @@ struct ImageTask {
             // Check its inventory outside the ledger lock, before charging this task.
             verify_model(plan->verify);
             {
-                SharedMemory::Lease lock(shared_memory, 0);
+                SharedMemory::Lease lock(shared_memory, 0, std::try_to_lock);
+                if (!lock) throw Runtime::LedgerBusy{};
                 auto& h = *shared_memory.data;
                 auto& image = h.workers[8];
                 check(!image.planned, "image task busy", 429);
@@ -89,14 +90,15 @@ struct ImageTask {
     }
     bool release() {
         if (owns) {
-            std::lock_guard admission(runtime.mutex);
-            runtime.media_busy[0] = false;
-            runtime.queue.released();
-            SharedMemory::Lease lock(shared_memory, 0);
+            std::unique_lock admission(runtime.mutex);
+            std::optional<SharedMemory::Lease> ledger;
+            runtime.cleanup_ledger(admission, ledger);
             auto& slot = shared_memory.data->workers[8];
             const bool denied = slot.denied != 0;
             slot = {};
             owns = false;
+            runtime.media_busy[0] = false;
+            runtime.queue.released();
             runtime.changed.notify_all();
             return denied;
         }

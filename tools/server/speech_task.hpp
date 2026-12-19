@@ -324,7 +324,8 @@ struct SpeechTask {
             }
             const bool replace = QwenSpeech::resident && QwenSpeech::resident != plan->qwen.get();
             {
-                SharedMemory::Lease lock(shared_memory, 0);
+                SharedMemory::Lease lock(shared_memory, 0, std::try_to_lock);
+                if (!lock) throw Runtime::LedgerBusy{};
                 auto& h = *shared_memory.data;
                 auto& slot = h.workers[9];
                 auto bytes = plan->resources.estimated_bytes;
@@ -379,9 +380,9 @@ struct SpeechTask {
         if (!completed && plan->qwen) {
             plan->qwen->worker.abort_worker();
         }
-        std::lock_guard admission(runtime.mutex);
-        runtime.media_busy[1] = false;
-        SharedMemory::Lease lock(shared_memory, 0);
+        std::unique_lock admission(runtime.mutex);
+        std::optional<SharedMemory::Lease> ledger;
+        runtime.cleanup_ledger(admission, ledger);
         auto& slot = shared_memory.data->workers[9];
         const auto previous = slot.charge();
         QwenSpeech::resident = completed ? plan->qwen.get() : nullptr;
@@ -391,6 +392,7 @@ struct SpeechTask {
         } else {
             slot = {};
         }
+        runtime.media_busy[1] = false;
         if (slot.charge() < previous) {
             runtime.queue.released();
         }

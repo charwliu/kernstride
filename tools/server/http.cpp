@@ -1538,7 +1538,7 @@ namespace {
     void reap_idle_speech(const SharedMemory::Lease* ledger) {
         using Speech = embedded::QwenSpeech;
         if (!runtime.media_busy[1] && Speech::resident && Speech::resident->worker.reap_exited()) {
-            Speech::release_reservation(ledger);
+            Speech::release_reservation(*ledger);
         }
     }
     bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket) {

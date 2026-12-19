@@ -205,7 +205,12 @@ struct WorkerMemory {
         WorkerMemory& owner;
         std::unique_lock<std::mutex> guard;
         off_t region;
-        Lease(WorkerMemory& m, off_t area, void (*check)() = nullptr) :
+        Lease(WorkerMemory& m, off_t area, std::try_to_lock_t) :
+            owner(m), guard(m.local[area], std::try_to_lock), region(area) {
+            if (guard && !lock_region({}, false)) guard.unlock();
+        }
+        explicit operator bool() const { return guard.owns_lock(); }
+        Lease(WorkerMemory& m, off_t area, const std::function<void()>& check = {}) :
             owner(m), guard(m.local[area], std::defer_lock), region(area) {
             constexpr auto interval = std::chrono::milliseconds(10);
             if (check) {
@@ -217,21 +222,30 @@ struct WorkerMemory {
             } else {
                 guard.lock();
             }
+            lock_region(check, true);
+        }
+    private:
+        bool lock_region(const std::function<void()>& check, bool wait) {
             struct flock f{};
             f.l_type = F_WRLCK;
             f.l_whence = SEEK_SET;
             f.l_start = region;
             f.l_len = 1;
-            while (fcntl(owner.lock, check ? F_SETLK : F_SETLKW, &f) < 0) {
-                if (check && (errno == EACCES || errno == EAGAIN)) {
-                    std::this_thread::sleep_for(interval);
+            while (fcntl(owner.lock, check || !wait ? F_SETLK : F_SETLKW, &f) < 0) {
+                if (errno == EACCES || errno == EAGAIN) {
+                    if (!wait) return false;
+                    if (!check) throw std::runtime_error("worker memory lock");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 } else if (errno != EINTR) {
                     throw std::runtime_error("worker memory lock");
                 }
                 if (check) check();
             }
+            return true;
         }
+    public:
         ~Lease() {
+            if (!guard) return;
             struct flock f{};
             f.l_type = F_UNLCK;
             f.l_whence = SEEK_SET;

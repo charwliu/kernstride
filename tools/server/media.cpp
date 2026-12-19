@@ -213,9 +213,11 @@ namespace {
         Memory& memory = engine::runtime::memory;
         std::unique_lock<std::timed_mutex>& gate;
         static constexpr uint64_t device = 16ull << 20;
-        PreviewLease(uint64_t pixels, std::unique_lock<std::timed_mutex>& gate) : gate(gate) {
+        PreviewLease(uint64_t pixels, std::unique_lock<std::timed_mutex>& gate, const MediaControl& control) :
+            gate(gate) {
             check(memory.data && pixels && pixels <= 16777216, "preview admission", 503);
-            Memory::Lease lock(memory, 0);
+            Memory::Lease lock(memory, 0, [&] { control.check_service(); });
+            control.check_service();
             auto& h = *memory.data;
             const uint64_t host = pixels * 8 + (8ull << 20);
             if (h.preview_device || !h.can_reserve(host + device, device)) {
@@ -268,7 +270,7 @@ namespace {
             }
         }
         auto metadata = media_plan(args, control);
-        PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>(), gate);
+        PreviewLease reservation(metadata.at(0).to_number<uint64_t>() * metadata.at(1).to_number<uint64_t>(), gate, control);
         args.emplace_back("statistics");
         auto plan = media_plan(args, control, PreviewLease::device);
         if (plan.size() != 5 || metadata.size() != 4 || !std::equal(metadata.begin(), metadata.end(), plan.begin())) {

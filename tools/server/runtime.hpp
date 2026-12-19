@@ -80,9 +80,10 @@ struct Resident {
                 const std::string_view reason(e.what());
                 const bool transient = e.status == 503 && (reason == "worker read" || reason == "worker unavailable" ||
                                                            reason == "worker timeout");
-                if (!transient || stopping || !model->unchanged()) {
-                    throw;
-                }
+                if (!transient) throw;
+                check_accepting();
+                if (!model->unchanged()) throw;
+                check_accepting();
                 if (retries >= 2) {
                     child.failure_code = "worker_recovery_exhausted";
                     throw Error("worker startup failed", 503, child.failure_code);
@@ -265,8 +266,14 @@ struct Runtime {
     bool media_busy[2]{};
     bool verifying_media[2]{};
     double media_queue_ms[2]{}, media_memory_ms[2]{};
-    // Embedded callers have no periodic reaper. Sweep before accounting as well.
-    void reap_exited(const SharedMemory::Lease* ledger = nullptr) {
+    // Cleanup cannot be cancelled. Keep the slot busy and charged while yielding
+    // the admission mutex. No thread may reuse it until both locks are held.
+    void cleanup_ledger(std::unique_lock<std::mutex>& lock, std::optional<SharedMemory::Lease>& ledger) {
+        while (!ledger.emplace(shared_memory, 0, std::try_to_lock)) {
+            changed.wait_for(lock, std::chrono::milliseconds(10));
+        }
+    }
+    void reap_exited(const SharedMemory::Lease* ledger) {
         for (auto& slot : slots) {
             if (slot.model && !slot.busy && slot.child.reap_exited()) {
                 slot.close(ledger);
@@ -290,6 +297,12 @@ struct Runtime {
                    return s.busy && s.target == target && s.model->digest == digest;
                }));
     }
+    struct LedgerBusy {};
+    void wait_ledger(std::unique_lock<std::mutex>& lock, AdmissionQueue::Ticket id, Clock::duration& memory) {
+        const auto start = Clock::now();
+        changed.wait_until(lock, std::min(id->expiry, start + std::chrono::milliseconds(10)));
+        memory += Clock::now() - start;
+    }
     // Zero wait preserves the nonblocking embedded one-shot API.
     template <class Reserve>
     void admit_media(bool speech, std::chrono::milliseconds wait, const std::function<void()>& connected,
@@ -297,7 +310,6 @@ struct Runtime {
         const auto start = Clock::now(), end = wait.count() ? start + wait : Clock::time_point::max();
         const S name = speech ? "@speech" : "@image";
         std::unique_lock lock(mutex);
-        reap_exited();
         Clock::duration memory{};
         const std::function<void()> validate = [&] {
             connected();
@@ -345,6 +357,11 @@ struct Runtime {
                 if (!draining &&
                     queue.eligible(id, now, [&](auto& model, auto& target) { return unavailable(model, target); })) {
                     try {
+                        {
+                            SharedMemory::Lease ledger(shared_memory, 0, std::try_to_lock);
+                            if (!ledger) throw LedgerBusy{};
+                            reap_exited(&ledger);
+                        }
                         // Evicting idle workers can block. Validate again at the ledger commit.
                         reserve(validate, verify_model, evict);
                         media_busy[speech] = true;
@@ -354,6 +371,11 @@ struct Runtime {
                         queue.grant(id);
                         changed.notify_all();
                         return;
+                    }
+                    catch (const LedgerBusy&) {
+                        if (!wait.count()) throw Error("media busy", 429);
+                        wait_ledger(lock, id, memory);
+                        continue;
                     }
                     catch (const RetryAdmission&) {
                         continue;
@@ -387,9 +409,6 @@ struct Runtime {
     // Only the transport is accessed without the admission mutex.
     void stop_worker(Resident& slot, std::unique_lock<std::mutex>& lock,
                      std::optional<AdmissionQueue::Ticket> ticket = {}) {
-        if (slot.child.pid <= 0) {
-            return;
-        }
         slot.busy = true;
         slot.discard_on_release = true;
         slot.phase = "unloading";
@@ -397,17 +416,19 @@ struct Runtime {
             (*ticket)->reclaiming = true;
         }
         changed.notify_all();
-        lock.unlock();
-        slot.child.close();
-        lock.lock();
-        if (ticket) {
-            (*ticket)->reclaiming = false;
+        if (slot.child.pid > 0) {
+            lock.unlock();
+            slot.child.close();
+            lock.lock();
         }
     }
     void close_idle(Resident& slot, std::unique_lock<std::mutex>& lock,
                     std::optional<AdmissionQueue::Ticket> ticket = {}) {
         stop_worker(slot, lock, ticket);
-        slot.close();
+        std::optional<SharedMemory::Lease> ledger;
+        cleanup_ledger(lock, ledger);
+        if (ticket) (*ticket)->reclaiming = false;
+        slot.close(&*ledger);
         slot.discard_on_release = false;
         slot.busy = false;
         queue.released();
@@ -548,10 +569,15 @@ struct Runtime {
             }
             std::unique_lock lock(owner.mutex);
             bool released = temporary != 0 || extra_restore;
+            std::optional<SharedMemory::Lease> ledger;
+            if (!slot.discard_on_release) owner.cleanup_ledger(lock, ledger);
+            // A reset may have arrived while waiting for the ledger.
             if (slot.discard_on_release) {
+                ledger.reset();
                 owner.stop_worker(slot, lock);
+                owner.cleanup_ledger(lock, ledger);
                 slot.discard_on_release = false;
-                slot.close();
+                slot.close(&*ledger);
             } else if (consumed && !healthy) {
                 slot.failed_command = shared_memory.data->progress[slot.index].load();
                 slot.failure = slot.phase.load();
@@ -559,6 +585,9 @@ struct Runtime {
                     slot.failure = slot.failed_command.stage();
                 }
                 slot.failure_code = slot.child.failure_code;
+                slot.close(&*ledger);
+                slot.phase = "failed";
+                ledger.reset();
                 diagnostic(request_id,
                            "worker failure model=",
                            slot.identity,
@@ -570,8 +599,6 @@ struct Runtime {
                            slot.failed_command.width,
                            " code=",
                            slot.failure_code);
-                slot.close();
-                slot.phase = "failed";
             } else if (healthy) {
                 slot.committed = next;
                 // Dropping an unactivated permit leaves the resident selection intact.
@@ -580,7 +607,6 @@ struct Runtime {
                 }
                 slot.denied = 0;
                 {
-                    SharedMemory::Lease ledger(shared_memory, 0);
                     auto& w = shared_memory.data->workers[slot.index];
                     w.host -= temporary - w.decode_device;
                     w.decode_device = 0;
@@ -593,14 +619,14 @@ struct Runtime {
                 slot.failure.clear();
                 slot.phase = "idle";
             } else if (slot.child.pid <= 0) {
-                slot.close();
+                slot.close(&*ledger);
             } else {
-                SharedMemory::Lease ledger(shared_memory, 0);
                 auto& w = shared_memory.data->workers[slot.index];
                 w.host -= temporary - w.decode_device;
                 w.decode_device = 0;
                 slot.phase = "idle";
             }
+            ledger.reset();
             slot.last = Clock::now();
             slot.execution_ms = activated == Clock::time_point{}
                                     ? 0
@@ -633,7 +659,6 @@ struct Runtime {
         const auto available_device = device_limit - workspace.device;
 
         std::unique_lock lock(mutex);
-        reap_exited();
         auto label = field(model->entry, "id");
         auto identity = model->digest;
         const auto capacity = model->entry.at("context").to_number<uint64_t>();
@@ -674,7 +699,12 @@ struct Runtime {
                     uint64_t live = 0;
                     std::array<uint64_t, max_language_sessions> charge{}, devices{};
                     {
-                        SharedMemory::Lease ledger(shared_memory, 0);
+                        SharedMemory::Lease ledger(shared_memory, 0, std::try_to_lock);
+                        if (!ledger) {
+                            wait_ledger(lock, id, memory_wait);
+                            continue;
+                        }
+                        reap_exited(&ledger);
                         live = h.media_charge();
                         for (size_t i = 0; i < 8; ++i) {
                             charge[i] = h.workers[i].charge();
@@ -734,7 +764,11 @@ struct Runtime {
                         if (!warm || workspace.device) {
                             bool shortage;
                             {
-                                SharedMemory::Lease ledger(shared_memory, 0);
+                                SharedMemory::Lease ledger(shared_memory, 0, std::try_to_lock);
+                                if (!ledger) {
+                                    wait_ledger(lock, id, memory_wait);
+                                    continue;
+                                }
                                 const auto device = workspace.device + (warm ? 0 : cold_device);
                                 shortage = h.device_reserved() > h.device_limit - device;
                             }
@@ -749,26 +783,30 @@ struct Runtime {
                         // A preview or another task can claim memory between snapshots.
                         // Recheck atomically, then release the ledger before waiting.
                         uint64_t admitted_device = 0;
-                        auto reserve = [&] {
-                            SharedMemory::Lease ledger(shared_memory, 0);
+                        bool reserved = false;
+                        {
+                            SharedMemory::Lease ledger(shared_memory, 0, std::try_to_lock);
+                            if (!ledger) {
+                                wait_ledger(lock, id, memory_wait);
+                                continue;
+                            }
                             validate();
                             const auto extra = selected->model ? temporary : requested;
                             const auto device = warm ? 0 : cold_device;
-                            if (!h.can_reserve(extra, device + workspace.device)) {
-                                return false;
+                            if (h.can_reserve(extra, device + workspace.device)) {
+                                auto& w = h.workers[selected->index];
+                                if (!selected->model) {
+                                    h.experts[selected->index] = {};
+                                    w.host = model->host;
+                                    w.planned = device;
+                                }
+                                admitted_device = std::max(w.planned, w.current);
+                                w.host += temporary - workspace.device;
+                                w.decode_device = workspace.device;
+                                reserved = true;
                             }
-                            auto& w = h.workers[selected->index];
-                            if (!selected->model) {
-                                h.experts[selected->index] = {};
-                                w.host = model->host;
-                                w.planned = device;
-                            }
-                            admitted_device = std::max(w.planned, w.current);
-                            w.host += temporary - workspace.device;
-                            w.decode_device = workspace.device;
-                            return true;
-                        };
-                        if (!reserve()) {
+                        }
+                        if (!reserved) {
                             wait_for_memory();
                             continue;
                         }
@@ -988,7 +1026,10 @@ struct Runtime {
     V status(bool expire = false) {
         if (!expire) return snapshot([this] { return status_locked(); });
         std::unique_lock lock(mutex);
-        reap_exited();
+        {
+            SharedMemory::Lease ledger(shared_memory, 0, std::try_to_lock);
+            if (ledger) reap_exited(&ledger);
+        }
         for (auto& s : slots) {
             if (s.model && !s.busy && Clock::now() - s.last >= language_idle_timeout) {
                 close_idle(s, lock);
