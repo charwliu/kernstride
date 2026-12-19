@@ -2165,6 +2165,24 @@ int main(int argc, char** argv) {
         check(collect(plain, "a < b <table> <").at("output").at(0).at("content").at(0).at("text") ==
               "a < b <table> <", "ordinary angle brackets");
         rejects([&] { collect(plain, "<think><think>nested</think>"); });
+        for (const S& bytes : {"</think>"s, "before</think>after"s, "<think>x</think></think>"s}) {
+            bool rejected = false;
+            try {
+                collect(plain, bytes);
+            } catch (const Error& e) {
+                check(e.status == 502 && e.code == "invalid_model_output", "unmatched reasoning end classification");
+                rejected = true;
+            }
+            check(rejected, "accepted an unmatched reasoning end");
+        }
+        for (const S& tag : {"<think>"s, "</think>"s, "<tool_call>"s, "</tool_call>"s}) {
+            for (size_t split = 1; split < tag.size(); ++split) {
+                auto joined = collect(plain, tag.substr(0, split) + "<think>hidden</think>" + tag.substr(split));
+                auto& output = joined.at("output").as_array();
+                check(output.size() == 1 && output[0].at("type") == "message" &&
+                      str(output[0].at("content").at(0).at("text")) == tag, "joined tags are visible text");
+            }
+        }
         auto partial = collect(plain, "visible<thin", false);
         check(partial.at("output").at(0).at("content").at(0).at("text") == "visible", "partial reasoning marker");
         O chat{{"model", "q"}, {"messages", A{O{{"role","user"},{"content","question"}}}},
@@ -2504,7 +2522,6 @@ int main(int argc, char** argv) {
             accounting(true, "x", 1, false, 1, false, 1);
             accounting(true, "", 1, false, 1, false, 2);
             accounting(false, "", 1, false, 1, false, 1);
-            accounting(false, "</think>", 3, true, 1, false, 1);
             accounting(false, "<think>x</think>", 4, true, 1, true);
             accounting(false, "<think>x</think>", 3, true, 1, false);
             accounting(false, "a<think></think>b", 4, true, 0, false);
@@ -2801,7 +2818,7 @@ int main(int argc, char** argv) {
     rejects([&] { collect(r, S(missing).replace(missing.find("3"), 1, "bad")); });
     rejects([&] { collect(r, missing.substr(0, missing.find("</function>"))); });
     rejects([&] { collect(r, missing, false); });
-    auto result = collect(r, "hello<abc></think>");
+    auto result = collect(r, "hello<abc><think></think>");
     check(result.at("output").at(0).at("content").at(0).at("text") == "hello<abc>", "delta");
     check(result.at("usage").at("input_tokens_details").at("cached_tokens") == 20, "cached");
     auto items = collect(r, call + call).at("output").as_array();
@@ -2853,6 +2870,17 @@ int main(int argc, char** argv) {
                   .at(0)
                   .at("namespace") == "local",
           "namespace");
+    b.at("tools").as_array()[0].as_object()["description"] = "Read local inventory";
+    Request with_context(b, false, false);
+    const auto has_context = [](const Request& request) {
+        return std::ranges::any_of(request.segments, [](const V& segment) {
+            return !segment.at(0).as_bool() &&
+                   str(segment.at(1)).contains(R"({"namespace":"local","description":"Read local inventory","functions":["local.read"]})");
+        });
+    };
+    check(has_context(with_context), "namespace description reaches prompt with qualified names");
+    b["tool_choice"] = "none";
+    check(!has_context(Request(b, false, false)), "disabled namespace description stays out of prompt");
     auto fn = tool();
     fn.erase("type");
     O chat{{"model", "q"},

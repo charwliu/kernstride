@@ -1111,11 +1111,13 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             namespaces.insert(name);
         }
         tools[name] = O{{"name", name}, {"description", field(f, "description")}, {"parameters", std::move(schema)}};
+        return name;
     };
     const V empty_tools = A{};
     const auto* definitions = b.if_contains("tools");
     const auto& ts = definitions && !definitions->is_null() ? *definitions : empty_tools;
     check(ts.is_array(), "tools");
+    A namespace_context;
     size_t index = 0;
     for (auto& t : ts.as_array()) {
         poll.step();
@@ -1128,10 +1130,20 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             auto ns = str(t.at("name"));
             check(std::regex_match(ns, std::regex("[A-Za-z0-9_-]+")), path + ".name");
             check(t.as_object().contains("tools") && t.at("tools").is_array(), path + ".tools");
+            auto description = field(t.as_object(), "description");
+            A functions;
             size_t child = 0;
             for (auto& f : t.at("tools").as_array()) {
                 poll.step();
-                add(f, ns + ".", path + ".tools[" + std::to_string(child++) + "]");
+                auto name = add(f, ns + ".", path + ".tools[" + std::to_string(child++) + "]");
+                if (!description.empty()) {
+                    functions.emplace_back(std::move(name));
+                }
+            }
+            if (!functions.empty()) {
+                namespace_context.emplace_back(O{{"namespace", std::move(ns)},
+                                                 {"description", std::move(description)},
+                                                 {"functions", std::move(functions)}});
             }
         } else {
             add(t, "", path);
@@ -1166,6 +1178,10 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
     }
     if (!func.empty()) {
         sys.push_back(S(prompt).replace(prompt.find("{}"), 2, join(func, "\n", probe)));
+        if (!namespace_context.empty()) {
+            sys.push_back("Tool namespace descriptions (applies to the listed function names):\n" +
+                          serialize_checked(namespace_context, probe));
+        }
         if (required) {
             sys.push_back(forced.empty() ? "Respond with a tool call using the exact format above."
                                          : "Respond with a call to " + forced + " using the exact format above.");

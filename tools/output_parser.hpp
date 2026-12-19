@@ -69,6 +69,9 @@ struct OutputParser {
                 thinking = true;
                 pending.erase(0, begin.size());
             } else if (pending.starts_with(end)) {
+                if (!thinking) {
+                    throw Invalid{"Unexpected reasoning end marker"};
+                }
                 marker(end);
                 segment_started = false;
                 ++reasoning_markers;
