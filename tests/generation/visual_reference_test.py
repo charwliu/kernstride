@@ -47,6 +47,52 @@ class VisualReferenceTests(unittest.TestCase):
         stream["track_transform"] = (0, -65536, 65536, 0)
         np.testing.assert_array_equal(render(), np.rot90(wide))
 
+    def test_calibration_uses_selected_frame_chroma_location(self):
+        stream = dict(width=2, height=2, source_formats={})
+        for i, location in enumerate(("center", "bottom", None)):
+            stream["source_formats"][i] = ("yuv420p10le", "tv", "bt709", "bt709", "bt709", location)
+
+        def ffmpeg(args, **kwargs):
+            if "stdout" in kwargs:
+                kwargs["stdout"].write(bytes(12))  # One distinct 2x2 10-bit source.
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(audit, "probe_data") as probe, \
+                patch.object(audit.subprocess, "run", side_effect=ffmpeg) as run:
+            root = Path(tmp)
+            for i, expected in enumerate(("center", "bottom", None)):
+                probe.return_value = stream, ([i, i], [0, 1000000], 2000000)
+                _, pages, planes = audit.calibration(root / "clip.mp4", 2, root)
+                self.assertEqual(pages, 1)
+                self.assertIs(planes[0][0], planes[1][0])
+                args = run.call_args.args[0]
+                for part in (args[:args.index("-i")], args[args.index("-i")+1:]):
+                    locations = [part[n+1] for n, arg in enumerate(part) if arg == "-chroma_sample_location"]
+                    self.assertEqual(locations, [expected] if expected else [])
+            run.reset_mock()
+            probe.return_value = stream, ([0, 1], [0, 1000000], 2000000)
+            self.assertEqual(audit.calibration(root / "clip.mp4", 2, root), ("-", 0, [None, None]))
+            run.assert_not_called()
+
+    def test_calibration_blocks_keep_coded_neighbors(self):
+        rng = np.random.default_rng(38)
+        width, height = 513, 273
+        for sx, sy in ((2, 2), (2, 1), (1, 1)):
+            cw, ch = (width+sx-1)//sx, (height+sy-1)//sy
+            raw = rng.integers(0, 1024, width*height+2*cw*ch, dtype="<u2")
+            bounds = 1, 1, width-1, height-1
+            blocks = list(audit.calibration_blocks(raw, width, height, sx, sy, bounds))
+            self.assertEqual(len(blocks), 2)
+            values = np.concatenate([colors[index] for colors, index, _ in blocks])
+            phase = np.concatenate([phase for _, _, phase in blocks])
+            chroma = raw[width*height:].reshape(2, ch, cw)
+            for y in (1, 256, 257, height-1):
+                for x in (1, 2, width-1):
+                    yy = np.clip(y//sy+np.arange(1-sy, sy), 0, ch-1)
+                    xx = np.clip(x//sx+np.arange(1-sx, sx), 0, cw-1)
+                    expected = np.r_[raw[y*width+x], chroma[:, yy[:, None], xx].ravel()]
+                    np.testing.assert_array_equal(values[y-1, x-1], expected)
+                    self.assertEqual(phase[y-1, x-1], y % sy*2+x % sx)
+
     def test_presentation_sampling(self):
         from visual_sampling import sample
         self.assertEqual(sample([0, 600000, 1500000], 2000000, False),

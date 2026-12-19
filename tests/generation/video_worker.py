@@ -56,6 +56,11 @@ def check_color_calibration(base, aperture):
     raw = folder / "gray.yuv"
     clip = folder / "clip.mp4"
     baseline = None
+    transforms = {
+        "scale": (65537, 0, 0, 65536), "shear": (65536, 1, 0, 65536),
+        "rotate": (65536, 1, -1, 65536), "reduce": (16384, 0, 0, 16384),
+    }
+    locations = {"center10": "center", "bottom10": "bottom", "topleft10": "topleft"}
     for name, fmt, matrix, transfer in (
             ("crop", "420", 6, None), ("outside", "420", 6, None), ("inside", "420", 6, None),
             ("fcc", "422", 4, None), ("240m", "444", 7, None), ("2020", "420", 9, None),
@@ -69,9 +74,14 @@ def check_color_calibration(base, aperture):
             ("checker422", "422", 6, None), ("fraction", "420", 6, None),
             ("fraction-pq", "420", 9, 16), ("fraction-hlg", "420", 9, 18),
             ("odd-width", "444", 6, None), ("odd-height", "444", 9, 16),
-            ("odd-both", "444", 9, 18)):
+            ("odd-both", "444", 9, 18), ("scale", "420", 6, None),
+            ("shear", "420", 9, 16), ("rotate", "420", 9, 18), ("aspect", "420", 9, 18),
+            ("reduce", "420", 6, None), ("center10", "420", 1, None),
+            ("bottom10", "420", 9, 18), ("topleft10", "420", 9, 18)):
         cropped = name in ("crop", "outside") or name.startswith("fraction")
         w, h = (480, 224) if cropped else (448, 192)
+        if name == "reduce":
+            w, h = 448*4, 192*4
         if name.startswith("odd"):
             w += int(name != "odd-height")
             h += int(name != "odd-width")
@@ -93,12 +103,16 @@ def check_color_calibration(base, aperture):
             cells = chroma.reshape(2, -1, w//2)
             pattern = np.indices(cells.shape[1:]).sum(axis=0) % 2
             cells[1 if depth == 10 else 0] += pattern*factor
+        if name in locations:
+            chroma.reshape(2, h//2, w//2)[:, :, 1::2] += factor
         if name == "pages":
             # 192 x 8 distinct triplets span two calibration frames.
             y[:] = np.arange(h)[:, None]+16
             chroma[:count].reshape(h, w)[:] += np.arange(w)//56
         raw.write_bytes(np.concatenate((y.ravel(), chroma)).astype("<u2" if depth == 10 else "u1").tobytes()*2)
         tags = ["-colorspace", str(matrix)]
+        if name in locations:
+            tags.extend(["-chroma_sample_location", locations[name]])
         if full:
             tags.extend(["-color_range", "pc"])
         if transfer:
@@ -107,8 +121,20 @@ def check_color_calibration(base, aperture):
         codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
                  if depth == 10 else ["-c:v", "libx264", "-qp", "0"])
         path = folder / f"{name}.mp4"
+        filters = ["-vf", "setsar=65534/65535:max=65535"] if name == "aspect" else []
         run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix, "-s", f"{w}x{h}",
-            "-framerate", "1", *tags, "-i", raw, *codec, "-g", "1", *tags, path)
+            "-framerate", "1", *tags, "-i", raw, *filters, *codec, "-g", "1", *tags, path)
+        if name in transforms:
+            movie = bytearray(path.read_bytes())
+            moov = child(movie, (0, len(movie)), b"moov")
+            tkhd, _ = child(movie, child(movie, moov, b"trak"), b"tkhd")
+            assert movie[tkhd] == 0
+            struct.pack_into(">ii4xii", movie, tkhd+40, *transforms[name])
+            path.write_bytes(movie)
+        if name in locations:
+            from visual_sampling import probe_data
+            formats = probe_data(path, check_rasters=True)[0]["source_formats"]
+            assert all(fmt[-1] == locations[name] for fmt in formats.values())
         if cropped:
             offset = Fraction(1, 1024) if name.startswith("fraction") else 0
             aperture(path, path, 448, 192, offset, -offset)
@@ -124,7 +150,11 @@ def check_color_calibration(base, aperture):
         patches = (data.astype("<u4") << 16).view("<f4").reshape(336, 2, 16, 16, 3)
         actual = dict(grid=[[0, 6, 14]], slots=plan[4], patches=patches)
         profiles = video_profiles(path, plan[2])
-        for _, (table, (indexes, _)) in profiles:
+        for _, (table, (indexes, geometry)) in profiles:
+            if name == "reduce":
+                assert indexes.shape == (h, w) and len(table) == 1344*4
+            if name == "aspect":
+                assert geometry[2][0] == Fraction(65534, 65535)
             assert 0 <= indexes.min() and indexes.max() < len(table), name
             if name == "pages":
                 assert indexes.max()//4 == 1535 and len(table) == 2688*4

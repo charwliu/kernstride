@@ -98,7 +98,7 @@ def probe_data(path, *, check_rasters=False):
         raise ValueError("media_limit: frame count")
     # FFmpeg's edited clock may discard preroll, renumber frames and snap
     # the first visible PTS to zero. Map raw presentation ticks independently.
-    color_fields = ("pix_fmt", "color_range", "color_space", "color_transfer", "color_primaries")
+    color_fields = ("pix_fmt", "color_range", "color_space", "color_transfer", "color_primaries", "chroma_location")
     fields = "pts,duration"
     if check_rasters:
         fields += ",width,height," + ",".join(color_fields)

@@ -441,19 +441,41 @@ def chroma_tiles(page, sx, sy):
         yield component[:, :, rows, :][:, :, :, cols].transpose(0, 2, 1, 3).tobytes()
 
 
+def calibration_blocks(raw, width, height, sx, sy, bounds):
+    """Deduplicate bounded strips before combining neighborhoods across frames."""
+    x0, y0, cols, rows = bounds
+    size = width*height
+    chroma = raw[size:].reshape(2, (height+sy-1)//sy, (width+sx-1)//sx)
+    # Keep neighbors in coded coordinates even at a crop or strip boundary.
+    padded = np.pad(chroma, ((0, 0), (sy-1, sy-1), (sx-1, sx-1)), mode="edge")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, (2*sy-1, 2*sx-1), axis=(1, 2))
+    stride = max(1, 131072//cols)
+    x = np.arange(x0, x0+cols)
+    for start in range(y0, y0+rows, stride):
+        stop = min(start+stride, y0+rows)
+        y = np.arange(start, stop)[:, None]
+        nearby = windows[:, y//sy, x//sx].transpose(1, 2, 0, 3, 4)
+        luma = raw[:size].reshape(height, width)[start:stop, x0:x0+cols]
+        values = np.column_stack((luma.ravel(), nearby.reshape(luma.size, -1)))
+        # Compare fixed-width rows as bytes. The order is immaterial.
+        keys = values.view(np.dtype((np.void, values.strides[0]))).ravel()
+        _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+        phase = (y % sy)*2 + x % sx
+        yield values[first], inverse.reshape(luma.shape), phase
+
+
 def calibration(clip, count, temp):
     """Read independent YUV codes, preserving the raw source indexes."""
     stream, (sources, _, _) = probe_data(clip, check_rasters=True)
     require(len(sources) == count, "wrong color profile count")
     width, height = stream["width"], stream["height"]
     geometry = display_geometry(stream)
-    _, crop, (a, b, c, d) = geometry
+    _, crop, _ = geometry
     fallback = "-", 0, [None]*count
     formats = {stream["source_formats"][i] for i in sources}
-    if (len(formats) != 1
-            or sorted(map(abs, (a, b, c, d))) != [0, 0, 1, 1] or abs(a*d-b*c) != 1):
+    if len(formats) != 1:
         return fallback
-    fmt, color_range, space, transfer, primaries = formats.pop()
+    fmt, color_range, space, transfer, primaries, location = formats.pop()
     match = re.fullmatch(r"yuvj?(420|422|444)p(10le)?", fmt or "")
     if not match or color_range not in (None, "tv", "pc"):
         return fallback
@@ -462,14 +484,14 @@ def calibration(clip, count, temp):
     cw, ch = (width+sx-1)//sx, (height+sy-1)//sy
     left, top, w, h = crop
     x0, y0 = math.floor(left), math.floor(top)
-    x = np.arange(x0, math.ceil(left+w))
-    y = np.arange(y0, math.ceil(top+h))
+    cols, rows = math.ceil(left+w)-x0, math.ceil(top+h)-y0
     local = geometry[0], (left-x0, top-y0, w, h), geometry[2]
-    phase = (y[:, None] % sy)*2 + x % sx
     ordered = sorted(set(sources))
     size = width*height
     length = (size+2*cw*ch)*np.dtype(dtype).itemsize
+    blocks = []
     planes = {}
+    offset = 0
     with tempfile.TemporaryFile() as output:
         subprocess.run([*decode_command(clip, ordered), "-pix_fmt", "+"+fmt, "-f", "rawvideo", "-"],
                        stdout=output, check=True)
@@ -477,39 +499,46 @@ def calibration(clip, count, temp):
         output.seek(0)
         for i in ordered:
             raw = np.frombuffer(output.read(length), dtype)
-            chroma = raw[size:].reshape(2, ch, cw)
-            # Keep neighbors in coded coordinates even at a crop boundary.
-            # Only extend samples at the actual edge of the coded raster.
-            padded = np.pad(chroma, ((0, 0), (sy-1, sy-1), (sx-1, sx-1)), mode="edge")
-            windows = np.lib.stride_tricks.sliding_window_view(padded, (2*sy-1, 2*sx-1), axis=(1, 2))
-            nearby = windows[:, y[:, None]//sy, x//sx].transpose(1, 2, 0, 3, 4)
-            luma = raw[:size].reshape(height, width)[y[:, None], x]
-            planes[i] = np.column_stack((luma.ravel(), nearby.reshape(luma.size, -1)))
+            plane = np.empty((rows, cols), dtype=np.int32)
+            row = 0
+            for values, inverse, phase in calibration_blocks(raw, width, height, sx, sy, (x0, y0, cols, rows)):
+                blocks.append(values)
+                plane[row:row+len(phase)] = (offset+inverse)*4+phase
+                offset += len(values)
+                row += len(phase)
+            planes[i] = plane
 
-    # Deduplicate independent neighborhoods, preserving each pixel's
-    # position within its chroma cell. Never interpolate lookup indices.
-    colors, inverse = np.unique(np.concatenate(list(planes.values())), axis=0, return_inverse=True)
-    offsets = inverse.reshape(len(planes), len(y), len(x))*4 + phase
-    indexes = dict(zip(planes, offsets))
+    # Reuse swatches across strips and frames, retaining the position
+    # of each luma pixel within its original chroma cell.
+    colors, inverse = np.unique(np.concatenate(blocks), axis=0, return_inverse=True)
+    remap = (inverse.reshape(-1, 1)*4+np.arange(4)).astype(np.int32).ravel()
+    for plane in planes.values():
+        for row in range(0, rows, 64):
+            part = plane[row:row+64]
+            part[:] = remap[part]
     ramp = temp / "ramp.mp4"
     pages = (len(colors)+1343)//1344
     codes = np.resize(colors, (pages, 24, 56, colors.shape[1]))
-    data = []
-    for page in codes:
-        data.append(page[..., 0].repeat(8, 0).repeat(8, 1).tobytes())
-        data.extend(chroma_tiles(page, sx, sy))
     full = color_range == "pc" or fmt.startswith("yuvj")
     tags = ["-color_range", "pc" if full else "tv"]
-    for option, value in (("-colorspace", space), ("-color_trc", transfer), ("-color_primaries", primaries)):
+    for option, value in (("-colorspace", space), ("-color_trc", transfer), ("-color_primaries", primaries),
+                          ("-chroma_sample_location", location)):
         if value:
             tags.extend([option, value])
     params = "lossless=1:pools=1:log-level=error" + (":range=full" if full else "")
     codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
              if match[2] else ["-c:v", "libx264", "-qp", "0"])
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", "448x192",
-                    "-framerate", "1", *tags, "-i", "-", *codec, "-g", "1", "-pix_fmt", "+"+fmt, *tags, ramp],
-                   input=b"".join(data), check=True)
-    return ramp, pages, [(indexes[i], local) for i in sources]
+    # Stage synthetic frames one at a time rather than retaining a second
+    # full raw movie in memory for large, highly varied neighborhoods.
+    with tempfile.TemporaryFile() as data:
+        for page in codes:
+            data.write(page[..., 0].repeat(8, 0).repeat(8, 1).tobytes())
+            data.writelines(chroma_tiles(page, sx, sy))
+        data.seek(0)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", "448x192",
+                        "-framerate", "1", *tags, "-i", "-", *codec, "-g", "1", "-pix_fmt", "+"+fmt, *tags, ramp],
+                       stdin=data, check=True)
+    return ramp, pages, [(planes[i], local) for i in sources]
 
 
 def video_profiles(clip, times):
@@ -541,7 +570,14 @@ def srgb_pixels(image, profile):
         return np.asarray(ImageCms.applyTransform(image, transform))
     from PIL import Image
     table, (indexes, geometry) = calibration_data
-    return np.asarray(display_frame(Image.fromarray(table[indexes]), geometry))
+    source = Image.fromarray(table[indexes])
+    size, crop, (a, b, c, d) = geometry
+    # An exact axis-aligned reduction uses a wider antialiasing footprint
+    # than the four neighboring taps of a generic affine transform.
+    if (b == c == 0 and 0 < a <= 1 and 0 < d <= 1 and size != source.size
+            and crop == (0, 0, *source.size) and size == (source.width*a, source.height*d)):
+        return np.asarray(source.resize(size, Image.Resampling.BICUBIC))
+    return np.asarray(display_frame(source, geometry))
 
 
 def verify_pixels(actual, directory, indexes, seen=None, profiles=None):
