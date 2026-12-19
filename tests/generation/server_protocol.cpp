@@ -2889,6 +2889,18 @@ int main(int argc, char** argv) {
                  EnumCase{R"({"type":"integer","const":9007199254740993.0})", "9007199254740993", "9007199254740992"},
                  EnumCase{R"({"type":"integer","maximum":18446744073709551615.0})",
                           "18446744073709551615", "18446744073709551616"},
+                 EnumCase{R"({"type":"object","additionalProperties":true})", R"({"extra":1})", "null"},
+                 EnumCase{R"({"type":"object","properties":{"name":{"type":"string"}}})",
+                          R"({"name":"a","extra":1})", R"({"name":1})"},
+                 EnumCase{R"({"type":["null","string"],"enum":[null,"yes"]})", "null", "2"},
+                 EnumCase{R"({"type":["array","null"],"items":{"type":"integer"},"minItems":1})", "[1]", "[]"},
+                 EnumCase{R"({"type":["object","null"],"required":["known"],
+                              "properties":{"known":{"type":"string"}},"additionalProperties":true})",
+                          R"({"known":"yes","extra":1})", R"({"extra":1})"},
+                 EnumCase{R"({"type":"number","minimum":9007199254740993.0})",
+                          "9007199254740993", "9007199254740992"},
+                 EnumCase{R"({"type":"number","maximum":9007199254740993})",
+                          "9007199254740993", "9007199254740994"},
              }) {
             const S original = R"({"type":"object","properties":{"x":)"s + item.rule +
                                R"(},"required":["x"],"additionalProperties":false})";

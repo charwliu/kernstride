@@ -201,14 +201,52 @@ inline engine::json::Value foundation_value_shape(const engine::json::Value& val
 }
 
 inline bool foundation_bound_supported(const engine::json::Number& number, bool integer_schema) {
+    using Json = engine::json::Value;
     const auto begin = number.text.data(), end = begin + number.text.size();
-    int64_t integer;
-    const auto exact = std::from_chars(begin, end, integer);
-    if (exact.ec == std::errc{} && exact.ptr == end) return true;
-    if (integer_schema) return false;
+    if (integer_schema) {
+        int64_t integer;
+        const auto parsed = std::from_chars(begin, end, integer);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    }
     double decimal;
     const auto parsed = std::from_chars(begin, end, decimal);
-    return parsed.ec == std::errc{} && parsed.ptr == end && decimal > -0x1p63 && decimal < 0x1p63;
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(decimal) ||
+        decimal <= -0x1p63 || decimal >= 0x1p63) return false;
+    // Foundation reads "number" bounds through Double even for integer
+    // spellings. Compare decimal values with the same rules as native replay.
+    return same_json_value(Json(number), Json(engine::json::Number{serialize(V(decimal))}));
+}
+
+inline void project_foundation_types(engine::json::Value::Object& schema) {
+    using Json = engine::json::Value;
+    auto type = schema.find("type");
+    const auto& kinds = type->second.array();
+    check(!kinds.empty(), "Empty Foundation schema type list");
+    Json::Array branches;
+    std::set<S> seen;
+    for (const auto& kind : kinds) {
+        const auto& name = kind.string();
+        check(name == "null" || name == "boolean" || name == "string" || name == "number" ||
+              name == "integer" || name == "object" || name == "array", "Invalid Foundation schema type");
+        check(seen.insert(name).second, "Duplicate Foundation schema type");
+        Json::Object branch{{"type", kind}};
+        auto copy = [&](std::initializer_list<std::string_view> keys) {
+            for (auto key : keys) {
+                if (auto field = schema.find(key); field != schema.end()) branch.emplace(field->first, field->second);
+            }
+        };
+        if (name == "object") copy({"properties", "required", "additionalProperties"});
+        if (name == "array") copy({"items", "minItems", "maxItems"});
+        if (name == "integer" || name == "number") copy({"minimum", "maximum"});
+        branches.emplace_back(std::move(branch));
+    }
+    // An SDK union is only a shape. The original native schema also enforces
+    // siblings such as const, enum, and the intersection with any existing anyOf.
+    Json::Object projected{{"anyOf", Json(std::move(branches))}};
+    if (auto description = schema.find("description"); description != schema.end()) {
+        projected.emplace(description->first, description->second);
+    }
+    schema = std::move(projected);
 }
 
 // Keep only SDK-representable constraints in the Foundation copy. The native
@@ -218,6 +256,10 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
     auto* object = std::get_if<Json::Object>(&value.data);
     check(bool(object), "Expected an inline Foundation tool schema");
     check(!object->contains("$ref") && !object->contains("$defs"), "Use an inline schema to construct Foundation tools");
+    if (auto type = object->find("type"); type != object->end() && std::holds_alternative<Json::Array>(type->second.data)) {
+        project_foundation_types(*object);
+        needs_inline = true;
+    }
     Json::Array finite;
     if (auto literal = object->find("const"); literal != object->end() && !std::holds_alternative<S>(literal->second.data)) {
         finite.push_back(literal->second);
@@ -278,9 +320,42 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
         }
     }
 
-    const auto type = object->find("type");
-    const bool is_object = type != object->end() && std::get_if<S>(&type->second.data) &&
-                           type->second.string() == "object";
+    auto type = object->find("type");
+    if (type == object->end() && object->contains("properties") && !object->contains("anyOf") &&
+        !object->contains("const")) {
+        type = object->emplace("type", Json(S("object"))).first;
+        needs_inline = true;
+    }
+    const auto* name = type == object->end() ? nullptr : std::get_if<S>(&type->second.data);
+    const bool is_object = name && *name == "object";
+    if (is_object) {
+        const auto extra = object->find("additionalProperties");
+        const auto* flag = extra == object->end() ? nullptr : std::get_if<bool>(&extra->second.data);
+        const auto* rule = extra == object->end() ? nullptr : std::get_if<Json::Object>(&extra->second.data);
+        if (extra == object->end() || (flag && *flag) || (rule && rule->empty())) {
+            // The SDK encodes an open object as closed. The narrower SDK shape
+            // is suitable only when native validation still sees the source.
+            object->insert_or_assign("additionalProperties", Json(false));
+            needs_inline = true;
+        }
+        if (auto required = object->find("required"); required != object->end()) {
+            const auto fields = object->find("properties");
+            const auto* properties = fields == object->end() ? nullptr : std::get_if<Json::Object>(&fields->second.data);
+            auto* names = std::get_if<Json::Array>(&required->second.data);
+            check(bool(names), "Invalid inline schema required fields");
+            const auto count = names->size();
+            std::erase_if(*names, [&](const Json& field) { return !properties || !properties->contains(field.string()); });
+            needs_inline |= count != names->size();
+        }
+    } else if (name && *name == "array") {
+        const auto items = object->find("items");
+        const auto* rule = items == object->end() ? nullptr : std::get_if<Json::Object>(&items->second.data);
+        if (items == object->end() || (rule && rule->empty())) {
+            // GenerationSchema needs an item shape even for an unrestricted array.
+            object->insert_or_assign("items", Json(Json::Object{{"type", Json(S("null"))}}));
+            needs_inline = true;
+        }
+    }
     if (is_object || object->contains("properties") || object->contains("anyOf") || object->contains("title")) {
         object->insert_or_assign("title", Json("KernstrideToolSchema" + std::to_string(++serial)));
     }

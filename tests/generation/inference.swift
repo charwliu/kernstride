@@ -268,7 +268,18 @@ func foundationProjectionConstraints() throws {
         #"{"type":"array","const":[1,false]}"#,
         #"{"type":"integer","maximum":18446744073709551615}"#,
         #"{"type":"integer","maximum":18446744073709551615.0}"#,
-        #"{"type":"integer","minimum":-9223372036854775809}"#
+        #"{"type":"integer","minimum":-9223372036854775809}"#,
+        #"{"type":"object","additionalProperties":true}"#,
+        #"{"type":"object","properties":{"known":{"type":"string"}}}"#,
+        #"{"type":"object","required":["dynamic"],"additionalProperties":true}"#,
+        #"{"type":["null","string"]}"#,
+        #"{"type":["object","null"],"properties":{"label":{"type":"string"}},"additionalProperties":true}"#,
+        #"{"type":["array","null"],"items":{"type":"integer"},"minItems":1}"#,
+        #"{"type":["array","string"]}"#,
+        #"{"type":["integer","number"],"minimum":9007199254740993.0}"#,
+        #"{"type":"number","minimum":9007199254740993.0}"#,
+        #"{"type":"number","maximum":9007199254740993}"#,
+        #"{"type":"number","minimum":1.000000000000000000001}"#
     ]
     for rule in rules {
         let original = #"{"type":"object","properties":{"x":"# + rule + #"},"required":["x"],"additionalProperties":false}"#
@@ -295,13 +306,25 @@ func foundationProjectionConstraints() throws {
             throw InferenceError("Original enum not passed to the native request")
         }
     }
-    let data = Data(#"{"type":"object","properties":{"x":{"type":"string","enum":["a","b"]}}}"#.utf8)
+    let data = Data(#"{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","enum":["a","b"]}}}"#.utf8)
     let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data)
     let definition = Transcript.ToolDefinition(name:"read",description:"Read",parameters:schema)
     var request = ChatRequest(input:[.message(.user,[.text("hi")])])
     request.tools = [try KernstrideExecutor.tool(definition,originalSchema:nil)]
     guard String(decoding:try request.encode(),as:UTF8.self).contains(#""enum":["a","b"]"#)
     else { throw InferenceError("SDK-compatible string enum dropped") }
+
+    for rule in [#"{"type":"number","minimum":0.1}"#,
+                 #"{"type":"object","additionalProperties":{"type":"string"}}"#] {
+        let source = Data((#"{"type":"object","additionalProperties":false,"properties":{"x":"# + rule + #"}}"#).utf8)
+        let parameters = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:source)
+        let definition = Transcript.ToolDefinition(name:"read",description:"Read",parameters:parameters)
+        var typed = ChatRequest(input:[.message(.user,[.text("hi")])])
+        typed.tools = [try KernstrideExecutor.tool(definition,originalSchema:nil)]
+        let text = String(decoding:try typed.encode(),as:UTF8.self)
+        guard text.contains(rule.contains("minimum") ? #""minimum":0.1"# : #""additionalProperties":{"type":"string"}"#)
+        else { throw InferenceError("Representable Foundation schema constraint dropped") }
+    }
 }
 
 @main
