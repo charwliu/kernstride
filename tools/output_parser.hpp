@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <string>
 #include <string_view>
 
@@ -37,6 +38,13 @@ struct OutputParser {
 
     // An empty observation closes the current segment at a control marker.
     void push(std::string_view piece, auto&& append, auto&& observe) {
+        scan(piece, [&](std::string_view bytes, bool hidden) {
+            observe(bytes, hidden);
+            if (!hidden) append(std::string(bytes));
+        }, [&](std::string_view) { observe({}, thinking); });
+    }
+
+    void scan(std::string_view piece, auto&& observe, auto&& marker) {
         if (!raw.empty()) {
             raw += piece;
             return;
@@ -49,22 +57,19 @@ struct OutputParser {
                 const auto bytes = std::string_view(pending).substr(0, i);
                 content(bytes.size());
                 observe(bytes, thinking);
-                if (!thinking) {
-                    append(pending.substr(0, i));
-                }
                 pending.erase(0, i);
             } else if (pending.starts_with(begin)) {
                 if (thinking) {
                     throw Invalid{"Nested reasoning marker"};
                 }
-                observe({}, thinking);
+                marker(begin);
                 segment_started = false;
                 ++reasoning_markers;
                 saw_reasoning = true;
                 thinking = true;
                 pending.erase(0, begin.size());
             } else if (pending.starts_with(end)) {
-                observe({}, thinking);
+                marker(end);
                 segment_started = false;
                 ++reasoning_markers;
                 thinking = false;
@@ -79,9 +84,6 @@ struct OutputParser {
             } else {
                 content(1);
                 observe("<", thinking);
-                if (!thinking) {
-                    append("<");
-                }
                 pending.erase(0, 1);
             }
         }
@@ -109,6 +111,72 @@ struct OutputParser {
             append("<");
         }
         pending.clear();
+    }
+};
+
+// Count original token IDs before UTF-8 assembly. A delimiter may span tokens,
+// and a token may also contain content on either side of a delimiter fragment.
+class ReasoningCounter {
+    OutputParser parser;
+    // Only an incomplete marker can survive scan(). Keep one origin per byte.
+    std::array<std::size_t, OutputParser::tool.size()> origins{};
+    std::size_t serial = 0, last_hidden = 0;
+    bool done = false;
+
+    void include(std::size_t id) {
+        if (id != last_hidden) {
+            ++tokens;
+            last_hidden = id;
+        }
+    }
+
+public:
+    std::size_t tokens = 0, empty = 0;
+
+    explicit ReasoningCounter(bool thinking) : parser{thinking, {}, {}} {}
+
+    void push(std::string_view bytes) {
+        if (done) return;
+        if (bytes.empty()) {
+            if (parser.thinking) {
+                ++tokens;
+                ++empty;
+            }
+            return;
+        }
+        ++serial;
+        const auto previous = parser.pending.size();
+        std::size_t offset = 0;
+        auto content = [&](std::string_view span, bool hidden) {
+            const auto end = offset + span.size();
+            if (hidden) {
+                for (auto i = offset; i < end && i < previous; ++i) include(origins[i]);
+                if (end > previous) include(serial);
+            }
+            offset = end;
+        };
+        try {
+            parser.scan(bytes, content, [&](std::string_view marker) { offset += marker.size(); });
+        } catch (const OutputParser::Invalid&) {
+            // The receiving parser owns invalid_model_output classification.
+            done = true;
+            return;
+        }
+        if (!parser.raw.empty()) {
+            done = true; // Everything following the first tool opener is tool data.
+            parser.raw.clear();
+            return;
+        }
+        for (std::size_t i = 0; i < parser.pending.size(); ++i) {
+            origins[i] = offset + i < previous ? origins[offset + i] : serial;
+        }
+    }
+
+    void finish() {
+        if (!done && parser.thinking) {
+            for (std::size_t i = 0; i < parser.pending.size(); ++i) include(origins[i]);
+        }
+        done = true;
     }
 };
 } // namespace engine::cli

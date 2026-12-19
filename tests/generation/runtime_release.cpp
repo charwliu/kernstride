@@ -1,5 +1,6 @@
 // Exercise private slot transitions without adding test hooks to the server ABI.
 #include "model_lock.hpp"
+#include "kernstride/text_decoder.hpp"
 #include "../../tools/server/http.cpp"
 
 using namespace ks;
@@ -224,6 +225,78 @@ static void interrupt_preparation(const engine::QwenTokenizer& tokenizer) {
             if (++n == 80) throw Error("disconnected", 499, "cancelled");
         });
     });
+}
+
+static void split_reasoning(const engine::QwenTokenizer& tokenizer, const engine::QwenPieceDecoder& decoder) {
+    using engine::cli::ReasoningCounter;
+    auto trial = [&](bool initial, bool split_open, bool split_close, bool multiple, bool tool) {
+        O body{{"model", "fixture"}, {"input", "hi"}, {"stream", true}};
+        if (initial) body["reasoning"] = O{{"effort", "medium"}};
+        Request request(body, false, false);
+        request.tools["submit"] = O{{"parameters", O{{"type", "object"}}}};
+        Output out{request, [](O) {}, 10, 0, &tokenizer};
+        out.start();
+        ReasoningCounter counter(initial);
+        engine::IncrementalUtf8 utf8;
+        int count = 0;
+        auto feed = [&](const S& data, bool special) {
+            auto ids = tokenizer.encode(data, special);
+            check(bool(ids), "encode marker fixture");
+            for (auto id : *ids) {
+                ++count;
+                auto bytes = decoder.piece(id);
+                check(bool(bytes), "decode marker fixture");
+                counter.push(*bytes);
+                auto piece = utf8.push(*bytes);
+                check(bool(piece), "assemble marker fixture");
+                if (!piece->empty()) out.push(*piece);
+            }
+            return ids->size();
+        };
+        int expected = 0;
+        if (!tool || multiple) {
+            if (!initial) check((feed("<think>", !split_open) > 1) == split_open, "opening split");
+            expected += feed("a", false);
+            check((feed("</think>", !split_close) > 1) == split_close, "closing split");
+        }
+        if (multiple && !tool) {
+            feed("<think>", true);
+            for (int i = 0; i < 8; ++i) expected += feed("a", false);
+            feed("</think>", true);
+        }
+        if (tool) {
+            check(feed("<tool_call>", false) > 1, "tool split");
+            feed("<function=submit><parameter=x><think>inside</think></parameter></function></tool_call>", true);
+        } else {
+            feed("answer", false);
+        }
+        counter.finish();
+        check(counter.tokens == size_t(expected) && !counter.empty, "split marker reasoning count");
+        ++count; // EOS
+        O stats{{"draft_tokens", 0}, {"accepted_draft_tokens", 0}, {"rejected_draft_tokens", 0},
+                {"verification_batches", 0}, {"max_valid_rows", 0}, {"max_physical_rows", 0}, {"max_draft_depth", 0}};
+        uint64_t position = 0;
+        out.finish_worker(A{count, true, count + 9, expected, stats}, count, position);
+        check(out.terminal && out.text == (tool ? "" : "answer"), "split marker publication");
+    };
+    for (bool open : {false, true}) {
+        for (bool close : {false, true}) trial(false, open, close, false, false);
+    }
+    trial(true, false, true, false, false);
+    trial(false, true, true, true, false);
+    for (bool prior : {false, true}) trial(false, false, false, prior, true);
+
+    auto pieces = [](std::initializer_list<const char*> parts, size_t expected, size_t empty = 0) {
+        ReasoningCounter counter(false);
+        for (auto part : parts) counter.push(part);
+        counter.finish();
+        check(counter.tokens == expected && counter.empty == empty, "pending marker accounting");
+    };
+    pieces({"<", "think", ">\n", "a</", "think", ">answer"}, 2);
+    pieces({"<think>", "a<", "/", "th"}, 3);
+    pieces({"<think>", "<", "<", "x", "", "</", "think>"}, 4, 1);
+    pieces({"<think>", "\xe4", "\xb8", "\xad", "</think>"}, 3);
+    pieces({"<think>", "<tool_call>", "</think>", "<tool", "_call>", "<think>", "x"}, 1);
 }
 
 static void output_minimum(const engine::QwenTokenizer& tokenizer) {
@@ -3370,6 +3443,11 @@ int main(int argc, char** argv) try {
     interrupt_protocol(*tokenizer);
     interrupt_preparation(*tokenizer);
     output_minimum(*tokenizer);
+    {
+        auto decoder = engine::QwenPieceDecoder::load(argv[1]);
+        check(bool(decoder), "piece decoder");
+        split_reasoning(*tokenizer, *decoder);
+    }
     // Exercise byte-level alignment here. CLI reports only allow whole MiB of RAM.
     const auto page = uint64_t(getpagesize());
     for (const auto capacity : {uint64_t(1), page - 1, page}) {
