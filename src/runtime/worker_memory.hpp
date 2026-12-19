@@ -337,13 +337,20 @@ inline WorkerMemory memory;
 // client I/O, or retain the turn between progress events. POSIX releases the
 // region automatically if a worker exits.
 struct DeviceTurn {
-    int fd = -1;
+    // POSIX record locks belong to the process. Serialize local threads
+    // and only release the kernel lock when the outermost turn ends.
+    inline static std::recursive_mutex local;
+    inline static unsigned depth = 0;
+    std::unique_lock<std::recursive_mutex> guard{local, std::defer_lock};
+    int fd;
     DeviceTurn(const DeviceTurn&) = delete;
-    DeviceTurn() {
-        if (!memory.data) {
+    explicit DeviceTurn(int descriptor = memory.lock) : fd(descriptor) {
+        if (fd < 0) return;
+        guard.lock();
+        if (depth) {
+            ++depth;
             return;
         }
-        fd = memory.lock;
         struct flock f{};
         f.l_type = F_WRLCK;
         f.l_whence = SEEK_SET;
@@ -354,9 +361,10 @@ struct DeviceTurn {
                 throw std::runtime_error("device scheduling");
             }
         }
+        ++depth;
     }
     ~DeviceTurn() {
-        if (fd < 0) {
+        if (fd < 0 || --depth) {
             return;
         }
         struct flock f{};

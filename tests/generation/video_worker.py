@@ -1025,6 +1025,33 @@ def check_decode_workspace(base):
     assert "vision uploaded_bytes=262144" in decoded.stderr, decoded.stderr
 
 
+def check_media_turn(base):
+    import fcntl
+    from PIL import Image
+
+    image = base / "turn.png"
+    Image.new("RGB", (64, 64), "white").save(image)
+    args = [image, "image", "0", "-1"]
+    with tempfile.TemporaryFile() as lock:
+        fd = lock.fileno()
+        opts = dict(env=dict(os.environ, KS_WORKER_LOCK=str(fd), KS_VISION_AUDIT="1"),
+                    pass_fds=(fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for command, stage in [(["probe", *args, "statistics"], "preview"), (["decode", *args, "4", "4"], "patch")]:
+            fcntl.lockf(fd, fcntl.LOCK_EX, 1, 2)
+            # Metadata does not submit GPU commands and must remain available.
+            subprocess.run([exe, "--media-worker", "probe", *args], **opts, check=True, timeout=5)
+            with subprocess.Popen([exe, "--media-worker", *command], **opts) as proc:
+                try:
+                    proc.wait(timeout=1)
+                    raise AssertionError((stage, "ignored device turn", proc.communicate()))
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    fcntl.lockf(fd, fcntl.LOCK_UN, 1, 2)
+                out, err = proc.communicate(timeout=10)
+                assert proc.returncode == 0 and json.loads(out)[:2] == [64, 64] and f"stage={stage} " in err, err
+
+
 def check_media_device_limit(base):
     from PIL import Image
 
@@ -1836,6 +1863,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check_patch_rollback(base)
     check_decode_workspace(base)
     check_media_device_limit(base)
+    check_media_turn(base)
     check_track_display(base)
     check_changing_formats(base)
     check_png_color_keys(base)

@@ -88,6 +88,39 @@ void check_vit() {
 } // namespace
 int main(int argc, char** argv) {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    if (argc == 2 && std::string_view(argv[1]) == "--fallback") {
+        unsetenv("KS_IMAGE_COPY_WEIGHTS");
+        ImageTensor gpu;
+        constexpr size_t bytes = 1 << 20;
+        char path[] = "/tmp/ks-map-XXXXXX";
+        int fd = mkstemp(path);
+        ensure(fd >= 0 && !ftruncate(fd, bytes + getpagesize()), "Mapping fixture");
+        close(fd);
+        auto owner = engine::MappedFile::open(path).value();
+        unlink(path);
+        engine::Tensor tensor{"test", engine::DType::bf16, {512, 1024}, 4, bytes, owner};
+        auto& memory = engine::runtime::memory;
+        const auto baseline = gpu.device->currentAllocatedSize();
+        memory.create("/tmp", baseline + 4 * bytes, baseline + bytes, 0);
+        auto& denied = memory.data->workers[0].denied;
+        // Force post-allocation reconciliation as well as the page-rounded
+        // preflight rejection exercised by the real tensor below.
+        auto probe = NS::TransferPtr(budgeted_buffer<BudgetFailure::optional>(gpu.device.get(), bytes, [&] {
+            return gpu.device->newBuffer(2 * bytes, MTL::ResourceStorageModeShared);
+        }));
+        ensure(!probe && !denied && memory.data->workers[0].peak > memory.data->device_limit,
+               "Optional post-allocation rejection");
+        auto copy = gpu.mapped_weight(tensor);
+        ensure(!copy.mapped && copy.view && !denied, "Recovered mapping leaked a denial");
+        try {
+            (void)gpu.mapped_weight(tensor);
+            throw std::runtime_error("Mandatory copy exceeded budget");
+        } catch (const DeviceBudgetExceeded&) {
+            ensure(denied == bytes, "Mandatory denial lost");
+        }
+        ensure(!gpu.try_map_weight(tensor).mapped && denied == bytes, "Speculation overwrote a prior failure");
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--vit") {
         check_vit();
         return 0;
@@ -150,46 +183,57 @@ int main(int argc, char** argv) {
         auto scope = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         auto a = make(m * k), w = make(n * k), bias = make(n), res = mode == 4 ? make(m * n) : Buffer{};
         auto x = t.buffer(m * n * 2), y = t.buffer(m * n * 2);
-        std::vector<double> times[2];
+        // One isolated command per sample. Report the entry actually
+        // dispatched, not the requested override or the pipeline cache.
+        struct Samples {
+            std::vector<double> gpu, wall;
+            uint64_t peak = 0;
+            double report(unsigned m, unsigned k, unsigned n, const std::string& kernel) {
+                std::sort(gpu.begin(), gpu.end());
+                std::sort(wall.begin(), wall.end());
+                ensure(gpu.size() == 5 && wall.size() == 5 && peak, "Projection audit samples");
+                printf("projection m=%u k=%u n=%u kernel=%s gpu_ms=%.6f wall_ms=%.6f device_peak_bytes=%llu\n",
+                       m, k, n, kernel.c_str(), gpu[2], wall[2], (unsigned long long)peak);
+                return gpu[2];
+            }
+        } times[2];
+        auto measure = [&](Samples& samples, const Buffer& target, const std::string& expected, bool warmup) {
+            auto start = std::chrono::steady_clock::now();
+            t.begin();
+            auto kernel = t.linear(a, w, bias, target, m, k, n, mode & 3, res);
+            auto cmd = t.commands;
+            const uint64_t allocated = t.device->currentAllocatedSize();
+            t.finish();
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            ensure(kernel == expected, "Unexpected projection dispatch");
+            if (!warmup) {
+                samples.gpu.push_back((cmd->GPUEndTime() - cmd->GPUStartTime()) * 1000);
+                samples.wall.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
+                samples.peak = std::max(samples.peak, allocated);
+            }
+        };
+        auto selected = "dense_mpp_" + std::to_string(k);
+        if (k == 12288 && n == 4096) selected += "_64x32";
         for (int i = 0; i < 12; ++i) {
             int b = (i ^ (i / 2)) & 1;
             setenv("KS_VISION_MPP", b ? "1" : "0", 1);
-            t.begin();
-            t.linear(a, w, bias, b ? y : x, m, k, n, mode & 3, res);
-            auto cmd = t.commands;
-            t.finish();
-            if (i >= 2) {
-                times[b].push_back((cmd->GPUEndTime() - cmd->GPUStartTime()) * 1000);
-            }
+            measure(times[b], b ? y : x, b ? selected : "dense_bf16", i < 2);
         }
-        for (auto& v : times) {
-            std::sort(v.begin(), v.end());
-        }
-        auto selected = "dense_mpp_" + std::to_string(k);
-        if (k == 12288 && n == 4096) {
-            selected += "_64x32";
-        }
-        ensure(t.pipelines.contains("dense_bf16") && t.pipelines.contains(selected),
-               "Projection comparison did not exercise both kernels");
+        const auto simd = times[0].report(m, k, n, "dense_bf16");
+        const auto mpp = times[1].report(m, k, n, selected);
         if (k == 4096 || k == 12288) {
             for (const char* tile : {"64x64", "32x64", "64x32", "64x128", "128x64"}) {
                 setenv("KS_VISION_MPP", "1", 1);
                 setenv("KS_VISION_TILE", tile, 1);
                 ensure(vision_tile() == tile && !ImageTensor::use_q4_tiles(1024, 4096, 4096), "Vision tile override");
                 auto candidate = t.buffer(m * n * 2);
-                std::vector<double> samples;
-                for (int i = 0; i < 6; ++i) {
-                    t.begin();
-                    t.linear(a, w, bias, candidate, m, k, n, mode & 3, res);
-                    auto cmd = t.commands;
-                    t.finish();
-                    if (i) {
-                        samples.push_back((cmd->GPUEndTime() - cmd->GPUStartTime()) * 1000);
-                    }
-                }
-                std::sort(samples.begin(), samples.end());
+                Samples samples;
+                auto entry = "dense_mpp_" + std::to_string(k);
+                if (std::string_view(tile) != "64x64") entry += "_" + std::string(tile);
+                for (int i = 0; i < 6; ++i) measure(samples, candidate, entry, !i);
+                const auto median = samples.report(m, k, n, entry);
                 ensure(!std::memcmp(x->contents(), candidate->contents(), m * n * 2), "Tile mismatch");
-                printf("%u/%u/%u %s %.3f ms exact\n", m, k, n, tile, samples[2]);
+                printf("%u/%u/%u %s %.3f ms exact\n", m, k, n, tile, median);
                 unsetenv("KS_VISION_TILE");
             }
         }
@@ -209,8 +253,8 @@ int main(int argc, char** argv) {
                m,
                k,
                n,
-               times[0][2],
-               times[1][2],
+               simd,
+               mpp,
                diffs,
                m * n,
                diffs ? int(first) : -1,
@@ -223,6 +267,9 @@ int main(int argc, char** argv) {
     if (argc != 5) {
         return 2;
     }
+    // Complete the projection records before ViT diagnostics use stderr
+    // when both streams are redirected to the same audit log.
+    std::fflush(stdout);
     ks_test::ModelLock model_lock;
     VisionEncoder tower(argv[1]);
     std::vector<VisionInput> inputs{{argv[2], 12, 28}, {argv[3], 12, 28}, {argv[4], 12, 28}};

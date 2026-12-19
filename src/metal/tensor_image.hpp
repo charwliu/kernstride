@@ -151,7 +151,7 @@ struct ImageTensor : VisionTensor {
                 auto release = ^(void*, NS::UInteger) {
                   (void)owner;
                 };
-                auto mapped = NS::TransferPtr(budgeted_buffer(device.get(), length, [&] {
+                auto mapped = NS::TransferPtr(budgeted_buffer<BudgetFailure::optional>(device.get(), length, [&] {
                     return device->newBuffer(start, length, MTL::ResourceStorageModeShared, release);
                 }));
                 if (mapped.get()) {

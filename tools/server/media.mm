@@ -67,14 +67,14 @@ namespace {
             return value ? std::stoull(value) : UINT64_MAX;
         }
         const uint64_t limit = device_limit();
-        gpu::PatchEncoder patches{limit};
+        gpu::PatchEncoder patches;
         id<MTLDevice> device = (__bridge id<MTLDevice>)patches.device();
         CVMetalTextureCacheRef cache = nullptr;
         // write() waits for GPU completion. Only the other half of an
         // outstanding pair can still reference a slot when raster() starts.
         std::shared_ptr<Frame> slots[2];
         size_t uploaded = 0;
-        Converter() {
+        explicit Converter(int lock = -1) : patches(limit, lock) {
             const auto force = std::getenv("KS_VISION_FORCE_UPLOAD");
             if (!force || std::string_view(force) != "1")
                 CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &cache);
@@ -640,7 +640,7 @@ namespace {
         return h > 0 && v > 0 ? Rational(h, v) : Rational(1);
     }
     int media(bool decode, NSString* path, bool video, int64_t start, int64_t end, bool paired, unsigned gw,
-              unsigned gh, bool analyze, gpu::VisionInput* local = nullptr) {
+              unsigned gh, bool analyze, gpu::VisionInput* local = nullptr, int lock = -1) {
         auto url = [NSURL fileURLWithPath:path];
         auto file =
             local ? [NSString stringWithUTF8String:local->file.c_str()] : [path stringByAppendingString:@".patches"];
@@ -664,7 +664,7 @@ namespace {
                 };
                 std::unique_ptr<CGImage, decltype(&CGImageRelease)> img(
                     CGImageSourceCreateThumbnailAtIndex(src.get(), 0, (__bridge CFDictionaryRef)opts), CGImageRelease);
-                Converter converter;
+                Converter converter(lock);
                 if (analyze) {
                     ensure(img && CGImageGetWidth(img.get()) && CGImageGetHeight(img.get()) &&
                                CGImageGetWidth(img.get()) <= extent && CGImageGetHeight(img.get()) <= extent,
@@ -942,7 +942,7 @@ namespace {
             }
             gen.requestedTimeToleranceBefore = gen.requestedTimeToleranceAfter = kCMTimeZero;
         }
-        auto converter = decode ? std::make_unique<Converter>() : nullptr;
+        auto converter = decode ? std::make_unique<Converter>(lock) : nullptr;
         VideoPatches completed;
         if (decode)
             completed.files.reserve((frames + 1) / 2);
@@ -1012,10 +1012,12 @@ int media_command(int argc, char** argv) {
         return -1;
     @autoreleasepool {
         try {
+            const auto lock = std::getenv("KS_WORKER_LOCK");
             return media(!strcmp(argv[2], "decode"), [NSString stringWithUTF8String:argv[3]], !strcmp(argv[4], "video"),
                          std::stoll(argv[5]), std::stoll(argv[6]), count == 8 && !strcmp(argv[7], "paired"),
                          decode ? std::stoul(argv[count]) : 0, decode ? std::stoul(argv[count + 1]) : 0,
-                         !decode && count == 8 && !strcmp(argv[7], "statistics"));
+                         !decode && count == 8 && !strcmp(argv[7], "statistics"), nullptr,
+                         lock ? std::stoi(lock) : -1);
         }
         catch (const gpu::PatchEncoder::DeviceLimit&) {
             puts("media_device_limit");

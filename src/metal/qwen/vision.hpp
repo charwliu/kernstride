@@ -15,7 +15,7 @@ class PatchEncoder {
     std::unique_ptr<Impl> impl;
 
 public:
-    explicit PatchEncoder(uint64_t limit = UINT64_MAX);
+    explicit PatchEncoder(uint64_t limit = UINT64_MAX, int lock = -1);
     struct DeviceLimit {};
     ~PatchEncoder();
     void* device() const;

@@ -81,7 +81,7 @@ struct VisionTensor {
         ensure(library.get(), error ? error->localizedDescription()->utf8String() : "Missing vision library");
     }
     Buffer buffer(size_t bytes) {
-        auto b = NS::TransferPtr(budgeted_buffer<true>(
+        auto b = NS::TransferPtr(budgeted_buffer<BudgetFailure::signal>(
             device.get(), bytes, [&] { return device->newBuffer(bytes, MTL::ResourceStorageModeShared); }));
         ensure(b.get(), "Vision buffer allocation failed");
         return b;
@@ -168,7 +168,7 @@ struct VisionTensor {
         enc->dispatchThreads({threads, 1, 1}, {group, 1, 1});
         enc->endEncoding();
     }
-    void linear(const Buffer& input, const Buffer& weights, const Buffer& bias, const Buffer& output, unsigned rows,
+    std::string linear(const Buffer& input, const Buffer& weights, const Buffer& bias, const Buffer& output, unsigned rows,
                 unsigned k, unsigned n, unsigned activation, const Buffer& residual, size_t outputOffset = 0,
                 size_t weightOffset = 0) {
         ensure(outputOffset <= output->length() && size_t(rows) * n * 2 <= output->length() - outputOffset && rows &&
@@ -218,6 +218,7 @@ struct VisionTensor {
             y->bufferOffset(),
             {},
             weightOffset);
+        return name;
     }
 };
 } // namespace engine::gpu

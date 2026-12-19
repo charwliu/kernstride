@@ -1608,6 +1608,18 @@ static void startup_replies(const std::shared_ptr<Model>& fixture) {
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if (argc == 7 && S(argv[1]) == "--media-worker" && S(argv[2]) == "turn") {
+        auto fd = std::getenv("KS_WORKER_LOCK");
+        if (!fd || std::getenv("KS_WORKER_SHARED") || std::getenv("KS_WORKER_SLOT")) return 1;
+        struct flock f{};
+        f.l_type = F_WRLCK;
+        f.l_whence = SEEK_SET;
+        f.l_start = 2;
+        f.l_len = 1;
+        if (fcntl(std::stoi(fd), F_GETLK, &f) < 0) return 1;
+        std::cout << (f.l_type == F_UNLCK ? "[1,1,[0],1]" : "[2,1,[0],1]") << std::endl;
+        return 0;
+    }
     if (argc == 2 && S(argv[1]) == "--qwen-tts-worker") {
         S line;
         while (std::getline(std::cin, line)) {
@@ -1738,6 +1750,31 @@ int main(int argc, char** argv) try {
     check(!denied(), "stale device denial on reuse");
     runtime.release();
     opt.exe = fs::canonical(argv[0]).string();
+    auto held = [] {
+        auto plan = media_plan({"--media-worker", "turn", "unused", "image", "0", "-1"}, {}, 4096);
+        return plan[0].as_int64() == 2;
+    };
+    check(!held(), "unexpected media turn");
+    std::binary_semaphore started{0}, acquired{0};
+    std::jthread contender;
+    {
+        engine::runtime::DeviceTurn outer;
+        {
+            engine::runtime::DeviceTurn inner;
+            check(held(), "media did not inherit the device lock");
+        }
+        check(held(), "nested turn released the outer turn");
+        contender = std::jthread([&] {
+            started.release();
+            engine::runtime::DeviceTurn turn;
+            acquired.release();
+        });
+        started.acquire();
+        check(!acquired.try_acquire_for(50ms), "concurrent thread entered active turn");
+    }
+    check(acquired.try_acquire_for(2s), "local device turn not released");
+    contender.join();
+    check(!held(), "outer turn not released");
     speech_boundaries();
     install();
     slot.last = AdmissionClock::now();

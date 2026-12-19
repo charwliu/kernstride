@@ -9,7 +9,10 @@ namespace engine::gpu {
 struct DeviceBudgetExceeded : std::runtime_error {
     DeviceBudgetExceeded() : std::runtime_error("Metal device budget") {}
 };
-template <bool signal_denial = false, class Allocate>
+// A speculative NoCopy attempt can fall back to a smaller copy or be
+// skipped. Only mandatory allocations publish a terminal denial.
+enum class BudgetFailure { record, signal, optional };
+template <BudgetFailure failure = BudgetFailure::record, class Allocate>
 MTL::Buffer* budgeted_buffer(MTL::Device* device, uint64_t length, Allocate allocate) {
     auto& m = runtime::memory;
     if (!m.data) {
@@ -29,18 +32,18 @@ MTL::Buffer* budgeted_buffer(MTL::Device* device, uint64_t length, Allocate allo
     w.current = m.exclusive(device->currentAllocatedSize());
     w.peak = std::max(w.peak, w.current);
     if (length > UINT64_MAX - w.current || !m.fits(w.current + length)) {
-        w.denied = length;
-        if constexpr (signal_denial) throw DeviceBudgetExceeded{};
+        if constexpr (failure != BudgetFailure::optional) w.denied = length;
+        if constexpr (failure == BudgetFailure::signal) throw DeviceBudgetExceeded{};
         return nullptr;
     }
     auto* result = allocate();
     w.current = m.exclusive(device->currentAllocatedSize());
     w.peak = std::max(w.peak, w.current);
     if (result && !m.fits(w.current)) {
-        w.denied = result->allocatedSize();
+        if constexpr (failure != BudgetFailure::optional) w.denied = result->allocatedSize();
         result->release();
         w.current = m.exclusive(device->currentAllocatedSize());
-        if constexpr (signal_denial) throw DeviceBudgetExceeded{};
+        if constexpr (failure == BudgetFailure::signal) throw DeviceBudgetExceeded{};
         return nullptr;
     }
     return result;

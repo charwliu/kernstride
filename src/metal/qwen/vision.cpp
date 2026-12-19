@@ -44,7 +44,7 @@ namespace {
                 unlink(pending.c_str());
         }
         Buffer bind(VisionTensor& t) {
-            auto b = NS::TransferPtr(budgeted_buffer<true>(t.device.get(), length, [&] {
+            auto b = NS::TransferPtr(budgeted_buffer<BudgetFailure::signal>(t.device.get(), length, [&] {
                 return t.device->newBuffer(data, length, MTL::ResourceStorageModeShared, nullptr);
             }));
             ensure(b.get(), "Metal patch mapping");
@@ -55,7 +55,8 @@ namespace {
 struct PatchEncoder::Impl : VisionTensor {
     const uint64_t baseline = device->currentAllocatedSize();
     uint64_t limit, peak = 0;
-    explicit Impl(uint64_t bytes) : limit(bytes) {}
+    int lock;
+    Impl(uint64_t bytes, int fd) : limit(bytes), lock(fd) {}
     // IOSurface and NoCopy resources need not appear in the driver counter.
     // Count distinct live resources as well, without adding them twice.
     void check(uint64_t resources) {
@@ -70,7 +71,7 @@ struct PatchEncoder::Impl : VisionTensor {
                          stage, rows, gpu_ms, (unsigned long long)peak);
     }
 };
-PatchEncoder::PatchEncoder(uint64_t limit) : impl(std::make_unique<Impl>(limit)) {
+PatchEncoder::PatchEncoder(uint64_t limit, int lock) : impl(std::make_unique<Impl>(limit, lock)) {
 }
 PatchEncoder::~PatchEncoder() = default;
 void* PatchEncoder::device() const {
@@ -83,6 +84,7 @@ std::array<unsigned, 4> PatchEncoder::statistics(void* texture) {
     impl->check(bytes + 4 * sizeof(unsigned));
     auto out = impl->buffer(4 * sizeof(unsigned));
     impl->check(bytes + out->allocatedSize());
+    runtime::DeviceTurn turn(impl->lock);
     auto counts = impl->image_statistics(image, out);
     impl->report("preview", 0);
     return counts;
@@ -96,6 +98,7 @@ void PatchEncoder::encode(const VisionInput& v, void* first, void* second) {
     impl->check(textures + output.length);
     auto mapped = output.bind(*impl);
     impl->check(textures + std::max<size_t>(output.length, mapped->allocatedSize()));
+    runtime::DeviceTurn turn(impl->lock);
     impl->begin();
     impl->run("patches",
               {mapped},

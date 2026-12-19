@@ -298,7 +298,9 @@ namespace {
                 slot = std::stoi(vars.at("SLOT"));
                 auto& shared = engine::runtime::memory;
                 posix_spawn_file_actions_addinherit_np(&act, shared.fd);
-                posix_spawn_file_actions_addinherit_np(&act, shared.lock);
+            }
+            if (vars.contains("LOCK")) {
+                posix_spawn_file_actions_addinherit_np(&act, engine::runtime::memory.lock);
             }
             posix_spawnattr_t attr;
             posix_spawnattr_init(&attr);
@@ -1224,7 +1226,13 @@ A media_plan(const std::vector<S>& args, const MediaControl& control, uint64_t d
     S result;
     try {
         std::map<S, S> vars;
-        if (device) vars["MEDIA_DEVICE"] = std::to_string(device);
+        if (device) {
+            vars["MEDIA_DEVICE"] = std::to_string(device);
+            // The media process uses its own reservation, not the language
+            // worker's accounting slot. Only share the scheduling lock.
+            if (engine::runtime::memory.lock >= 0)
+                vars["LOCK"] = std::to_string(engine::runtime::memory.lock);
+        }
         p.start(args, vars);
         result = p.line();
         p.finish_media(result == "media_device_limit" ? 3 : result == "media_limit" || result == "media_invalid" ? 2 : 0);
