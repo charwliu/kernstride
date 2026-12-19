@@ -103,7 +103,9 @@ struct WorkerMemory {
     static_assert(std::atomic<Progress>::is_always_lock_free);
     struct Header {
         std::atomic<Progress> progress[8]{};
-        uint64_t budget, device_limit, capacity, cursor, serial, hits;
+        uint64_t budget, device_limit, capacity, cursor, serial;
+        static_assert(std::atomic<uint64_t>::is_always_lock_free);
+        std::atomic<uint64_t> hits{0};
         uint64_t preview_host, preview_device, preview_denials;
         // Slots 0..7 are language workers, 8 is image, 9 is offline speech.
         // Slot 10 is a single service-wide, page-aligned expert pool.

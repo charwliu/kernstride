@@ -993,8 +993,7 @@ public:
             if (lease.source == "ssd") {
                 remember(image);
             } else {
-                runtime::WorkerMemory::Lease lock(runtime::memory, 1);
-                ++runtime::memory.data->hits;
+                runtime::memory.data->hits.fetch_add(1, std::memory_order_relaxed);
             }
             return lease.source;
         }

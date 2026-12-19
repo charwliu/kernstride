@@ -132,6 +132,29 @@ static void cleanup_boundaries() {
     auto saved = std::exchange(opt.home, home.path);
     fs::create_directories(cache());
     fs::permissions(cache(), fs::perms::owner_all);
+    // A long RAM copy must not serialize status or independent media with it.
+    std::binary_semaphore acquired{0}, release{0};
+    std::jthread ring([&] {
+        SharedMemory::Lease ram(shared_memory, 1);
+        acquired.release();
+        (void)release.try_acquire_for(3s);
+    });
+    acquired.acquire();
+    const auto start = AdmissionClock::now();
+    runtime.report();
+    std::jthread ram_clear([] { runtime.release({}, true); });
+    bool isolated;
+    {
+        std::unique_lock lock(runtime.mutex);
+        isolated = runtime.changed.wait_for(lock, 1s, [] { return runtime.clearing_cache; }) &&
+                   runtime.unavailable("model", "") && !runtime.unavailable("@speech", "") &&
+                   !runtime.unavailable("@image", "");
+    }
+    release.release();
+    ring.join();
+    ram_clear.join();
+    check(isolated && AdmissionClock::now() - start < 2s, "RAM lock serialized status or admission");
+
     Child holder;
     holder.start({"--cache-lock", cache().string()});
     check(holder.line(2000) == "ready", "cache lock handshake");
@@ -175,11 +198,18 @@ static void snapshot_turn(const char* exe, const char* model) {
         if (source != "cold") busy.emplace(shared_memory, 1);
         KSGeneration* g = nullptr;
         S failure;
+        const auto hits = shared_memory.data->hits.load();
+        std::binary_semaphore restored{0};
         std::jthread restore([&] {
             g = ks_begin(p, ticket);
             if (!g) failure = ks_error_message();
+            restored.release();
         });
-        if (busy) {
+        if (source == "ram") {
+            const bool independent = restored.try_acquire_for(5s) && shared_memory.data->hits.load() == hits + 1;
+            busy.reset();
+            check(independent, "RAM hit accounting waited for publication");
+        } else if (busy) {
             auto& progress = shared_memory.data->progress[slot.index];
             const auto limit = AdmissionClock::now() + 5s;
             while (progress.load().command != SharedMemory::Command::resume && AdmissionClock::now() < limit)
@@ -196,7 +226,7 @@ static void snapshot_turn(const char* exe, const char* model) {
             const bool handed_off = rc == 0 && f.l_type == F_UNLCK &&
                                     progress.load().command == SharedMemory::Command::resume;
             busy.reset();
-            check(handed_off, "RAM publication or hit accounting held the device");
+            check(handed_off, "RAM publication held the device");
         }
         restore.join();
         check(g, failure);
@@ -215,6 +245,42 @@ static void snapshot_turn(const char* exe, const char* model) {
     }
     ks_prepared_close(p);
     ks_model_close(m);
+}
+
+static void abnormal_release() {
+    using namespace std::chrono_literals;
+    auto& slot = runtime.slots[0];
+    for (S action : {"cancel", "reset", "invalid"}) {
+        slot.busy = true;
+        slot.phase = "ready";
+        slot.child.failure_code = "execution_aborted";
+        slot.child.start({"--stall"});
+        const auto pid = slot.child.pid;
+        KSGeneration g{};
+        g.lease = std::make_shared<embedded::Lease>();
+        auto& permit = g.lease->permit;
+        permit = std::make_unique<Runtime::Permit>(runtime, slot, 0, action);
+        permit->consumed = true;
+        permit->activated = AdmissionClock::now();
+        const auto started = permit->activated;
+        if (action == "cancel") {
+            check(slot.child.line(1000) == "ready", "pause before cancel");
+            ks_cancel(&g);
+            ks_cancel(&g);
+            check(!ks_next(&g) && ks_error_code() == 499, "cancelled handle");
+        } else if (action == "reset") {
+            slot.child.cancelled = []() -> bool { throw Error("session reset", 409); };
+            check(!ks_next(&g) && ks_error_code() == 409, "lost epoch conflict");
+        } else {
+            check(!ks_next(&g) && ks_error_code() == 503, "accepted malformed worker reply");
+        }
+        const S expected = action == "invalid" ? "invalid_worker_reply" : "cancelled";
+        check(AdmissionClock::now() - started < 1s && !slot.busy && !permit && slot.failure_code == expected &&
+                  slot.child.fd < 0 && waitpid(pid, nullptr, WNOHANG) == -1 && errno == ECHILD,
+              action + " failed to reap or lost diagnostic");
+    }
+    slot.failure.clear();
+    slot.phase = "idle";
 }
 
 static void contention() {
@@ -771,6 +837,11 @@ static void speech_formats() {
 static int speech_worker(const S& scenario) {
     S line;
     if (!std::getline(std::cin, line)) return 1;
+    if (scenario == "probe-stall") {
+        std::cout << "bad" << std::endl;
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        return 0;
+    }
     const S voice = scenario == "changed" ? "other" : scenario == "probe-blank" ? "\u3000" : "test";
     O fields{{"type", "ready"}, {"voice", voice}};
     if (scenario == "extra") fields["path"] = "/private/ignored";
@@ -832,6 +903,10 @@ static void speech_boundaries() {
         unsetenv("KS_TEST_SPEECH");
         check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "speech reservation leaked");
     };
+    const auto start = AdmissionClock::now();
+    trial("probe-stall");
+    check(AdmissionClock::now() - start < 1s && waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD,
+          "invalid speech probe not promptly reaped");
     for (auto scenario : {"probe", "probe-exit", "probe-blank", "changed", "early", "tail", "late", "exit", "extra", "ok"}) {
         trial(scenario);
     }
@@ -1630,12 +1705,14 @@ static void drop_replies(const std::shared_ptr<Model>& fixture) {
     auto model = std::make_shared<Model>(*fixture);
     model->entry["id"] = "drop";
     model->bytes = model->host = 4096;
+    Temp tmp;
     auto trial = [&](const S& reply, const S& error, uint64_t denied = 0) {
+        const auto marker = tmp.path / uid("unload_");
         auto& slot = runtime.slots[0];
         {
             auto permit = runtime.admit(model, "drop");
             check(&permit.slot == &slot, "drop slot");
-            slot.child.start({"--drop-reply", reply}, {{"SHARED", "1"}, {"SLOT", "0"}});
+            slot.child.start({"--drop-reply", reply, marker.string()}, {{"SHARED", "1"}, {"SLOT", "0"}});
             permit.begin();
             shared_memory.data->progress[0].store({SharedMemory::Command::pin, 0});
             shared_memory.data->workers[0].denied = denied;
@@ -1647,6 +1724,7 @@ static void drop_replies(const std::shared_ptr<Model>& fixture) {
             slot.child.send("probe");
             check(slot.child.line(1000) == "ok", "stale reply after drop");
             runtime.release();
+            check(fs::exists(marker), "normal unload did not let the worker finish on EOF");
         } else {
             check(!slot.model && slot.child.pid < 0 && slot.child.fd < 0 && slot.child.pending.empty(),
                   "invalid drop recycled worker");
@@ -1991,11 +2069,14 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc == 1 && std::getenv("KS_TEST_SPEECH")) return speech_worker(std::getenv("KS_TEST_SPEECH"));
-    if (argc == 3 && S(argv[1]) == "--drop-reply") {
+    if (argc == 4 && S(argv[1]) == "--drop-reply") {
         S line;
         if (!std::getline(std::cin, line) || line != "drop") return 1;
         std::cout << argv[2] << std::endl;
-        if (std::getline(std::cin, line) && line == "probe") std::cout << "ok" << std::endl;
+        if (std::getline(std::cin, line) && line == "probe") {
+            std::cout << "ok" << std::endl;
+            if (!std::getline(std::cin, line) && std::cin.eof()) atomic(argv[3], "done");
+        }
         return 0;
     }
     if (argc == 2 && S(argv[1]) == "--exit-now") {
@@ -2050,6 +2131,7 @@ int main(int argc, char** argv) try {
     }
     opt.exe = fs::canonical(argv[0]).string();
     cleanup_boundaries();
+    abnormal_release();
     contention();
     transport_limits();
     worker_errors();

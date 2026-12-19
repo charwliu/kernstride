@@ -66,6 +66,10 @@ struct Lease {
     S current;
     void release() {
         output.reset();
+        if (cancelled && permit && permit->activated != ks::AdmissionClock::time_point{} &&
+            std::string_view(permit->slot.child.failure_code) == "execution_aborted") {
+            permit->slot.child.failure_code = "cancelled";
+        }
         permit.reset();
         // A stale ticket can outlive reset and a newer lease of the same input.
         if (input) {

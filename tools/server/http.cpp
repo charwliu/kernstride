@@ -191,9 +191,15 @@ namespace {
         AdmissionClock::time_point deadline = AdmissionClock::time_point::max();
         AdmissionClock::time_point worker_deadline = AdmissionClock::time_point::max();
         std::function<bool()> cancelled;
-        void abort_worker(const char* code) {
-            if (pid > 0) kill(pid, SIGKILL);
-            failure_code = code;
+        // Abnormal termination bypasses graceful EOF shutdown. Preserve a
+        // more specific protocol or resource diagnostic unless overridden.
+        void abort_worker(const char* code = nullptr) {
+            if (code) failure_code = code;
+            if (pid > 0) {
+                kill(pid, SIGKILL);
+                wait_for_exit();
+            }
+            close();
         }
         template <class Deliver>
         void deliver_response(Deliver deliver) {
@@ -214,7 +220,8 @@ namespace {
                 check_drain();
             }
             catch (const Error& e) {
-                if (e.status == 499 || e.code == "shutdown") {
+                // The embedded epoch probe reports a session reset as 409.
+                if (e.status == 499 || e.status == 409 || e.code == "shutdown") {
                     abort_worker("cancelled");
                 }
                 throw;
@@ -359,7 +366,7 @@ namespace {
                 }
                 const auto now = AdmissionClock::now();
                 if (now >= idle) {
-                    failure_code = "worker_timeout";
+                    abort_worker("worker_timeout");
                     throw Error("worker timeout", 503, failure_code);
                 }
                 auto n = ::send(fd, s.data() + i, s.size() - i, MSG_DONTWAIT);
@@ -417,10 +424,7 @@ namespace {
                     continue;
                 }
                 if (rc <= 0) {
-                    failure_code = "worker_timeout";
-                    if (pid > 0) {
-                        kill(pid, SIGKILL);
-                    }
+                    abort_worker("worker_timeout");
                     throw Error("worker timeout", 503, failure_code);
                 }
                 char b[8192];
@@ -1261,9 +1265,7 @@ A media_plan(const std::vector<S>& args, const MediaControl& control, uint64_t d
         p.finish_media(result == "media_device_limit" ? 3 : result == "media_limit" || result == "media_invalid" ? 2 : 0);
     }
     catch (const Error& e) {
-        if (p.pid > 0) {
-            kill(p.pid, SIGKILL);
-        }
+        p.abort_worker();
         // A timeout or shutdown does not invalidate a verified raster.
         if (e.status == 503 && e.code != "shutdown" && e.code != "worker_timeout") {
             throw Error("media worker unavailable", 503, "media_worker_failed");

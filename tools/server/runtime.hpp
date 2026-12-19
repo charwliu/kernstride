@@ -92,10 +92,7 @@ struct Resident {
                                                                              : "spawn"};
                 retry.store(event);
                 phase = "recovering";
-                if (child.pid > 0) {
-                    kill(child.pid, SIGKILL);
-                }
-                child.close();
+                child.abort_worker();
                 {
                     SharedMemory::Lease ledger(shared_memory, 0);
                     auto& w = shared_memory.data->workers[index];
@@ -539,7 +536,7 @@ struct Runtime {
             }
             slot.child.deadline = Clock::time_point::max();
             if (consumed && !healthy) {
-                slot.child.close();
+                slot.child.abort_worker();
             }
             std::unique_lock lock(owner.mutex);
             bool released = temporary != 0 || extra_restore;
@@ -845,20 +842,20 @@ struct Runtime {
         queue.drain({});
         changed.notify_all();
         if (clear) {
-            {
-                SharedMemory::Lease ram(shared_memory, 1);
-                for (auto& e : shared_memory.data->entries) {
-                    e = {};
-                }
-                shared_memory.data->cursor = 0;
-            }
-            Media::clear();
-            // Keep language workers out until all snapshot files are removed.
-            // Disk locks and directory scans must not stall status or media.
+            // Keep language workers out while clearing every cache tier.
+            // RAM publication and disk locks must not stall status or media.
             clearing_cache = true;
             lock.unlock();
             std::exception_ptr failure;
             try {
+                {
+                    SharedMemory::Lease ram(shared_memory, 1);
+                    for (auto& e : shared_memory.data->entries) {
+                        e = {};
+                    }
+                    shared_memory.data->cursor = 0;
+                }
+                Media::clear();
                 clean(true);
             }
             catch (...) {
@@ -874,11 +871,7 @@ struct Runtime {
         std::lock_guard lock(mutex);
         reap_exited();
         A sessions;
-        uint64_t hits;
-        {
-            SharedMemory::Lease ram(shared_memory, 1);
-            hits = shared_memory.data->hits;
-        }
+        const auto hits = shared_memory.data->hits.load(std::memory_order_relaxed);
         SharedMemory::Lease ledger(shared_memory, 0);
         auto& h = *shared_memory.data;
         uint64_t reserved = h.reserved(), device = 0;

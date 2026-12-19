@@ -180,12 +180,19 @@ struct SpeechPlan {
             return;
         }
         Child probe;
-        probe.start({}, {}, worker);
-        probe.send(serialize(request));
-        shutdown(probe.fd, SHUT_WR);
-        const auto format = speech_event(probe);
-        audio = speech_ready(format, recognize, !reference.empty());
-        finish_speech_worker(probe, false);
+        O format;
+        try {
+            probe.start({}, {}, worker);
+            probe.send(serialize(request));
+            shutdown(probe.fd, SHUT_WR);
+            format = speech_event(probe);
+            audio = speech_ready(format, recognize, !reference.empty());
+            finish_speech_worker(probe, false);
+        }
+        catch (...) {
+            probe.abort_worker();
+            throw;
+        }
         // System speech assets live in an OS-managed service. Budget the
         // worker and a conservative full float decode of the source.
         if (recognize || !reference.empty()) {
@@ -359,10 +366,8 @@ struct SpeechTask {
             return;
         }
         done = true;
-        if (!completed && child.pid > 0) {
-            kill(child.pid, SIGKILL);
-        }
-        child.close();
+        if (completed) child.close();
+        else child.abort_worker();
         wave.reset();
         // The prepared reference can be reused after cancellation or completion.
         if (plan->qwen && plan->qwen->base) {
@@ -371,9 +376,8 @@ struct SpeechTask {
         if (plan->qwen) {
             plan->qwen->worker.deadline = AdmissionClock::time_point::max();
         }
-        if (!completed && plan->qwen && plan->qwen->worker.pid > 0) {
-            kill(plan->qwen->worker.pid, SIGKILL);
-            plan->qwen->worker.close();
+        if (!completed && plan->qwen) {
+            plan->qwen->worker.abort_worker();
         }
         std::lock_guard admission(runtime.mutex);
         runtime.media_busy[1] = false;
