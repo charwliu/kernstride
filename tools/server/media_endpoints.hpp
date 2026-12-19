@@ -339,9 +339,12 @@ struct MediaEndpoints {
         }
         return result;
     }
+    static S sse(const O& event) {
+        return "event: " + field(event, "type") + "\ndata: " + serialize(event) + "\n\n";
+    }
     struct Transfer {
         std::function<void()> connected;
-        std::function<void(const O&)> emit;
+        std::function<void(const S&)> emit;
         std::chrono::milliseconds wait, service;
         bool stream;
     };
@@ -383,7 +386,10 @@ struct MediaEndpoints {
             }
             check(type == "image.progress" || type == "speech.segment" || type == "speech.audio", "media event", 500);
             if (transfer.stream) {
-                transfer.emit(event);
+                auto frame = sse(event);
+                // The post-pull connection probe and SSE encoding can outlast the service budget.
+                check_media_deadline(end);
+                transfer.emit(frame);
             }
         }
     }

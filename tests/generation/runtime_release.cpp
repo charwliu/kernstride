@@ -822,11 +822,39 @@ static void image_failures(const KSModel& model) {
             return {};
         };
         auto stream = [&] {
-            run({[] {}, [&](const O&) { ++emitted; }, 1s, timeout ? 50ms : 0ms, true});
+            auto emit = [&](const S& frame) {
+                check(frame.starts_with("event: image.progress\ndata: ") && frame.ends_with("\n\n"), "progress SSE");
+                ++emitted;
+            };
+            run({[] {}, emit, 1s, timeout ? 50ms : 0ms, true});
         };
         if (timeout) expect_error(504, "service_timeout", stream);
         else stream();
         check(emitted == (timeout ? 0u : 1u), "wrong progress count on HTTP stream");
+        released();
+    }
+
+    // Expire the budget in the forwarding thread's post-pull probe, after a valid progress event.
+    {
+        const auto owner = std::this_thread::get_id();
+        std::atomic<bool> ready{false};
+        bool delayed = false, emitted = false;
+        plan->execute = [&](engine::image::Callbacks callbacks) -> engine::image::Result {
+            ready = true;
+            callbacks.progress(1, 2);
+            callbacks.begin_publish();
+            return {};
+        };
+        auto probe = [&] {
+            if (std::this_thread::get_id() == owner && ready && !delayed) {
+                delayed = true;
+                std::this_thread::sleep_for(150ms);
+            }
+        };
+        expect_error(504, "service_timeout", [&] {
+            run({probe, [&](const S&) { emitted = true; }, 1s, 100ms, true});
+        });
+        check(delayed && !emitted, "late HTTP progress");
         released();
     }
 
@@ -1055,6 +1083,50 @@ static void speech_boundaries() {
         }
         unsetenv("KS_TEST_SPEECH");
         check(!runtime.media_busy[1], "ASR reservation leaked");
+    }
+
+    for (bool asr : {false, true}) {
+        check(!setenv("KS_TEST_SPEECH", asr ? "asr" : "ok", 1), "speech stream probe");
+        auto plan = std::make_shared<embedded::SpeechPlan>(
+            opt.exe, asr ? KS_SPEECH_RECOGNIZE : KS_SPEECH_SYNTHESIZE,
+            asr ? source.c_str() : "hello", "en", asr ? "" : "test", 1, "", nullptr);
+        unsetenv("KS_TEST_SPEECH");
+        for (S scenario : {"active", "timeout", "cancel"}) {
+            KSGeneration generation{};
+            runtime.admit_media(true, 0ms, [] {}, [&](const auto& validate, const auto& verify, const auto& evict) {
+                generation.speech = std::make_unique<embedded::SpeechTask>(plan, validate, verify, evict);
+            });
+            auto& task = *generation.speech;
+            task.output = &task.child;
+            task.child.pending =
+                asr ? R"({"type":"speech.segment","text":"ok","start_us":0,"end_us":1})"
+                    : R"({"type":"speech.audio","format":"pcm_s16le","sample_rate":24000,"channels":1,)"
+                      R"("frames":1,"start_frame":0,"audio":"AAA="})";
+            task.child.pending += '\n';
+            // Leave transport usable and expire only the delivery budget, without a timing race.
+            std::binary_semaphore reading{0};
+            task.child.cancelled = [&] {
+                if (scenario == "timeout") task.service_end = AdmissionClock::now();
+                if (scenario == "cancel") {
+                    reading.release();
+                    const auto limit = AdmissionClock::now() + 2s;
+                    while (!task.cancelled && AdmissionClock::now() < limit) std::this_thread::yield();
+                }
+                return false;
+            };
+            std::jthread interrupt([&] {
+                if (scenario == "cancel" && reading.try_acquire_for(2s)) ks_cancel(&generation);
+            });
+            auto line = ks_next(&generation);
+            if (scenario == "active") {
+                check(line && j::parse(line).at("type") == (asr ? "speech.segment" : "speech.audio"), "missing event");
+                ks_cancel(&generation);
+            } else {
+                check(!line && ks_error_code() == (scenario == "cancel" ? 499 : 504), "late speech event");
+            }
+            interrupt.join();
+            check(!runtime.media_busy[1] && !shared_memory.data->workers[9].charge(), "speech stream leaked");
+        }
     }
 
     int pair[2];

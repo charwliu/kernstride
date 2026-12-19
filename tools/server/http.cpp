@@ -1000,14 +1000,15 @@ namespace {
                     check(stream->is_bool(), "stream");
                     media_stream = stream->as_bool();
                 }
-                auto emit = [&](const O& item) {
+                auto emit = [&](const S& frame) {
                     if (!streaming) {
                         write(
                             "HTTP/1.1 200 OK\r\n" + request_header +
-                            "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+                            "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" + frame);
                         streaming = true;
+                    } else {
+                        write(frame);
                     }
-                    event(item);
                 };
                 auto [mime, data] = media.handle(path,
                                                  input,
@@ -1023,7 +1024,7 @@ namespace {
                 if (media_stream) {
                     auto result = j::parse(data).as_object();
                     result["type"] = path.starts_with("/v1/images/") ? "image.completed" : "speech.completed";
-                    emit(result);
+                    emit(MediaEndpoints::sse(result));
                     return;
                 }
                 write("HTTP/1.1 200 OK\r\n" + request_header + "Connection: close\r\nContent-Type: " + mime +

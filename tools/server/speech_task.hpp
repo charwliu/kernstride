@@ -566,6 +566,8 @@ struct SpeechTask {
                 event = serialize(
                     plan->recognize ? select({"text", "start_us", "end_us"})
                                     : select({"format", "channels", "sample_rate", "start_frame", "frames", "audio"}));
+                // Cancellation can arrive during transcript assembly, PCM decoding or serialization.
+                check_active();
                 return event.c_str();
             }
         }
