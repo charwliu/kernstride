@@ -2916,6 +2916,49 @@ int main(int argc, char** argv) {
             rejects([&] { request.calls(open + item.denied + close); });
         }
     }
+    {
+        auto prepare = [](const S& rule) {
+            const S schema = R"({"type":"object","properties":{"x":)"s + rule +
+                             R"(},"required":["x"],"additionalProperties":false})";
+            O input{{"model", "fixture"}, {"input", "hi"},
+                    {"tools", A{O{{"type", "function"}, {"name", "f"}, {"strict", false}, {"parameters", schema}}}}};
+            const auto wired = ks_foundation_request_json(serialize(input).c_str(), "kernstrideDispatchCredential");
+            check(bool(wired), "encode original schema");
+            return Request(Request::parse_body(wired, "original schema"), false, false);
+        };
+        auto call_with = [](const Request& request, const S& value) {
+            return request.calls("<tool_call><function=f><parameter=x>" + value +
+                                 "</parameter></function></tool_call>");
+        };
+
+        auto intersection = prepare(R"({"type":"integer","minimum":2,"anyOf":[{"type":"integer"},{"type":"string"}]})");
+        check(call_with(intersection, "2").at(0).at("arguments") == R"({"x":2})", "anyOf and sibling range intersect");
+        rejects([&] { call_with(intersection, "1"); });
+        rejects([&] { call_with(intersection, "yes"); });
+
+        auto extras = prepare(R"({"type":"object","required":["known"],"properties":{"known":{"type":"integer"}},
+                                  "additionalProperties":{"type":"string"}})");
+        check(call_with(extras, R"({"known":7,"extra":"yes"})").size() == 1, "declared and dynamic property rules");
+        rejects([&] { call_with(extras, R"({"extra":"yes"})"); });
+        rejects([&] { call_with(extras, R"({"known":"yes","extra":"yes"})"); });
+        rejects([&] { call_with(extras, R"({"known":7,"extra":8})"); });
+
+        auto shared = prepare(R"({"type":"object","required":["common"],
+                                  "properties":{"common":{"type":"integer"},"a":{"type":"string"}},
+                                  "additionalProperties":false,
+                                  "anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}]})");
+        check(call_with(shared, R"({"common":1,"a":"yes"})").size() == 1, "shared and branch requirements");
+        rejects([&] { call_with(shared, R"({"a":"yes"})"); });
+        rejects([&] { call_with(shared, R"({"common":1})"); });
+
+        try {
+            prepare(R"({"type":"integer","const":"yes"})");
+            check(false, "conflicting type and const accepted");
+        } catch (const Error& e) {
+            check(e.status == 400 && e.param == "tools[0].parameters.properties.x.const",
+                  "reject conflicting type and const at original schema preparation");
+        }
+    }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
     auto repaired = collect(r, missing).at("output").at(0).as_object();

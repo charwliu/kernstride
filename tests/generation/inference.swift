@@ -253,6 +253,10 @@ func foundationDefinitionNames() throws {
 @available(macOS 27.2, *)
 func foundationProjectionConstraints() throws {
     let rules = [
+        #"{"type":"integer","minimum":2,"anyOf":[{"type":"integer"},{"type":"string"}]}"#,
+        #"{"type":"object","required":["common"],"properties":{"common":{"type":"integer"},"a":{"type":"string"}},"additionalProperties":false,"anyOf":[{"type":"object","required":["a"],"properties":{"a":{"type":"string"}}}]}"#,
+        #"{"type":"object","required":["known"],"properties":{"known":{"type":"integer"}},"additionalProperties":{"type":"string"}}"#,
+        #"{"type":"integer","const":"yes"}"#,
         #"{"type":"integer","enum":[1,2]}"#,
         #"{"type":"boolean","enum":[true]}"#,
         #"{"type":"array","items":{"type":"integer"},"enum":[[1],[2]]}"#,
@@ -314,15 +318,20 @@ func foundationProjectionConstraints() throws {
     guard String(decoding:try request.encode(),as:UTF8.self).contains(#""enum":["a","b"]"#)
     else { throw InferenceError("SDK-compatible string enum dropped") }
 
-    for rule in [#"{"type":"number","minimum":0.1}"#,
-                 #"{"type":"object","additionalProperties":{"type":"string"}}"#] {
+    for (rule, expected) in [
+        (#"{"type":"number","minimum":0.1}"#, #""minimum":0.1"#),
+        (#"{"type":"object","additionalProperties":{"type":"string"}}"#, #""additionalProperties":{"type":"string"}"#),
+        (#"{"type":"object","properties":{},"additionalProperties":{"type":"string"}}"#, #""additionalProperties":{"type":"string"}"#),
+        (#"{"type":"string","const":"yes"}"#, #""const":"yes""#),
+        (#"{"anyOf":[{"type":"integer"},{"type":"string"}]}"#, #""anyOf""#),
+    ] {
         let source = Data((#"{"type":"object","additionalProperties":false,"properties":{"x":"# + rule + #"}}"#).utf8)
         let parameters = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:source)
         let definition = Transcript.ToolDefinition(name:"read",description:"Read",parameters:parameters)
         var typed = ChatRequest(input:[.message(.user,[.text("hi")])])
         typed.tools = [try KernstrideExecutor.tool(definition,originalSchema:nil)]
         let text = String(decoding:try typed.encode(),as:UTF8.self)
-        guard text.contains(rule.contains("minimum") ? #""minimum":0.1"# : #""additionalProperties":{"type":"string"}"#)
+        guard text.contains(expected)
         else { throw InferenceError("Representable Foundation schema constraint dropped") }
     }
 }

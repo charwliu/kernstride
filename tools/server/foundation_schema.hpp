@@ -249,6 +249,28 @@ inline void project_foundation_types(engine::json::Value::Object& schema) {
     schema = std::move(projected);
 }
 
+// The SDK selects a single union or string-literal shape and does not
+// intersect it with sibling assertions. Keep those assertions in the native copy.
+inline void project_foundation_siblings(engine::json::Value::Object& object, bool& needs_inline) {
+    const auto literal = object.find("const");
+    const bool string_literal = literal != object.end() && std::holds_alternative<S>(literal->second.data);
+    const bool alternatives = object.contains("anyOf");
+    if (!alternatives && !string_literal) return;
+    const std::string_view selected = alternatives ? "anyOf" : "const";
+    for (auto field = object.begin(); field != object.end();) {
+        const auto& key = field->first;
+        if (key == selected || key == "title" || key == "description" || key == "default" ||
+            key == "examples" || key == "x-order") {
+            ++field;
+            continue;
+        }
+        // A string literal already implies this particular type.
+        const auto* name = key == "type" ? std::get_if<S>(&field->second.data) : nullptr;
+        if (alternatives || !name || *name != "string") needs_inline = true;
+        field = object.erase(field);
+    }
+}
+
 // Keep only SDK-representable constraints in the Foundation copy. The native
 // declaration remains authoritative for enums, literals and numeric bounds.
 inline void project_foundation_schema(engine::json::Value& value, size_t& serial, bool& needs_inline) {
@@ -260,6 +282,7 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
         project_foundation_types(*object);
         needs_inline = true;
     }
+    project_foundation_siblings(*object, needs_inline);
     Json::Array finite;
     if (auto literal = object->find("const"); literal != object->end() && !std::holds_alternative<S>(literal->second.data)) {
         finite.push_back(literal->second);
@@ -337,6 +360,18 @@ inline void project_foundation_schema(engine::json::Value& value, size_t& serial
             // is suitable only when native validation still sees the source.
             object->insert_or_assign("additionalProperties", Json(false));
             needs_inline = true;
+        } else if (rule) {
+            auto fields = object->find("properties");
+            const auto* named = fields == object->end() ? nullptr : std::get_if<Json::Object>(&fields->second.data);
+            if (named && !named->empty()) {
+                // GenerationSchema can represent named fields or a typed map,
+                // but not both at this level. Keep the named fields in its copy.
+                object->insert_or_assign("additionalProperties", Json(false));
+                needs_inline = true;
+            } else if (named) {
+                // An empty properties map must not select the SDK's named-field decoder.
+                object->erase(fields);
+            }
         }
         if (auto required = object->find("required"); required != object->end()) {
             const auto fields = object->find("properties");
