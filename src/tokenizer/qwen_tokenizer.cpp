@@ -28,6 +28,18 @@ namespace {
         }
         return std::move(*r);
     }
+    // A single word can contain a million bytes. Poll across work phases
+    // without changing the pre-tokenization or BPE merge boundaries.
+    struct Poll {
+        const std::function<void()>& probe;
+        size_t remaining = 4096;
+        void step() {
+            if (--remaining == 0) {
+                remaining = 4096;
+                if (probe) probe();
+            }
+        }
+    };
     /** @brief 标量与原始字节范围。 */
     struct Rune {
         uint32_t cp;   ///< Unicode标量。
@@ -35,12 +47,27 @@ namespace {
         size_t last;   ///< 原始UTF-8半开字节区间的终点。
         uint8_t flags; ///< 固定参考分类及模板空白标志。
     };
-    /** @brief 验证并解析全部UTF-8。 @param text 原始文本。 @return 标量。 */
-    std::vector<Rune> runes(std::string_view text) {
+    void validate_text(std::string_view text, Poll& poll) {
         require(text.size() <= text_budget, ErrorCode::resource_limit, "Qwen text exceeds16MiB");
-        require(json::valid_utf8(text), ErrorCode::invalid_argument, "Invalid Qwen UTF-8 input");
+        // Validate complete UTF-8 scalars before runes() indexes continuation bytes.
+        for (size_t first = 0; first < text.size();) {
+            if (poll.probe && text.size() > 65536) poll.probe();
+            size_t end = std::min(text.size(), first + 65536);
+            if (end < text.size()) {
+                const auto limit = end - 3;
+                while (end > limit && (uint8_t(text[end]) & 0xc0) == 0x80) --end;
+            }
+            require(end > first && json::valid_utf8(text.substr(first, end - first)),
+                    ErrorCode::invalid_argument, "Invalid Qwen UTF-8 input");
+            first = end;
+        }
+    }
+    /** @brief 验证并解析全部UTF-8。 @param text 原始文本。 @return 标量。 */
+    std::vector<Rune> runes(std::string_view text, Poll& poll) {
+        validate_text(text, poll);
         std::vector<Rune> out;
         for (size_t i = 0; i < text.size();) {
+            poll.step();
             const size_t first = i;
             const auto head = uint8_t(text[i++]);
             uint32_t cp = head;
@@ -67,7 +94,7 @@ namespace {
         return cp == 10 || cp == 13;
     }
     /** @brief 根据有序正则分支求片段末端。 @param rs 标量。 @param i 起点。 @return 非空片段末端。 */
-    size_t word_end(const std::vector<Rune>& rs, size_t i) {
+    size_t word_end(const std::vector<Rune>& rs, size_t i, Poll& poll) {
         const size_t end = rs.size();
         const auto cp = rs[i].cp;
         if (cp == '\'' && i + 1 < end) {
@@ -88,6 +115,7 @@ namespace {
         }
         size_t j = first;
         while (j < end && (rs[j].flags & 3)) {
+            poll.step();
             ++j;
         }
         if (j > first) {
@@ -96,6 +124,7 @@ namespace {
         if (first != i && (rs[i].flags & 3)) {
             j = i + 1;
             while (j < end && (rs[j].flags & 3)) {
+                poll.step();
                 ++j;
             }
             return j;
@@ -106,10 +135,12 @@ namespace {
         first = i + size_t(cp == ' ');
         j = first;
         while (j < end && !(rs[j].flags & 15) && (rs[j].flags & 16)) {
+            poll.step();
             ++j;
         }
         if (j > first) {
             while (j < end && newline(rs[j].cp)) {
+                poll.step();
                 ++j;
             }
             return j;
@@ -120,6 +151,7 @@ namespace {
             if (newline(rs[j].cp)) {
                 last_newline = j + 1;
             }
+            poll.step();
             ++j;
         }
         if (last_newline > i) {
@@ -131,11 +163,12 @@ namespace {
         return i + 1;
     }
     /** @brief 固定预分词，保留原始字节。 @param text 文本。 @return 借用片段。 */
-    std::vector<std::string_view> split(std::string_view text) {
-        const auto rs = runes(text);
+    std::vector<std::string_view> split(std::string_view text, Poll& poll) {
+        const auto rs = runes(text, poll);
         std::vector<std::string_view> out;
         for (size_t i = 0; i < rs.size();) {
-            const auto end = word_end(rs, i);
+            poll.step();
+            const auto end = word_end(rs, i, poll);
             out.push_back(text.substr(rs[i].first, rs[end - 1].last - rs[i].first));
             i = end;
         }
@@ -188,7 +221,7 @@ struct QwenTokenizer::Impl {
         for (auto& lengths : ending_lengths) std::ranges::sort(lengths);
     }
     /** @brief 对一个普通片段合并。 @param word 原始字节。 @param out 输出追加位置。 */
-    void bpe(std::string_view word, std::vector<uint32_t>& out) const {
+    void bpe(std::string_view word, std::vector<uint32_t>& out, Poll& poll) const {
         require(word.size() <= 1024 * 1024, ErrorCode::resource_limit, "Qwen BPE piece exceeds1MiB");
         if (word.empty()) {
             return;
@@ -214,6 +247,7 @@ struct QwenTokenizer::Impl {
         std::vector<Node> nodes;
         nodes.reserve(word.size());
         for (size_t i = 0; i < word.size(); ++i) {
+            poll.step();
             nodes.push_back(
                 {byte_ids[uint8_t(word[i])], 0, i ? i - 1 : no_node, i + 1 < word.size() ? i + 1 : no_node, true});
         }
@@ -229,9 +263,11 @@ struct QwenTokenizer::Impl {
             }
         };
         for (size_t i = 0; i + 1 < nodes.size(); ++i) {
+            poll.step();
             push(i);
         }
         while (!pending.empty()) {
+            poll.step();
             const auto best = pending.top();
             pending.pop();
             auto& a = nodes[best.left];
@@ -251,15 +287,17 @@ struct QwenTokenizer::Impl {
             push(best.left);
         }
         for (const auto& n : nodes) {
+            poll.step();
             if (n.alive) {
                 out.push_back(n.id);
             }
         }
     }
     /** @brief 普通文本切分并合并。 @param text UTF-8普通段。 @param out 追加IDs。 */
-    void plain(std::string_view text, std::vector<uint32_t>& out) const {
-        for (auto word : split(text)) {
-            bpe(word, out);
+    void plain(std::string_view text, std::vector<uint32_t>& out, Poll& poll) const {
+        for (auto word : split(text, poll)) {
+            poll.step();
+            bpe(word, out, poll);
         }
     }
 };
@@ -407,13 +445,19 @@ void QwenTokenizer::MinimumTokens::push(const QwenTokenizer& tokenizer, std::str
 }
 
 Result<std::vector<uint32_t>> QwenTokenizer::encode(std::string_view text, bool recognize_control) const {
+    return encode_interruptibly(text, recognize_control, {});
+}
+
+Result<std::vector<uint32_t>> QwenTokenizer::encode_interruptibly(
+    std::string_view text, bool recognize_control, const std::function<void()>& probe) const {
+    Poll poll{probe};
     return attempt([&] {
         require(bool(impl_), ErrorCode::invalid_argument, "Moved Qwen tokenizer");
-        require(text.size() <= text_budget, ErrorCode::resource_limit, "Qwen text exceeds16MiB");
-        require(json::valid_utf8(text), ErrorCode::invalid_argument, "Invalid Qwen UTF-8 input");
+        validate_text(text, poll);
         std::vector<uint32_t> out;
         size_t pending = 0, i = 0;
         while (recognize_control && i < text.size()) {
+            poll.step();
             size_t node = 0, j = i, last = i;
             std::optional<uint32_t> id;
             while (j < text.size()) {
@@ -430,7 +474,7 @@ Result<std::vector<uint32_t>> QwenTokenizer::encode(std::string_view text, bool 
                 }
             }
             if (id) {
-                impl_->plain(text.substr(pending, i - pending), out);
+                impl_->plain(text.substr(pending, i - pending), out, poll);
                 out.push_back(*id);
                 i = last;
                 pending = i;
@@ -438,7 +482,7 @@ Result<std::vector<uint32_t>> QwenTokenizer::encode(std::string_view text, bool 
                 ++i;
             }
         }
-        impl_->plain(text.substr(pending), out);
+        impl_->plain(text.substr(pending), out, poll);
         return out;
     });
 }
@@ -446,7 +490,9 @@ Result<std::vector<std::string>> QwenTokenizer::pretokenize(std::string_view tex
     return attempt([&] {
         require(bool(impl_), ErrorCode::invalid_argument, "Moved Qwen tokenizer");
         std::vector<std::string> out;
-        for (auto s : split(text)) {
+        const std::function<void()> probe;
+        Poll poll{probe};
+        for (auto s : split(text, poll)) {
             out.emplace_back(s);
         }
         return out;

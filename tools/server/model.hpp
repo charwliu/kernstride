@@ -203,7 +203,8 @@ struct Model {
                                                                  v.at(4).to_number<unsigned>(), h, w)});
                     parts.emplace_back(segment);
                 } else {
-                    auto ids = tokenizer.encode(str(v), segment.at(0).as_bool());
+                    auto ids = tokenizer.encode_interruptibly(v.as_string(), segment.at(0).as_bool(),
+                                                             [&] { control.check_service(); });
                     control.check_service();
                     check(bool(ids), "tokenization");
                     count += int(ids->size());

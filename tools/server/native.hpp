@@ -208,11 +208,12 @@ struct Media {
         int64_t start, end;
     };
     static bool matches_signature(std::string_view raw, const S& mime, bool video);
-    static Source parse(const O&, bool chat, bool native, const S& path, size_t index);
+    static Source parse(const O&, bool chat, bool native, const S& path, size_t index,
+                        const MediaControl& control = {});
     void append(A&, const Source&, image_grid::VisionProfile, const MediaControl&);
     void append(A& segments, const O& o, bool chat, bool native, image_grid::VisionProfile profile = {},
                 const S& path = "content", const MediaControl& control = {}) {
-        append(segments, parse(o, chat, native, path, jobs.size()), profile, control);
+        append(segments, parse(o, chat, native, path, jobs.size(), control), profile, control);
     }
     bool compact(A&);
     A resolve(const S& scope, const A* missing = nullptr, const MediaControl& = {});
@@ -229,7 +230,7 @@ inline image_grid::VisionProfile request_profile(const O& entry, const S& first_
 }
 bool vision_config_supported(const O&, const O&, const O&);
 S frame_identity(const A&, size_t, int64_t, int64_t);
-S base64(S, bool);
+S base64(std::string_view, bool, const std::function<void()>& probe = {});
 bool control_free_utf8(std::string_view);
 struct Request {
     bool chat, stream, parallel, usage, required = false, reasoning = false;

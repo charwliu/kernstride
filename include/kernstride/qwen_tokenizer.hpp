@@ -3,6 +3,7 @@
  * @brief 固定Qwen GGUF的Qwen4 Unicode切分、ByteLevel BPE及非思考单轮模板。
  */
 #pragma once
+#include <functional>
 #include <memory>
 #include "kernstride/container.hpp"
 
@@ -54,6 +55,11 @@ public:
      */
     [[nodiscard]]
     Result<std::vector<uint32_t>> encode(std::string_view text, bool recognize_control = false) const;
+
+    /** @brief 编码期间周期调用 probe。中断异常传回请求方，不拆分词元或控制标记。 */
+    [[nodiscard]]
+    Result<std::vector<uint32_t>> encode_interruptibly(std::string_view text, bool recognize_control,
+                                                       const std::function<void()>& probe) const;
 
     /**
      * @brief 对普通文本执行固定Qwen4切分，忽略特殊标记扫描。

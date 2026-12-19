@@ -894,6 +894,11 @@ namespace {
             check_drain();
         }
     }
+    // Preserve the cancellation status through worker cleanup, but never
+    // attempt a second write to a peer already known to have disconnected.
+    struct ClientDisconnected : Error {
+        ClientDisconnected() : Error("disconnected", 499, "cancelled") {}
+    };
     void check_client(int fd) {
         check_drain();
         pollfd p{fd, POLLIN, 0};
@@ -905,7 +910,7 @@ namespace {
             auto n = probe_io([&] { return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); });
             if (n > 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) return;
         }
-        throw Error("disconnected", 499, "cancelled");
+        throw ClientDisconnected{};
     }
     S text_frame(const Output& output, const O& data, AdmissionClock::time_point deadline) {
         auto frame = output.r.chat ? "data: " + serialize(data) + "\n\n" : MediaEndpoints::sse(data);
@@ -1051,7 +1056,7 @@ namespace {
             auto connected = [fd = s.native_handle()] { check_client(fd); };
             connected();
             if (media_request) {
-                auto input = media.parse_body(boundary, req.body());
+                auto input = media.parse_body(boundary, req.body(), connected);
                 if (auto stream = input.if_contains("stream")) {
                     check(stream->is_bool(), "stream");
                     media_stream = stream->as_bool();
@@ -1068,9 +1073,7 @@ namespace {
                 };
                 auto [mime, data] = media.handle(path, input, {connected, emit, wait, service, media_stream});
                 if (media_stream) {
-                    auto result = j::parse(data).as_object();
-                    result["type"] = path.starts_with("/v1/images/") ? "image.completed" : "speech.completed";
-                    emit(MediaEndpoints::sse(result));
+                    emit(data);
                     return;
                 }
                 write("HTTP/1.1 200 OK\r\n" + request_header + "Connection: close\r\nContent-Type: " + mime +
@@ -1194,6 +1197,9 @@ namespace {
         }
         catch (const ResponseClosed&) {
             return;
+        }
+        catch (const ClientDisconnected&) {
+            diagnostic(request_id, "request disconnected status=499 code=cancelled");
         }
         catch (const Error& e) {
             fail(e);

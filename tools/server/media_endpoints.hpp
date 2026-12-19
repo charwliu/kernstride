@@ -3,6 +3,8 @@
 #include <atomic>
 #include <boost/beast/core/string.hpp>
 #include <mutex>
+#include <semaphore>
+#include <stop_token>
 #include <string_view>
 #include <thread>
 #include "admission.hpp"
@@ -220,7 +222,7 @@ struct MediaEndpoints {
     O parse(const S& content, const S& body) const {
         return parse_body(upload_boundary(content), body);
     }
-    O parse_body(const S& boundary, const S& body) const {
+    O parse_body(const S& boundary, const S& body, const std::function<void()>& probe = {}) const {
         bool unit_speed = true;
         auto validate = [&](std::string_view key, const engine::json::Value& value) {
             const auto* number = std::get_if<engine::json::Number>(&value.data);
@@ -242,6 +244,7 @@ struct MediaEndpoints {
         };
         if (boundary.empty()) {
             {
+                if (probe) probe();
                 auto parsed = engine::json::parse(body);
                 check(parsed && std::holds_alternative<engine::json::Value::Object>(parsed->data), "JSON");
                 for (auto key : {"guidance", "speed"}) {
@@ -249,8 +252,10 @@ struct MediaEndpoints {
                 }
             }
             boost::system::error_code ec;
+            if (probe) probe();
             auto value = j::parse(body, ec, {}, {.numbers = j::number_precision::precise});
             check(!ec && value.is_object(), "JSON");
+            if (probe) probe();
             check_speed(value.as_object());
             return std::move(value.as_object());
         }
@@ -260,6 +265,7 @@ struct MediaEndpoints {
         S imageField;
         size_t pos = 0;
         while (true) {
+            if (probe) probe();
             check(body.compare(pos, marker.size(), marker) == 0, "multipart delimiter");
             pos += marker.size();
             if (body.compare(pos, 2, "--") == 0) {
@@ -267,7 +273,7 @@ struct MediaEndpoints {
                 break;
             }
             check(body.compare(pos, 2, "\r\n") == 0, "multipart header");
-            auto end = body.find("\r\n\r\n", pos);
+            auto end = std::string_view(body).substr(0, pos + 4100).find("\r\n\r\n", pos);
             check(end != S::npos && end - pos <= 4096, "multipart header");
             S key;
             for (size_t line = pos + 2; line < end;) {
@@ -300,7 +306,21 @@ struct MediaEndpoints {
             // A boundary prefix inside binary media is ordinary payload.
             const auto delimiter = "\r\n" + marker;
             pos = end + 4;
-            while ((pos = body.find(delimiter, pos)) != S::npos) {
+            // Include the delimiter tail so a boundary may straddle two scans.
+            constexpr size_t block = 256 << 10;
+            size_t next_probe = pos;
+            for (;;) {
+                if (pos >= next_probe) {
+                    if (probe) probe();
+                    next_probe = pos + block;
+                }
+                auto window = std::string_view(body).substr(0, next_probe + delimiter.size() - 1);
+                pos = window.find(delimiter, pos);
+                if (pos == S::npos) {
+                    check(window.size() < body.size(), "multipart field");
+                    pos = next_probe;
+                    continue;
+                }
                 const auto suffix = pos + delimiter.size();
                 if (body.compare(suffix, 2, "\r\n") == 0) {
                     break;
@@ -313,14 +333,14 @@ struct MediaEndpoints {
                 pos = suffix;
             }
             check(pos != S::npos && !result.contains(key), "multipart field");
-            auto value = body.substr(end + 4, pos - end - 4);
+            auto value = std::string_view(body).substr(end + 4, pos - end - 4);
             if (key == "image" || key == "image[]") {
                 // Retain the wire order and defer scalar/array selection until the final boundary.
                 check((images.empty() || key == imageField) && images.size() < 8, "image");
                 imageField = key;
-                images.emplace_back(base64(std::move(value), false));
+                images.emplace_back(base64(value, false, probe));
             } else if (key == "file" || key == "reference_audio") {
-                result[key] = base64(std::move(value), false);
+                result[key] = base64(value, false, probe);
             } else if (key == "steps" || key == "seed" || key == "n" || key == "guidance" || key == "speed" ||
                        key == "stream") {
                 boost::system::error_code ec;
@@ -375,6 +395,8 @@ struct MediaEndpoints {
         connected();
         checked(g.get());
         std::jthread monitor([&](std::stop_token stop) {
+            std::binary_semaphore wake{0};
+            std::stop_callback notify(stop, [&] { wake.release(); });
             while (!stop.stop_requested()) {
                 try {
                     connected();
@@ -383,18 +405,22 @@ struct MediaEndpoints {
                     ks_cancel(g.get());
                     return;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (wake.try_acquire_for(std::chrono::milliseconds(20))) return;
             }
         });
         for (;;) {
             connected();
             auto line = ks_next(g.get());
-            connected();
+            if (!line) connected();
             auto event = j::parse(checked(line)).as_object();
             auto type = field(event, "type");
             if (type == "image.completed" || type == "speech.completed") {
+                // Publication or streaming completion already committed in ks_next.
+                // Only the connection can still stop response construction.
+                transfer.connected();
                 return event;
             }
+            connected();
             check(type == "image.progress" || type == "speech.segment" || type == "speech.audio", "media event", 500);
             if (transfer.stream) {
                 auto frame = sse(event);
@@ -404,20 +430,54 @@ struct MediaEndpoints {
             }
         }
     }
+    // Output files belong to the completed request. Do not apply its service
+    // deadline again while reading, encoding or forwarding the result.
+    static S read_output(const P& path, const Transfer& transfer) {
+        transfer.connected();
+        std::ifstream input(path, std::ios::binary);
+        check(bool(input), "file");
+        S data;
+        std::vector<char> block(256 << 10);
+        while (input) {
+            input.read(block.data(), block.size());
+            transfer.connected();
+            data.append(block.data(), input.gcount());
+        }
+        check(input.eof() && !input.bad(), "file");
+        return data;
+    }
+    static std::pair<S, S> terminal(O event, const char* type, const Transfer& transfer) {
+        S data;
+        if (transfer.stream) {
+            event["type"] = type;
+            data = "event: "s + type + "\ndata: ";
+        }
+        j::serializer writer;
+        writer.reset(&event);
+        std::vector<char> block(64 << 10);
+        while (!writer.done()) {
+            transfer.connected();
+            data.append(writer.read(block.data(), block.size()));
+        }
+        if (transfer.stream) data += "\n\n";
+        transfer.connected();
+        return {transfer.stream ? "text/event-stream" : "application/json", std::move(data)};
+    }
     std::pair<S, S> handle(const S& path, const O& body, const Transfer& transfer) {
         Temp temp;
-        auto save = [&](S encoded, S name, const S& key) {
+        auto save = [&](std::string_view encoded, S name, const S& key) {
             S data;
             try {
-                data = base64(std::move(encoded), true);
+                data = base64(encoded, true, transfer.connected);
             }
             catch (const Error& e) {
+                if (e.status != 400) throw;
                 throw Error(key, e.status, e.code);
             }
             check(!data.empty(), key);
             if (transfer.connected) transfer.connected();
             P file = temp.path / name;
-            atomic(file, data);
+            atomic(file, data, true, transfer.connected);
             return file;
         };
         for (auto key :
@@ -440,12 +500,13 @@ struct MediaEndpoints {
             keys(body, "model stream file language response_format");
 
             check(field(body, "response_format", "json") == "json", "response_format");
-            auto input = save(field(body, "file"), "audio", "file");
+            check(body.contains("file"), "file");
+            auto input = save(body.at("file").as_string(), "audio", "file");
             resolve();
             auto selected = load(id, transfer.connected);
             auto result = run(prepare_speech(selected.get(), KS_SPEECH_RECOGNIZE, input.c_str(), locale.c_str(),
                                              nullptr, 1, nullptr, transfer.connected), transfer);
-            return {"application/json", serialize(O{{"text", result.at("text")}})};
+            return terminal(O{{"text", result.at("text")}}, "speech.completed", transfer);
         }
         if (path == "/v1/audio/speech") {
             keys(body, "model stream input voice speed language response_format reference_audio reference_text");
@@ -465,7 +526,7 @@ struct MediaEndpoints {
             P reference;
             if (body.contains("reference_audio")) {
                 check(voice.empty(), "voice");
-                reference = save(field(body, "reference_audio"), "reference", "reference_audio");
+                reference = save(body.at("reference_audio").as_string(), "reference", "reference_audio");
             }
             resolve();
             const bool system = registry.at(id).architecture == "system";
@@ -473,14 +534,14 @@ struct MediaEndpoints {
             const auto* destination = transfer.stream ? nullptr : output.c_str();
             check(reference.empty() || !system, "reference_audio");
             auto selected = load(id, transfer.connected);
-            auto terminal = run(prepare_speech(selected.get(), KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(),
+            auto completed = run(prepare_speech(selected.get(), KS_SPEECH_SYNTHESIZE, text.c_str(), locale.c_str(),
                                                voice.c_str(), speed, destination, transfer.connected,
                                                reference.empty() ? nullptr : reference.c_str(), transcript.c_str()),
                                 transfer);
             if (transfer.stream) {
-                return {"application/json", serialize(terminal)};
+                return terminal(std::move(completed), "speech.completed", transfer);
             }
-            return {"audio/wav", read(output)};
+            return {"audio/wav", read_output(output, transfer)};
         }
         keys(body, "model stream prompt size n response_format image steps seed guidance");
 
@@ -534,11 +595,11 @@ struct MediaEndpoints {
                     auto index = std::to_string(inputs.size());
                     auto key = "image[" + index + "]";
                     check(file.is_string(), key);
-                    inputs.push_back(save(str(file), index, key));
+                    inputs.push_back(save(file.as_string(), index, key));
                 }
             } else {
                 check(files.is_string(), "image");
-                inputs.push_back(save(str(files), "ref", "image"));
+                inputs.push_back(save(files.as_string(), "ref", "image"));
             }
             for (auto& file : inputs) {
                 filenames.push_back(file.c_str());
@@ -554,9 +615,9 @@ struct MediaEndpoints {
             throw Error("image");
         }
         auto result = run(prepared, transfer);
-        return {"application/json",
-                serialize(O{{"created", time(nullptr)},
-                            {"data", A{O{{"b64_json", base64(read(field(result, "png")), false)}}}}})};
+        auto png = base64(read_output(field(result, "png"), transfer), false, transfer.connected);
+        return terminal(O{{"created", time(nullptr)}, {"data", A{O{{"b64_json", std::move(png)}}}}},
+                        "image.completed", transfer);
     }
 };
 } // namespace ks

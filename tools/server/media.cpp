@@ -14,17 +14,30 @@
 #include "kernstride/container.hpp"
 
 namespace ks {
-S base64(S s, bool decode) {
+S base64(std::string_view s, bool decode, const std::function<void()>& probe) {
     namespace b = boost::beast::detail::base64;
-    if (!decode) {
-        S out(b::encoded_size(s.size()), 0);
-        out.resize(b::encode(out.data(), s.data(), s.size()));
-        return out;
+    // Keep complete Base64 quanta together. Only the last block may be padded.
+    if (decode) check(s.size() >= 4 && s.size() % 4 == 0, "base64");
+    constexpr size_t block = 3 * 65536;
+    const size_t padding = !decode ? 0 : s.ends_with("==") ? 2 : s.ends_with("=") ? 1 : 0;
+    S out;
+    out.reserve(decode ? b::decoded_size(s.size()) : b::encoded_size(s.size()));
+    for (size_t offset = 0; offset < s.size(); offset += block) {
+        if (probe && s.size() > block) probe();
+        const auto part = s.substr(offset, block);
+        const auto start = out.size();
+        if (!decode) {
+            out.resize(start + b::encoded_size(part.size()));
+            b::encode(out.data() + start, part.data(), part.size());
+        } else {
+            out.resize(start + b::decoded_size(part.size()));
+            auto [n, used] = b::decode(out.data() + start, part.data(), part.size());
+            check(used == part.size() - (offset + part.size() == s.size() ? padding : 0), "base64");
+            out.resize(start + n);
+        }
     }
-    check(s.size() >= 4 && s.size() % 4 == 0, "base64");
-    S out(b::decoded_size(s.size()), 0);
-    auto [n, used] = b::decode(out.data(), s.data(), s.size());
-    check(used + (s.ends_with("==") ? 2 : s.ends_with("=") ? 1 : 0) == s.size(), "base64");
+    if (probe && s.size() > block) probe();
+    const size_t used = s.size() - padding;
     // The decoder ignores unused bits in the last sextet. Reject alternate
     // spellings of a padded byte sequence before accepting it as media.
     if (used < s.size()) {
@@ -32,7 +45,6 @@ S base64(S s, bool decode) {
         const auto mask = s.size() - used == 2 ? 15u : 3u;
         check((alphabet.find(s[used - 1]) & mask) == 0, "base64");
     }
-    out.resize(n);
     return out;
 }
 static bool qwen4_processor(const O& proc) {
@@ -327,10 +339,12 @@ bool Media::matches_signature(std::string_view raw, const S& mime, bool video) {
            (mime == "image/jpeg" && raw.starts_with("\xff\xd8\xff")) ||
            (mime == "image/webp" && raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP");
 }
-Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, size_t index) {
+Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, size_t index,
+                           const MediaControl& control) {
     check(index < MediaLimits::items, path, 413);
     bool video = native && get(o, "type") == "input_video";
-    S url, detail = "auto", temporal = "auto";
+    std::string_view url;
+    S detail = "auto", temporal = "auto";
     const auto source = path + (video ? ".video_data" : chat ? ".image_url.url" : ".image_url");
     int64_t start = 0, end = -1;
     if (video) {
@@ -349,8 +363,8 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
             end = timestamp("end_us");
             check(start < end, path + ".end_us");
         }
-        check(get(o, "video_data").is_string(), source);
-        url = field(o, "video_data");
+        check(o.contains("video_data") && o.at("video_data").is_string(), source);
+        url = o.at("video_data").as_string();
     } else {
         check(get(o, "type") == (chat ? "image_url" : "input_image"), path + ".type");
         if (chat) {
@@ -363,17 +377,19 @@ Media::Source Media::parse(const O& o, bool chat, bool native, const S& path, si
         check(!data.contains("detail") || data.at("detail").is_string(), prefix + "detail");
         detail = field(data, "detail", "auto");
         check(detail == "auto" || detail == "low" || detail == "high" || detail == "original", prefix + "detail");
-        check(get(data, chat ? "url" : "image_url").is_string(), source);
-        url = field(data, chat ? "url" : "image_url");
+        const auto value = data.if_contains(chat ? "url" : "image_url");
+        check(value && value->is_string(), source);
+        url = value->as_string();
     }
     auto pos = url.find(";base64,");
     check(pos != S::npos && url.starts_with("data:"), source);
-    auto mime = url.substr(5, pos - 5);
+    S mime(url.substr(5, pos - 5));
     S raw;
     try {
-        raw = base64(url.substr(pos + 8), true);
+        raw = base64(url.substr(pos + 8), true, [&] { control.check_service(); });
     }
     catch (const Error& e) {
+        if (e.status != 400) throw;
         throw Error(source, e.status, e.code);
     }
     check(matches_signature(raw, mime, video), source);

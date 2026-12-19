@@ -1282,7 +1282,7 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
                     }
                     buf.clear();
                     sources.emplace_back(segments.size(),
-                                         Media::parse(x.as_object(), chat, native, path, sources.size()));
+                                         Media::parse(x.as_object(), chat, native, path, sources.size(), control));
                 }
             }
             if (!buf.empty()) {

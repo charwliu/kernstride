@@ -15,6 +15,77 @@ static void expect_error(int status, const S& code, F action) {
     throw Error("expected " + code);
 }
 
+static void interrupt_preparation(const engine::QwenTokenizer& tokenizer) {
+    using namespace std::chrono_literals;
+    auto disconnect = [checks = 0]() mutable {
+        if (++checks == 3) throw Error("disconnected", 499, "cancelled");
+    };
+    const S data = "\x89PNG\r\n\x1a\n" + S(1 << 20, 'x');
+    const auto encoded = base64(data, false);
+    expect_error(499, "cancelled", [&] { base64(data, false, disconnect); });
+    expect_error(499, "cancelled", [&] { base64(encoded, true, disconnect); });
+    const S prefix(3 * 65536, 'A');
+    for (const S tail : {"AA==", "AAA=", "AAAA"}) {
+        const auto text = prefix + tail;
+        check(base64(base64(text, true), false) == text, "base64 chunk boundary");
+    }
+    for (const S tail : {"AB==", "AAB=", "A===", "AA==AAAA"}) {
+        expect_error(400, "invalid_request", [&] { base64(prefix + tail, true); });
+    }
+    auto interior = prefix + "AAAA";
+    interior[prefix.size() - 1] = '=';
+    expect_error(400, "invalid_request", [&] { base64(interior, true); });
+    MediaControl control;
+    control.cancelled = [n = 0]() mutable { return ++n == 3; };
+    O image{{"type", "input_image"}, {"image_url", "data:image/png;base64," + encoded}};
+    expect_error(499, "cancelled", [&] { Media::parse(image, false, false, "content", 0, control); });
+
+    MediaEndpoints media;
+    const S head = "--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n";
+    for (size_t length : {(256u << 10) - 1, (256u << 10), (256u << 10) + 1}) {
+        const S payload = S(length, 'a') + "\r\n--Bpartial";
+        auto fields = media.parse_body("B", head + payload + "\r\n--B--\r\n", [] {});
+        check(base64(fields.at("file").as_string(), true) == payload, "multipart delimiter prefix");
+    }
+    expect_error(499, "cancelled", [&] { media.parse_body("B", head + data + "\r\n--B--", disconnect); });
+    expect_error(499, "cancelled", [&] {
+        media.handle("/v1/audio/transcriptions", {{"model", "missing"}, {"file", encoded}},
+                     {disconnect, {}, 1s, 0ms, false});
+    });
+
+    Temp tmp;
+    auto path = tmp.path / "output";
+    atomic(path, data);
+    MediaEndpoints::Transfer transfer{disconnect, {}, 1s, 1ms, true};
+    expect_error(499, "cancelled", [&] { MediaEndpoints::read_output(path, transfer); });
+    transfer.connected = disconnect;
+    expect_error(499, "cancelled", [&] { MediaEndpoints::terminal({{"payload", encoded}}, "image.completed", transfer); });
+    transfer.connected = [] {};
+    check(MediaEndpoints::read_output(path, transfer) == data, "published file changed");
+    O terminal{{"text", "你好\nworld"}};
+    auto [mime, frame] = MediaEndpoints::terminal(terminal, "speech.completed", transfer);
+    terminal["type"] = "speech.completed";
+    check(mime == "text/event-stream" && frame == MediaEndpoints::sse(terminal), "terminal SSE framing");
+
+    S text;
+    for (int i = 0; i < 10922; ++i) text += " hello";
+    text += "abc你好<|im_end|>"; // First multibyte scalar straddles the validation boundary.
+    for (bool special : {false, true}) {
+        auto expected = tokenizer.encode(text, special);
+        int probes = 0;
+        auto actual = tokenizer.encode_interruptibly(text, special, [&] { ++probes; });
+        check(expected && actual && *expected == *actual && probes > 10, "tokenization changed");
+        expect_error(499, "cancelled", [&] { (void)tokenizer.encode_interruptibly(text, special, disconnect); });
+    }
+    check(!tokenizer.encode(S(65535, 'a') + "\xf0\x80"), "accepted truncated UTF-8");
+    // Cancel during merges, well after validation and pre-tokenization.
+    expect_error(499, "cancelled", [&] {
+        (void)tokenizer.encode_interruptibly(S(65536, 'a'), false, [n = 0]() mutable {
+            if (++n == 80) throw Error("disconnected", 499, "cancelled");
+        });
+    });
+}
+
 static void output_minimum(const engine::QwenTokenizer& tokenizer) {
     const S repeated(129, 'a');
     const S ping = "<tool_call><function=ping></function></tool_call>";
@@ -782,6 +853,79 @@ static void image_failures(const KSModel& model) {
         check(!ks_begin(&request, ticket) && ks_error_code() == 499, "activation ignored cancellation");
         released();
         ks_permit_close(ticket);
+    }
+
+    // A half-close remains writable on this transport. After publication it
+    // must stop forwarding, never turn the committed result into an SSE error.
+    for (bool disconnect : {false, true}) {
+        int pair[2];
+        check(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair), "media HTTP transport");
+        net::io_context io;
+        Socket server(io);
+        server.assign(net::ip::tcp::v4(), pair[0]);
+        Child client;
+        client.fd = pair[1];
+        MediaEndpoints api;
+        auto& entry = api.registry["fixture"];
+        entry.architecture = "Qwen-Image-2.1";
+        entry.model = std::make_shared<KSModel>();
+        bool published = false;
+        entry.model->image.emplace().prepare = [&](auto request, bool, const auto&) {
+            Plan result{};
+            result.bytes = 4096;
+            result.verify = [](const auto&) {};
+            result.execute = [&, out = request.output](auto cb) {
+                cb.progress(1, 1);
+                cb.begin_publish();
+                atomic(out / "png", "hello");
+                published = true;
+                if (disconnect) check(!shutdown(client.fd, SHUT_WR), "half-close");
+                return engine::image::Result{out / "png", out / "json", 128, 128, false};
+            };
+            return result;
+        };
+        S body = R"({"model":"fixture","prompt":"hi","stream":true,"size":"128x128","steps":1})";
+        auto request = "POST /v1/images/generations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        check(write(client.fd, request.data(), request.size()) == ssize_t(request.size()), "media HTTP request");
+        handle(std::move(server), api);
+        S reply;
+        char buffer[4096];
+        for (;;) {
+            const auto n = read(client.fd, buffer, sizeof(buffer));
+            if (n < 0 && errno == EINTR) continue;
+            check(n >= 0, "media HTTP reply");
+            if (!n) break;
+            reply.append(buffer, n);
+        }
+        check(published && reply.contains("event: image.progress") && !reply.contains("event: error") &&
+                  reply.contains("event: image.completed") == !disconnect && reply.contains("aGVsbG8=") == !disconnect,
+              "invalid post-publication delivery");
+        released();
+    }
+
+    // Once publication wins, waiting for the producer must not turn a committed
+    // result into a service timeout. The HTTP connection is still checked.
+    plan->verify = [](const auto&) {};
+    plan->execute = [](engine::image::Callbacks callbacks) -> engine::image::Result {
+        callbacks.begin_publish();
+        std::this_thread::sleep_for(80ms);
+        return {};
+    };
+    for (bool disconnect : {false, true}) {
+        auto request = std::make_unique<KSPrepared>();
+        request->image = plan;
+        const auto caller = std::this_thread::get_id();
+        bool admitted = false;
+        auto check_connection = [&] {
+            if (std::this_thread::get_id() != caller) return;
+            if (runtime.media_busy[0]) admitted = true;
+            else if (admitted && disconnect) throw Error("disconnected", 499, "cancelled");
+        };
+        auto pull = [&] { return MediaEndpoints::run(request.release(), {check_connection, {}, 1s, 40ms, false}); };
+        if (disconnect) expect_error(499, "cancelled", pull);
+        else check(pull().at("type") == "image.completed", "committed image timed out");
+        released();
     }
 
     // Run without the HTTP monitor so polling cannot hide a missed deadline.
@@ -2960,6 +3104,7 @@ int main(int argc, char** argv) try {
     ks_test::ModelLock model_lock;
     auto tokenizer = engine::QwenTokenizer::load(argv[1]);
     check(bool(tokenizer), "tokenizer");
+    interrupt_preparation(*tokenizer);
     output_minimum(*tokenizer);
     // Exercise byte-level alignment here. CLI reports only allow whole MiB of RAM.
     const auto page = uint64_t(getpagesize());
