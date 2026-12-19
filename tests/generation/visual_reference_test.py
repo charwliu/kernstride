@@ -750,6 +750,28 @@ class VisualReferenceTests(unittest.TestCase):
             image = Image.new("RGBA", (1, 1), (255, 0, 0, alpha))
             self.assertEqual(audit.visible_rgb(image).getpixel((0, 0)), (255, 255-alpha, 255-alpha))
 
+    def test_packed_gray_keys_use_original_depth(self):
+        from io import BytesIO
+        from PIL import Image
+        import zlib
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data))+kind+data+struct.pack(">I", zlib.crc32(kind+data))
+
+        for depth in (1, 2, 4):
+            count = 1 << depth
+            header = struct.pack(">IIBBBBB", count, 1, depth, 0, 0, 0, 0)
+            samples = np.arange(count)
+            packed = np.packbits((samples[:, None] >> np.arange(depth-1, -1, -1)) & 1)
+            for key in samples:
+                data = (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR", header)+chunk(b"tRNS", struct.pack(">H", key))
+                        + chunk(b"IDAT", zlib.compress(b"\0"+packed.tobytes()))+chunk(b"IEND", b""))
+                with self.subTest(depth=depth, key=key), Image.open(BytesIO(data)) as image:
+                    expected = samples*255//(count-1)
+                    expected[key] = 255
+                    rgb = np.asarray(audit.visible_rgb(image))
+                    np.testing.assert_array_equal(rgb[0], expected[:, None].repeat(3, axis=1))
+
     def test_visible_gray16_keeps_color_key_precision(self):
         from PIL import Image
         image = Image.fromarray(np.array([[0, 257, 33280, 33281, 65535]], dtype=np.uint16))

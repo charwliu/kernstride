@@ -911,6 +911,52 @@ def check_changing_formats(base):
                 assert image.getextrema() == ((gray, gray),)*3
 
 
+def check_png_color_keys(base):
+    import zlib
+    from PIL import Image
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data))+kind+data+struct.pack(">I", zlib.crc32(kind+data))
+
+    folder = base / "png-keys"
+    folder.mkdir()
+    clip = folder / "clip.mp4"
+    packets = []
+    for depth, key, other in ((1, 0, 1), (2, 1, 2), (4, 8, 9), (8, 117, 118)):
+        scale = 255//((1 << depth)-1)
+        row = bytes([key*scale])*(4*depth)+bytes([other*scale])*(4*depth)
+        packets.append((depth, 0, struct.pack(">H", key), row, (other*scale,)*3))
+    # Only the low byte of green distinguishes the opaque pixel.
+    key = struct.pack(">HHH", 30001, 127, 50000)
+    other = struct.pack(">HHH", 30001, 128, 50000)
+    packets.append((16, 2, key, key*32+other*32, (117, 0, 195)))
+    frames = []
+    for i, (depth, color, key, row, rgb) in enumerate(packets, 1):
+        header = struct.pack(">IIBBBBB", 64, 64, depth, color, 0, 0, 0)
+        data = (b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR", header)+chunk(b"tRNS", key)
+                + chunk(b"IDAT", zlib.compress((b"\0"+row)*64))+chunk(b"IEND", b""))
+        frames.append(data)
+        expected = Image.new("RGB", (64, 64), "white")
+        expected.paste(rgb, (32, 0, 64, 64))
+        expected.save(folder / f"{i}.png")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "image2pipe", "-framerate", "1",
+                    "-c:v", "png", "-i", "-", "-c:v", "copy", "-f", "mov", clip],
+                   input=b"".join(frames), check=True, timeout=45)
+    verify_clip(folder, len(packets))
+    # Select across a format change, then bind the standalone RGB16 PNG.
+    trim_seconds(clip, len(packets), 3, 2)
+    (folder / "1.png").write_bytes((folder / "4.png").read_bytes())
+    (folder / "2.png").write_bytes(frames[-1])
+    verify_clip(folder, 2)
+    Image.new("RGB", (64, 64), (117, 0, 195)).save(folder / "2.png")
+    try:
+        verify_clip(folder, 2)
+    except ValueError as error:
+        assert "clip frame 2 differs" in str(error)
+    else:
+        raise AssertionError("accepted hidden RGB16 samples")
+
+
 def mixed_png_fixtures(base):
     from PIL import Image
 
@@ -1474,6 +1520,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check_patch_rollback(base)
     check_track_display(base)
     check_changing_formats(base)
+    check_png_color_keys(base)
     check_reference_rasters(base)
     check_small_avc(base)
     check_video_dependencies(base)

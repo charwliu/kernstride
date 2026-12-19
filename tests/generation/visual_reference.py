@@ -161,9 +161,41 @@ def fixture_plan(directory, count, paired):
     return sources, times, indexes
 
 
+def keyed_rgb16(data, size, key):
+    """Decode all three components before Pillow can discard their low bytes."""
+    from PIL import Image
+    raw = subprocess.check_output(
+        ["ffmpeg", "-loglevel", "error", "-xerror", "-noautorotate", "-f", "image2pipe", "-c:v", "png",
+         "-i", "-", "-frames:v", "1", "-pix_fmt", "rgb48be", "-f", "rawvideo", "-"], input=data, timeout=45)
+    width, height = size
+    pixels = np.frombuffer(raw, ">u2").reshape(height, width, 3)
+    rgb = (pixels >> 8).astype(np.uint8)
+    rgb[np.all(pixels == key, axis=2)] = 255
+    return Image.fromarray(rgb)
+
+
 def visible_rgb(image):
     """Match the native white backing before comparing visible pixel values."""
     from PIL import Image
+    if image.format == "PNG" and "transparency" in image.info and image.mode in ("L", "RGB"):
+        # Inspect IHDR before loading. Pillow keeps tRNS in original units
+        # even when expanding packed grayscale or reducing RGB16 to RGB8.
+        key = image.info["transparency"]
+        source = image.fp
+        require(source is not None, "PNG color key requires original samples")
+        position = source.tell()
+        try:
+            source.seek(24)  # Signature, chunk length/type and IHDR dimensions.
+            depth = source.read(1)[0]
+            if image.mode == "RGB" and depth == 16:
+                source.seek(0)
+                return keyed_rgb16(source.read(), image.size, key)
+        finally:
+            source.seek(position)
+        if image.mode == "L" and depth in (2, 4):
+            gray = np.array(image)
+            gray[gray == key*255//((1 << depth)-1)] = 255
+            return Image.fromarray(gray).convert("RGB")
     if image.mode == "I;16":
         # Pillow clamps integer grayscale on conversion to RGB. Match its
         # high-byte read of RGB16, testing any color key at full precision.
@@ -201,8 +233,13 @@ def decode_sources(clip, stream, ordered, args, **kwargs):
                    "-apply_cropping", "codec", "-noautorotate", "-i", clip, "-map", "0:v:0",
                    "-fps_mode", "passthrough", "-noautoscale"]
         select = "+".join(f"eq(n\\,{i})" for i in ordered)
-        if stream.get("changing_rasters"):
-            if stream.get("changing_size"):
+        # Preserve PNG color keys and bit depths. Re-encoding through
+        # FFmpeg can lose tRNS on 1-, 2- and 4-bit grayscale samples.
+        copy_png = stream.get("codec_name") == "png"
+        if copy_png:
+            command.extend(["-c:v", "copy"])
+        if copy_png or stream.get("changing_rasters"):
+            if not copy_png and stream.get("changing_size"):
                 # Selected rasters have already been checked against the
                 # coded dimensions. Keep a packet for every discarded frame
                 # without rescaling the samples that will be compared.
@@ -242,7 +279,7 @@ def clip_frames(directory, count, temp):
     transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
     require(len(sources) == count and count > 0, "wrong presentation frame count")
     ordered = sorted(set(sources))
-    if stream.get("changing_rasters"):
+    if stream.get("changing_rasters") and stream.get("codec_name") != "png":
         # Preserve later alpha without quantizing high-depth sources through
         # RGBA8. A single PNG encoder has one output depth for its whole run.
         groups = {}
