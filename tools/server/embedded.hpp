@@ -359,15 +359,20 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
         for (auto& tool : std::get<Json::Array>(object.at("tools").data)) {
             auto& fields = std::get<Json::Object>(tool.data);
             auto& parameters = fields.at("parameters");
-            if (std::holds_alternative<std::string>(parameters.data)) {
-                const auto source = engine::json::parse(parameters.string());
+            const auto original = fields.find("inline_parameters");
+            const bool sdk = original == fields.end();
+            const auto& encoded = sdk ? parameters : original->second;
+            if (!sdk || std::holds_alternative<std::string>(encoded.data)) {
+                const auto source = engine::json::parse(encoded.string());
                 ks::check(bool(source), "Invalid Foundation schema");
-                if (const auto* title = source->find("title")) {
-                    const auto* name = std::get_if<ks::S>(&title->data);
+                if (sdk) {
+                    const auto* title = source->find("title");
+                    const auto* name = title ? std::get_if<ks::S>(&title->data) : nullptr;
                     ks::check(!name || *name != ks::foundation_inline_required,
                               "Foundation tool projection requires the original inline schema");
                 }
-                parameters = ks::FoundationSchema(*source).inline_schema(*source, host_key);
+                parameters = ks::FoundationSchema(*source, sdk).inline_schema(*source, host_key);
+                if (!sdk) fields.erase(original);
             }
         }
         thread_local ks::S result;
@@ -388,6 +393,13 @@ const char* ks_foundation_unique_titles_json(const char* input) {
         ks::project_foundation_schema(*value, serial, needs_inline);
         if (needs_inline) {
             using Json = engine::json::Value;
+            if (ks::foundation_typed_map(value->object())) {
+                // A root typed map loses its title when encoded by GenerationSchema.
+                // An outer union keeps the source requirement without changing the shape.
+                Json::Array branches;
+                branches.emplace_back(std::move(*value));
+                *value = Json(Json::Object{{"anyOf", Json(std::move(branches))}});
+            }
             std::get<Json::Object>(value->data).insert_or_assign("title", Json(ks::S(ks::foundation_inline_required)));
         }
         thread_local ks::S result;

@@ -518,6 +518,119 @@ func untypedAndUnicodeToolSchemas() throws {
 }
 
 @available(macOS 27.2, *)
+func rootFoundationMaps() throws {
+    let lossless = [
+        #"{"type":"integer"}"#,
+        #"{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}"#,
+        #"{"anyOf":[{"type":"integer"},{"type":"string"}]}"#,
+        #"{"type":"array","items":{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}}"#,
+        #"{"type":"object","additionalProperties":{"type":"object","properties":{},"additionalProperties":false}}"#,
+    ]
+    let lossy = [
+        #"{"required":["n"],"additionalProperties":{"type":"integer"}}"#,
+        #"{"additionalProperties":{"type":"integer","enum":[1,2]}}"#,
+        #"{"additionalProperties":{"type":"boolean","const":true}}"#,
+        #"{"additionalProperties":{"type":"number","minimum":9007199254740993}}"#,
+        #"{"additionalProperties":{"minItems":1,"items":{"type":"integer"}}}"#,
+        #"{"additionalProperties":{"type":"object","properties":{"café":{"type":"integer"},"café":{"type":"string"}},"additionalProperties":false}}"#,
+    ]
+    func definition(_ data: Data) throws -> Transcript.ToolDefinition {
+        try .init(name:"read",description:"Read",parameters:KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data))
+    }
+    func bridge(_ tool: FunctionTool) throws -> String {
+        var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+        request.tools = [tool]
+        return String(decoding:try request.encode(),as:UTF8.self)
+    }
+    for rule in lossless {
+        let original = Data((#"{"type":"object","additionalProperties":"# + rule + "}").utf8)
+        let tool = try definition(original)
+        let wire = try bridge(KernstrideExecutor.tool(tool,originalSchema:nil))
+        guard !wire.contains(#""$ref""#), !wire.contains(#""definitions""#),
+              wire.contains(#""additionalProperties":{"#) else {
+            throw InferenceError("Typed map definition table was not expanded")
+        }
+    }
+    for rule in lossy {
+        let original = Data((#"{"type":"object","# + rule.dropFirst()).utf8)
+        let tool = try definition(original)
+        do {
+            _ = try bridge(KernstrideExecutor.tool(tool,originalSchema:nil))
+            throw InferenceError("Typed map accepted without its original schema",code:500)
+        } catch let e as InferenceError where e.code == 400 {
+            guard e.description.contains("requires the original inline schema") else { throw e }
+        }
+        _ = try bridge(KernstrideExecutor.tool(tool,originalSchema:original))
+    }
+    let markerTitle = Data(#"{"type":"object","title":"KernstrideToolSchemaRequiresInline","properties":{"n":{"type":"integer"}},"additionalProperties":false}"#.utf8)
+    let sourceWire = try bridge(KernstrideExecutor.tool(definition(markerTitle),originalSchema:markerTitle))
+    guard sourceWire.contains(#""title":"KernstrideToolSchemaRequiresInline""#),
+          !sourceWire.contains(#""inline_parameters""#) else {
+        throw InferenceError("Bridge confused the original title with SDK metadata")
+    }
+
+    let mapWithTwoTables = ##"{"type":"object","additionalProperties":{"$ref":"#/$defs/a"},"$defs":{"a":{"type":"integer"}},"definitions":{"a":{"type":"string"}}}"##
+    do {
+        _ = try bridge(FunctionTool(name:"read",description:"Read",foundationSchema:mapWithTwoTables))
+        throw InferenceError("Bridge accepted conflicting definition tables",code:500)
+    } catch let e as InferenceError where e.code == 400 {
+        guard e.description == "Conflicting Foundation schema definition tables" else { throw e }
+    }
+}
+
+@available(macOS 27.2, *)
+private struct RootToolTestModel: LanguageModel {
+    typealias Executor = RootToolTestExecutor
+    let executorConfiguration = UUID()
+    let capabilities = LanguageModelCapabilities([.toolCalling])
+    let ledger: KernstrideToolLedger
+}
+
+@available(macOS 27.2, *)
+private struct RootToolTestExecutor: LanguageModelExecutor {
+    typealias Configuration = UUID
+    typealias Model = RootToolTestModel
+    init(configuration: UUID) throws {}
+    func respond(to request: LanguageModelExecutorGenerationRequest, model: Model,
+                 streamingInto channel: LanguageModelExecutorGenerationChannel) async throws {
+        for entry in request.transcript {
+            if case .toolOutput(let output) = entry {
+                for part in output.segments {
+                    if case .text(let text) = part {
+                        await channel.send(.response(entryID:request.id.uuidString,
+                            action:.appendText(text.content,segmentID:"result",tokenCount:1)))
+                        return
+                    }
+                }
+            }
+        }
+        let id = UUID().uuidString
+        let payload = try await model.ledger.authorize(callID:id,name:"readTaskStatus",arguments:#"{"x":4}"#)
+        await channel.send(.toolCalls(entryID:request.id.uuidString,action:.toolCall(id:id,name:"readTaskStatus",
+            action:.appendArguments(payload,tokenCount:1))))
+    }
+}
+
+@available(macOS 27.2, *)
+func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
+    for schema in [
+        #"{"type":"object","additionalProperties":{"type":"integer"}}"#,
+        #"{"type":"object","anyOf":[{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}]}"#,
+        #"{"type":"object","enum":[{"x":4},{"y":"other"}]}"#,
+    ] {
+        let data = Data(schema.utf8)
+        let parameters = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data)
+        let tool = try KernstrideTool(name:"readTaskStatus",target:"tasks/v1",description:"Read",
+                                      schema:parameters,ledger:ledger) { invocation in
+            String(decoding:invocation.arguments,as:UTF8.self)
+        }
+        let session = LanguageModelSession(model:RootToolTestModel(ledger:ledger),tools:[tool])
+        let response = try await session.respond(to:"Read x.")
+        guard response.content == #"{"x":4}"# else { throw InferenceError("Credential handoff lost root tool parameters") }
+    }
+}
+
+@available(macOS 27.2, *)
 func historyCleanupAtTerminal(_ runtime: KernstrideRuntime) async throws {
     let model = try KernstrideLanguageModel(runtime:runtime,inlineToolSchemas:["invalid":Data([0xff])])
     let executor = try KernstrideExecutor(configuration:model.executorConfiguration)
@@ -577,6 +690,7 @@ struct LocalInferenceAudit {
         try foundationProjectionConstraints()
         try foundationOriginalValidationAndArrayShape()
         try untypedAndUnicodeToolSchemas()
+        try rootFoundationMaps()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),
@@ -615,6 +729,7 @@ struct LocalInferenceAudit {
         }
         try await ledger.start(request:request,scope:"read-only")
         if args.count == 1 {
+            try await rootToolCredentialHandoff(ledger)
             for prefix in ["file://remote-host", "https://example.invalid"] {
                 let remote = URL(string:prefix + root.path)!
                 guard (try? KernstrideToolLedger(session:UUID(),directory:remote,targets:targets)) == nil else {

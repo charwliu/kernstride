@@ -324,9 +324,18 @@ public struct KernstrideTool: Tool {
         self.ledger = ledger
         self.operation = operation
         let key = KernstrideToolLedger.field
-        guard var obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(schema)) as? [String:Any],
-              var props = obj["properties"] as? [String:Any], props[key] == nil
-        else { throw InferenceError("Tool schema collision") }
+        guard var obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(schema)) as? [String:Any]
+        else { throw InferenceError("Invalid tool schema") }
+        guard var props = obj["properties"] as? [String:Any] else {
+            guard obj["type"] as? String == "object" || obj["anyOf"] is [[String:Any]] else {
+                throw InferenceError("Expected an object tool schema")
+            }
+            // The executor attaches the credential to the validated arguments.
+            // Keeping this shape intact preserves typed maps and root unions.
+            parameters = schema
+            return
+        }
+        guard props[key] == nil else { throw InferenceError("Tool schema collision") }
         props[key] = ["type":"string"]
         obj["properties"] = props
         obj["required"] = (obj["required"] as? [String] ?? []) + [key]

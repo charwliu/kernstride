@@ -140,7 +140,8 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         guard let json = String(data:schema,encoding:.utf8), !json.utf8.contains(0) else {
             throw InferenceError("Invalid inline tool schema")
         }
-        return FunctionTool(name:definition.name,description:definition.description,foundationSchema:json)
+        return FunctionTool(name:definition.name,description:definition.description,
+                            foundationSchema:json,original:originalSchema != nil)
     }
 
     static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws

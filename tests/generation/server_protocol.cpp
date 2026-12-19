@@ -3063,6 +3063,39 @@ int main(int argc, char** argv) {
         check(args.as_object().size() == 2 && args.at("café") == 3 && args.at("cafe\u0301") == "text",
               "raw schema validates byte-distinct Unicode properties");
     }
+    {
+        auto bridge = [](const S& schema, bool original) {
+            O tool{{"type", "function"}, {"name", "f"}, {"strict", false}, {"parameters", O{}}};
+            tool[original ? "inline_parameters" : "parameters"] = schema;
+            const O input{{"model", "fixture"}, {"input", "hi"}, {"tools", A{std::move(tool)}}};
+            const auto* result = ks_foundation_request_json(serialize(input).c_str(), "kernstrideDispatchCredential");
+            check(bool(result), "Foundation schema conversion");
+            return Request(Request::parse_body(result, "Foundation schema"), false, false);
+        };
+        auto call = [](const Request& request, const S& arg) {
+            return request.calls("<tool_call><function=f><parameter=x>" + arg + "</parameter></function></tool_call>");
+        };
+        const auto map = bridge(R"({"type":"object","additionalProperties":{"$ref":"#/$defs/item"},
+                                    "definitions":{"item":{"type":"object","properties":{"n":{"type":"integer"}},
+                                    "required":["n"],"additionalProperties":false}}})", false);
+        check(call(map, R"({"n":4})").at(0).at("arguments") == R"({"x":{"n":4}})",
+              "SDK root map definition expands into the value schema");
+        rejects([&] { call(map, R"({"n":"four"})"); });
+        const auto titled = bridge(R"({"title":"KernstrideToolSchemaRequiresInline","type":"object","required":["x"],
+                                       "additionalProperties":{"type":"integer","enum":[1,2]}})", true);
+        check(call(titled, "2").at(0).at("arguments") == R"({"x":2})", "inline title is an annotation");
+        rejects([&] { call(titled, "3"); });
+        rejects([&] { titled.calls("<tool_call><function=f></function></tool_call>"); });
+        rejects([&] {
+            bridge(R"({"title":"KernstrideToolSchemaRequiresInline","anyOf":[{"type":"object",
+                       "additionalProperties":{"type":"integer"}}]})", false);
+        });
+        const auto sdk_union = bridge(R"({"title":"Root","anyOf":[{"$ref":"#/$defs/record"}],
+                                          "$defs":{"record":{"type":"object","properties":{"x":{"type":"integer"}},
+                                          "required":["x"],"additionalProperties":false}}})", false);
+        check(call(sdk_union, "4").at(0).at("arguments") == R"({"x":4})", "SDK root union uses object parameters");
+        rejects([&] { call(sdk_union, "four"); });
+    }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
     auto repaired = collect(r, missing).at("output").at(0).as_object();

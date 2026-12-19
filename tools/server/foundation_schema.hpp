@@ -4,12 +4,22 @@
 #endif
 
 namespace ks {
+inline bool foundation_typed_map(const engine::json::Value::Object& schema) {
+    const auto type = schema.find("type");
+    const auto extra = schema.find("additionalProperties");
+    return type != schema.end() && std::get_if<S>(&type->second.data) && type->second.string() == "object" &&
+           !schema.contains("properties") && extra != schema.end() &&
+           std::holds_alternative<engine::json::Value::Object>(extra->second.data);
+}
+
 // Translate the finite local references emitted by GenerationSchema. Values in
 // const, enum, default and examples are data and must never be traversed as schemas.
 class FoundationSchema {
     using Json = engine::json::Value;
     using Object = Json::Object;
     const Object& root;
+    std::string_view definitions_key = "$defs";
+    bool sdk_encoded;
     using Path = std::vector<S>;
     std::set<S> active;
     std::map<S, Path> inferred_paths;
@@ -65,7 +75,7 @@ class FoundationSchema {
         const auto fragment = uri_fragment(ref);
         const bool pointer = fragment && fragment->starts_with(pointer_prefix);
         check(literal || pointer, "Only local Foundation schema definitions are supported");
-        const auto defs = root.find("$defs");
+        const auto defs = root.find(definitions_key);
         check(defs != root.end(), "Missing Foundation schema definitions");
         const auto& object = defs->second.object();
         auto raw = literal ? object.find(ref.substr(literal_prefix.size())) : object.end();
@@ -105,7 +115,7 @@ class FoundationSchema {
             active.erase(name);
         }
         for (const auto& [key, input] : source) {
-            if (key == "$ref" || key == "x-order" || (depth == 0 && key == "$defs")) continue;
+            if (key == "$ref" || key == "x-order" || (depth == 0 && key == definitions_key)) continue;
             charge(key.size() + 4);
             Json value;
             if (key == "properties") {
@@ -147,12 +157,20 @@ class FoundationSchema {
     }
 
 public:
-    explicit FoundationSchema(const Json& schema) : root(schema.object()) {}
+    FoundationSchema(const Json& schema, bool sdk) : root(schema.object()), sdk_encoded(sdk) {
+        // GenerationSchema encodes definitions under a different key for a root typed map.
+        if (sdk && foundation_typed_map(root) && root.contains("definitions")) {
+            check(!root.contains("$defs"), "Conflicting Foundation schema definition tables");
+            definitions_key = "definitions";
+        }
+    }
 
     Json inline_schema(const Json& schema, std::string_view host_key) {
         Path path;
         auto value = expand(schema, 0, path);
         auto& object = std::get<Object>(value.data);
+        // The SDK union encoding omits the object type required on tool parameters.
+        if (sdk_encoded && object.contains("anyOf")) object.try_emplace("type", Json(S("object")));
         if (auto it = object.find("properties"); it != object.end()) {
             std::get<Object>(it->second.data).erase(S(host_key));
         }
