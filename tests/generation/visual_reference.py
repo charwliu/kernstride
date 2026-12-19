@@ -464,6 +464,25 @@ def calibration_blocks(raw, width, height, sx, sy, bounds):
         yield values[first], inverse.reshape(luma.shape), phase
 
 
+def mjpeg_ramp(ramp, codes, sx, sy, tags):
+    """Reproduce the platform JPEG conversion for independent YCbCr swatches."""
+    from PIL import Image
+
+    subsampling = {(2, 2): 2, (2, 1): 1, (1, 1): 0}[sx, sy]
+    with tempfile.TemporaryFile() as data:
+        # Re-expand each chroma cell without interpolation. Pillow accepts
+        # full-size components and downsamples them for the requested SOF.
+        for page in codes:
+            planes = [Image.fromarray(page[..., 0].repeat(8, 0).repeat(8, 1))]
+            for chroma in chroma_tiles(page, sx, sy):
+                plane = Image.frombytes("L", (448//sx, 192//sy), chroma)
+                planes.append(plane.resize((448, 192), Image.Resampling.NEAREST))
+            Image.merge("YCbCr", planes).save(data, "JPEG", quality=100, subsampling=subsampling)
+        data.seek(0)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "mjpeg", "-framerate", "1", "-i", "-",
+                        "-c:v", "copy", *tags, ramp], stdin=data, check=True)
+
+
 def calibration(clip, count, temp):
     """Read independent YUV codes, preserving the raw source indexes."""
     stream, (sources, _, _) = probe_data(clip, check_rasters=True)
@@ -525,6 +544,11 @@ def calibration(clip, count, temp):
                           ("-chroma_sample_location", location)):
         if value:
             tags.extend([option, value])
+    if stream.get("codec_name") == "mjpeg" and full and not match[2]:
+        # Identical YCbCr codes in lossless AVC and JPEG do not necessarily
+        # yield the same platform RGB bytes, even with constant chroma.
+        mjpeg_ramp(ramp, codes, sx, sy, tags)
+        return ramp, pages, [(planes[i], local) for i in sources]
     params = "lossless=1:pools=1:log-level=error" + (":range=full" if full else "")
     codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
              if match[2] else ["-c:v", "libx264", "-qp", "0"])

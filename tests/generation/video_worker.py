@@ -261,13 +261,22 @@ def mjpeg_variants(base):
 
 def check_mjpeg_ocr(base):
     import numpy as np
+    from PIL import Image
     from visual_reference import render_code, verify_codes, verify_pixels, video_profiles
 
     codes = ["KS1", "KS2", "KS3"]
     for subsampling, ratio in enumerate(("444", "422", "420")):
-        frames = [encode_jpeg(render_code(code), subsampling, 100) for code in codes]
-        for ext in ("mov", "mp4"):
-            folder = base / f"ocr-{ratio}-{ext}"
+        for ext, tinted in (("mov", False), ("mp4", False), ("mp4", True)):
+            frames = []
+            for code, cr in zip(codes, (127, 128, 129), strict=True):
+                image = render_code(code)
+                if tinted:
+                    # Stay inside the independent OCR tolerance while
+                    # exercising both sides of neutral chroma.
+                    y = image.convert("L").point(lambda v: max(2, min(v, 253)))
+                    image = Image.merge("YCbCr", (y, Image.new("L", y.size, 128), Image.new("L", y.size, cr)))
+                frames.append(encode_jpeg(image, subsampling, 100))
+            folder = base / f"ocr-{ratio}-{ext}-{tinted}"
             folder.mkdir()
             path = folder / "clip.mp4"  # Fixed fixture name for both container formats.
             mux_jpegs(path, frames, 1, ext)
@@ -293,6 +302,59 @@ def check_mjpeg_ocr(base):
                 actual = dict(grid=[[0, 6, 14]]*groups, slots=sources, patches=patches)
                 padded = indexes + indexes[-1:]*(len(indexes)%2)
                 verify_pixels(actual, folder, iter(padded), seen, profiles)
+
+
+def check_patch_rollback(base):
+    import resource
+    import signal
+    from visual_reference import render_code
+
+    def limit_output():
+        # Force ftruncate to fail after exclusive creation, in the child only.
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+    frame = render_code("KS1")
+    good = encode_jpeg(frame, 1, 100)
+    image = base / "mapping.png"
+    frame.save(image)
+    args = [exe, "--media-worker", "decode", image, "image", "0", "-1", "4", "4"]
+    failed = subprocess.run(args, capture_output=True, text=True, timeout=45, preexec_fn=limit_output)
+    assert (failed.returncode, failed.stdout) == (3, "media_unavailable\n"), failed
+    assert not Path(f"{image}.patches").exists()
+    run(*args)
+    assert Path(f"{image}.patches").stat().st_size >= 16*3072
+
+    progressive = encode_jpeg(frame, 1, 100, progressive=True)
+    support = Path(__file__).with_name("video_decode_support.swift")
+    for ext in ("mov", "mp4"):
+        sample = base / f"progressive-only.{ext}"
+        mux_jpegs(sample, [progressive]*2, 25, ext)
+        status = run("swift", support, sample).stdout.strip()
+        assert status in ("decoded", "unavailable")
+        for mode in ("paired", "auto"):
+            path = base / f"rollback-{mode}.{ext}"
+            args = [exe, "--media-worker", "decode", path, "video", "0", "-1", mode, "4", "4"]
+            if status == "unavailable":
+                # Decode two valid groups before hitting a bad tail.
+                mux_jpegs(path, [good]*4+[progressive], 1, ext)
+                failed = subprocess.run(args, capture_output=True, text=True, timeout=45)
+                assert (failed.returncode, failed.stdout) == (2, "media_invalid\n"), failed
+                assert not list(base.glob(path.name+".patches.*")), path
+                path.unlink()
+
+            # An exclusive-create failure must preserve an existing file,
+            # discard only this invocation's groups and allow a clean retry.
+            mux_jpegs(path, [good]*5, 1, ext)
+            conflict = Path(f"{path}.patches.1")
+            conflict.write_bytes(b"existing")
+            failed = subprocess.run(args, capture_output=True, text=True, timeout=45)
+            assert (failed.returncode, failed.stdout) == (3, "media_unavailable\n"), failed
+            assert list(base.glob(path.name+".patches.*")) == [conflict]
+            assert conflict.read_bytes() == b"existing"
+            conflict.unlink()
+            plan = json.loads(run(*args).stdout)
+            assert len(set(decoded_planes(path, plan[4]))) == 1
 
 
 def check_clean_aperture(base):
@@ -1283,6 +1345,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     check_clean_aperture(base)
     check_mjpeg_ocr(base)
+    check_patch_rollback(base)
     check_track_display(base)
     check_reference_rasters(base)
     check_small_avc(base)

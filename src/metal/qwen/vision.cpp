@@ -23,7 +23,8 @@ namespace {
     struct PatchMapping {
         void* data;
         size_t length;
-        PatchMapping(const VisionInput& v, bool write) {
+        std::string pending;
+        PatchMapping(const VisionInput& v, bool write) : pending(write ? v.file : "") {
             const size_t page = getpagesize(), bytes = size_t(checkedRows(v)) * 1536 * 2;
             length = (bytes + page - 1) / page * page;
             auto fd = open(v.file.c_str(), O_NOFOLLOW | (write ? O_CREAT | O_EXCL | O_RDWR : O_RDONLY), 0600);
@@ -32,11 +33,15 @@ namespace {
             data = ok ? mmap(nullptr, length, PROT_READ | PROT_WRITE, write ? MAP_SHARED : MAP_PRIVATE, fd, 0)
                       : MAP_FAILED;
             close(fd);
+            if (data == MAP_FAILED && write)
+                unlink(v.file.c_str());
             ensure(data != MAP_FAILED, "Patch mapping");
         }
         PatchMapping(const PatchMapping&) = delete;
         ~PatchMapping() {
             munmap(data, length);
+            if (!pending.empty())
+                unlink(pending.c_str());
         }
         Buffer bind(VisionTensor& t) {
             auto b = NS::TransferPtr(budgeted_buffer(t.device.get(), length, [&] {
@@ -72,6 +77,7 @@ void PatchEncoder::encode(const VisionInput& v, void* first, void* second) {
               0,
               {a, b});
     impl->finish();
+    output.pending.clear();
 }
 struct VisionEncoder::Impl : ImageTensor {
     ViTConfig<0> config{"", {PatchOrder::CTHW, PatchOrder::THWC}, 2048, {}};

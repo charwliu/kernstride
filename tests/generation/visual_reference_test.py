@@ -73,6 +73,32 @@ class VisualReferenceTests(unittest.TestCase):
             self.assertEqual(audit.calibration(root / "clip.mp4", 2, root), ("-", 0, [None, None]))
             run.assert_not_called()
 
+    def test_mjpeg_swatch_pages_preserve_sampling_and_chroma(self):
+        from io import BytesIO
+        from PIL import Image, JpegImagePlugin
+
+        def capture(args, *, stdin, check):
+            self.assertEqual(args[args.index("-c:v")+1], "copy")
+            self.assertTrue(check)
+            packets.append(stdin.read())
+
+        for sx, sy, sampling in ((2, 2, 2), (2, 1, 1), (1, 1, 0)):
+            cells = (2*sx-1)*(2*sy-1)
+            codes = np.full((2, 24, 56, 1+2*cells), 128, dtype=np.uint8)
+            codes[..., 0] = 253
+            codes[0, ..., 1+cells:] = 127
+            codes[1, ..., 1+cells:] = 129
+            packets = []
+
+            with patch.object(audit.subprocess, "run", side_effect=capture):
+                audit.mjpeg_ramp(Path("ramp.mp4"), codes, sx, sy, [])
+            first, second = packets[0].split(b"\xff\xd9\xff\xd8")
+            for data, cr in ((first+b"\xff\xd9", 127), (b"\xff\xd8"+second, 129)):
+                with Image.open(BytesIO(data)) as image:
+                    self.assertEqual(JpegImagePlugin.get_sampling(image), sampling)
+                    image.draft("YCbCr", image.size)
+                    self.assertEqual(image.getpixel((4, 4)), (253, 128, cr))
+
     def test_calibration_blocks_keep_coded_neighbors(self):
         rng = np.random.default_rng(38)
         width, height = 513, 273

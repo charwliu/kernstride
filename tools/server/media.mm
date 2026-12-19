@@ -52,6 +52,15 @@ namespace {
         CGRect enclosure;
         CGRect frame;
     };
+    // Each encode owns its file until it succeeds. Keep completed groups
+    // provisional until the entire sampled video has been decoded.
+    struct VideoPatches {
+        std::vector<std::string> files;
+        ~VideoPatches() {
+            for (const auto& file : files)
+                unlink(file.c_str());
+        }
+    };
     struct Converter {
         gpu::PatchEncoder patches;
         id<MTLDevice> device = (__bridge id<MTLDevice>)patches.device();
@@ -905,6 +914,9 @@ namespace {
             gen.requestedTimeToleranceBefore = gen.requestedTimeToleranceAfter = kCMTimeZero;
         }
         auto converter = decode ? std::make_unique<Converter>() : nullptr;
+        VideoPatches completed;
+        if (decode)
+            completed.files.reserve((frames + 1) / 2);
         std::shared_ptr<Frame> previous, current;
         for (unsigned i = 0; i < frames; ++i) {
             auto t = seeks[i];
@@ -924,11 +936,15 @@ namespace {
                 if (i % 2 == 0)
                     previous = current;
                 if (i % 2 || i + 1 == frames) {
-                    converter->write([file stringByAppendingFormat:@".%u", i / 2], gw, gh, *previous, *current);
+                    auto group = [file stringByAppendingFormat:@".%u", i / 2];
+                    std::string name(group.fileSystemRepresentation);
+                    converter->write(group, gw, gh, *previous, *current);
+                    completed.files.push_back(std::move(name));
                     previous.reset();
                 }
             }
         }
+        completed.files.clear();
         printf("[%u,%u,[", w, h);
         for (unsigned i = 0; i < frames; ++i)
             printf("%s%lld", i ? "," : "", static_cast<long long>(samples[slots[i]].us));
