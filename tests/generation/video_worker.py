@@ -47,6 +47,60 @@ def decoded_planes(clip, slots):
     return decoded
 
 
+def check_color_calibration(base, aperture):
+    import numpy as np
+    from visual_reference import verify_pixels, video_profiles
+
+    folder = base / "calibration"
+    folder.mkdir()
+    raw = folder / "gray.yuv"
+    clip = folder / "clip.mp4"
+    baseline = None
+    for name, fmt, matrix, transfer in (
+            ("crop", "420", 6, None), ("outside", "420", 6, None), ("inside", "420", 6, None),
+            ("fcc", "422", 4, None), ("240m", "444", 7, None), ("2020", "420", 9, None),
+            ("pq", "420", 9, 16), ("hlg", "420", 9, 18), ("hevc", "420", 1, None)):
+        cropped = name in ("crop", "outside")
+        w, h = (480, 224) if cropped else (448, 192)
+        depth = 10 if name == "hevc" else 8
+        pix = f"yuv{fmt}p" + ("10le" if depth == 10 else "")
+        count = w*h
+        factor = 1 << (depth-8)
+        y = np.full((h, w), 233*factor)
+        y[h//2-8:h//2+8] = np.arange(16)[:, None]*12*factor+16*factor
+        chroma = np.full(count*2//{"420": 4, "422": 2, "444": 1}[fmt], 128*factor)
+        if name in ("outside", "inside"):
+            chroma[0] += 1
+        raw.write_bytes(np.concatenate((y.ravel(), chroma)).astype("<u2" if depth == 10 else "u1").tobytes()*2)
+        tags = ["-colorspace", str(matrix)]
+        if transfer:
+            tags.extend(["-color_trc", str(transfer), "-color_primaries", "9"])
+        codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "lossless=1:pools=1:log-level=error"]
+                 if depth == 10 else ["-c:v", "libx264", "-qp", "0"])
+        path = folder / f"{name}.mp4"
+        run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix, "-s", f"{w}x{h}",
+            "-framerate", "1", *tags, "-i", raw, *codec, "-g", "1", *tags, path)
+        if cropped:
+            aperture(path, path, 448, 192, 0, 0)
+        clip.write_bytes(path.read_bytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            for frame in clip_frames(folder, 2, Path(tmp)):
+                (folder / frame.name).write_bytes(frame.read_bytes())
+        verify_clip(folder, 2)
+        plan = json.loads(run(exe, "--media-worker", "decode", path, "video", "0", "-1", "paired", "28", "12").stdout)
+        data = np.fromfile(f"{path}.patches.0", dtype="<u2")
+        patches = (data.astype("<u4") << 16).view("<f4").reshape(336, 2, 16, 16, 3)
+        actual = dict(grid=[[0, 6, 14]], slots=plan[4], patches=patches)
+        profiles = video_profiles(path, plan[2])
+        for _, (_, luma) in profiles:
+            assert np.count_nonzero(luma < 0) == (4 if name == "inside" else 0), name
+        verify_pixels(actual, folder, iter([0, 1]), profiles=profiles)
+        if name == "crop":
+            baseline = data
+        if name == "outside":
+            assert np.array_equal(data, baseline)
+
+
 def check_clean_aperture(base):
     from visual_sampling import display_size, probe_data
 
@@ -94,6 +148,8 @@ def check_clean_aperture(base):
             assert code in str(error), error
         else:
             raise AssertionError(f"invalid video geometry accepted: {path}")
+
+    check_color_calibration(base, aperture)
 
     # Match a physical, lossless crop. Use luma only so chroma interpolation
     # at the border cannot vary between the two independent encodes.

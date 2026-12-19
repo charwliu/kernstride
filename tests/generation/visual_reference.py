@@ -61,6 +61,11 @@ def fixture_png(path, code):
         require(pos+12+size <= len(data), error)
         crc = int.from_bytes(data[pos+8+size:pos+12+size], "big")
         require(zlib.crc32(data[pos+4:pos+8+size]) == crc, error)
+        # ImageIO and Pillow interpret XMP orientation differently, even for
+        # equivalent XML. Generated fixtures need no XMP or unknown critical data.
+        require(kind.isalpha() and (kind[0] & 32 or kind in (b"IHDR", b"PLTE", b"IDAT", b"IEND")), error)
+        if kind in (b"iTXt", b"tEXt", b"zTXt"):
+            require(data[pos+8:pos+8+size].split(b"\0", 1)[0] != b"XML:com.adobe.xmp", error)
         if kind == b"eXIf":
             require(not seen_exif, error)
             seen_exif = True
@@ -131,7 +136,7 @@ def visible_rgb(image):
     return Image.alpha_composite(Image.new("RGBA", image.size, "white"), rgba).convert("RGB")
 
 
-def display_frame(image, geometry):
+def display_frame(image, geometry, *, nearest=False):
     """Map coded RGB pixels to the planned display, independently of native patches."""
     from PIL import Image
     size, (left, top, width, height), (a, b, c, d) = geometry
@@ -145,7 +150,8 @@ def display_frame(image, geometry):
     cx = left-x + (width-xx*size[0]-xy*size[1])/2
     cy = top-y + (height-yx*size[0]-yy*size[1])/2
     matrix = tuple(map(float, (xx, xy, cx, yx, yy, cy)))
-    return region.transform(size, Image.Transform.AFFINE, matrix, Image.Resampling.BILINEAR, fillcolor="white")
+    method = Image.Resampling.NEAREST if nearest else Image.Resampling.BILINEAR
+    return region.transform(size, Image.Transform.AFFINE, matrix, method, fillcolor=-1 if nearest else "white")
 
 
 def decode_command(clip, ordered):
@@ -391,75 +397,93 @@ def normalized_bytes():
     return ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
 
 
-def neutral_matrices(clip, count):
-    """Identify limited-range, neutral YUV420 sources without inferring chroma from RGB."""
+def calibration(clip, count, temp):
+    """Read independent Y and neutral coverage, preserving the raw source indexes."""
+    from PIL import Image
     stream, (sources, _, _) = probe_data(clip, check_rasters=True)
     require(len(sources) == count, "wrong color profile count")
     width, height = stream["width"], stream["height"]
-    _, crop, matrix = display_geometry(stream)
-    # Only whole-pixel extraction is invertible. Keep the ICC path for
-    # interpolation, other pixel formats, full range and unknown matrices.
-    if (width % 2 or height % 2 or any(int(x) != x for x in crop) or
-            sorted(map(abs, matrix)) != [0, 0, 1, 1]):
-        return [None]*count
-    formats = stream["source_formats"]
+    geometry = display_geometry(stream)
+    _, crop, (a, b, c, d) = geometry
+    fallback = "-", [None]*count
+    formats = {stream["source_formats"][i] for i in sources}
+    if (len(formats) != 1 or width % 2 or height % 2 or any(int(x) != x for x in crop)
+            or sorted(map(abs, (a, b, c, d))) != [0, 0, 1, 1] or abs(a*d-b*c) != 1):
+        return fallback
+    fmt, color_range, space, transfer, primaries = formats.pop()
+    match = re.fullmatch(r"yuv(420|422|444)p(10le)?", fmt or "")
+    if not match or color_range not in (None, "tv"):
+        return fallback
+    sx, sy = {"420": (2, 2), "422": (2, 1), "444": (1, 1)}[match[1]]
+    levels, dtype = (1024, "<u2") if match[2] else (256, "u1")
     ordered = sorted(set(sources))
-    if any(formats[i][0] != "yuv420p" or formats[i][1] not in (None, "tv") for i in ordered):
-        return [None]*count
-    plane = width*height
-    tables = {}
+    size = width*height
+    length = (size+2*(size//(sx*sy)))*np.dtype(dtype).itemsize
+    planes = {}
     with tempfile.TemporaryFile() as output:
-        subprocess.run([*decode_command(clip, ordered), "-pix_fmt", "+yuv420p", "-f", "rawvideo", "-"],
+        subprocess.run([*decode_command(clip, ordered), "-pix_fmt", "+"+fmt, "-f", "rawvideo", "-"],
                        stdout=output, check=True)
-        require(output.tell() == len(ordered)*plane*3//2, "wrong YUV raster count")
+        require(output.tell() == len(ordered)*length, "wrong YUV raster count")
         output.seek(0)
         for i in ordered:
-            output.seek(plane, 1)
-            chroma = np.frombuffer(output.read(plane//2), np.uint8)
-            if np.all(chroma == 128):
-                space = formats[i][2]
-                if space == "bt709":
-                    tables[i] = 1
-                elif space in ("smpte170m", "bt470bg") or (space is None and width <= 720 and height <= 576):
-                    tables[i] = 0
-    return [tables.get(i) for i in sources]
+            raw = np.frombuffer(output.read(length), dtype)
+            chroma = raw[size:].reshape(2, height//sy, width//sx)
+            neutral = np.all(chroma == levels//2, axis=0)
+            # Map exact luma codes and chroma coverage together. A colored
+            # sample outside the clean aperture cannot change visible pixels.
+            y = raw[:size].reshape(height, width).astype(np.int32)
+            y[~neutral.repeat(sy, 0).repeat(sx, 1)] = -1
+            planes[i] = np.asarray(display_frame(Image.fromarray(y), geometry, nearest=True))
+    if not any(np.any(y >= 0) for y in planes.values()):
+        return fallback
+
+    # Encode only synthetic swatches. Use the OCR raster size because the
+    # platform HDR path can round differently for smaller compositions.
+    ramp = temp / "ramp.mp4"
+    luma = np.resize(np.arange(levels), (24, 56)).repeat(8, 0).repeat(8, 1)
+    data = np.concatenate((luma.ravel(), np.full(luma.size//(sx*sy)*2, levels//2))).astype(dtype)
+    tags = []
+    for option, value in (("-colorspace", space), ("-color_trc", transfer), ("-color_primaries", primaries)):
+        if value:
+            tags.extend([option, value])
+    codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "lossless=1:pools=1:log-level=error"]
+             if match[2] else ["-c:v", "libx264", "-qp", "0"])
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", "448x192",
+                    *tags, "-i", "-", *codec, "-pix_fmt", "+"+fmt, *tags, ramp], input=data.tobytes(), check=True)
+    return ramp, [planes[i] for i in sources]
 
 
 def video_profiles(clip, times):
     """Build source-to-sRGB transforms without reading native patch data."""
     from PIL import ImageCms
-    result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip,
-                             *map(str, times)], check=True, stdout=subprocess.PIPE, timeout=90)
+    with tempfile.TemporaryDirectory() as temp:
+        ramp, planes = calibration(clip, len(times), Path(temp))
+        result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp,
+                                 *map(str, times)], check=True, stdout=subprocess.PIPE, timeout=90)
     profiles = result.stdout.splitlines()
-    require(len(profiles) == len(times), "missing video color profile")
+    require(len(profiles) == len(times)+(ramp != "-"), "missing video color profile")
+    if ramp != "-":
+        table = np.frombuffer(base64.b64decode(profiles.pop(), validate=True), np.uint8).reshape(24*56, 3)
     srgb = ImageCms.createProfile("sRGB")
     transforms = {}
-    result = []
-    for line, matrix in zip(profiles, neutral_matrices(clip, len(times))):
-        profile, sd, hd = line.split()
-        if profile not in transforms:
-            source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
-            transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
-        ramp = None
-        if matrix is not None:
-            raw = base64.b64decode((sd, hd)[matrix], validate=True)
-            ramp = np.frombuffer(raw, np.uint8).reshape(256, 4)[:, :3]
-        result.append((transforms[profile], ramp))
-    return result
+    for profile in set(profiles):
+        source = ImageCms.getOpenProfile(io.BytesIO(base64.b64decode(profile, validate=True)))
+        transforms[profile] = ImageCms.buildTransform(source, srgb, "RGB", "RGB")
+    return [(transforms[p], None if y is None else (table, y)) for p, y in zip(profiles, planes)]
 
 
 def srgb_pixels(image, profile):
+    """Apply after verify_clip has bound the PNG to this presentation frame."""
     from PIL import ImageCms
-    transform, ramp = profile
-    if ramp is not None:
-        rgb = np.asarray(image)
-        gray = rgb[:, :, 0].astype(np.int32)
-        # Exact inverse on the limited-range neutral codes emitted by
-        # FFmpeg. Do not snap unrelated RGB values onto the ramp.
-        y = 16 + (gray*219 + 127)//255
-        if np.all(rgb == (((y-16)*255 + 109)//219)[:, :, None]):
-            return ramp[y]
-    return np.asarray(ImageCms.applyTransform(image, transform))
+    transform, calibration_data = profile
+    if calibration_data is None:
+        return np.asarray(ImageCms.applyTransform(image, transform))
+    table, y = calibration_data
+    result = table[y]
+    colored = y < 0
+    if np.any(colored):
+        result[colored] = np.asarray(ImageCms.applyTransform(image, transform))[colored]
+    return result
 
 
 def verify_pixels(actual, directory, indexes, seen=None, profiles=None):

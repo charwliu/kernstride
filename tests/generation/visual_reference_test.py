@@ -685,6 +685,23 @@ class VisualReferenceTests(unittest.TestCase):
                     audit.verify_codes(root, ["KS1"], "image")
                 else:
                     reject()
+            for attr in ("tiff:Orientation='3'", 'tiff:Orientation = "3"', 'tiff:Orientation="&#51;"'):
+                info = PngImagePlugin.PngInfo()
+                info.add_itxt("XML:com.adobe.xmp",
+                              '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+                              '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                              f'<rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" {attr}/>'
+                              '</rdf:RDF></x:xmpmeta>')
+                image.save(path, pnginfo=info)
+                reject()
+            import zlib
+            image.save(path)
+            plain = path.read_bytes()
+            critical = struct.pack(">I4sI", 0, b"ABCD", zlib.crc32(b"ABCD"))
+            for offset in (33, -12):
+                path.write_bytes(plain[:offset]+critical+plain[offset:])
+                reject()
+            image.save(path, exif=exif)
             # A later identity tag must not hide an earlier rotation.
             rotated = path.read_bytes()
             exif[274] = 1
@@ -724,7 +741,7 @@ class VisualReferenceTests(unittest.TestCase):
             actual = dict(grid=[[0, 1, 1]], patches=patches, slots=[0])
 
             def check():
-                audit.verify_pixels(actual, root, iter([0, 0]), profiles=[(None, ramp)])
+                audit.verify_pixels(actual, root, iter([0, 0]), profiles=[(None, (ramp, np.full((32, 32), 233)))])
 
             check()
             # Alter just under 1/4 of each temporal plane by one code value.
