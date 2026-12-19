@@ -192,12 +192,18 @@ namespace {
         AdmissionClock::time_point worker_deadline = AdmissionClock::time_point::max();
         std::function<bool()> cancelled;
         void check_service() {
-            if (cancelled && cancelled()) {
-                if (pid > 0) {
-                    kill(pid, SIGKILL);
+            // HTTP probes throw on disconnect or shutdown. Embedded probes
+            // signal cancellation by returning true. Both must abort blocked I/O.
+            try {
+                if (cancelled && cancelled()) throw Error("cancelled", 499, "cancelled");
+                check_drain();
+            }
+            catch (const Error& e) {
+                if (e.status == 499 || e.code == "shutdown") {
+                    if (pid > 0) kill(pid, SIGKILL);
+                    failure_code = "cancelled";
                 }
-                failure_code = "cancelled";
-                throw Error("cancelled", 499, "cancelled");
+                throw;
             }
             const auto now = AdmissionClock::now();
             if (worker_deadline < deadline && now >= worker_deadline) {
@@ -334,7 +340,6 @@ namespace {
             auto idle = AdmissionClock::now() + std::chrono::minutes(10);
             for (size_t i = 0; i < s.size();) {
                 check_service();
-                check_drain();
                 if (cancel && *cancel) {
                     throw Error("cancelled", 499, "cancelled");
                 }
@@ -374,7 +379,6 @@ namespace {
             size_t scanned = 0;
             while (true) {
                 check_service();
-                check_drain();
                 if (cancel && *cancel) {
                     throw Error("cancelled", 499);
                 }
@@ -392,7 +396,6 @@ namespace {
                 auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now()).count();
                 auto rc = poll(&p, 1, int(std::clamp<int64_t>(left, 0, 250)));
                 check_service();
-                check_drain();
                 if (rc < 0 && errno == EINTR) {
                     continue;
                 }
@@ -426,7 +429,6 @@ namespace {
             worker_deadline = std::min(worker_deadline, AdmissionClock::now() + std::chrono::seconds(6));
             for (;;) {
                 check_service();
-                check_drain();
                 int status = 0;
                 const auto result = waitpid(pid, &status, WNOHANG);
                 if (result < 0 && errno == EINTR) {
@@ -1049,7 +1051,7 @@ namespace {
                     permit.media = r.media.pin(descriptor->digest);
                     connected();
                     pin_prefix(permit, r, prepared, *descriptor);
-                    connected();
+                    permit.slot.child.check_service();
                     replayable = r.temperature == 0 && r.media.jobs.empty() && opt.capture.empty() &&
                                  !std::getenv("KS_VISION_AUDIT");
                     auto& child = permit.slot.child;
@@ -1068,7 +1070,6 @@ namespace {
                     V part;
                     for (;;) {
                         part = permit.generation_part();
-                        connected();
                         child.check_service();
                         if (!part.is_null()) {
                             break;
@@ -1077,7 +1078,6 @@ namespace {
                     }
                     replayable = false;
                     auto& out = output.emplace(Output{r, event, tokens, cached, &descriptor->tokenizer});
-                    connected();
                     child.check_service();
                     if (r.stream) {
                         write(
@@ -1087,7 +1087,6 @@ namespace {
                     }
                     out.start();
                     while (true) {
-                        connected();
                         child.check_service();
                         if (part.is_array()) {
                             auto response = out.finish_worker(part.as_array(), prepared.budget, permit.next);

@@ -368,6 +368,9 @@ struct SpeechTask {
         if (plan->qwen && plan->qwen->base) {
             unlink((plan->files.path / "audio.pcm").c_str());
         }
+        if (plan->qwen) {
+            plan->qwen->worker.deadline = AdmissionClock::time_point::max();
+        }
         if (!completed && plan->qwen && plan->qwen->worker.pid > 0) {
             kill(plan->qwen->worker.pid, SIGKILL);
             plan->qwen->worker.close();
@@ -436,7 +439,9 @@ struct SpeechTask {
                     }
                     check(!cancelled, "cancelled", 499);
                     auto& worker = plan->qwen->worker;
+                    check_media_deadline(service_end);
                     worker.reap_exited();
+                    worker.deadline = service_end;
                     if (worker.pid < 0) {
                         worker.start({"--qwen-tts-worker"},
                                      {{"SHARED", std::to_string(shared_memory.fd)},
@@ -505,6 +510,7 @@ struct SpeechTask {
                         result["device_peak_bytes"] = slot.peak;
                     }
                     finish_speech_worker(*output, bool(plan->qwen));
+                    check_media_deadline(service_end);
                     if (wave) {
                         result["wav"] = plan->output.string();
                     }

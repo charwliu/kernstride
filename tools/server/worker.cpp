@@ -406,10 +406,9 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                 std::fprintf(stderr, "audit vit_begin\n");
             }
             const auto vit_start = Clock::now();
-            auto encoded = [&] {
-                runtime::DeviceTurn turn;
-                return encoder->encode(missing);
-            }();
+            // ImageTensor::batch holds the device through GPU completion.
+            // An outer turn would prevent handoff between ViT batches.
+            auto encoded = encoder->encode(missing);
             if (audit_root) {
                 std::fprintf(stderr, "audit vit_ms=%.3f\n", elapsed_ms(vit_start));
             }

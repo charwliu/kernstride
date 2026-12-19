@@ -76,6 +76,57 @@ static void exit_worker(Child& child) {
     check(waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT) == 0, "worker exit fixture");
 }
 
+static void contention() {
+    using namespace std::chrono_literals;
+    Child child;
+    child.start({"--stall"});
+    check(child.line(2000) == "ready", "stall handshake");
+    child.cancelled = []() -> bool { throw Error("disconnected", 499); };
+    auto start = AdmissionClock::now();
+    expect_error(499, "invalid_request", [&] { child.line(); });
+    child.close();
+    check(AdmissionClock::now() - start < 1s && S(child.failure_code) == "cancelled" && child.pid < 0,
+          "disconnect did not abort stalled child");
+
+    Temp home;
+    auto saved = std::exchange(opt.home, home.path);
+    fs::create_directories(cache());
+    fs::permissions(cache(), fs::perms::owner_all);
+    std::binary_semaphore held{0}, resume{0}, cleared{0};
+    auto probe = [](MediaControl control) {
+        Media media;
+        A segments;
+        media.append(segments, O{{"type", "input_image"}, {"image_url", "data:image/png;base64,iVBORw0KGgo="}},
+                     false, false, {}, "content", control);
+    };
+    std::jthread preview([&] {
+        MediaControl control;
+        int calls = 0;
+        control.cancelled = [&] {
+            // Pause at the first worker launch, after the cache lookup.
+            if (++calls == 3) {
+                held.release();
+                check(resume.try_acquire_for(5s), "preview stalled");
+            }
+            return false;
+        };
+        probe(control);
+    });
+    const bool reached = held.try_acquire_for(2s);
+    std::jthread clear([&] { runtime.release({}, true); cleared.release(); });
+    bool completed = cleared.try_acquire_for(1s);
+    bool available = runtime.mutex.try_lock();
+    if (available) runtime.mutex.unlock();
+    resume.release();
+    clear.join();
+    preview.join();
+    opt.home = saved;
+    check(reached && completed && available, "preview blocked cache clear or admission");
+    MediaControl retry;
+    retry.cancelled = [calls = 0]() mutable { return ++calls == 3; };
+    expect_error(499, "cancelled", [&] { probe(retry); }); // A stale cache hit skips the worker.
+}
+
 static void transport_limits() {
     using namespace std::chrono_literals;
     constexpr size_t limit = 1 << 20;
@@ -911,6 +962,16 @@ static void speech_release(const ks::P& root, const KSModel& model) {
                      {"voice", "vivian"}, {"model", "Qwen3-TTS"}, {"mode", "custom_voice"}, {"worker_generation", 1},
                      {"transcript", "private"}, {"wav", "/fake.wav"}};
     auto& worker = shared_memory.data->workers[9];
+    {
+        auto delayed = terminal;
+        delayed["delay"] = true;
+        plan->request["text"] = serialize(delayed);
+        auto task = reserve();
+        task->service_end = AdmissionClock::now() + 100ms;
+        expect_error(504, "service_timeout", [&] { task->next(); });
+        check(!runtime.media_busy[1] && !worker.charge() && speech->worker.pid < 0,
+              "late speech retained reservation");
+    }
     auto reject = [&](const O& bad, const S& code = "invalid_speech_event") {
         plan->request["text"] = serialize(bad);
         plan->output = tmp.path / "wrong.wav";
@@ -943,13 +1004,18 @@ static void speech_release(const ks::P& root, const KSModel& model) {
         end["worker_generation"] = generation;
         plan->request["text"] = serialize(end);
         auto task = reserve();
+        task->service_end = AdmissionClock::now() + 5s;
         check(j::parse(task->next()) == fixture_pcm(3840), "leaked PCM metadata");
         auto result = j::parse(task->next()).as_object();
+        check(speech->worker.deadline == AdmissionClock::time_point::max(), "resident retained speech deadline");
         check(result.at("type") == "speech.completed" && result.at("worker_generation") == generation &&
                   !result.contains("transcript") && !result.contains("wav"), "speech completion metadata");
     };
     complete(1);
     reject(terminal); // Repeated generation on the same process.
+    complete(1);
+    complete(2);
+    reject(terminal); // Stale generation on the same process.
     complete(1);
     auto skipped = terminal;
     skipped["worker_generation"] = 3;
@@ -1658,6 +1724,58 @@ static void startup_replies(const std::shared_ptr<Model>& fixture) {
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if ((argc == 7 || argc == 8) && S(argv[1]) == "--media-worker" && S(argv[2]) == "probe") {
+        puts(argc == 7 ? "[288,288,[0],1]" : "[288,288,[0],1,[1000,0,0,0,1000]]");
+        return 0;
+    }
+    if (argc == 2 && S(argv[1]) == "--stall") {
+        std::cout << "ready" << std::endl;
+        std::this_thread::sleep_for(2s);
+        return 0;
+    }
+    if (argc == 5 && S(argv[1]) == "--vision-turn") {
+        ks_test::ModelLock model_lock;
+        auto m = ks_model_open(argv[2], argv[3], 8192, "native", "bf16");
+        check(m, ks_error_message());
+        auto p = ks_prepare(m, KS_CHAT, read(argv[4]).c_str(), nullptr);
+        check(p, ks_error_message());
+        auto permit = ks_admit(p, nullptr);
+        check(permit, ks_error_message());
+        const auto& slot = permit->lease->permit->slot;
+        const auto pid = slot.child.pid;
+        const auto index = slot.index;
+        unsigned turns = 0;
+        std::jthread rival([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                struct flock f{};
+                f.l_type = F_WRLCK;
+                f.l_whence = SEEK_SET;
+                f.l_start = 2;
+                f.l_len = 1;
+                if (fcntl(shared_memory.lock, F_GETLK, &f) == 0 && f.l_type != F_UNLCK && f.l_pid == pid &&
+                    shared_memory.data->progress[index].load().command == SharedMemory::Command::encode) {
+                    engine::runtime::DeviceTurn turn;
+                    ++turns;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+        });
+        auto g = ks_begin(p, permit);
+        check(g, ks_error_message());
+        for (;;) {
+            auto event = ks_next(g);
+            check(event, ks_error_message());
+            if (j::parse(event).at("type") == "response.completed") break;
+        }
+        rival.request_stop();
+        rival.join();
+        ks_generation_close(g);
+        ks_permit_close(permit);
+        ks_prepared_close(p);
+        ks_model_close(m);
+        check(turns >= 2, "no device handoff between visual batches");
+        return 0;
+    }
     if (argc == 2 && S(argv[1]) == "--hold-turn") {
         engine::runtime::DeviceTurn turn(std::stoi(std::getenv("KS_WORKER_LOCK")));
         std::cout << "held" << std::endl;
@@ -1711,6 +1829,7 @@ int main(int argc, char** argv) try {
         while (std::getline(std::cin, line)) {
             // Match the declared total so only the Qwen-specific checks can reject it.
             auto end = j::parse(field(j::parse(line).as_object(), "text")).as_object();
+            if (end.contains("delay")) std::this_thread::sleep_for(400ms);
             auto audio = fixture_pcm(end.at("frames").to_number<unsigned>());
             audio["transcript"] = "private";
             std::cout << serialize(audio) << '\n' << serialize(end) << std::endl;
@@ -1777,6 +1896,7 @@ int main(int argc, char** argv) try {
         runtime.slots[i].index = i;
     }
     opt.exe = fs::canonical(argv[0]).string();
+    contention();
     transport_limits();
     worker_errors();
     speech_formats();

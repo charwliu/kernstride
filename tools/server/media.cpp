@@ -205,6 +205,7 @@ namespace {
     std::map<S, std::vector<S>> mappings;
     std::map<S, A> previews;
     std::timed_mutex previewGate;
+    uint64_t previewGeneration = 0; // Protected by mappingMutex.
     // Reserve the worst-case decoded source, preview raster and upload fallback.
     // This lease ends before requesting a resident slot (no nested admission).
     struct PreviewLease {
@@ -229,7 +230,6 @@ namespace {
                 Memory::Lease lock(memory, 0);
                 memory.data->preview_host = memory.data->preview_device = 0;
             }
-            // Cache clear takes the admission mutex before the preview gate.
             gate.unlock();
             preview_released();
         }
@@ -259,8 +259,10 @@ namespace {
             }
         }
         control.check_service();
+        uint64_t generation;
         {
             std::lock_guard lock(mappingMutex);
+            generation = previewGeneration;
             if (auto it = previews.find(key); it != previews.end()) {
                 return it->second;
             }
@@ -273,6 +275,8 @@ namespace {
             throw Error("preview plan changed", 503, "media_worker_failed");
         }
         std::lock_guard lock(mappingMutex);
+        // A concurrent clear must not wait for this worker or be undone by it.
+        if (generation != previewGeneration) return plan;
         if (previews.size() >= 4096) {
             previews.erase(previews.begin());
         }
@@ -515,8 +519,8 @@ bool Media::compact(A& segments) {
     return changed;
 }
 void Media::clear() {
-    std::lock_guard gate(previewGate);
     std::lock_guard lock(mappingMutex);
+    ++previewGeneration;
     mappings.clear();
     previews.clear();
 }
