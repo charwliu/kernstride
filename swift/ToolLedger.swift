@@ -222,7 +222,7 @@ public actor KernstrideToolLedger {
             else { throw InferenceError("Changed tool replay arguments") }
             return exact
         }
-        return try ToolHistory.arguments(payload)
+        return try ToolHistory.arguments(payload,removing:Self.field)
     }
 
     public func dispatch(name: String, target: String, arguments: String,
@@ -231,7 +231,8 @@ public actor KernstrideToolLedger {
               let key = Self.credential(arguments), let id = UUID(uuidString:key),
               let expected = calls[id]?.invocation, expected.request == request, expected.scope == scope,
               expected.name == name, expected.target == target, targets[name] == target,
-              Self.equal(try ToolHistory.arguments(arguments),String(decoding:expected.arguments,as:UTF8.self))
+              Self.equal(try ToolHistory.arguments(arguments,removing:Self.field),
+                         String(decoding:expected.arguments,as:UTF8.self))
         else { throw InferenceError("Invalid tool credential") }
         let waiter = UUID()
         running.insert(waiter)
@@ -328,22 +329,12 @@ public struct KernstrideTool: Tool {
         guard ks_foundation_check_tool_field(String(decoding:encoded,as:UTF8.self),key) == 1 else {
             throw InferenceError.current()
         }
-        guard var obj = try JSONSerialization.jsonObject(with:encoded) as? [String:Any]
+        guard let obj = try JSONSerialization.jsonObject(with:encoded) as? [String:Any]
         else { throw InferenceError("Invalid tool schema") }
-        guard var props = obj["properties"] as? [String:Any] else {
-            guard obj["type"] as? String == "object" || obj["anyOf"] is [[String:Any]] else {
-                throw InferenceError("Expected an object tool schema")
-            }
-            // The executor attaches the credential to the validated arguments.
-            // Keeping this shape intact preserves typed maps and root unions.
-            parameters = schema
-            return
+        guard obj["type"] as? String == "object" || obj["anyOf"] is [[String:Any]] else {
+            throw InferenceError("Expected an object tool schema")
         }
-        props[key] = ["type":"string"]
-        obj["properties"] = props
-        obj["required"] = (obj["required"] as? [String] ?? []) + [key]
-        obj["x-order"] = (obj["x-order"] as? [String] ?? props.keys.filter { $0 != key }) + [key]
-        parameters = try JSONDecoder().decode(GenerationSchema.self,from:JSONSerialization.data(withJSONObject:obj))
+        parameters = schema
     }
     public func call(arguments: GeneratedContent) async throws -> String {
         let exact = try await ledger.originalPayload(name:name, generated:arguments.jsonString)

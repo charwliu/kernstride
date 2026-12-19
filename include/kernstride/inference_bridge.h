@@ -15,11 +15,13 @@ int ks_error_code(void);
 // Check UTF-8 JSON including duplicate object keys before Foundation creates dictionaries.
 int ks_validate_json(const void* bytes, size_t length);
 // Copy each result before the next call on the same thread. NULL reports a bridge error.
+// A null host key preserves all argument fields.
 const char* ks_tool_history_json(const char* input, const char* host_key);
 const char* ks_tool_payload_json(const char* input, const char* host_key, const char* credential);
 const char* ks_tool_payload_credential(const char* input, const char* host_key);
 // Compare JSON values using byte-exact strings and exact decimal equality.
 int ks_tool_payload_equal(const char* left, const char* right);
+// A non-null host key is reserved in root tool declarations for ledger-backed requests.
 const char* ks_foundation_request_json(const char* input, const char* host_key);
 int ks_foundation_check_tool_field(const char* input, const char* host_key);
 const char* ks_foundation_unique_titles_json(const char* input);

@@ -661,7 +661,14 @@ private struct RootToolTestModel: LanguageModel {
     typealias Executor = RootToolTestExecutor
     let executorConfiguration = UUID()
     let capabilities = LanguageModelCapabilities([.toolCalling])
-    let ledger: KernstrideToolLedger
+    let ledger: KernstrideToolLedger?
+    let arguments: String
+    let history = ToolHistory()
+
+    init(ledger: KernstrideToolLedger?, arguments: String = #"{"x":4}"#) {
+        self.ledger = ledger
+        self.arguments = arguments
+    }
 }
 
 @available(macOS 27.2, *)
@@ -671,8 +678,20 @@ private struct RootToolTestExecutor: LanguageModelExecutor {
     init(configuration: UUID) throws {}
     func respond(to request: LanguageModelExecutorGenerationRequest, model: Model,
                  streamingInto channel: LanguageModelExecutorGenerationChannel) async throws {
+        var replayed = false
         for entry in request.transcript {
+            if model.ledger == nil, case .toolCalls(let calls) = entry {
+                for call in calls {
+                    let replay = try await model.history.replay(id:call.id,name:call.toolName,
+                                                                arguments:call.arguments.jsonString)
+                    guard try replay.utf8.elementsEqual(ToolHistory.arguments(model.arguments).utf8) else {
+                        throw InferenceError("Non-ledger history changed the delivered parameters")
+                    }
+                    replayed = true
+                }
+            }
             if case .toolOutput(let output) = entry {
+                guard model.ledger != nil || replayed else { throw InferenceError("Tool history was not replayed") }
                 for part in output.segments {
                     if case .text(let text) = part {
                         await channel.send(.response(entryID:request.id.uuidString,
@@ -683,15 +702,68 @@ private struct RootToolTestExecutor: LanguageModelExecutor {
             }
         }
         let id = UUID().uuidString
-        let payload = try await model.ledger.authorize(callID:id,name:"readTaskStatus",arguments:#"{"x":4}"#)
+        let payload: String
+        if let ledger = model.ledger {
+            payload = try await ledger.authorize(callID:id,name:"readTaskStatus",arguments:model.arguments)
+        } else {
+            payload = model.arguments
+            try await model.history.remember(id:id,name:"readTaskStatus",arguments:payload,delivered:payload)
+        }
         await channel.send(.toolCalls(entryID:request.id.uuidString,action:.toolCall(id:id,name:"readTaskStatus",
             action:.appendArguments(payload,tokenCount:1))))
     }
 }
 
 @available(macOS 27.2, *)
+private struct PlainRootTool: Tool {
+    let name = "readTaskStatus"
+    let description = "Read"
+    let parameters: GenerationSchema
+
+    func call(arguments: GeneratedContent) async throws -> String {
+        try ToolHistory.arguments(arguments.jsonString)
+    }
+}
+
+@available(macOS 27.2, *)
+func ordinaryToolCredentialName() async throws {
+    let key = KernstrideToolLedger.field
+    let schema: [String:Any] = ["type":"object","required":[key],"additionalProperties":false,
+                              "properties":[key:["type":"integer"],"details":["type":"object",
+                                "properties":[key:["type":"string"]],"additionalProperties":false]]]
+    let original = try JSONSerialization.data(withJSONObject:schema)
+    let sdk = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:original)
+    let definition = Transcript.ToolDefinition(name:"readTaskStatus",description:"Read",parameters:sdk)
+    for source in [nil,original] {
+        var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+        request.tools = [try KernstrideExecutor.tool(definition,originalSchema:source)]
+        guard let wire = try JSONSerialization.jsonObject(with:request.encode()) as? [String:Any],
+              let tools = wire["tools"] as? [[String:Any]], let parameters = tools.first?["parameters"] as? [String:Any],
+              let fields = parameters["properties"] as? [String:[String:Any]],
+              fields[key]?["type"] as? String == "integer", parameters["required"] as? [String] == [key] else {
+            throw InferenceError("Ordinary declaration lost its credential-shaped field")
+        }
+        request.foundationUsesLedger = true
+        do {
+            _ = try request.encode()
+            throw InferenceError("Ledger declaration accepted a reserved field",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "Tool schema collision" else { throw error }
+        }
+    }
+    let values = "{\"\(key)\":4,\"details\":{\"\(key)\":\"data\"}}"
+    let model = RootToolTestModel(ledger:nil,arguments:values)
+    let session = LanguageModelSession(model:model,tools:[PlainRootTool(parameters:sdk)])
+    let response = try await session.respond(to:"Read the supplied fields.")
+    guard try response.content.utf8.elementsEqual(ToolHistory.arguments(values).utf8) else {
+        throw InferenceError("SDK delivery changed an ordinary credential-shaped field")
+    }
+}
+
+@available(macOS 27.2, *)
 func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
     for schema in [
+        #"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}"#,
         #"{"type":"object","additionalProperties":{"type":"integer"}}"#,
         #"{"type":"object","anyOf":[{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}]}"#,
         #"{"type":"object","enum":[{"x":4},{"y":"other"}]}"#,
@@ -701,6 +773,10 @@ func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
         let tool = try KernstrideTool(name:"readTaskStatus",target:"tasks/v1",description:"Read",
                                       schema:parameters,ledger:ledger) { invocation in
             String(decoding:invocation.arguments,as:UTF8.self)
+        }
+        let declared = String(decoding:try JSONEncoder().encode(tool.parameters),as:UTF8.self)
+        guard !declared.contains(KernstrideToolLedger.field) else {
+            throw InferenceError("Ledger credential appeared in the SDK declaration")
         }
         let session = LanguageModelSession(model:RootToolTestModel(ledger:ledger),tools:[tool])
         let response = try await session.respond(to:"Read x.")
@@ -745,6 +821,7 @@ func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
                                      schema:schema,ledger:ledger) { _ in "unused" }
     let definition = Transcript.ToolDefinition(name:wrapper.name,description:wrapper.description,parameters:wrapper.parameters)
     var request = ChatRequest(input:[.message(.user,[.text("hi")])])
+    request.foundationUsesLedger = true
     request.tools = [try KernstrideExecutor.tool(definition,originalSchema:nil)]
     guard let wire = try JSONSerialization.jsonObject(with:request.encode()) as? [String:Any],
           let tools = wire["tools"] as? [[String:Any]],
@@ -829,6 +906,7 @@ struct LocalInferenceAudit {
         try untypedAndUnicodeToolSchemas()
         try rootFoundationMaps()
         try composedFoundationSchemas()
+        try await ordinaryToolCredentialName()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),

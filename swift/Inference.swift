@@ -110,6 +110,7 @@ public struct ChatRequest: Sendable {
     public var maxOutputTokens: Int?
     public var reasoning = false, parallelTools = false
     public var toolChoice: ToolChoice = .auto
+    var foundationUsesLedger = false
     public init(input: [ChatItem]) { self.input = input }
 
     public func encode() throws -> Data {
@@ -137,7 +138,8 @@ public struct ChatRequest: Sendable {
         let data = try JSONSerialization.data(withJSONObject:body, options:.sortedKeys)
         guard tools.contains(where: { $0.foundationSchema != nil }) else { return data }
         let wire = String(decoding:data,as:UTF8.self)
-        guard let converted = ks_foundation_request_json(wire, KernstrideToolLedger.field) else {
+        let hostField = foundationUsesLedger ? KernstrideToolLedger.field : nil
+        guard let converted = ks_foundation_request_json(wire, hostField) else {
             throw InferenceError.current()
         }
         return Data(String(cString:converted).utf8)

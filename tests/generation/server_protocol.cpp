@@ -3064,11 +3064,11 @@ int main(int argc, char** argv) {
               "raw schema validates byte-distinct Unicode properties");
     }
     {
-        auto bridge = [](const S& schema, bool original) {
+        auto bridge = [](const S& schema, bool original, const char* host_key = "kernstrideDispatchCredential") {
             O tool{{"type", "function"}, {"name", "f"}, {"strict", false}, {"parameters", O{}}};
             tool[original ? "inline_parameters" : "parameters"] = schema;
             const O input{{"model", "fixture"}, {"input", "hi"}, {"tools", A{std::move(tool)}}};
-            const auto* result = ks_foundation_request_json(serialize(input).c_str(), "kernstrideDispatchCredential");
+            const auto* result = ks_foundation_request_json(serialize(input).c_str(), host_key);
             check(bool(result), "Foundation schema conversion");
             return Request(Request::parse_body(result, "Foundation schema"), false, false);
         };
@@ -3094,6 +3094,16 @@ int main(int argc, char** argv) {
                                           "required":["x"],"additionalProperties":false}}})", false);
         check(call(sdk_union, "4").at(0).at("arguments") == R"({"x":4})", "SDK root union uses object parameters");
         rejects([&] { call(sdk_union, "four"); });
+        constexpr auto ordinary_schema = R"({"type":"object","properties":{"kernstrideDispatchCredential":{"type":"integer"}},
+                                             "required":["kernstrideDispatchCredential"],"additionalProperties":false})";
+        for (const auto original : {false, true}) {
+            const auto ordinary = bridge(ordinary_schema, original, nullptr);
+            check(ordinary.calls("<tool_call><function=f><parameter=kernstrideDispatchCredential>4</parameter>"
+                                 "</function></tool_call>").at(0).at("arguments") ==
+                      R"({"kernstrideDispatchCredential":4})", "ordinary tool retains its declared integer");
+            rejects([&] { ordinary.calls("<tool_call><function=f></function></tool_call>"); });
+            rejects([&] { bridge(ordinary_schema, original); });
+        }
     }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);

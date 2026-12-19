@@ -298,13 +298,13 @@ int ks_validate_json(const void* bytes, size_t length) {
 }
 const char* ks_tool_history_json(const char* input, const char* host_key) {
     return embedded::boundary<const char*>([&] {
-        ks::check(input && host_key, "Invalid tool history arguments");
+        ks::check(input, "Invalid tool history arguments");
         auto parsed = engine::json::parse(input);
         ks::check(bool(parsed), "Invalid JSON");
         auto& value = *parsed;
         auto* fields = std::get_if<engine::json::Value::Object>(&value.data);
         ks::check(bool(fields), "Invalid tool history arguments");
-        fields->erase(host_key);
+        if (host_key) fields->erase(host_key);
         thread_local ks::S result;
         result = engine::json::dump(value);
         return result.c_str();
@@ -351,7 +351,7 @@ int ks_tool_payload_equal(const char* left, const char* right) {
 
 const char* ks_foundation_request_json(const char* input, const char* host_key) {
     return embedded::boundary<const char*>([&] {
-        ks::check(input && host_key, "Invalid Foundation request");
+        ks::check(input, "Invalid Foundation request");
         using Json = engine::json::Value;
         auto parsed = engine::json::parse(input);
         ks::check(bool(parsed), "Invalid JSON");

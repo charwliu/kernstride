@@ -230,23 +230,15 @@ public:
         check(!root_uses_field(schema.object(), host_key, path, 0, visited), "Tool schema collision");
     }
 
-    Json inline_schema(const Json& schema, std::string_view host_key) {
+    Json inline_schema(const Json& schema, const char* host_key) {
         Path path;
         auto value = expand(schema, 0, path);
         auto& object = std::get<Object>(value.data);
         // The SDK union encoding omits the object type required on tool parameters.
         if (sdk_encoded && object.contains("anyOf")) object.try_emplace("type", Json(S("object")));
-        if (sdk_encoded) {
-            // Only the SDK wrapper's direct declaration is added by the host.
-            if (auto it = object.find("properties"); it != object.end()) {
-                std::get<Object>(it->second.data).erase(S(host_key));
-            }
-            if (auto it = object.find("required"); it != object.end()) {
-                auto& fields = std::get<Json::Array>(it->second.data);
-                std::erase_if(fields, [&](const Json& name) { return name.string() == host_key; });
-            }
-        }
-        check_tool_field(value, host_key);
+        // The ledger attaches its credential to the delivered arguments, after
+        // native validation. SDK and original declarations contain business fields.
+        if (host_key) check_tool_field(value, host_key);
         return value;
     }
 };

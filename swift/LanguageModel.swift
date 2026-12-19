@@ -67,8 +67,8 @@ actor ToolHistory {
     private var inFlight = Set<UUID>()
     private var pruningRequest: UUID?
 
-    static func arguments(_ json: String) throws -> String {
-        guard !json.utf8.contains(0), let raw = ks_tool_history_json(json, KernstrideToolLedger.field) else {
+    static func arguments(_ json: String, removing hostField: String? = nil) throws -> String {
+        guard !json.utf8.contains(0), let raw = ks_tool_history_json(json, hostField) else {
             throw InferenceError("Invalid tool history arguments")
         }
         return String(cString:raw)
@@ -180,6 +180,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         let options = request.generationOptions
         var body = ChatRequest(input:input)
         body.tools = tools
+        body.foundationUsesLedger = model.ledger != nil
         body.parallelTools = model.parallelTools
         body.temperature = options.temperature ?? 0
         if let count = options.maximumResponseTokens { body.maxOutputTokens = count }
