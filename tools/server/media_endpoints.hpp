@@ -52,7 +52,7 @@ struct MediaEndpoints {
     static KSModel* open_model(const char*, const char*, uint32_t, const char*, const char*, const std::function<void()>&);
     ModelPtr load(const S& name, const std::function<void()>& probe = {}) try {
         auto& e = registry.at(name);
-        auto guard = lock_model(e.mutex, probe);
+        auto guard = lock_interruptibly(e.mutex, probe);
         if (!e.model) {
             ModelPtr m(checked(e.architecture == "system"
                                    ? ks_speech_open(opt.exe.c_str())

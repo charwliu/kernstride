@@ -82,7 +82,7 @@ struct Lease {
     }
 };
 struct Slot {
-    std::mutex mutex;
+    std::timed_mutex mutex;
     std::atomic<uint64_t> epoch{0};
     std::weak_ptr<Lease> active;
 };
@@ -602,7 +602,7 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
         auto lease = std::make_shared<embedded::Lease>();
         check(!input.leased.exchange(true), "prepared request already leased", 409);
         lease->input = p->input;
-        std::unique_lock guard(slot->mutex);
+        auto guard = lock_interruptibly(slot->mutex, probe);
         const auto epoch = slot->epoch.load();
         guard.unlock();
         // Admission invokes this while holding the runtime mutex. Never take
@@ -624,9 +624,10 @@ KSPermit* ks_admit_for(KSPrepared* p, const char* session, uint32_t ms) {
             return flag->load();
         };
         pin_prefix(*lease->permit, input.request, input.prepared, *input.model);
-        probe();
-        guard.lock();
-        current();
+        guard = lock_interruptibly(slot->mutex, [&] {
+            current();
+            probe();
+        });
         slot->active = lease;
         ticket->slot = slot;
         ticket->lease = lease;

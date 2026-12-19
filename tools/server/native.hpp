@@ -194,7 +194,7 @@ struct Media {
         const Media* owner = nullptr;
         std::vector<S> keys;
         std::vector<std::vector<S>> digests;
-        void verify(const S& scope) const;
+        void verify(const S& scope, const std::function<void()>& probe = {}) const;
     };
     struct Workspace {
         uint64_t total = 0, device = 0;
@@ -278,9 +278,9 @@ void atomic(const P&, const S&, bool replace = true);
 S sha(const S&);
 S hash_file(const P&, const std::function<void()>& probe = {});
 
-// Only the caller waiting for this lock observes its own connection. A shared
-// loader already holding the lock remains responsible for its publication.
-inline std::unique_lock<std::timed_mutex> lock_model(std::timed_mutex& mutex, const std::function<void()>& probe) {
+// Interrupt only the waiter. The owner must finish publication or reset.
+inline std::unique_lock<std::timed_mutex> lock_interruptibly(std::timed_mutex& mutex,
+                                                             const std::function<void()>& probe) {
     std::unique_lock lock(mutex, std::defer_lock);
     if (!probe) {
         lock.lock();

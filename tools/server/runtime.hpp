@@ -82,7 +82,7 @@ struct Resident {
                                                            reason == "worker timeout");
                 if (!transient) throw;
                 check_accepting();
-                if (!model->unchanged()) throw;
+                if (!model->unchanged([&] { child.check_service(); })) throw;
                 check_accepting();
                 if (retries >= 2) {
                     child.failure_code = "worker_recovery_exhausted";
@@ -125,7 +125,7 @@ struct Resident {
     void open_once() {
         auto& m = model->entry;
         auto root = field(m, "path");
-        check(model->unchanged(), "model changed", 503);
+        check(model->unchanged([&] { child.check_service(); }), "model changed", 503);
         if (child.pid > 0) {
             pid_t result;
             do {
@@ -214,7 +214,7 @@ struct Resident {
             vars["WRITE_MIB"] = std::to_string(opt.write_mib);
             vars["FEATURE_DISK"] = std::to_string(opt.visual_disk);
         }
-        check(hash_file(opt.exe) == engine_identity(), "executable changed", 503);
+        check(hash_file(opt.exe, [&] { child.check_service(); }) == engine_identity(), "executable changed", 503);
         shared_memory.data->progress[index].store({});
         child.failure_code = "execution_aborted";
         child.start({"--resident-worker", root, serialize(m.at("context"))}, vars);
@@ -254,7 +254,7 @@ struct Resident {
         }
         child.require_reply(message == "ready");
         child.await_command();
-        check(model->unchanged(), "model changed", 503);
+        check(model->unchanged([&] { child.check_service(); }), "model changed", 503);
     }
 };
 struct Runtime {
@@ -466,10 +466,12 @@ struct Runtime {
             check(!consumed && generation == slot.generation && position == slot.committed && Clock::now() < expiry,
                   "expired permit",
                   503);
-            media.verify(slot.model->digest);
-            if (Clock::now() >= slot.child.deadline) {
-                throw Error("session service timeout", 504, "service_timeout");
-            }
+            // The request does not own the resident transport until consumed.
+            media.verify(slot.model->digest, [&] {
+                slot.child.check_cancelled();
+                check_text_deadline(slot.child.deadline);
+            });
+            check_text_deadline(slot.child.deadline);
             consumed = true;
             const auto previous = slot.child.pid;
             slot.open(request_id);
@@ -537,10 +539,10 @@ struct Runtime {
             check(pinned && generation == slot.generation && slot.committed == position && Clock::now() < expiry,
                   "expired prefix lease",
                   409);
-            media.verify(slot.model->digest);
-            check(slot.model->unchanged(), "model changed", 409);
             const bool initial = activated == Clock::time_point{};
-            slot.child.check_service(initial);
+            auto probe = [&] { slot.child.check_service(initial); };
+            media.verify(slot.model->digest, probe);
+            check(slot.model->unchanged(probe), "model changed", 409);
             pinned = false;
             const auto start = Clock::now();
             try {

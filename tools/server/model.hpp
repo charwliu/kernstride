@@ -232,15 +232,18 @@ struct Model {
     bool unchanged(const std::function<void()>& probe = {}) const {
         P root = field(entry, "path");
         auto& manifest = entry.at("manifest");
-        return canonical_checkpoint(root) && inventory(root, probe) == files &&
-               (manifest.at("draft").as_array().empty() ||
-                fs::canonical(root / "dflash2").string() == str(manifest.at("draft_root")));
+        if (probe) probe();
+        const bool same = canonical_checkpoint(root) && inventory(root, probe) == files &&
+                          (manifest.at("draft").as_array().empty() ||
+                           fs::canonical(root / "dflash2").string() == str(manifest.at("draft_root")));
+        if (probe) probe();
+        return same;
     }
     static std::shared_ptr<const Model> resolve(const O& m, const std::function<void()>& probe = {}) {
         static std::timed_mutex mutex;
         // Slots and in-flight requests own descriptors. Do not keep stopped models alive.
         static std::vector<std::weak_ptr<const Model>> descriptors;
-        auto guard = lock_model(mutex, probe);
+        auto guard = lock_interruptibly(mutex, probe);
         P root = field(m, "path");
         std::erase_if(descriptors, [](const auto& ref) { return ref.expired(); });
         for (const auto& ref : descriptors) {

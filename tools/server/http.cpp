@@ -186,6 +186,9 @@ namespace {
             }
         });
     }
+    void check_text_deadline(AdmissionClock::time_point end) {
+        if (AdmissionClock::now() >= end) throw Error("session service timeout", 504, "service_timeout");
+    }
     struct Child {
         const char* failure_code = "execution_aborted";
         AdmissionClock::time_point deadline = AdmissionClock::time_point::max();
@@ -217,12 +220,15 @@ namespace {
                 throw;
             }
         }
+        void check_cancelled() const {
+            if (cancelled && cancelled()) throw Error("cancelled", 499, "cancelled");
+            check_drain();
+        }
         void check_service(bool can_drop = false) {
             // HTTP probes throw on disconnect or shutdown. Embedded probes
             // signal cancellation by returning true. Both must abort blocked I/O.
             try {
-                if (cancelled && cancelled()) throw Error("cancelled", 499, "cancelled");
-                check_drain();
+                check_cancelled();
             }
             catch (const Error& e) {
                 // The embedded epoch probe reports a session reset as 409.
@@ -533,6 +539,18 @@ namespace {
             require_quiet();
             awaiting_command = true;
         }
+        A resolve_media(Media& media, const S& scope, const A* missing = nullptr) {
+            try {
+                return media.resolve(scope, missing, {deadline, cancelled});
+            }
+            catch (const Error& e) {
+                // The language worker is waiting for a command while the media
+                // worker or the host verifies pixels. Record the same interruption.
+                if (e.code == "service_timeout") abort_worker("service_timeout");
+                if (e.status == 499 || e.status == 409 || e.code == "shutdown") abort_worker("cancelled");
+                throw;
+            }
+        }
         void drop_prefix() {
             send("drop");
             const auto raw = line(1000);
@@ -624,7 +642,7 @@ namespace {
             if (std::getenv("KS_VISION_AUDIT_DIR")) {
                 std::fprintf(stderr, "audit media_begin\n");
             }
-            auto patches = r.media.resolve(scope, nullptr, {child.deadline, child.cancelled});
+            auto patches = child.resolve_media(r.media, scope);
             if (std::getenv("KS_VISION_AUDIT_DIR")) {
                 std::fprintf(stderr,
                              "audit media_ms=%.3f\n",
@@ -685,7 +703,7 @@ namespace {
             }
             child.await_command();
             const auto media_start = AdmissionClock::now();
-            r.media.resolve(scope, &needed->as_array(), {child.deadline, child.cancelled});
+            child.resolve_media(r.media, scope, &needed->as_array());
             if (std::getenv("KS_VISION_AUDIT_DIR")) {
                 std::fprintf(stderr,
                              "audit media_ms=%.3f\n",
@@ -888,9 +906,6 @@ namespace {
             if (n > 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) return;
         }
         throw Error("disconnected", 499, "cancelled");
-    }
-    void check_text_deadline(AdmissionClock::time_point end) {
-        if (AdmissionClock::now() >= end) throw Error("session service timeout", 504, "service_timeout");
     }
     S text_frame(const Output& output, const O& data, AdmissionClock::time_point deadline) {
         auto frame = output.r.chat ? "data: " + serialize(data) + "\n\n" : MediaEndpoints::sse(data);
@@ -1166,10 +1181,13 @@ namespace {
                 }
                 catch (const Error& e) {
                     if (attempt || !replayable || streaming || e.status != 503 ||
-                        std::string_view(e.what()) != "worker read" || !descriptor->unchanged() || stopping) {
+                        std::string_view(e.what()) != "worker read" || stopping) {
                         throw;
                     }
-                    connected();
+                    if (!descriptor->unchanged([&] {
+                            connected();
+                            check_text_deadline(deadline);
+                        })) throw;
                     diagnostic(request_id, "prefill recovery model=", descriptor->digest, " attempt=1");
                 }
             }

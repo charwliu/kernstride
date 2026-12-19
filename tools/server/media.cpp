@@ -602,15 +602,16 @@ Media::Lease Media::pin(const S& scope) {
     }
     return result;
 }
-void Media::Lease::verify(const S& scope) const {
+void Media::Lease::verify(const S& scope, const std::function<void()>& probe) const {
     if (!owner) {
         return;
     }
     check(owner->jobs.size() == keys.size(), "expired media plan", 409);
     for (size_t i = 0; i < keys.size(); ++i) {
+        if (probe) probe();
         const auto& job = owner->jobs[i];
         check(keys[i] == lease_key(job, mapping_key(job, scope)) && job.patches == digests[i] &&
-                  hash_file(job.args[2]) == job.digest,
+                  hash_file(job.args[2], probe) == job.digest,
               "expired media lease",
               409);
     }
@@ -623,7 +624,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
         control.check_service();
         const auto groups = (job.plan.at(2).as_array().size() + 1) / 2;
         auto id = mapping_key(job, scope);
-        check(hash_file(job.args[2]) == job.digest, "media changed", 503);
+        check(hash_file(job.args[2], [&] { control.check_service(); }) == job.digest, "media changed", 503);
         if (job.patches.empty()) {
             std::lock_guard lock(mappingMutex);
             if (auto it = mappings.find(id); it != mappings.end()) {
@@ -654,6 +655,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
                     throw Error("media plan changed", 503, "media_worker_failed");
                 }
                 for (size_t i = 0; i < groups; ++i) {
+                    control.check_service();
                     auto file = patch_file(i);
                     // PatchMapping pads the file to a VM page for Metal NoCopy.
                     // Match the worker's logical BF16 span, excluding padding.
@@ -671,6 +673,7 @@ A Media::resolve(const S& scope, const A* missing, const MediaControl& control) 
                     data.resize(logical);
                     verified.push_back(sha(data));
                 }
+                control.check_service();
                 if (!job.patches.empty() && job.patches != verified) {
                     throw Error("media verification changed", 503, "media_worker_failed");
                 }

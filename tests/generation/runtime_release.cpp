@@ -2242,6 +2242,83 @@ static void reply_boundaries(const std::shared_ptr<Model>& model) {
     expect_error(503, "invalid_worker_reply", [&] { child.send("next"); });
 }
 
+static void interrupt_verification(const std::shared_ptr<Model>& fixture) {
+    using namespace std::chrono_literals;
+    auto model = std::make_shared<Model>(*fixture);
+    model->entry["id"] = "verification";
+    model->entry["descriptor"] = O{{"bits", 4}};
+    KSModel handle{};
+    handle.model = model;
+    auto prepared = ks_prepare(&handle, KS_CHAT, R"({"input":"hello"})", nullptr);
+    check(prepared, ks_error_message());
+    auto session = embedded::slot(embedded::key(*model, "held"));
+    std::unique_lock guard(session->mutex);
+    auto waiter = std::async(std::launch::async, [&] {
+        auto ticket = ks_admit(prepared, "held");
+        if (ticket) ks_permit_close(ticket);
+        return ks_error_code();
+    });
+    auto until = AdmissionClock::now() + 2s;
+    while (!prepared->input->leased && AdmissionClock::now() < until) std::this_thread::yield();
+    const bool leased = prepared->input->leased;
+    ks_cancel_prepared(prepared);
+    const bool stopped = waiter.wait_for(1s) == std::future_status::ready;
+    guard.unlock();
+    const auto status = waiter.get();
+    check(leased && stopped && status == 499 && !prepared->input->leased, "cancel blocked on session reset");
+    ks_prepared_close(prepared);
+
+    Temp tmp;
+    const auto file = tmp.path / "source";
+    atomic(file, S(4 << 20, 'x'));
+    Media media;
+    auto& job = media.jobs.emplace_back();
+    job.args = {"--media-worker", "decode", file.string(), "image"};
+    job.w = job.h = 2;
+    job.plan = A{64, 64, A{0}, true};
+    job.patches = {"digest"};
+    job.decoded = true;
+    job.digest = "stale";
+    expect_error(503, "invalid_request", [&] { media.resolve(model->digest); });
+    expect_error(409, "invalid_request", [&] { media.pin(model->digest).verify(model->digest); });
+    model->files.clear(); // Both comparisons would fail if allowed to finish.
+    for (bool cancel : {false, true}) {
+        const int expected = cancel ? 499 : 504;
+        const S code = cancel ? "cancelled" : "service_timeout";
+        MediaControl control;
+        control.cancelled = [&, calls = 0]() mutable {
+            if (++calls != 4) return false;
+            control.deadline = AdmissionClock::now();
+            return cancel;
+        };
+        expect_error(expected, code, [&] { media.resolve(model->digest, nullptr, control); });
+        Child waiting;
+        if (cancel) waiting.cancelled = [] { return true; };
+        else waiting.deadline = AdmissionClock::now();
+        expect_error(expected, code, [&] { waiting.resolve_media(media, model->digest); });
+        check(waiting.failure_code == code, "lost media interruption diagnostic");
+        for (bool source : {false, true}) {
+            for (bool activate : {false, true}) {
+                auto& slot = runtime.slots[0];
+                slot.busy = true;
+                slot.model = model;
+                Runtime::Permit permit(runtime, slot, 0, "verification");
+                if (source) permit.media = media.pin(model->digest);
+                slot.child.cancelled = [&, calls = 0]() mutable {
+                    if (++calls != 4) return false;
+                    slot.child.deadline = AdmissionClock::now();
+                    return cancel;
+                };
+                permit.pinned = activate;
+                expect_error(expected, code, [&] { activate ? permit.activate() : permit.begin(); });
+                check(permit.pinned == activate && permit.consumed == (!source && !activate), "verification ownership");
+                permit.pinned = false; // No transport in this fixture. drop_replies exercises real cleanup.
+            }
+        }
+    }
+    check(!runtime.slots[0].busy, "interrupted verification retained slot");
+}
+
 static void drop_replies(const std::shared_ptr<Model>& fixture) {
     auto model = std::make_shared<Model>(*fixture);
     model->entry["id"] = "drop";
@@ -2281,8 +2358,11 @@ static void drop_replies(const std::shared_ptr<Model>& fixture) {
                       failed.at("reserved_bytes") == 0, "drop expected " + error + ", got " + slot.failure_code);
         }
     };
-    trial("dropped", "", 0, 1); // After model verification.
-    trial("dropped", "", 0, 2); // At the first write boundary.
+    int probes = 0;
+    check(model->unchanged([&] { ++probes; }), "drop model");
+    trial("dropped", "", 0, 2); // During inventory.
+    trial("dropped", "", 0, probes); // After model verification.
+    trial("dropped", "", 0, probes + 1); // At the first write boundary.
     trial("dropped", "");
     trial("oops", "invalid_worker_reply");
     trial(R"("dropped")", "invalid_worker_reply");
@@ -2518,7 +2598,7 @@ static void first_recovery_admission(const std::shared_ptr<Model>& fixture) {
     }
     auto grant = runtime.admit(model, "same-session");
     auto& slot = grant.slot;
-    slot.child.cancelled = [] { return true; }; // Stop after the first backoff.
+    slot.child.cancelled = [&] { return slot.retries.load() != 0; }; // Stop after the first backoff.
     std::exception_ptr failure;
     std::jthread worker;
     {
@@ -2936,6 +3016,7 @@ int main(int argc, char** argv) try {
     fixture->entry["path"] = argv[1];
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
+    interrupt_verification(fixture);
     startup_replies(fixture);
     drop_replies(fixture);
     for (bool report : {true, false}) {

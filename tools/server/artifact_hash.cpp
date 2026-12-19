@@ -33,6 +33,7 @@ S hash_file(const P& p, const std::function<void()>& probe) {
     check(f.eof(), "file hash");
     unsigned char d[32];
     CC_SHA256_Final(d, &ctx);
+    if (probe) probe();
     return hex(d);
 }
 } // namespace ks
