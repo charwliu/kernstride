@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from visual_edits import clear_display_geometry, check_dimensions, fragment_clock, read_edits, sample_geometry, timeline
@@ -85,6 +86,23 @@ def ffprobe(path, fields, *options):
     return json.loads(result.stdout)
 
 
+def platform_aspect(path, track_id):
+    """Read format spacing, never the track's transformed display dimensions."""
+    # Offline FFmpeg-only checks use the observed square-pixel default for
+    # these codecs. On macOS check every description on the selected track.
+    if sys.platform != "darwin":
+        return Fraction(1)
+    helper = Path(__file__).with_name("video_aspect.swift")
+    try:
+        output = subprocess.check_output(["swift", helper, path, str(track_id)], text=True, timeout=30)
+        ratios = {Fraction(line) for line in output.splitlines()}
+    except (OSError, subprocess.SubprocessError, ValueError, ZeroDivisionError) as error:
+        raise ValueError("media_invalid: pixel aspect probe failed") from error
+    if len(ratios) != 1 or min(ratios) <= 0:
+        raise ValueError("media_invalid: missing or variable pixel aspect")
+    return ratios.pop()
+
+
 def probe_data(path, *, check_rasters=False):
     # A cut exactly between packets can produce a clean EOF. Count physical
     # samples before applying edits, which can hide or repeat displayed frames.
@@ -105,7 +123,7 @@ def probe_data(path, *, check_rasters=False):
     fields = "pts,duration"
     if check_rasters:
         fields += ",width,height," + ",".join(color_fields)
-    data = ffprobe(path, f"frame={fields}:stream=id,time_base,sample_aspect_ratio"
+    data = ffprobe(path, f"frame={fields}:stream=id,codec_name,time_base,sample_aspect_ratio"
                          ":stream_side_data=crop_left,crop_right,crop_top,crop_bottom,displaymatrix", "-ignore_editlist", "1")
     stream = data["streams"][0]
     track_id = int(stream["id"], 0)
@@ -117,6 +135,10 @@ def probe_data(path, *, check_rasters=False):
     stream["track_transform"] = transform
     if aperture:
         stream["clean_aperture"] = aperture
+    # For these codecs FFprobe can report bitstream spacing even when
+    # the platform format has no pixel aspect extension.
+    if aspect is None and stream.get("codec_name") in ("mpeg4", "mjpeg", "mpeg2video", "dvvideo"):
+        aspect = platform_aspect(path, track_id)
     if aspect:
         stream["sample_aspect_ratio"] = f"{aspect.numerator}:{aspect.denominator}"
     elif (extent != (coded[0] << 16, coded[1] << 16)

@@ -178,6 +178,20 @@ class VisualReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "singular"):
             size((65536, 65536, -65536, -65536))
 
+    def test_platform_aspect_uses_consistent_track_descriptions(self):
+        from visual_sampling import platform_aspect
+        with patch("sys.platform", "darwin"), patch("subprocess.check_output") as read:
+            read.return_value = "3/2\n6/4\n"
+            self.assertEqual(platform_aspect("clip.mov", 7), Fraction(3, 2))
+            self.assertEqual(read.call_args.args[0][-2:], ["clip.mov", "7"])
+            for output in ("", "1/1\n3/2", "0/1", "1/0", "invalid"):
+                read.return_value = output
+                with self.assertRaisesRegex(ValueError, "media_invalid"):
+                    platform_aspect("clip.mov", 7)
+        with patch("sys.platform", "linux"), patch("subprocess.check_output") as read:
+            self.assertEqual(platform_aspect("clip.mov", 7), 1)
+            read.assert_not_called()
+
     def test_probe_partial_clock(self):
         from subprocess import CompletedProcess
         from visual_sampling import probe_data

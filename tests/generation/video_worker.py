@@ -450,6 +450,47 @@ def check_clean_aperture(base):
                 assert planes == expected, path
             assert path.read_bytes() == movie
 
+    # The bitstream advertises non-square pixels, but these platform
+    # formats fall back to square pixels without a usable container pasp.
+    for codec, tag, fmt in (("mpeg4", b"mp4v", "yuv420p"), ("mjpeg", b"jpeg", "yuvj420p"),
+                            ("mpeg2video", b"m2v1", "yuv420p"), ("dvvideo", b"dvc ", "yuv411p")):
+        w, h, rate = (720, 480, "30000/1001") if codec == "dvvideo" else (160, 128, "25")
+        path = base / f"{codec}-aspect.mov"
+        run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate={rate}",
+            "-frames:v", "2", "-vf", "setsar=3/2", "-c:v", codec, "-pix_fmt", fmt, path)
+        source = path.read_bytes()
+        parents = video_boxes(source, tag)
+        header, _ = child(source, parents[1], b"tkhd")
+        start, end = parents[-1]
+        spacing, _ = child(source, (start+78, end), b"pasp")
+        for i, ratio in enumerate(((1, 1), None, (0, 1), (1, 0), (0, 0), (3, 2))):
+            movie = bytearray(source)
+            if ratio is None:
+                movie[spacing-4:spacing] = b"free"
+            else:
+                struct.pack_into(">II", movie, spacing, *ratio)
+            struct.pack_into(">II", movie, header+76, w << 16, h << 16)
+            path = base / f"{codec}-fallback-{i}.mov"
+            path.write_bytes(movie)
+            if ratio == (3, 2):
+                decode(path, (w*3//2, h))
+                continue
+            planes = decode(path, (w, h))
+            if i == 0:
+                baseline = planes
+            else:
+                assert planes == baseline, path
+            assert path.read_bytes() == movie
+
+        # Apply the track scale exactly once despite a conflicting canvas.
+        movie = bytearray(source)
+        movie[spacing-4:spacing] = b"free"
+        struct.pack_into(">i", movie, header+40, 32768)
+        struct.pack_into(">II", movie, header+76, w << 15, h << 16)
+        path = base / f"{codec}-scaled.mov"
+        path.write_bytes(movie)
+        decode(path, (w//2, h))
+
     large = base / "large-coded.mp4"
     run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=4096x2160:rate=2",
         "-frames:v", "12", "-c:v", "libx264", "-preset", "ultrafast", large)
