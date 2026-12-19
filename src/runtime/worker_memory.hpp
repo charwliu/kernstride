@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
+#include <chrono>
+#include <thread>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -339,14 +342,30 @@ inline WorkerMemory memory;
 struct DeviceTurn {
     // POSIX record locks belong to the process. Serialize local threads
     // and only release the kernel lock when the outermost turn ends.
-    inline static std::recursive_mutex local;
+    // In-process image execution cannot be killed like a child worker.
+    // Its request supplies a check for waits on both kinds of lock.
+    struct WaitControl {
+        inline static thread_local std::function<void()> check;
+        std::function<void()> previous;
+        explicit WaitControl(std::function<void()> fn) : previous(std::exchange(check, std::move(fn))) {}
+        WaitControl(const WaitControl&) = delete;
+        ~WaitControl() { check = std::move(previous); }
+    };
+    inline static std::recursive_timed_mutex local;
     inline static unsigned depth = 0;
-    std::unique_lock<std::recursive_mutex> guard{local, std::defer_lock};
+    std::unique_lock<std::recursive_timed_mutex> guard{local, std::defer_lock};
     int fd;
     DeviceTurn(const DeviceTurn&) = delete;
     explicit DeviceTurn(int descriptor = memory.lock) : fd(descriptor) {
         if (fd < 0) return;
-        guard.lock();
+        const auto& check = WaitControl::check;
+        constexpr auto interval = std::chrono::milliseconds(10);
+        if (check) {
+            while (!guard.try_lock_for(interval)) check();
+            check();
+        } else {
+            guard.lock();
+        }
         if (depth) {
             ++depth;
             return;
@@ -356,10 +375,13 @@ struct DeviceTurn {
         f.l_whence = SEEK_SET;
         f.l_start = 2;
         f.l_len = 1;
-        while (fcntl(fd, F_SETLKW, &f) < 0) {
-            if (errno != EINTR) {
+        while (fcntl(fd, check ? F_SETLK : F_SETLKW, &f) < 0) {
+            if (check && (errno == EACCES || errno == EAGAIN)) {
+                std::this_thread::sleep_for(interval);
+            } else if (errno != EINTR) {
                 throw std::runtime_error("device scheduling");
             }
+            if (check) check();
         }
         ++depth;
     }

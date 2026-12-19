@@ -1218,7 +1218,7 @@ int main(int argc, char** argv) {
             }
             if (action == "reply-hang") {
                 shutdown(STDOUT_FILENO, SHUT_WR);
-                sleep(3);
+                sleep(9);
             }
             return 0;
         }
@@ -1238,6 +1238,7 @@ int main(int argc, char** argv) {
             if (decode) {
                 const auto marker = S(argv[3]) + ".fault";
                 const S fault = fs::exists(marker) ? read(marker) : S{};
+                if (fault == "hang") { sleep(3); return 0; }
                 if (fault == "plan") { puts("[288,288,[0],9]"); return 0; }
                 if (fault == "missing") { puts("[288,288,[0],1]"); return 0; }
                 const size_t n = 9 * 9 * 4 * 1536 * 2, page = getpagesize();
@@ -1282,6 +1283,13 @@ int main(int argc, char** argv) {
         }
         throw Error("expected media error");
     };
+    MediaControl watchdog;
+    watchdog.worker_timeout = std::chrono::milliseconds(100);
+    for (S stage : {"wait", "reply-hang"}) {
+        worker_error(stage, watchdog, 503, "worker_timeout");
+    }
+    // EOF without process exit must hit the shorter post-reply watchdog.
+    worker_error("reply-hang", {}, 503, "worker_timeout");
     worker_error("device", {}, 503, "device_memory_limit");
     worker_error("resource", {}, 503, "media_worker_failed");
     worker_error("exit", {}, 503, "media_worker_failed");
@@ -1544,6 +1552,26 @@ int main(int argc, char** argv) {
         auto url = "data:image/png;base64," + base64("\x89PNG\r\n\x1a\n" + suffix, false);
         media.append(segments, O{{"type","input_image"},{"image_url",url}}, false, false);
     };
+    {
+        Media original, retry, fresh;
+        image_job(original, "shutdown-warm");
+        const auto expected = original.resolve("warm");
+        image_job(retry, "shutdown-warm");
+        check(retry.resolve("warm") == expected && !retry.jobs.front().decoded, "warm shutdown fixture");
+        const A needed{0};
+        MediaControl interrupt;
+        interrupt.cancelled = [checks = 0]() mutable {
+            if (++checks == 3) throw Error("shutdown", 503, "shutdown");
+            return false;
+        };
+        expect_control([&] { retry.resolve("warm", &needed, interrupt); }, 503, "shutdown");
+        atomic(retry.jobs.front().args[2] + ".fault", "hang");
+        expect_control([&] { retry.resolve("warm", &needed, watchdog); }, 503, "worker_timeout");
+        image_job(fresh, "shutdown-warm");
+        check(!retry.jobs.front().patches.empty() && fresh.pin("warm").digests == original.pin("warm").digests &&
+                  fresh.resolve("warm") == expected && !fresh.jobs.front().decoded,
+              "shutdown or timeout invalidated verified patches");
+    }
     Media inconsistent;
     expect_control([&] { image_job(inconsistent, "preview-change"); }, 503, "media_worker_failed");
     check(!header.preview_host && !header.preview_device, "preview mismatch leaked reservation");

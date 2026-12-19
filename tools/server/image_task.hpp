@@ -122,6 +122,10 @@ struct ImageTask {
     }
     void run() noexcept {
         try {
+            engine::runtime::DeviceTurn::WaitControl waiting([this] {
+                check_media_deadline(service_end);
+                check(!cancelled(), "cancelled", 499);
+            });
             plan->verify();
             auto result =
                 plan->execute({[this] { return cancelled(); },

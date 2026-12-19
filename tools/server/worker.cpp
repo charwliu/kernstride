@@ -2,6 +2,7 @@
  * @file
  * Resident Qwen4 worker. One private pipe and one writable session per lease slot.
  */
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -119,7 +120,6 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
     std::optional<uint32_t> greedy;
     std::string line;
     if (std::getenv("KS_WORKER_WARMUP") && session.uses_metal_graph()) {
-        runtime::DeviceTurn turn;
         const auto begin = std::chrono::steady_clock::now();
         const auto reserve = ks::warmup_reserve(mode, tree_rows);
         if (session.prefix_span_limit() && request.capacity > reserve) {
@@ -130,21 +130,35 @@ static int run_worker(const char* path, const char* capacity, bool& ready) {
                     continue;
                 }
                 std::vector<uint32_t> prompt(n, 42);
-                runtime::memory.executing(Command::prefix, uint32_t(n));
-                unwrap(session.consume_prefix(prompt));
-                unwrap(session.reset());
+                {
+                    runtime::DeviceTurn turn;
+                    runtime::memory.executing(Command::prefix, uint32_t(n));
+                    unwrap(session.consume_prefix(prompt));
+                    unwrap(session.reset());
+                }
+                // Record locks need not favor blocked processes over an immediate
+                // reacquisition. Give foreground work a chance between warmup batches.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
         send(V(std::string("decode")));
-        runtime::memory.executing(Command::decode, 1);
-        auto token = unwrap(session.consume_selected(42, true)).token;
-        if (session.supports_verification() && request.capacity >= ks::minimum_verify_context) {
+        const bool verify = session.supports_verification() && request.capacity >= ks::minimum_verify_context;
+        uint32_t token;
+        {
+            runtime::DeviceTurn turn;
+            runtime::memory.executing(Command::decode, 1);
+            token = unwrap(session.consume_selected(42, true)).token;
+            if (!verify) unwrap(session.reset());
+        }
+        if (verify) {
             send(V(std::string("verify")));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const auto steps = std::min<uint64_t>(tree_rows, request.capacity - 1);
+            runtime::DeviceTurn turn;
             runtime::memory.executing(Command::adaptive, uint32_t(steps));
             unwrap(session.verify_adaptive(token, decoder.model_end_tokens(), steps, false, tree_rows));
+            unwrap(session.reset());
         }
-        unwrap(session.reset());
         std::fprintf(stderr,
                      "warmup_ms %.2f\n",
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());

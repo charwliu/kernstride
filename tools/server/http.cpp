@@ -189,6 +189,7 @@ namespace {
     struct Child {
         const char* failure_code = "execution_aborted";
         AdmissionClock::time_point deadline = AdmissionClock::time_point::max();
+        AdmissionClock::time_point worker_deadline = AdmissionClock::time_point::max();
         std::function<bool()> cancelled;
         void check_service() {
             if (cancelled && cancelled()) {
@@ -198,7 +199,12 @@ namespace {
                 failure_code = "cancelled";
                 throw Error("cancelled", 499, "cancelled");
             }
-            if (AdmissionClock::now() >= deadline) {
+            const auto now = AdmissionClock::now();
+            if (worker_deadline < deadline && now >= worker_deadline) {
+                failure_code = "worker_timeout";
+                throw Error("media worker timeout", 503, failure_code);
+            }
+            if (now >= deadline) {
                 if (pid > 0) {
                     kill(pid, SIGKILL);
                 }
@@ -363,11 +369,12 @@ namespace {
         }
         S line(int ms = 600000, const std::atomic<bool>* cancel = nullptr) {
             using Clock = std::chrono::steady_clock;
-            auto until = std::min(deadline, Clock::now() + std::chrono::milliseconds(ms));
+            auto until = std::min({deadline, worker_deadline, Clock::now() + std::chrono::milliseconds(ms)});
             constexpr size_t limit = 1 << 20; // Payload bytes, excluding LF.
             size_t scanned = 0;
             while (true) {
                 check_service();
+                check_drain();
                 if (cancel && *cancel) {
                     throw Error("cancelled", 499);
                 }
@@ -385,6 +392,7 @@ namespace {
                 auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now()).count();
                 auto rc = poll(&p, 1, int(std::clamp<int64_t>(left, 0, 250)));
                 check_service();
+                check_drain();
                 if (rc < 0 && errno == EINTR) {
                     continue;
                 }
@@ -415,11 +423,10 @@ namespace {
         // EOF alone is insufficient (the worker can shut down its write side).
         void finish_media(int expected) {
             require_reply(pid > 0 && pending.empty());
-            const auto limit = AdmissionClock::now() + std::chrono::seconds(6);
+            worker_deadline = std::min(worker_deadline, AdmissionClock::now() + std::chrono::seconds(6));
             for (;;) {
                 check_service();
                 check_drain();
-                require_reply(AdmissionClock::now() < limit);
                 int status = 0;
                 const auto result = waitpid(pid, &status, WNOHANG);
                 if (result < 0 && errno == EINTR) {
@@ -1220,7 +1227,8 @@ static bool valid_media_plan(const A& plan, const std::vector<S>& args) {
 }
 A media_plan(const std::vector<S>& args, const MediaControl& control, uint64_t device) {
     Child p;
-    p.deadline = std::min(control.deadline, AdmissionClock::now() + std::chrono::seconds(45));
+    p.deadline = control.deadline;
+    p.worker_deadline = AdmissionClock::now() + control.worker_timeout;
     p.cancelled = control.cancelled;
     p.check_service();
     S result;
@@ -1241,7 +1249,8 @@ A media_plan(const std::vector<S>& args, const MediaControl& control, uint64_t d
         if (p.pid > 0) {
             kill(p.pid, SIGKILL);
         }
-        if (e.status == 503) {
+        // A timeout or shutdown does not invalidate a verified raster.
+        if (e.status == 503 && e.code != "shutdown" && e.code != "worker_timeout") {
             throw Error("media worker unavailable", 503, "media_worker_failed");
         }
         throw;

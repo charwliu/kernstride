@@ -269,6 +269,56 @@ static void image_failures(const KSModel& model) {
               "image reservation leaked");
     };
     shared_memory.slot = 8;
+    auto blocked_image = [&](bool remote, bool disconnect) {
+        std::binary_semaphore waiting{0}, done{0};
+        std::atomic<bool> disconnected = false;
+        auto connected = [&] {
+            if (disconnected) throw Error("cancelled", 499, "cancelled");
+        };
+        int status = 0;
+        S code;
+        bool submitted = false;
+        plan->execute = [&](auto) -> engine::image::Result {
+            waiting.release();
+            engine::runtime::DeviceTurn turn;
+            submitted = true;
+            return {};
+        };
+        std::jthread request;
+        bool stopped;
+        {
+            Child holder;
+            std::optional<engine::runtime::DeviceTurn> busy;
+            if (remote) {
+                holder.start({"--hold-turn"}, {{"LOCK", std::to_string(shared_memory.lock)}});
+                check(holder.line(2000) == "held", "external device turn");
+            } else {
+                busy.emplace();
+            }
+            request = std::jthread([&] {
+                try {
+                    run({connected, {}, 1s, disconnect ? 0ms : 100ms, false});
+                }
+                catch (const Error& e) {
+                    status = e.status;
+                    code = e.code;
+                }
+                done.release();
+            });
+            check(waiting.try_acquire_for(2s), "image did not reach device turn");
+            disconnected = disconnect;
+            stopped = done.try_acquire_for(1s);
+        }
+        request.join();
+        check(stopped && !submitted && status == (disconnect ? 499 : 504) &&
+                  code == (disconnect ? "cancelled" : "service_timeout"),
+              "aborted image waited for device or submitted work");
+        released();
+    };
+    for (bool remote : {false, true}) {
+        blocked_image(remote, false);
+        blocked_image(remote, true);
+    }
     plan->execute = [](auto) -> engine::image::Result {
         shared_memory.measure = []() -> uint64_t { return 17ULL << 30; };
         shared_memory.sample();
@@ -1608,6 +1658,42 @@ static void startup_replies(const std::shared_ptr<Model>& fixture) {
 int main(int argc, char** argv) try {
     using namespace ks;
     using namespace std::chrono_literals;
+    if (argc == 2 && S(argv[1]) == "--hold-turn") {
+        engine::runtime::DeviceTurn turn(std::stoi(std::getenv("KS_WORKER_LOCK")));
+        std::cout << "held" << std::endl;
+        S line;
+        std::getline(std::cin, line);
+        return 0;
+    }
+    if (argc == 4 && S(argv[1]) == "--warmup-turn") {
+        ks_test::ModelLock model_lock;
+        shared_memory.create(fs::temp_directory_path().string(), 96ULL << 30, 96ULL << 30, 0);
+        Child worker;
+        {
+            engine::runtime::DeviceTurn busy;
+            worker.start({"--resident-worker", argv[3], "2048"},
+                         {{"SHARED", std::to_string(shared_memory.fd)}, {"LOCK", std::to_string(shared_memory.lock)},
+                          {"SLOT", "0"}, {"WARMUP", "1"}, {"DRAFT", "mtp"}, {"ID", S(64, 'a')}, {"RAM", "0"}},
+                         argv[2]);
+            check(worker.line(120000) == R"("prefill")", "warmup status blocked by device");
+        }
+        // Join the queue during prefill and inspect the last submitted command
+        // while holding the turn. A single lock around warmup would reach ready first.
+        auto command = [] { return shared_memory.data->progress[0].load().command; };
+        const auto limit = AdmissionClock::now() + 30s;
+        while (command() != SharedMemory::Command::prefix) {
+            check(AdmissionClock::now() < limit, "warmup prefill not observed");
+            std::this_thread::sleep_for(1ms);
+        }
+        {
+            engine::runtime::DeviceTurn competitor;
+            check(command() == SharedMemory::Command::prefix, "device held across warmup stages");
+        }
+        check(worker.line() == R"("decode")", "warmup decode");
+        check(worker.line() == R"("verify")", "warmup verify");
+        check(worker.line() == R"("ready")", "warmup ready");
+        return 0;
+    }
     if (argc == 7 && S(argv[1]) == "--media-worker" && S(argv[2]) == "turn") {
         auto fd = std::getenv("KS_WORKER_LOCK");
         if (!fd || std::getenv("KS_WORKER_SHARED") || std::getenv("KS_WORKER_SLOT")) return 1;
@@ -1690,6 +1776,7 @@ int main(int argc, char** argv) try {
     for (size_t i = 0; i < runtime.slots.size(); ++i) {
         runtime.slots[i].index = i;
     }
+    opt.exe = fs::canonical(argv[0]).string();
     transport_limits();
     worker_errors();
     speech_formats();
@@ -1749,7 +1836,6 @@ int main(int argc, char** argv) try {
     install();
     check(!denied(), "stale device denial on reuse");
     runtime.release();
-    opt.exe = fs::canonical(argv[0]).string();
     auto held = [] {
         auto plan = media_plan({"--media-worker", "turn", "unused", "image", "0", "-1"}, {}, 4096);
         return plan[0].as_int64() == 2;

@@ -161,6 +161,7 @@ struct MediaLimits {
 struct MediaControl {
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     std::function<bool()> cancelled;
+    std::chrono::milliseconds worker_timeout = std::chrono::seconds(45);
     void check_service() const {
         if (cancelled && cancelled()) {
             throw Error("cancelled", 499, "cancelled");
