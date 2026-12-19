@@ -1,3 +1,4 @@
+#include <cfenv>
 #include <csignal>
 #include <sys/wait.h>
 #include "../../tools/server/response_write.hpp"
@@ -1481,6 +1482,35 @@ int main(int argc, char** argv) {
     check(automatic({1000, 140, 90, 55, 650}).minimum == 512, "screenshot");
     check(automatic({1000, 320, 180, 150, 330}).minimum == 960, "dense text");
     check(fit(32, 64, {1, 1024}) == std::pair{1, 2}, "original preserves small native grid");
+    // Equivalent aspect ratios must meet the same integral boundary on
+    // either side of the scale factor that used to round one cell away.
+    auto grid = [](int w, int h, Budget budget, int cols, int rows) {
+        check(fit(w, h, budget) == std::pair{cols, rows} && fit(h, w, budget) == std::pair{rows, cols},
+              "exact scaled grid in both orientations");
+    };
+    for (int n : {64, 65, 66}) {
+        grid(64 * n, n, {64, 256}, 128, 2);
+        grid(32 * n, n, {64, 128}, 64, 2);
+        grid(64 * n, 2 * n, {4, 512}, 128, 4);
+    }
+    for (int n : {30, 31, 32}) {
+        grid(256 * n, 9 * n, q4.high(), 170, 6);
+        grid(256 * n, 9 * n, q8.high(), 170, 6);
+        grid(256 * n, 9 * n, {4, 1024}, 170, 6);
+    }
+    grid(1029, 49, q4.text, 84, 4);
+    grid(2401, 115, q8.text, 98, 5);
+    grid(4161, 130, {4, 512}, 128, 3);
+    grid(4159, 130, {4, 512}, 127, 4);
+    const int previous_rounding = std::fegetround();
+    for (int mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+        check(std::fesetround(mode) == 0, "set caller rounding mode");
+        grid(80, 48, {1, 1024}, 2, 2);
+        grid(81, 47, {1, 1024}, 3, 1);
+        grid(4160, 65, {64, 256}, 128, 2);
+        grid(1029, 49, q4.text, 84, 4);
+    }
+    check(std::fesetround(previous_rounding) == 0, "restore caller rounding mode");
     for (auto bound : {Budget{64,128}, Budget{128,512}, q4.text, q8.text, q8.high(), Budget{512,1024}, Budget{960,1024}}) {
         for (int width : {1, 32, 448, 8192}) {
             for (int ratio = 1; ratio <= 64; ++ratio) {

@@ -1288,7 +1288,7 @@ static void prefix_boundaries(const std::shared_ptr<Model>& model) {
     trial(0, ssd(second + 4), ssd(second), {1}, true);
 
     check(image_grid::feature_prefix("decoder", false, false, 64, 96, 2, 3) ==
-              "decoder/image-grid-v2/00/64/96/2/3/" &&
+              "decoder/image-grid-v3/00/64/96/2/3/" &&
               image_grid::feature_prefix("decoder", true, true, 64, 96, 2, 3) ==
               "decoder/patch1/11/64/96/2/3/", "visual cache key compatibility");
     // The first uncovered occurrence owns the feature, even when the worker

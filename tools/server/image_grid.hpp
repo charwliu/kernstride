@@ -1,12 +1,12 @@
 #pragma once
 #include <algorithm>
-#include <cmath>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace ks::image_grid {
-inline constexpr char version[] = "image-grid-v2";
+inline constexpr char version[] = "image-grid-v3";
 
 // Shared by the worker cache and the receiver's decode-index validation.
 // Append the verified patch digest after the media handshake.
@@ -68,15 +68,33 @@ inline std::pair<int, int> fit(int width, int height, Budget budget) {
         const auto [w, h] = fit(height, width, budget);
         return {h, w};
     }
-    int w = std::max(1, int(std::nearbyint(width / 32.)));
-    int h = std::max(1, int(std::nearbyint(height / 32.)));
+    // Round to the nearest multiple of 32 with ties to even, regardless
+    // of the host application's floating-point rounding mode.
+    auto native = [](int n) {
+        const int q = n / 32, r = n % 32;
+        return std::max(1, q + (r > 16 || (r == 16 && q % 2)));
+    };
+    int w = native(width), h = native(height);
     const int target = std::clamp(w * h, budget.minimum, budget.maximum);
     if (target != w * h) {
         const bool down = target < w * h;
-        const double scale = std::sqrt(double(target) / (width * height));
-        auto axis = [&](int n) { return std::max(1, int(down ? std::floor(n * scale) : std::ceil(n * scale))); };
-        h = axis(height);
-        w = std::clamp(axis(width), (budget.minimum + h - 1) / h, budget.maximum / h);
+        // The ideal axis is sqrt(target * n / other). Compare squares
+        // exactly so an integral boundary cannot lose or gain a grid cell.
+        auto axis = [&](int n, int other) {
+            const auto numerator = int64_t(target) * n;
+            int lo = 0, hi = budget.maximum + 1;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) / 2;
+                if (int64_t(mid) * mid * other <= numerator)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            const bool round_up = !down && int64_t(lo) * lo * other < numerator;
+            return std::max(1, lo + round_up);
+        };
+        h = axis(height, width);
+        w = std::clamp(axis(width, height), (budget.minimum + h - 1) / h, budget.maximum / h);
     }
     return {w, h};
 }
