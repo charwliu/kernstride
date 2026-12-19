@@ -735,7 +735,7 @@ def calibration_data(clip, count, temp, *, probe=None):
     tags.extend(color_tags(space, transfer, primaries, location))
     if prores:
         ramp = temp / "ramp.mov"
-        encoder = prores_encoder(clip, stream, sources) if sx == 2 else None
+        encoder = prores_encoder(clip, stream, sources)
         prores_ramp(ramp, codes, sx, tags, alpha is not None, encoder=encoder)
         return (ramp, pages+int(alpha is not None), [(planes[i], local) for i in sources],
                 [alpha[i] for i in sources] if alpha is not None else None, block_width)
@@ -816,14 +816,17 @@ def display_srgb(frames, geometry, shape, count):
 
 
 def prores_encoder(clip, stream, sources):
-    """Match the selected progressive 422 frame headers and luma matrix."""
+    """Match the selected progressive ProRes frame headers and luma matrix."""
     packets = stream.get("prores_packets")
-    profiles = {"apcn": ("2", bytes([4, 4, 5, 5, 6, 7, 7, 9])),
-                "apch": ("3", bytes([4]*8))}
+    # Encoder profile, frame version, chroma/interlace bits, luma matrix prefix.
+    profiles = {"apcn": ("2", 0, 0x80, bytes([4, 4, 5, 5, 6, 7, 7, 9])),
+                "apch": ("3", 0, 0x80, bytes([4]*8)),
+                "ap4h": ("4", 1, 0xc0, bytes([4]*8)),
+                "ap4x": ("5", 1, 0xc0, bytes([2]*8))}
     tag = stream.get("codec_tag_string")
     if not packets or tag not in profiles:
         return None
-    profile, first_row = profiles[tag]
+    profile, expected_version, layout, first_row = profiles[tag]
     selected = None
     with Path(clip).open("rb") as file:
         for index in sorted(set(sources)):
@@ -835,8 +838,8 @@ def prores_encoder(clip, stream, sources):
             if len(header) != 152:
                 return None
             length, marker, extent, version, vendor, width, height = struct.unpack_from(">I4sHH4sHH", header)
-            if (length != size or marker != b"icpf" or extent != 148 or version != 0 or
-                    (width, height) != (stream["width"], stream["height"]) or header[20] & 0xcc != 0x80 or
+            if (length != size or marker != b"icpf" or extent != 148 or version != expected_version or
+                    (width, height) != (stream["width"], stream["height"]) or header[20] & 0xcc != layout or
                     header[27] & 3 != 3 or header[28:36] != first_row):
                 return None
             if vendor == b"apl0":

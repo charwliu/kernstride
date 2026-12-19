@@ -180,7 +180,7 @@ def probe_data(path, *, check_rasters=False):
         elif len({tuple(f.get(k) for k in raster_fields) for f in frames}) > 1:
             stream["changing_rasters"] = True
             stream["changing_size"] = any((f.get("width"), f.get("height")) != coded for f in frames)
-        if stream.get("codec_name") == "prores" and stream.get("codec_tag_string") in ("apcn", "apch"):
+        if stream.get("codec_name") == "prores" and stream.get("codec_tag_string") in ("apcn", "apch", "ap4h", "ap4x"):
             stream["prores_packets"] = {i: (int(frames[i].get("pkt_pos", -1)), int(frames[i].get("pkt_size", 0)))
                                         for i in set(clock[0])}
         stream["source_formats"] = {}

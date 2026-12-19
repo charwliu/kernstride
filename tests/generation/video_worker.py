@@ -335,8 +335,10 @@ def check_prores_ocr(base):
                     else [(bits, pattern) for bits in (0, 8, 16) for pattern in ("flat", "vertical")])
         variants.append((0, "luma"))
         variants.append((0, "roundtrip"))
-        if profile in (2, 3):
+        if profile >= 2:
             variants.append((0, "apple"))
+        if profile >= 4:
+            variants.append((16, "apple"))
         if profile == 3:
             variants.append((0, "aw"))
         for bits, pattern in variants:
@@ -352,7 +354,8 @@ def check_prores_ocr(base):
                         # interpolation varies with the DCT block position.
                         mask = mask*3*(1-2*(np.arange(224) % 2))
                         cb, cr = ((1, -1), (-1, 1), (1, 1))[i]
-                    elif pattern in ("luma", "roundtrip", "aw") or (pattern == "apple" and profile == 2):
+                    elif (pattern in ("luma", "roundtrip", "aw") or
+                          pattern == "apple" and (profile == 2 or profile >= 4 and i == 1)):
                         row, col = np.indices(luma.shape)
                         patterns = (((940, 2, 4, 8), (939, 1, 1, 2), (939, 1, 2, 1)) if pattern == "luma" else
                                     ((932, 2, 2, 1), (934, 4, 1, 2), (936, 2, 4, 8)))

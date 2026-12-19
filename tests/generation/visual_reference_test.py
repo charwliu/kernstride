@@ -1127,6 +1127,23 @@ class VisualReferenceTests(unittest.TestCase):
             path.write_bytes(frame+frame[:20])
             self.assertFalse(audit.prores_encoder(path, stream, [2]))
 
+    def test_prores_apple_4444_and_xq_require_matching_grade_and_layout(self):
+        frame = bytearray(160)
+        struct.pack_into(">I4sHH4sHHB", frame, 0, len(frame), b"icpf", 148, 1, b"apl0", 448, 192, 0xc0)
+        frame[27] = 3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "samples.mov"
+            for tag, profile, weight, other in (("ap4h", "4", 4, 2), ("ap4x", "5", 2, 4)):
+                stream = dict(codec_tag_string=tag, width=448, height=192, prores_packets={0: (0, 160)})
+                frame[28:36] = bytes([weight]*8)
+                path.write_bytes(frame)
+                self.assertEqual(audit.prores_encoder(path, stream, [0]), ("prores_videotoolbox", profile))
+                for offset, value in ((11, 0), (20, 0x80), (20, 0xc4), (28, other)):
+                    changed = frame.copy()
+                    changed[offset] = value
+                    path.write_bytes(changed)
+                    self.assertIsNone(audit.prores_encoder(path, stream, [0]))
+
     def test_prores_two_level_candidate_requires_exact_source_precision(self):
         # Same proposed two-level input, but only the first decoded block
         # agrees at every position before the 12-to-10-bit conversion.
