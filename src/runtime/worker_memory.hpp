@@ -205,16 +205,30 @@ struct WorkerMemory {
         WorkerMemory& owner;
         std::unique_lock<std::mutex> guard;
         off_t region;
-        Lease(WorkerMemory& m, off_t area) : owner(m), guard(m.local[area]), region(area) {
+        Lease(WorkerMemory& m, off_t area, void (*check)() = nullptr) :
+            owner(m), guard(m.local[area], std::defer_lock), region(area) {
+            constexpr auto interval = std::chrono::milliseconds(10);
+            if (check) {
+                while (!guard.try_lock()) {
+                    check();
+                    std::this_thread::sleep_for(interval);
+                }
+                check();
+            } else {
+                guard.lock();
+            }
             struct flock f{};
             f.l_type = F_WRLCK;
             f.l_whence = SEEK_SET;
             f.l_start = region;
             f.l_len = 1;
-            while (fcntl(owner.lock, F_SETLKW, &f) < 0) {
-                if (errno != EINTR) {
+            while (fcntl(owner.lock, check ? F_SETLK : F_SETLKW, &f) < 0) {
+                if (check && (errno == EACCES || errno == EAGAIN)) {
+                    std::this_thread::sleep_for(interval);
+                } else if (errno != EINTR) {
                     throw std::runtime_error("worker memory lock");
                 }
+                if (check) check();
             }
         }
         ~Lease() {

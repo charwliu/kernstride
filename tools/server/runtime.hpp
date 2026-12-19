@@ -4,7 +4,7 @@
 
 using SharedMemory = engine::runtime::WorkerMemory;
 auto& shared_memory = engine::runtime::memory;
-void reap_idle_speech();
+void reap_idle_speech(const SharedMemory::Lease* ledger);
 enum class Eviction {
     language,
     speech
@@ -50,10 +50,11 @@ struct Resident {
             std::chrono::ceil<std::chrono::seconds>(last + language_idle_timeout - std::chrono::steady_clock::now())
                 .count());
     }
-    void close() {
+    void close(const SharedMemory::Lease* ledger = nullptr) {
         child.close();
         if (shared_memory.data) {
-            SharedMemory::Lease ledger(shared_memory, 0);
+            std::optional<SharedMemory::Lease> acquired;
+            if (!ledger) acquired.emplace(shared_memory, 0);
             auto& w = shared_memory.data->workers[index];
             denied = w.denied;
             w = {};
@@ -265,15 +266,15 @@ struct Runtime {
     bool verifying_media[2]{};
     double media_queue_ms[2]{}, media_memory_ms[2]{};
     // Embedded callers have no periodic reaper. Sweep before accounting as well.
-    void reap_exited() {
+    void reap_exited(const SharedMemory::Lease* ledger = nullptr) {
         for (auto& slot : slots) {
             if (slot.model && !slot.busy && slot.child.reap_exited()) {
-                slot.close();
+                slot.close(ledger);
                 queue.released();
                 changed.notify_all();
             }
         }
-        reap_idle_speech();
+        reap_idle_speech(ledger);
     }
     bool unavailable(const S& digest, const S& target) const {
         if (digest == "@speech") {
@@ -516,12 +517,19 @@ struct Runtime {
                   409);
             media.verify(slot.model->digest);
             check(slot.model->unchanged(), "model changed", 409);
-            slot.child.check_service();
+            const bool initial = activated == Clock::time_point{};
+            slot.child.check_service(initial);
             pinned = false;
-            if (activated == Clock::time_point{}) {
-                activated = Clock::now();
+            const auto start = Clock::now();
+            try {
+                slot.child.send("begin " + request_id, nullptr, initial);
             }
-            slot.child.send("begin " + request_id);
+            catch (const Error& e) {
+                // Only an untouched first command can still be replaced with drop.
+                pinned = initial && e.status == 499 && slot.child.awaiting_command;
+                throw;
+            }
+            if (initial) activated = start;
             return slot.child;
         }
         ~Permit() {
@@ -849,7 +857,7 @@ struct Runtime {
             std::exception_ptr failure;
             try {
                 {
-                    SharedMemory::Lease ram(shared_memory, 1);
+                    SharedMemory::Lease ram(shared_memory, 1, [] { check_drain(); });
                     for (auto& e : shared_memory.data->entries) {
                         e = {};
                     }
@@ -867,12 +875,28 @@ struct Runtime {
             if (failure) std::rethrow_exception(failure);
         }
     }
+    // Device allocations hold the ledger. Never wait for it under the admission
+    // mutex, or wait for the mutex with the opposite lock order.
+    template <class Read>
+    V snapshot(Read read) {
+        for (;;) {
+            {
+                SharedMemory::Lease ledger(shared_memory, 0, [] { check_drain(); });
+                std::unique_lock lock(mutex, std::try_to_lock);
+                if (lock) {
+                    reap_exited(&ledger);
+                    return read();
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     V report() {
-        std::lock_guard lock(mutex);
-        reap_exited();
+        return snapshot([this] { return report_locked(); });
+    }
+    V report_locked() {
         A sessions;
         const auto hits = shared_memory.data->hits.load(std::memory_order_relaxed);
-        SharedMemory::Lease ledger(shared_memory, 0);
         auto& h = *shared_memory.data;
         uint64_t reserved = h.reserved(), device = 0;
         for (auto& s : slots) {
@@ -962,25 +986,29 @@ struct Runtime {
                  {"kv_format", opt.kv}};
     }
     V status(bool expire = false) {
+        if (!expire) return snapshot([this] { return status_locked(); });
         std::unique_lock lock(mutex);
         reap_exited();
+        for (auto& s : slots) {
+            if (s.model && !s.busy && Clock::now() - s.last >= language_idle_timeout) {
+                close_idle(s, lock);
+            }
+        }
+        return O{};
+    }
+    V status_locked() {
         O result;
         for (auto& s : slots) {
             if (s.model) {
-                if (expire && !s.busy && Clock::now() - s.last >= language_idle_timeout) {
-                    close_idle(s, lock);
-                } else if (!expire) {
-                    auto& m = s.model->entry;
-                    SharedMemory::Lease ledger(shared_memory, 0);
-                    auto& w = shared_memory.data->workers[s.index];
-                    result[std::to_string(s.index)] = O{{"id", s.label},
-                                                        {"path", m.at("path")},
-                                                        {"context", m.at("context")},
-                                                        {"bits", m.at("bits")},
-                                                        {"reserved_bytes", w.charge()},
-                                                        {"device_bytes", w.current},
-                                                        {"idle_unload_seconds", s.idle_seconds()}};
-                }
+                auto& m = s.model->entry;
+                auto& w = shared_memory.data->workers[s.index];
+                result[std::to_string(s.index)] = O{{"id", s.label},
+                                                    {"path", m.at("path")},
+                                                    {"context", m.at("context")},
+                                                    {"bits", m.at("bits")},
+                                                    {"reserved_bytes", w.charge()},
+                                                    {"device_bytes", w.current},
+                                                    {"idle_unload_seconds", s.idle_seconds()}};
             }
         }
         return result;

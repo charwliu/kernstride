@@ -176,6 +176,41 @@ static void cleanup_boundaries() {
     opt.home = saved;
 }
 
+static void shutdown_locks() {
+    using namespace std::chrono_literals;
+    Temp tmp;
+    auto home = std::exchange(opt.home, tmp.path);
+    fs::create_directories(cache());
+    fs::permissions(cache(), fs::perms::owner_all);
+    const auto end = shutdown_deadline();
+    std::this_thread::sleep_until(end - 1s);
+    Child holder;
+    holder.start({"--cache-lock", cache().string()}, {{"LOCK", std::to_string(shared_memory.lock)}});
+    check(holder.line(2000) == "ready", "shutdown lock handshake");
+    stopping = true;
+    // A different process owns both the RAM byte range and the SSD directory.
+    // Exercise a local ledger mutex at the same time.
+    auto disk = std::async(std::launch::async, [] { expect_error(503, "shutdown", [] { clean(true); }); });
+    auto ram = std::async(std::launch::async, [] { expect_error(503, "shutdown", [] { runtime.release({}, true); }); });
+    std::binary_semaphore held{0}, resume{0};
+    std::jthread account([&] {
+        SharedMemory::Lease ledger(shared_memory, 0);
+        held.release();
+        (void)resume.try_acquire_for(3s);
+    });
+    held.acquire();
+    expect_error(503, "shutdown", [] { runtime.report(); });
+    resume.release();
+    disk.get();
+    ram.get();
+    check(AdmissionClock::now() >= end && AdmissionClock::now() < end + 500ms && !runtime.clearing_cache,
+          "cache or ledger wait exceeded shared shutdown deadline");
+    holder.close();
+    stopping = false;
+    runtime.release({}, true);
+    opt.home = home;
+}
+
 static void snapshot_turn(const char* exe, const char* model) {
     using namespace std::chrono_literals;
     Temp tmp;
@@ -348,6 +383,7 @@ static void transport_limits() {
         check(setsockopt(worker.fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0 &&
                   setsockopt(worker.fd, SOL_SOCKET, SO_SNDTIMEO, &watchdog, sizeof(watchdog)) == 0,
               "worker send watchdog");
+        worker.await_command();
         const auto end = AdmissionClock::now() + 60ms;
         if (cancel) {
             worker.cancelled = [end] { return AdmissionClock::now() >= end; };
@@ -355,7 +391,10 @@ static void transport_limits() {
             worker.deadline = end;
         }
         expect_error(cancel ? 499 : 504, cancel ? "cancelled" : "service_timeout",
-                     [&] { worker.send(S(limit, 'x')); });
+                     [&] { worker.send("begin " + S(limit, 'x'), nullptr, true); });
+        char first;
+        check(worker.fd < 0 && recv(peer.fd, &first, 1, MSG_DONTWAIT) == 1 && first == 'b',
+              "partial begin was eligible for drop");
         check(AdmissionClock::now() < end + 500ms, "worker write ignored deadline");
     }
     {
@@ -1706,7 +1745,7 @@ static void drop_replies(const std::shared_ptr<Model>& fixture) {
     model->entry["id"] = "drop";
     model->bytes = model->host = 4096;
     Temp tmp;
-    auto trial = [&](const S& reply, const S& error, uint64_t denied = 0) {
+    auto trial = [&](const S& reply, const S& error, uint64_t denied = 0, int cancel_at = 0) {
         const auto marker = tmp.path / uid("unload_");
         auto& slot = runtime.slots[0];
         {
@@ -1717,6 +1756,11 @@ static void drop_replies(const std::shared_ptr<Model>& fixture) {
             shared_memory.data->progress[0].store({SharedMemory::Command::pin, 0});
             shared_memory.data->workers[0].denied = denied;
             permit.pin(A{0, 0, "cold"}, 4);
+            if (cancel_at) {
+                slot.child.cancelled = [remaining = cancel_at]() mutable { return --remaining == 0; };
+                expect_error(499, "cancelled", [&] { permit.activate(); });
+                check(permit.pinned && slot.child.pid > 0, "killed pinned worker before begin");
+            }
         }
         check(!slot.busy, "drop retained lease");
         if (error.empty()) {
@@ -1735,6 +1779,8 @@ static void drop_replies(const std::shared_ptr<Model>& fixture) {
                       failed.at("reserved_bytes") == 0, "drop expected " + error + ", got " + slot.failure_code);
         }
     };
+    trial("dropped", "", 0, 1); // After model verification.
+    trial("dropped", "", 0, 2); // At the first write boundary.
     trial("dropped", "");
     trial("oops", "invalid_worker_reply");
     trial(R"("dropped")", "invalid_worker_reply");
@@ -1949,6 +1995,11 @@ int main(int argc, char** argv) try {
     }
     if (argc == 3 && S(argv[1]) == "--cache-lock") {
         Lock guard(argv[2]);
+        std::optional<SharedMemory::Lease> ram;
+        if (auto fd = std::getenv("KS_WORKER_LOCK")) {
+            shared_memory.lock = std::stoi(fd);
+            ram.emplace(shared_memory, 1);
+        }
         std::cout << "ready" << std::endl;
         pollfd input{STDIN_FILENO, POLLIN, 0};
         poll(&input, 1, 3000);
@@ -2137,6 +2188,7 @@ int main(int argc, char** argv) try {
     worker_errors();
     speech_formats();
     qwen_speech_options();
+    shutdown_locks();
     stopping = true;
     const auto end = shutdown_deadline();
     check_drain(end - 1ms);
@@ -2255,6 +2307,29 @@ int main(int argc, char** argv) try {
     fixture->files = inventory(argv[1]);
     startup_replies(fixture);
     drop_replies(fixture);
+    for (bool report : {true, false}) {
+        auto resident = std::make_shared<Model>(*fixture);
+        resident->entry["bits"] = 4;
+        slot.model = resident;
+        std::binary_semaphore started{0};
+        std::jthread query;
+        bool available;
+        {
+            SharedMemory::Lease ledger(shared_memory, 0);
+            query = std::jthread([&] {
+                started.release();
+                if (report) runtime.report();
+                else runtime.status();
+            });
+            started.acquire();
+            std::this_thread::sleep_for(100ms);
+            available = runtime.mutex.try_lock();
+            if (available) runtime.mutex.unlock();
+        }
+        query.join();
+        check(available, "ledger wait blocked admission");
+        slot.model.reset();
+    }
     replacement_admission(fixture);
     first_recovery_admission(fixture);
     prefix_replies(fixture);

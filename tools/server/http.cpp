@@ -212,7 +212,7 @@ namespace {
                 throw;
             }
         }
-        void check_service() {
+        void check_service(bool can_drop = false) {
             // HTTP probes throw on disconnect or shutdown. Embedded probes
             // signal cancellation by returning true. Both must abort blocked I/O.
             try {
@@ -221,7 +221,7 @@ namespace {
             }
             catch (const Error& e) {
                 // The embedded epoch probe reports a session reset as 409.
-                if (e.status == 499 || e.status == 409 || e.code == "shutdown") {
+                if ((e.status == 499 && !can_drop) || e.status == 409 || e.code == "shutdown") {
                     abort_worker("cancelled");
                 }
                 throw;
@@ -347,11 +347,10 @@ namespace {
             check(!err, "worker unavailable", 503);
             pid = child;
         }
-        void send(S s, const std::atomic<bool>* cancel = nullptr) {
+        void send(S s, const std::atomic<bool>* cancel = nullptr, bool initial_begin = false) {
             if (awaiting_command) {
                 // Catch unsolicited bytes that arrived before the next command.
                 require_quiet();
-                awaiting_command = false;
             }
             s += '\n';
             // Darwin can block large AF_UNIX writes even with MSG_DONTWAIT.
@@ -360,7 +359,7 @@ namespace {
             check(ioctl(fd, FIONBIO, &nonblocking) == 0, "worker send", 503);
             auto idle = AdmissionClock::now() + std::chrono::minutes(10);
             for (size_t i = 0; i < s.size();) {
-                check_service();
+                check_service(initial_begin && i == 0);
                 if (cancel && *cancel) {
                     throw Error("cancelled", 499, "cancelled");
                 }
@@ -384,6 +383,7 @@ namespace {
                     failure_code = "worker_write";
                     throw Error("worker write", 503, failure_code);
                 }
+                awaiting_command = false;
                 i += n;
                 idle = AdmissionClock::now() + std::chrono::minutes(10);
             }
@@ -555,11 +555,19 @@ namespace {
             check(!lstat(path.c_str(), &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077),
                   "cache permissions");
             fd = open((path / ".lock").c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
-            if (fd < 0 || flock(fd, LOCK_EX)) {
-                if (fd >= 0) {
-                    ::close(fd);
+            check(fd >= 0, "cache lock", 503);
+            try {
+                for (;;) {
+                    check_drain();
+                    if (!flock(fd, LOCK_EX | LOCK_NB)) break;
+                    if (errno == EINTR) continue;
+                    check(errno == EWOULDBLOCK, "cache lock", 503);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
-                throw Error("cache lock", 503);
+            }
+            catch (...) {
+                ::close(fd);
+                throw;
             }
         }
         ~Lock() {
@@ -573,6 +581,7 @@ namespace {
         Lock l(cache());
         std::regex match(R"(\.writing-\d+)");
         for (auto& f : fs::directory_iterator(cache())) {
+            check_drain();
             const auto name = f.path().filename().string();
             if (std::regex_match(name, match) || (all && engine::cli::cache_filename(name))) {
                 fs::remove(f);
@@ -1069,7 +1078,7 @@ namespace {
                     permit.media = r.media.pin(descriptor->digest);
                     connected();
                     pin_prefix(permit, r, prepared, *descriptor);
-                    permit.slot.child.check_service();
+                    permit.slot.child.check_service(true);
                     replayable = r.temperature == 0 && r.media.jobs.empty() && opt.capture.empty() &&
                                  !std::getenv("KS_VISION_AUDIT");
                     auto& child = permit.slot.child;
@@ -1526,10 +1535,10 @@ int serve() {
 
 namespace ks {
 namespace {
-    void reap_idle_speech() {
+    void reap_idle_speech(const SharedMemory::Lease* ledger) {
         using Speech = embedded::QwenSpeech;
         if (!runtime.media_busy[1] && Speech::resident && Speech::resident->worker.reap_exited()) {
-            Speech::release_reservation();
+            Speech::release_reservation(ledger);
         }
     }
     bool evict_idle_speech(std::unique_lock<std::mutex>& lock, std::optional<AdmissionQueue::Ticket> ticket) {

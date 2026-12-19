@@ -95,10 +95,11 @@ struct QwenSpeech {
     // Only the active speech task advances this counter. A new process starts at zero.
     mutable uint64_t completed_generations = 0;
     // Caller holds runtime.mutex and has confirmed that the worker exited.
-    static void release_reservation() {
+    static void release_reservation(const SharedMemory::Lease* ledger = nullptr) {
         resident = nullptr;
         {
-            SharedMemory::Lease ledger(shared_memory, 0);
+            std::optional<SharedMemory::Lease> acquired;
+            if (!ledger) acquired.emplace(shared_memory, 0);
             shared_memory.data->workers[9] = {};
         }
         runtime.queue.released();
