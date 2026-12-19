@@ -10,7 +10,7 @@ import sys
 import tempfile
 from visual_edits import boxes, child, read_edits
 from visual_reference import clip_frames, fixture_plan, verify_clip
-from visual_sampling import probe
+from visual_sampling import probe, probe_data
 
 exe = Path(sys.argv[1]).resolve() / "kernstride"
 
@@ -265,43 +265,74 @@ def check_mjpeg_ocr(base):
     from visual_reference import render_code, verify_codes, verify_pixels, video_profiles
 
     codes = ["KS1", "KS2", "KS3"]
-    for subsampling, ratio in enumerate(("444", "422", "420")):
-        for ext, tinted in (("mov", False), ("mp4", False), ("mp4", True)):
-            frames = []
-            for code, cr in zip(codes, (127, 128, 129), strict=True):
-                image = render_code(code)
-                if tinted:
-                    # Stay inside the independent OCR tolerance while
-                    # exercising both sides of neutral chroma.
-                    y = image.convert("L").point(lambda v: max(2, min(v, 253)))
-                    image = Image.merge("YCbCr", (y, Image.new("L", y.size, 128), Image.new("L", y.size, cr)))
-                frames.append(encode_jpeg(image, subsampling, 100))
-            folder = base / f"ocr-{ratio}-{ext}-{tinted}"
-            folder.mkdir()
-            path = folder / "clip.mp4"  # Fixed fixture name for both container formats.
-            mux_jpegs(path, frames, 1, ext)
+    cases = [(str(sub)*3, ext, pattern) for sub in range(3)
+             for ext, pattern in (("mov", "gray"), ("mp4", "gray"), ("mp4", "tint"))]
+    cases.extend([("012", "mov", "tint"), ("210", "mp4", "tint"),
+                  ("000", "mp4", "stripe"), ("111", "mov", "stripe")])
+    for modes, ext, pattern in cases:
+        frames = []
+        for i, (code, mode) in enumerate(zip(codes, modes, strict=True)):
+            image = render_code(code)
+            if pattern != "gray":
+                # Stay inside the OCR tolerance while varying chroma across
+                # frames or across each pair of samples averaged by the decoder.
+                y = image.convert("L").point(lambda v: max(2, min(v, 253)))
+                cr = Image.new("L", y.size, 127+i)
+                if pattern == "stripe":
+                    yy, xx = np.indices((y.height, y.width))
+                    axis = xx if mode == "0" else yy
+                    cr = Image.fromarray((127+2*(axis % 2)).astype("u1"))
+                image = Image.merge("YCbCr", (y, Image.new("L", y.size, 128), cr))
+            frames.append(encode_jpeg(image, int(mode), 100))
+        folder = base / f"ocr-{modes}-{ext}-{pattern}"
+        folder.mkdir()
+        path = folder / "clip.mp4"  # Fixed fixture name for both container formats.
+        mux_jpegs(path, frames, 1, ext)
+        with tempfile.TemporaryDirectory() as tmp:
+            for frame in clip_frames(folder, 3, Path(tmp)):
+                (folder / frame.name).write_bytes(frame.read_bytes())
+        verify_codes(folder, codes)
+        verify_clip(folder, 3)
+        profiles = video_profiles(path, [0, 1000000, 2000000])
+        assert all(rgb is not None for _, rgb in profiles), folder
+        seen = {}
+        for mode in ("paired", "auto"):
+            # Each decode needs a fresh patch destination.
+            movie = folder / f"{mode}.{ext}"
+            movie.write_bytes(path.read_bytes())
+            args = [movie, "video", "0", "-1", mode]
+            plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
+            sources, times, indexes = fixture_plan(folder, 3, mode == "paired")
+            assert plan[:2] == [448, 192] and (plan[4], plan[2]) == (sources, times), movie
+            assert json.loads(run(exe, "--media-worker", "decode", *args, "28", "12").stdout) == plan
+            groups = (len(indexes)+1)//2
+            raw = np.concatenate([np.fromfile(f"{movie}.patches.{i}", dtype="<u2") for i in range(groups)])
+            patches = (raw.astype("<u4") << 16).view("<f4").reshape(groups*336, 2, 16, 16, 3)
+            actual = dict(grid=[[0, 6, 14]]*groups, slots=sources, patches=patches)
+            padded = indexes + indexes[-1:]*(len(indexes)%2)
+            verify_pixels(actual, folder, iter(padded), seen, profiles)
+
+        if modes == "012":
+            # Skip the first sample across a format change. FFmpeg select=n
+            # would restart at zero on each frame of this particular movie.
+            data = bytearray(path.read_bytes())
+            track = child(data, child(data, (0, len(data)), b"moov"), b"trak")
+            start, end = child(data, child(data, track, b"edts"), b"elst")
+            assert end-start == 20 and data[start] == 0
+            duration, first, rate = struct.unpack_from(">Iii", data, start+8)
+            second = 1 / Fraction(probe_data(path)[0]["time_base"])
+            assert second.denominator == 1 and duration % 3 == 0
+            struct.pack_into(">Iii", data, start+8, duration*2//3, first+int(second), rate)
+            path.write_bytes(data)
+            assert probe_data(path)[1][0] == [1, 2]
             with tempfile.TemporaryDirectory() as tmp:
-                for frame in clip_frames(folder, 3, Path(tmp)):
-                    (folder / frame.name).write_bytes(frame.read_bytes())
-            verify_codes(folder, codes)
-            verify_clip(folder, 3)
-            profiles = video_profiles(path, [0, 1000000, 2000000])
-            seen = {}
-            for mode in ("paired", "auto"):
-                # Each decode needs a fresh patch destination.
-                movie = folder / f"{mode}.{ext}"
-                movie.write_bytes(path.read_bytes())
-                args = [movie, "video", "0", "-1", mode]
-                plan = json.loads(run(exe, "--media-worker", "probe", *args).stdout)
-                sources, times, indexes = fixture_plan(folder, 3, mode == "paired")
-                assert plan[:2] == [448, 192] and (plan[4], plan[2]) == (sources, times), movie
-                assert json.loads(run(exe, "--media-worker", "decode", *args, "28", "12").stdout) == plan
-                groups = (len(indexes)+1)//2
-                raw = np.concatenate([np.fromfile(f"{movie}.patches.{i}", dtype="<u2") for i in range(groups)])
-                patches = (raw.astype("<u4") << 16).view("<f4").reshape(groups*336, 2, 16, 16, 3)
-                actual = dict(grid=[[0, 6, 14]]*groups, slots=sources, patches=patches)
-                padded = indexes + indexes[-1:]*(len(indexes)%2)
-                verify_pixels(actual, folder, iter(padded), seen, profiles)
+                for i, frame in enumerate(clip_frames(folder, 2, Path(tmp)), 2):
+                    assert frame.read_bytes() == (folder / f"{i}.png").read_bytes()
+            # Removing swatches changes JPEG tile packing. Check the new
+            # profiles against the same native planes and pixel tolerances.
+            edited = video_profiles(path, [0, 1000000])
+            assert all(rgb is not None for _, rgb in edited)
+            verify_pixels(actual, folder, iter(padded), seen, [profiles[0], *edited])
 
 
 def check_patch_rollback(base):

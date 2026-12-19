@@ -73,6 +73,42 @@ class VisualReferenceTests(unittest.TestCase):
             self.assertEqual(audit.calibration(root / "clip.mp4", 2, root), ("-", 0, [None, None]))
             run.assert_not_called()
 
+    def test_jpeg_chroma_averages_coded_cells_with_half_up_rounding(self):
+        y = list(range(9))
+        for sx, sy, cb, expected in (
+                (1, 1, [0, 1, 5, 1, 0, 6, 7, 8, 9], [1, 6, 8, 9]),
+                (2, 1, [0, 5, 1, 6, 7, 9], [1, 6, 7, 9]),
+                (2, 2, [0, 5, 7, 9], [0, 5, 7, 9])):
+            raw = np.array(y+cb+[255]*len(cb), dtype=np.uint8)
+            np.testing.assert_array_equal(audit.jpeg_420(raw, 3, 3, sx, sy), y+expected+[255]*4)
+
+    def test_mjpeg_packet_selection_skips_preroll_and_preserves_source_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(audit.subprocess, "run") as run:
+            clip = Path(tmp) / "clip.mp4"
+            clip.write_bytes(b"hiddenABskipCD")
+            stream = dict(jpeg_packets={1: (6, 2), 3: (12, 2)})
+            run.side_effect = lambda args, **kwargs: self.assertEqual(kwargs["stdin"].read(), b"ABCD")
+            audit.decode_sources(clip, stream, [1, 3], [])
+            for span in ((-1, 2), (12, 0), (12, 3)):
+                stream["jpeg_packets"][3] = span
+                with self.assertRaisesRegex(ValueError, "invalid MJPEG packet"):
+                    audit.decode_sources(clip, stream, [1, 3], [])
+            run.assert_called_once()
+
+    def test_mixed_calibration_requires_compatible_full_range_jpeg(self):
+        stream = dict(width=2, height=2)
+        with patch.object(audit, "probe_data", return_value=(stream, ([1, 3], [], 0))), \
+                patch.object(audit, "decode_sources") as decode:
+            for codec, fmt, color_range, location in (
+                    ("h264", "yuv444p", "pc", "center"), ("mjpeg", "yuv444p", "tv", "center"),
+                    ("mjpeg", "yuv444p10le", "pc", "center"), ("mjpeg", "yuv444p", "pc", "left"),
+                    ("mjpeg", "yuv440p", "pc", "center")):
+                stream.update(codec_name=codec, source_formats={
+                    1: ("yuv420p", color_range, None, None, None, "center"),
+                    3: (fmt, color_range, None, None, None, location)})
+                self.assertEqual(audit.calibration(None, 2, None), ("-", 0, [None, None]))
+            decode.assert_not_called()
+
     def test_mjpeg_swatch_pages_preserve_sampling_and_chroma(self):
         from io import BytesIO
         from PIL import Image, JpegImagePlugin

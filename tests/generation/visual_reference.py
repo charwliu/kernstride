@@ -195,6 +195,25 @@ def decode_command(clip, ordered):
             "-noautoscale", "-frames:v", str(len(ordered)+1)]
 
 
+def decode_sources(clip, stream, ordered, args, **kwargs):
+    if "jpeg_packets" not in stream:
+        subprocess.run([*decode_command(clip, ordered), *args], check=True, **kwargs)
+        return
+    # MJPEG samples are independent. Select their original packet spans
+    # before FFmpeg can renumber frames on a filter graph reinitialization.
+    with clip.open("rb") as movie, tempfile.TemporaryFile() as data:
+        length = movie.seek(0, 2)
+        for index in ordered:
+            pos, size = stream["jpeg_packets"][index]
+            require(pos >= 0 and 0 < size <= length-pos, "invalid MJPEG packet")
+            movie.seek(pos)
+            data.write(movie.read(size))
+        data.seek(0)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-f", "mjpeg", "-noautorotate",
+                        "-i", "-", "-fps_mode", "passthrough", "-noautoscale", *args],
+                       stdin=data, check=True, **kwargs)
+
+
 def clip_frames(directory, count, temp):
     """Decode each required source once, then follow the full unsampled movie clock."""
     clip = directory / "clip.mp4"
@@ -206,7 +225,7 @@ def clip_frames(directory, count, temp):
     transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
     require(len(sources) == count and count > 0, "wrong presentation frame count")
     ordered = sorted(set(sources))
-    subprocess.run([*decode_command(clip, ordered), temp / "%d.png"], check=True)
+    decode_sources(clip, stream, ordered, [temp / "%d.png"])
     require(len(list(temp.glob("*.png"))) == len(ordered), "wrong decoded frame count")
     decoded = {source: temp / f"{i}.png" for i, source in enumerate(ordered, 1)}
     for path in decoded.values():
@@ -483,6 +502,20 @@ def mjpeg_ramp(ramp, codes, sx, sy, tags):
                         "-c:v", "copy", *tags, ramp], stdin=data, check=True)
 
 
+def jpeg_420(raw, width, height, sx, sy):
+    """Average coded JPEG chroma cells before applying any display crop."""
+    if (sx, sy) == (2, 2):
+        return raw
+    size = width*height
+    chroma = raw[size:].reshape(2, (height+sy-1)//sy, (width+sx-1)//sx)
+    dy, dx = 2//sy, 2//sx
+    chroma = np.pad(chroma, ((0, 0), (0, -chroma.shape[1] % dy), (0, -chroma.shape[2] % dx)), mode="edge")
+    cells = chroma.reshape(2, (height+1)//2, dy, (width+1)//2, dx)
+    total = cells.sum(axis=(2, 4), dtype=np.uint16)
+    n = dy*dx
+    return np.concatenate((raw[:size], ((total+n//2)//n).astype(np.uint8).ravel()))
+
+
 def calibration(clip, count, temp):
     """Read independent YUV codes, preserving the raw source indexes."""
     stream, (sources, _, _) = probe_data(clip, check_rasters=True)
@@ -492,40 +525,56 @@ def calibration(clip, count, temp):
     _, crop, _ = geometry
     fallback = "-", 0, [None]*count
     formats = {stream["source_formats"][i] for i in sources}
-    if len(formats) != 1:
+    if not formats or len({f[1:] for f in formats}) != 1:
         return fallback
-    fmt, color_range, space, transfer, primaries, location = formats.pop()
-    match = re.fullmatch(r"yuvj?(420|422|444)p(10le)?", fmt or "")
-    if not match or color_range not in (None, "tv", "pc"):
+    fmt, color_range, space, transfer, primaries, location = stream["source_formats"][sources[0]]
+    if color_range not in (None, "tv", "pc"):
         return fallback
-    sx, sy = {"420": (2, 2), "422": (2, 1), "444": (1, 1)}[match[1]]
-    dtype = "<u2" if match[2] else "u1"
-    cw, ch = (width+sx-1)//sx, (height+sy-1)//sy
+    sampling = {"420": (2, 2), "422": (2, 1), "444": (1, 1)}
+    layouts = {}
+    jpeg = stream.get("codec_name") == "mjpeg"
+    for pixel_format, *_ in formats:
+        match = re.fullmatch(r"yuvj?(420|422|444)p(10le)?", pixel_format or "")
+        if not match:
+            return fallback
+        layouts[pixel_format] = sampling[match[1]]
+        if match[2] or (color_range != "pc" and not pixel_format.startswith("yuvj")):
+            jpeg = False
+    if len(formats) != 1 and not jpeg:
+        return fallback
+    sx, sy = (2, 2) if jpeg else layouts[fmt]
+    ten_bit = fmt.endswith("10le")
+    dtype = "<u2" if ten_bit else "u1"
     left, top, w, h = crop
     x0, y0 = math.floor(left), math.floor(top)
     cols, rows = math.ceil(left+w)-x0, math.ceil(top+h)-y0
     local = geometry[0], (left-x0, top-y0, w, h), geometry[2]
-    ordered = sorted(set(sources))
-    size = width*height
-    length = (size+2*cw*ch)*np.dtype(dtype).itemsize
+    groups = {}
+    for i in sorted(set(sources)):
+        groups.setdefault(stream["source_formats"][i][0], []).append(i)
     blocks = []
     planes = {}
     offset = 0
-    with tempfile.TemporaryFile() as output:
-        subprocess.run([*decode_command(clip, ordered), "-pix_fmt", "+"+fmt, "-f", "rawvideo", "-"],
-                       stdout=output, check=True)
-        require(output.tell() == len(ordered)*length, "wrong YUV raster count")
-        output.seek(0)
-        for i in ordered:
-            raw = np.frombuffer(output.read(length), dtype)
-            plane = np.empty((rows, cols), dtype=np.int32)
-            row = 0
-            for values, inverse, phase in calibration_blocks(raw, width, height, sx, sy, (x0, y0, cols, rows)):
-                blocks.append(values)
-                plane[row:row+len(phase)] = (offset+inverse)*4+phase
-                offset += len(values)
-                row += len(phase)
-            planes[i] = plane
+    for pixel_format, ordered in groups.items():
+        dx, dy = layouts[pixel_format]
+        cw, ch = (width+dx-1)//dx, (height+dy-1)//dy
+        length = (width*height+2*cw*ch)*np.dtype(dtype).itemsize
+        with tempfile.TemporaryFile() as output:
+            decode_sources(clip, stream, ordered, ["-pix_fmt", "+"+pixel_format, "-f", "rawvideo", "-"], stdout=output)
+            require(output.tell() == len(ordered)*length, "wrong YUV raster count")
+            output.seek(0)
+            for i in ordered:
+                raw = np.frombuffer(output.read(length), dtype)
+                if jpeg:
+                    raw = jpeg_420(raw, width, height, dx, dy)
+                plane = np.empty((rows, cols), dtype=np.int32)
+                row = 0
+                for values, inverse, phase in calibration_blocks(raw, width, height, sx, sy, (x0, y0, cols, rows)):
+                    blocks.append(values)
+                    plane[row:row+len(phase)] = (offset+inverse)*4+phase
+                    offset += len(values)
+                    row += len(phase)
+                planes[i] = plane
 
     # Reuse swatches across strips and frames, retaining the position
     # of each luma pixel within its original chroma cell.
@@ -544,14 +593,14 @@ def calibration(clip, count, temp):
                           ("-chroma_sample_location", location)):
         if value:
             tags.extend([option, value])
-    if stream.get("codec_name") == "mjpeg" and full and not match[2]:
+    if jpeg:
         # Identical YCbCr codes in lossless AVC and JPEG do not necessarily
         # yield the same platform RGB bytes, even with constant chroma.
         mjpeg_ramp(ramp, codes, sx, sy, tags)
         return ramp, pages, [(planes[i], local) for i in sources]
     params = "lossless=1:pools=1:log-level=error" + (":range=full" if full else "")
     codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
-             if match[2] else ["-c:v", "libx264", "-qp", "0"])
+             if ten_bit else ["-c:v", "libx264", "-qp", "0"])
     # Stage synthetic frames one at a time rather than retaining a second
     # full raw movie in memory for large, highly varied neighborhoods.
     with tempfile.TemporaryFile() as data:
