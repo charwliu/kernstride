@@ -319,11 +319,31 @@ class VisualReferenceTests(unittest.TestCase):
                     return_value=((64, 64), None, None, (65536, 0, 0, 65536), (64 << 16, 64 << 16))),
               patch("visual_sampling.read_edits", return_value=(2, [(2, 1, 1)])),
               patch("visual_sampling.fragment_clock", return_value=([0, 1, 2], 0))):
-            self.assertEqual(probe_data("edited.mov", check_rasters=True)[1][0], [1, 2])
+            stream, selected = probe_data("edited.mov", check_rasters=True)
+            self.assertEqual(selected[0], [1, 2])
+            self.assertTrue(stream["changing_rasters"])
             frames[1]["height"] = 96
             self.assertEqual(probe_data("edited.mov")[1][0], [1, 2])
             with self.assertRaisesRegex(ValueError, "wrong decoded raster at source frame 1"):
                 probe_data("edited.mov", check_rasters=True)
+
+    def test_hidden_format_changes_preserve_selected_layouts(self):
+        from visual_sampling import probe_data
+        packets = dict(streams=[dict(nb_read_packets="4")])
+        for field, value in (("pix_fmt", "yuv420p10le"), ("pix_fmt", "yuv444p"),
+                             ("color_range", "pc"), ("color_space", "bt709"), ("width", 96)):
+            frames = [dict(pts=i, width=64, height=64, pix_fmt="yuv420p") for i in range(4)]
+            frames[-1][field] = value
+            clock = dict(frames=frames, streams=[dict(id="1", time_base="1/1", codec_name="h264")])
+            with (patch("visual_sampling.ffprobe", side_effect=[packets, clock]),
+                  patch("visual_sampling.sample_geometry",
+                        return_value=((64, 64), None, None, (65536, 0, 0, 65536), (64 << 16, 64 << 16))),
+                  patch("visual_sampling.read_edits", return_value=(2, [(2, 1, 1)])),
+                  patch("visual_sampling.fragment_clock", return_value=([0, 1, 2, 3], 0))):
+                stream, (indexes, _, _) = probe_data("edited.mp4", check_rasters=True)
+                self.assertTrue(stream["changing_rasters"])
+                self.assertEqual(indexes, [1, 2])
+                self.assertEqual(stream["source_formats"], dict.fromkeys(indexes, ("yuv420p",)+(None,)*5))
 
     def test_video_modes_share_frames(self):
         from PIL import Image

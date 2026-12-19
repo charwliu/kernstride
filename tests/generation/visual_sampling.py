@@ -173,9 +173,13 @@ def probe_data(path, *, check_rasters=False):
         # scale a changed frame back to the dimensions of the first one.
         # A pixel format change resets FFmpeg's select filter counter,
         # including changes in preroll hidden by the edit list.
+        raster_fields = ("width", "height", *color_fields)
         if stream.get("codec_name") == "mjpeg" and len({f.get("pix_fmt") for f in frames}) > 1:
             stream["jpeg_packets"] = {i: (int(frames[i].get("pkt_pos", -1)), int(frames[i].get("pkt_size", 0)))
                                       for i in set(clock[0])}
+        elif len({tuple(f.get(k) for k in raster_fields) for f in frames}) > 1:
+            stream["changing_rasters"] = True
+            stream["changing_size"] = any((f.get("width"), f.get("height")) != coded for f in frames)
         stream["source_formats"] = {}
         for index in set(clock[0]):
             frame = frames[index]

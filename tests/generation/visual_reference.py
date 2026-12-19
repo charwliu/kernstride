@@ -187,17 +187,26 @@ def display_frame(image, geometry):
     return region.transform(size, Image.Transform.AFFINE, matrix, Image.Resampling.BILINEAR, fillcolor="white")
 
 
-def decode_command(clip, ordered):
-    # Keep the coded raster and raw source order for both PNG and YUV reads.
-    select = "+".join(f"eq(n\\,{i})" for i in ordered)
-    return ["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1", "-apply_cropping", "codec",
-            "-noautorotate", "-i", clip, "-map", "0:v:0", "-vf", f"select={select}", "-fps_mode", "passthrough",
-            "-noautoscale", "-frames:v", str(len(ordered)+1)]
-
-
 def decode_sources(clip, stream, ordered, args, **kwargs):
     if "jpeg_packets" not in stream:
-        subprocess.run([*decode_command(clip, ordered), *args], check=True, **kwargs)
+        command = ["ffmpeg", "-loglevel", "error", "-xerror", "-ignore_editlist", "1",
+                   "-apply_cropping", "codec", "-noautorotate", "-i", clip, "-map", "0:v:0",
+                   "-fps_mode", "passthrough", "-noautoscale"]
+        select = "+".join(f"eq(n\\,{i})" for i in ordered)
+        if stream.get("changing_rasters"):
+            if stream.get("changing_size"):
+                # Selected rasters have already been checked against the
+                # coded dimensions. Keep a packet for every discarded frame
+                # without rescaling the samples that will be compared.
+                w, h = stream["width"], stream["height"]
+                command.extend(["-vf", f"crop=min(iw\\,{w}):min(ih\\,{h}):0:0:exact=1,pad={w}:{h}:0:0"])
+            # Filter graph restarts reset select=n. PNG and rawvideo each
+            # emit one packet per decoded frame, so select by packet ordinal
+            # after encoding. Disable byte mutation in the drop filter.
+            command.extend(["-bsf:v", f"noise=amount=0:drop=not({select})", "-frames:v", str(ordered[-1]+1)])
+        else:
+            command.extend(["-vf", f"select={select}", "-frames:v", str(len(ordered)+1)])
+        subprocess.run([*command, *args], check=True, **kwargs)
         return
     # MJPEG samples are independent. Select their original packet spans
     # before FFmpeg can renumber frames on a filter graph reinitialization.
@@ -225,7 +234,9 @@ def clip_frames(directory, count, temp):
     transform = geometry != (coded, (0, 0, *coded), (1, 0, 0, 1))
     require(len(sources) == count and count > 0, "wrong presentation frame count")
     ordered = sorted(set(sources))
-    decode_sources(clip, stream, ordered, [temp / "%d.png"])
+    # An RGB first frame must not discard alpha from later frames.
+    options = ["-pix_fmt", "rgba"] if stream.get("changing_rasters") else []
+    decode_sources(clip, stream, ordered, [*options, temp / "%d.png"])
     require(len(list(temp.glob("*.png"))) == len(ordered), "wrong decoded frame count")
     decoded = {source: temp / f"{i}.png" for i, source in enumerate(ordered, 1)}
     for path in decoded.values():
@@ -560,7 +571,10 @@ def calibration(clip, count, temp):
         cw, ch = (width+dx-1)//dx, (height+dy-1)//dy
         length = (width*height+2*cw*ch)*np.dtype(dtype).itemsize
         with tempfile.TemporaryFile() as output:
-            decode_sources(clip, stream, ordered, ["-pix_fmt", "+"+pixel_format, "-f", "rawvideo", "-"], stdout=output)
+            # All selected samples in this group already have pixel_format.
+            # Only discarded frames may need a format conversion.
+            target = pixel_format if stream.get("changing_rasters") else "+"+pixel_format
+            decode_sources(clip, stream, ordered, ["-pix_fmt", target, "-f", "rawvideo", "-"], stdout=output)
             require(output.tell() == len(ordered)*length, "wrong YUV raster count")
             output.seek(0)
             for i in ordered:

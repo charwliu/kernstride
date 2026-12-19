@@ -259,6 +259,19 @@ def mjpeg_variants(base):
             yield path, (192, 128)
 
 
+def trim_seconds(path, total, skip, keep):
+    """Restrict the single version-zero edit of a 1 fps test movie."""
+    data = bytearray(path.read_bytes())
+    track = child(data, child(data, (0, len(data)), b"moov"), b"trak")
+    start, end = child(data, child(data, track, b"edts"), b"elst")
+    assert end-start == 20 and data[start] == 0
+    duration, first, rate = struct.unpack_from(">Iii", data, start+8)
+    second = 1 / Fraction(probe_data(path)[0]["time_base"])
+    assert second.denominator == 1 and duration % total == 0
+    struct.pack_into(">Iii", data, start+8, duration*keep//total, first+skip*int(second), rate)
+    path.write_bytes(data)
+
+
 def check_mjpeg_ocr(base):
     import numpy as np
     from PIL import Image
@@ -315,15 +328,7 @@ def check_mjpeg_ocr(base):
         if modes == "012":
             # Skip the first sample across a format change. FFmpeg select=n
             # would restart at zero on each frame of this particular movie.
-            data = bytearray(path.read_bytes())
-            track = child(data, child(data, (0, len(data)), b"moov"), b"trak")
-            start, end = child(data, child(data, track, b"edts"), b"elst")
-            assert end-start == 20 and data[start] == 0
-            duration, first, rate = struct.unpack_from(">Iii", data, start+8)
-            second = 1 / Fraction(probe_data(path)[0]["time_base"])
-            assert second.denominator == 1 and duration % 3 == 0
-            struct.pack_into(">Iii", data, start+8, duration*2//3, first+int(second), rate)
-            path.write_bytes(data)
+            trim_seconds(path, 3, 1, 2)
             assert probe_data(path)[1][0] == [1, 2]
             with tempfile.TemporaryDirectory() as tmp:
                 for i, frame in enumerate(clip_frames(folder, 2, Path(tmp)), 2):
@@ -722,6 +727,7 @@ def check_clean_aperture(base):
             fixtures[path] = (176, 144)
     variants = dict(mjpeg_variants(base))
     fixtures.update(variants)
+    fixtures.update(mixed_png_fixtures(base))
     support = run("swift", Path(__file__).with_name("video_decode_support.swift"), *fixtures).stdout.splitlines()
     for path, status in zip(fixtures, support, strict=True):
         args = [path, "video", "0", "-1", "paired"]
@@ -838,6 +844,78 @@ def check_track_display(base):
         assert "clip frame" in str(error)
     else:
         raise AssertionError("accepted hidden RGB")
+
+
+def check_changing_formats(base):
+    from PIL import Image
+    from visual_reference import calibration
+
+    folder = base / "format-changes"
+    folder.mkdir()
+    clip = folder / "clip.mp4"
+    for codec in ("h264", "hevc"):
+        encoder = (["-c:v", "libx264", "-qp", "0"] if codec == "h264" else
+                   ["-c:v", "libx265", "-x265-params", "lossless=1:pools=1:log-level=error"])
+        for layouts in ("4000", "0004", "4400", "0040", "0SL0", "T000", "0TT0"):
+            # In 4000, select=n would return the third frame instead of
+            # the second. In 0004, only the discarded tail changes format.
+            selected = 3 if layouts == "0SL0" else 1
+            packets = bytearray()
+            for i, layout in enumerate(layouts):
+                fmt = "yuv444p" if layout == "4" else "yuv420p"
+                width = {"S": 32, "L": 96}.get(layout, 64)
+                raw = bytes([32+i*40])*(width*64) + bytes([128])*width*(128 if layout == "4" else 32)
+                if layout == "T":
+                    fmt = "yuv420p10le"
+                    raw = b"".join(struct.pack("<H", value*4) for value in raw)
+                source = ["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt,
+                          "-s", f"{width}x64", "-r", "1", "-i", "-"]
+                if i == selected:
+                    # Compare with this source in isolation, including the
+                    # local FFmpeg build's limited-range RGB rounding.
+                    expected = subprocess.check_output([*source, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                                                       input=raw, timeout=45)
+                    luma = raw[:2 if layout == "T" else 1]*(448*192)
+                packets.extend(subprocess.check_output([*source, *encoder, "-g", "1", "-f", codec, "-"],
+                                                       input=raw, timeout=45))
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", codec, "-r", "1", "-i", "-",
+                            "-c:v", "copy", clip], input=packets, check=True, timeout=45)
+            trim_seconds(clip, 4, selected, 1)
+            stream, clock = probe_data(clip, check_rasters=True)
+            assert clock[0] == [selected] and stream["changing_rasters"]
+            with tempfile.TemporaryDirectory() as tmp:
+                frame, = clip_frames(folder, 1, Path(tmp))
+                with Image.open(frame) as image:
+                    assert image.tobytes() == expected, (codec, layouts, image.getextrema())
+                ramp, pages, _ = calibration(clip, 1, Path(tmp))
+                assert pages == 1
+                yuv = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-i", ramp,
+                                               "-f", "rawvideo", "-"], timeout=45)
+                assert yuv[:len(luma)] == luma, (codec, layouts)
+
+
+def mixed_png_fixtures(base):
+    from PIL import Image
+
+    for first in ("RGB", "L", "RGBA"):
+        folder = base / f"alpha-{first}"
+        folder.mkdir()
+        clip = folder / "clip.mp4"
+        packets = BytesIO()
+        Image.new(first, (64, 64), "white").save(packets, "PNG")
+        image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        image.paste((255, 0, 0, 128), (32, 0, 64, 64))
+        image.save(packets, "PNG")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "image2pipe", "-framerate", "25",
+                        "-c:v", "png", "-i", "-", "-c:v", "copy", "-f", "mov", clip],
+                       input=packets.getvalue(), check=True, timeout=45)
+        # The independent PNG audit applies even without a platform decoder.
+        expected = Image.new("RGB", (64, 64), "white")
+        expected.save(folder / "1.png")
+        expected.paste((255, 127, 127), (32, 0, 64, 64))
+        expected.save(folder / "2.png")
+        verify_clip(folder, 2)
+        yield clip, (64, 64)
 
 
 def check_reference_rasters(base):
@@ -1378,6 +1456,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check_mjpeg_ocr(base)
     check_patch_rollback(base)
     check_track_display(base)
+    check_changing_formats(base)
     check_reference_rasters(base)
     check_small_avc(base)
     check_video_dependencies(base)
