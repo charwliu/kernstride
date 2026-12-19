@@ -15,9 +15,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace engine::runtime {
-// Inherited descriptors only. The POSIX object and lock file have no name by
+// Inherited descriptors only. The shared backing and lock file have no name by
 // the time a worker is spawned. No pointers are stored in the shared mapping.
 struct WorkerMemory {
     struct Allocation {
@@ -236,14 +237,24 @@ struct WorkerMemory {
         return 40 * uint64_t(getpagesize());
     }
     void create(std::string directory, uint64_t limit, uint64_t device, uint64_t capacity, uint64_t experts = 0) {
+        // Keep partially initialized descriptors local so a failed setup can be retried.
+        WorkerMemory backing;
         std::string name = "/ks" + std::to_string(getpid()) + "-" + std::to_string(arc4random());
-        fd = shm_open(name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
-        if (fd < 0 || shm_unlink(name.c_str())) {
+        backing.fd = shm_open(name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
+        if (backing.fd < 0 && (errno == EACCES || errno == EPERM)) {
+            // App Sandbox can deny the POSIX namespace while allowing a file
+            // in the process's temporary directory. Workers inherit the same fd.
+            std::string file = directory + "/.ks-memory-XXXXXX";
+            backing.fd = mkstemp(file.data());
+            if (backing.fd < 0 || unlink(file.c_str())) {
+                throw std::runtime_error("worker shared memory backing file");
+            }
+        } else if (backing.fd < 0 || shm_unlink(name.c_str())) {
             throw std::runtime_error("worker shared memory");
         }
         directory += "/.ks-lock-XXXXXX";
-        lock = mkstemp(directory.data());
-        if (lock < 0 || unlink(directory.c_str())) {
+        backing.lock = mkstemp(directory.data());
+        if (backing.lock < 0 || unlink(directory.c_str())) {
             throw std::runtime_error("worker lock");
         }
         if (limit <= sizeof(Header)) {
@@ -258,10 +269,14 @@ struct WorkerMemory {
         if (experts && (experts > device || offset + experts + meta > limit)) {
             throw std::runtime_error("expert memory budget");
         }
-        if (ftruncate(fd, off_t(experts ? offset + experts + meta : sizeof(Header) + capacity))) {
+        if (ftruncate(backing.fd, off_t(experts ? offset + experts + meta : sizeof(Header) + capacity))) {
             throw std::runtime_error("worker memory capacity");
         }
-        map();
+        backing.map();
+        fd = std::exchange(backing.fd, -1);
+        lock = std::exchange(backing.lock, -1);
+        data = std::exchange(backing.data, nullptr);
+        size = backing.size;
         new (data) Header{};
         data->budget = limit;
         data->device_limit = std::min(limit, device);

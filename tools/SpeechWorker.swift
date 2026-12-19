@@ -52,10 +52,16 @@ struct Request: Decodable {
     // IPC requests are flat. Track separators outside strings to preserve
     // the speed literal and detect keys coalesced by Foundation.
     static func read() throws -> Request {
+        guard let request = try next() else { throw Failure("Missing request") }
+        return request
+    }
+
+    static func next() throws -> Request? {
         var buffer: UnsafeMutablePointer<CChar>?
         var capacity = 0
         defer { free(buffer) }
         let count = getline(&buffer, &capacity, stdin)
+        if count < 0, feof(stdin) != 0 { return nil }
         guard count > 0, let buffer else { throw Failure("Missing request") }
         let data = Data(bytes: buffer, count: count)
         var quoted = false, escaped = false, members = 0
@@ -254,10 +260,28 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
               "channels": 1, "voice": voice.identifier])
 }
 
+func systemVoice(_ q: Request) throws -> AVSpeechSynthesisVoice {
+    let voices = AVSpeechSynthesisVoice.speechVoices().filter { q.matchesLocale($0.language) }
+    let name = q.voice ?? ""
+    let chosen = name.isEmpty ? voices.first.flatMap { AVSpeechSynthesisVoice(language: $0.language) } :
+        voices.first { $0.identifier == name || $0.name == name }
+    guard let voice = chosen, q.matchesLocale(voice.language) else {
+        throw Failure("No matching local voice for " + q.locale + " " + name)
+    }
+    return voice
+}
+
 @main struct SpeechWorker {
     static func main() async {
         var parameter: String?
         do {
+            if CommandLine.arguments.dropFirst().elementsEqual(["--synthesis-stream"]) {
+                while let q = try Request.next() {
+                    guard q.task == "synthesize", q.model == nil else { throw Failure("Expected a system synthesis request") }
+                    try await synthesize(q, voice: systemVoice(q))
+                }
+                return
+            }
             let q: Request
             do { q = try Request.read() }
             catch {
@@ -284,14 +308,8 @@ func synthesize(_ q: Request, voice: AVSpeechSynthesisVoice) async throws {
                     try emit(["type": "speech.completed", "text": transcript])
                 }
             } else {
-                let voices = AVSpeechSynthesisVoice.speechVoices().filter { q.matchesLocale($0.language) }
-                let name = q.voice ?? ""
-                let chosen = name.isEmpty ? voices.first.flatMap { AVSpeechSynthesisVoice(language: $0.language) } :
-                    voices.first { $0.identifier == name || $0.name == name }
-                parameter = name.isEmpty ? "language" : "voice"
-                guard let voice = chosen, q.matchesLocale(voice.language) else {
-                    throw Failure("No matching local voice for " + q.locale + " " + name)
-                }
+                parameter = (q.voice ?? "").isEmpty ? "language" : "voice"
+                let voice = try systemVoice(q)
                 parameter = nil
                 try emit(["type": "ready", "voice": voice.identifier])
                 if readLine() == "begin" { try await synthesize(q, voice: voice) }

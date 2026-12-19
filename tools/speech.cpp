@@ -2,6 +2,7 @@
 #include <charconv>
 #include <cmath>
 #include <csignal>
+#include <cstring>
 #include <iostream>
 #include <mach-o/dyld.h>
 #include <set>
@@ -18,6 +19,62 @@ T take(kernstride::Result<T> result) {
     }
     return std::move(*result);
 }
+void emit_speech(kernstride::Model& model, const kernstride::InferenceRequest& request) {
+    using namespace kernstride;
+    auto prepared = take(model.prepare(request));
+    auto generation = take(Runtime::begin(prepared, take(Runtime::admit(prepared))));
+    std::jthread monitor([&](std::stop_token stop) {
+        while (!stop.stop_requested() && !interrupted) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (interrupted) generation.cancel();
+    });
+    for (;;) {
+        auto line = take(generation.next());
+        if (!(std::cout << line << std::endl)) {
+            throw std::runtime_error("Speech output closed");
+        }
+        if (boost::json::parse(line).at("type") == "speech.completed") return;
+    }
+}
+
+std::string speech_executable() {
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string path(size, '\0');
+    if (_NSGetExecutablePath(path.data(), &size)) {
+        throw std::runtime_error("Executable path");
+    }
+    path.resize(std::strlen(path.c_str()));
+    return path;
+}
+
+void speech_signals() {
+    std::signal(SIGINT, [](int) { interrupted = 1; });
+    std::signal(SIGTERM, [](int) { interrupted = 1; });
+    std::signal(SIGPIPE, SIG_IGN);
+}
+
+int stream_speech(const std::string& checkpoint) {
+    using namespace kernstride;
+    speech_signals();
+    auto model = take(Model::open(speech_executable(), checkpoint));
+    // One model and its resident worker serve the whole ordered input stream.
+    for (std::string line; !interrupted && std::getline(std::cin, line);) {
+        if (line.size() > 64 * 1024) throw std::invalid_argument("Invalid speech stream request");
+        auto value = boost::json::parse(line);
+        if (!value.is_object() || value.as_object().size() != 3) {
+            throw std::invalid_argument("Invalid speech stream request");
+        }
+        const auto& request = value.as_object();
+        SpeechSynthesisRequest passage;
+        passage.text = request.at("text").as_string();
+        passage.locale = request.at("locale").as_string();
+        passage.voice = request.at("voice").as_string();
+        emit_speech(model, passage);
+    }
+    return interrupted ? 130 : 0;
+}
 } // namespace
 
 int speech_command(int argc, char** argv) {
@@ -28,11 +85,16 @@ int speech_command(int argc, char** argv) {
                            "[--speed 0.5..2] [--output NEW.wav]\n"
                            "kernstride speech synthesize --model QWEN3_TTS_DIR --text TEXT [--locale zh-CN] "
                            "[--voice NAME | --reference-audio FILE [--reference-text TEXT]] [--output NEW.wav]\n"
+                           "kernstride speech stream --model QWEN3_TTS_DIR (JSON lines on stdin: text, locale, voice)\n"
                            "Without --output, synthesis streams JSON lines with base64 mono PCM s16le.";
     try {
         if (argc < 3 || (argc == 3 && argv[2] == "--help"sv)) {
             std::cout << usage << '\n';
             return 0;
+        }
+        if (argv[2] == "stream"sv) {
+            if (argc != 5 || argv[3] != "--model"sv || !*argv[4]) throw std::invalid_argument(usage);
+            return stream_speech(argv[4]);
         }
         bool recognize = argv[2] == "transcribe"sv;
         if (!recognize && argv[2] != "synthesize"sv) {
@@ -88,35 +150,11 @@ int speech_command(int argc, char** argv) {
         if (!valid_speed) {
             throw std::invalid_argument("Invalid speech speed");
         }
-        uint32_t size = 0;
-        _NSGetExecutablePath(nullptr, &size);
-        std::string path(size, '\0');
-        if (_NSGetExecutablePath(path.data(), &size)) {
-            throw std::runtime_error("Executable path");
-        }
-        auto model = take(checkpoint.empty() ? Model::openSpeech(path.c_str()) : Model::open(path.c_str(), checkpoint));
-        auto request = take(model.prepare(recognize ? InferenceRequest(asr) : InferenceRequest(tts)));
-        auto generation = take(Runtime::begin(request, take(Runtime::admit(request))));
-        std::signal(SIGINT, [](int) { interrupted = 1; });
-        std::signal(SIGTERM, [](int) { interrupted = 1; });
-        std::signal(SIGPIPE, SIG_IGN);
-        std::jthread monitor([&](std::stop_token stop) {
-            while (!stop.stop_requested() && !interrupted) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
-            if (interrupted) {
-                generation.cancel();
-            }
-        });
-        for (;;) {
-            auto line = take(generation.next());
-            if (!(std::cout << line << std::endl)) {
-                throw std::runtime_error("Speech output closed");
-            }
-            if (boost::json::parse(line).at("type") == "speech.completed") {
-                return 0;
-            }
-        }
+        const auto path = speech_executable();
+        auto model = take(checkpoint.empty() ? Model::openSpeech(path) : Model::open(path, checkpoint));
+        speech_signals();
+        emit_speech(model, recognize ? InferenceRequest(asr) : InferenceRequest(tts));
+        return 0;
     }
     catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
