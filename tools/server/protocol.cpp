@@ -146,6 +146,20 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
     }
     bool valid(const V&, const O&, const V* knownEnum = nullptr, const PreparationPoll& poll = {});
     bool possible(std::vector<const O*>, const PreparationPoll&, bool parameters = false, size_t = 0);
+    bool finite_objects(const O& object) {
+        if (const auto* literal = object.if_contains("const"); literal && literal->is_object()) return true;
+        const auto* values = object.if_contains("enum");
+        return values && values->is_array() && !values->as_array().empty() &&
+               std::ranges::all_of(values->as_array(), [](const V& value) { return value.is_object(); });
+    }
+    bool object_variant(const V& value) {
+        const auto* object = value.if_object();
+        if (!object) return false;
+        if (object->contains("properties") || contains(get(*object, "type"), "object") || finite_objects(*object)) return true;
+        const auto* branches = object->if_contains("anyOf");
+        return branches && branches->is_array() && !branches->as_array().empty() &&
+               std::ranges::all_of(branches->as_array(), object_variant);
+    }
     void spec(O& o, int strict, const S& path, const PreparationPoll& poll, bool parameters = true) {
         poll.step();
         const auto prefix = path + ".";
@@ -230,9 +244,11 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         size_t index = 0;
         for (auto& x : req.as_array()) {
             poll.step();
-            check(x.is_string() && o.contains("properties") && o.at("properties").as_object().contains(x.as_string()) &&
-                      fields.insert(str(x)).second,
-                  prefix + "required[" + std::to_string(index++) + "]");
+            const auto* props = o.if_contains("properties");
+            const bool declared = x.is_string() && props && props->as_object().contains(x.as_string());
+            const bool open = strict == 0 && get(o, "additionalProperties", true) != false;
+            check(x.is_string() && (declared || open) && (!parameters || parameter_name(x.as_string())) &&
+                      fields.insert(str(x)).second, prefix + "required[" + std::to_string(index++) + "]");
         }
         if (auto a = o.if_contains("additionalProperties"); a && !a->is_bool()) {
             nested(*a, "additionalProperties");
@@ -245,10 +261,10 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
             const bool variants =
                 o.contains("anyOf") && std::ranges::all_of(o.at("anyOf").as_array(), [&](const V& branch) {
                     poll.step();
-                    return branch.is_object() && (branch.as_object().contains("properties") ||
-                                                  contains(get(branch.as_object(), "type"), "object"));
+                    return object_variant(branch);
                 });
-            if (strict < 0) {
+            // A finite object literal already fixes the allowed keys.
+            if (strict < 0 && (o.contains("properties") || !finite_objects(o))) {
                 o["required"] = names;
                 if (!variants) {
                     o["additionalProperties"] = false;
@@ -257,13 +273,13 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
                     for (auto& branch : o.at("anyOf").as_array()) {
                         poll.step();
                         auto& b = branch.as_object();
-                        if (!b.contains("properties")) {
+                        if (!b.contains("properties") && !finite_objects(b)) {
                             b["properties"] = O{};
                         }
-                        if (b.at("properties").is_object()) {
+                        if (auto props = b.if_contains("properties"); props && props->is_object()) {
                             for (auto& name : names) {
                                 poll.step();
-                                b.at("properties").as_object().emplace(str(name), O{});
+                                props->as_object().emplace(str(name), O{});
                             }
                         }
                     }

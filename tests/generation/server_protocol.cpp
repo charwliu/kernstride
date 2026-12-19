@@ -2840,6 +2840,45 @@ int main(int argc, char** argv) {
         rejects([&] { output.finish(2, true); });
         check(!published, "duplicate key must reject the entire group before publication");
     }
+    {
+        const O dynamic{{"type", "object"}, {"required", A{"extra"}},
+                        {"additionalProperties", O{{"type", "integer"}}}};
+        const auto wire = "<tool_call><function=f><parameter=extra>7</parameter></function></tool_call>";
+        for (bool chat : {false, true}) {
+            const O function{{"name", "f"}, {"strict", false}, {"parameters", dynamic}};
+            O input{{"model", "fixture"}};
+            if (chat) {
+                input["messages"] = A{O{{"role", "user"}, {"content", "hi"}}};
+                input["tools"] = A{O{{"type", "function"}, {"function", function}}};
+            } else {
+                input["input"] = "hi";
+                auto declaration = function;
+                declaration["type"] = "function";
+                input["tools"] = A{declaration};
+            }
+            Request request(input, chat, false);
+            check(request.calls(wire).at(0).at("arguments") == "{\"extra\":7}", "required dynamic field");
+            rejects([&] { request.calls("<tool_call><function=f></function></tool_call>"); });
+            rejects([&] { request.calls("<tool_call><function=f><parameter=extra>x</parameter></function></tool_call>"); });
+            auto& declaration = input.at("tools").at(0).as_object();
+            auto& f = chat ? declaration.at("function").as_object() : declaration;
+            f.at("parameters").as_object()["additionalProperties"] = false;
+            rejects([&] { Request rejected(input, chat, false); });
+        }
+        const O branch{{"type", "object"}, {"properties", O{{"extra", O{{"type", "integer"}}}}},
+                       {"required", A{"extra"}}};
+        const O exact_empty{{"const", O{}}};
+        const O enumeration{{"enum", A{O{}}}};
+        const O alternatives{{"anyOf", A{exact_empty, O{{"enum", A{O{{"x", 1}}}}}}}};
+        for (const auto& alternative : {exact_empty, enumeration, alternatives}) {
+            const O schema{{"type", "object"}, {"anyOf", A{branch, alternative}}};
+            O input{{"model", "fixture"}, {"input", "hi"},
+                    {"tools", A{O{{"type", "function"}, {"name", "f"}, {"parameters", schema}}}}};
+            Request request(input, false, false);
+            check(request.calls(wire).at(0).at("arguments") == "{\"extra\":7}",
+                  "default strict object-only literal or nested alternative");
+        }
+    }
     Request r(body, false, false);
     const auto missing = S(call).erase(call.find("read>") + 4, 1);
     auto repaired = collect(r, missing).at("output").at(0).as_object();

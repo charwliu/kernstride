@@ -2,6 +2,7 @@ import Foundation
 import FoundationModels
 import ImageIO
 import UniformTypeIdentifiers
+import KernStrideInference
 
 @available(macOS 27.2, *)
 public struct KernstrideLanguageModel: LanguageModel {
@@ -13,6 +14,7 @@ public struct KernstrideLanguageModel: LanguageModel {
     public let namedTools: Bool
     public let runtime: KernstrideRuntime
     public let ledger: KernstrideToolLedger?
+    fileprivate let toolHistory = ToolHistory()
     public init(runtime: KernstrideRuntime, session: UUID = UUID(), ledger: KernstrideToolLedger? = nil) throws {
         guard ledger == nil || ledger?.session == session else { throw InferenceError("Tool session mismatch") }
         self.ledger = ledger
@@ -34,6 +36,42 @@ public struct KernstrideLanguageModel: LanguageModel {
         } else {
             self.capabilities = .init(tools ? [.toolCalling] : [])
         }
+    }
+}
+
+// Foundation Models may round numbers or collapse canonically equivalent keys
+// in the transcript. Keep the native JSON bound to the emitted call and compare
+// the framework projection before reusing it.
+@available(macOS 27.2, *)
+actor ToolHistory {
+    private struct Entry {
+        let name: String, arguments: String, projected: String
+    }
+    private var calls: [String: Entry] = [:]
+
+    static func arguments(_ json: String) throws -> String {
+        guard !json.utf8.contains(0), let raw = ks_tool_history_json(json, KernstrideToolLedger.field) else {
+            throw InferenceError("Invalid tool history arguments")
+        }
+        return String(cString:raw)
+    }
+
+    func remember(id: String, name: String, arguments: String, delivered: String) throws {
+        let projected = try Self.arguments(GeneratedContent(json:delivered).jsonString)
+        calls[id] = Entry(name:name,arguments:try Self.arguments(arguments),projected:projected)
+    }
+
+    func replay(id: String, name: String, arguments: String) throws -> String {
+        let projected = try Self.arguments(arguments)
+        guard let entry = calls[id] else { return projected }
+        guard entry.name == name, entry.projected == projected else {
+            throw InferenceError("Modified tool history arguments")
+        }
+        return entry.arguments
+    }
+
+    func retain(_ ids: Set<String>) {
+        calls = calls.filter { ids.contains($0.key) }
     }
 }
 
@@ -66,18 +104,10 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         }
         return .text(try text(segment))
     }
-    // x-order only specifies presentation order. Do not drop schema constraints.
-    private static func schema(_ value: Any) -> Any {
-        guard var object = value as? Object else { return value }
-        object.removeValue(forKey: "x-order")
-        if let fields = object["properties"] as? Object { object["properties"] = fields.mapValues(schema) }
-        if let items = object["items"] { object["items"] = schema(items) }
-        if let any = object["anyOf"] as? [Any] { object["anyOf"] = any.map(schema) }
-        return object
-    }
     static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws -> ChatRequest {
         guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
         var input = [ChatItem]()
+        var historyIDs = Set<String>()
         for entry in request.transcript {
             switch entry {
             case .instructions(let message):
@@ -88,31 +118,26 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 input.append(.message(.assistant, [.text(try message.segments.map(text).joined())]))
             case .toolCalls(let calls):
                 for call in calls {
-                    var json = call.arguments.jsonString
+                    let json = call.arguments.jsonString
+                    historyIDs.insert(call.id)
+                    let arguments: String
                     if let ledger = model.ledger {
-                        json = try await ledger.originalPayload(name:call.toolName, callID:call.id, generated:json)
+                        arguments = try await ledger.historyPayload(name:call.toolName,callID:call.id,generated:json)
+                    } else {
+                        arguments = try await model.toolHistory.replay(id:call.id,name:call.toolName,arguments:json)
                     }
-                    var args = try KernstrideToolLedger.arguments(Data(json.utf8))
-                    args.removeValue(forKey:KernstrideToolLedger.field)
-                    input.append(.call(id:call.id, name:call.toolName, arguments:try args.mapValues(ChatValue.fromJSON)))
+                    input.append(.callJSON(id:call.id,name:call.toolName,arguments:arguments))
                 }
             case .toolOutput(let output):
                 input.append(.result(id:output.id, output:try output.segments.map(text).joined()))
             default: throw InferenceError("Unsupported transcript entry")
             }
         }
-        let tools: [FunctionTool] = try request.enabledToolDefinitions.map { tool in
-            guard var value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(tool.parameters)) as? Object else {
-                throw InferenceError("Tool schema")
-            }
-            if var props = value["properties"] as? Object {
-                props.removeValue(forKey:KernstrideToolLedger.field)
-                value["properties"] = props
-                value["required"] = (value["required"] as? [String] ?? []).filter { $0 != KernstrideToolLedger.field }
-            }
-            guard let fields = schema(value) as? Object else { throw InferenceError("Invalid tool schema") }
-            return FunctionTool(name:tool.name, description:tool.description,
-                                parameters:try fields.mapValues(ChatValue.fromJSON), strict:false)
+        await model.toolHistory.retain(historyIDs)
+        let tools = try request.enabledToolDefinitions.map { tool in
+            let schema = try JSONEncoder().encode(tool.parameters)
+            return FunctionTool(name:tool.name,description:tool.description,
+                                foundationSchema:String(decoding:schema,as:UTF8.self))
         }
         let options = request.generationOptions
         var body = ChatRequest(input:input)
@@ -164,8 +189,8 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 if let ledger = model.ledger {
                     payload = try await ledger.authorize(callID:id,name:name,arguments:args)
                 } else {
-                    _ = try KernstrideToolLedger.arguments(Data(args.utf8))
                     payload = args
+                    try await model.toolHistory.remember(id:id,name:name,arguments:args,delivered:payload)
                 }
                 await channel.send(.toolCalls(entryID:entry+"-tools",action:.toolCall(id:id,name:name,
                     action:.appendArguments(payload,tokenCount:0))))

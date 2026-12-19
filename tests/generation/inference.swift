@@ -88,10 +88,54 @@ private struct ChatEvents {
     }
 }
 
+@Generable
+struct NestedStatusQuery {
+    var query: StatusQuery
+    var alternatives: [StatusQuery]
+}
+
+@available(macOS 27.2, *)
+func exactToolHistoryAndSchema() async throws {
+    let json = #"{"n":9007199254740993.0,"é":1,"e\u0301":2,"arr":[{"n":18446744073709551615.0}]}"#
+    let framework = try GeneratedContent(json:json).jsonString
+    let history = ToolHistory()
+    try await history.remember(id:"exact",name:"read",arguments:json,delivered:json)
+    let args = try await history.replay(id:"exact",name:"read",arguments:framework)
+    guard args.contains("9007199254740993.0"), args.contains("18446744073709551615.0"),
+          args.utf8.contains(0xcc), args.utf8.contains(0xc3)
+    else { throw InferenceError("Exact tool argument replay") }
+    do {
+        _ = try await history.replay(id:"exact",name:"read",arguments:#"{"n":0}"#)
+        throw InferenceError("Modified tool history accepted",code:500)
+    } catch let error as InferenceError where error.code == 400 {}
+    var request = ChatRequest(input:[.message(.user,[.text("hi")]),
+                                     .callJSON(id:"exact",name:"read",arguments:args),
+                                     .result(id:"exact",output:"ok")])
+    let encoded = try JSONEncoder().encode(NestedStatusQuery.generationSchema)
+    request.tools = [FunctionTool(name:"read",description:"Read",foundationSchema:String(decoding:encoded,as:UTF8.self))]
+    let wire = try request.encode()
+    guard let jsonWire = try JSONSerialization.jsonObject(with:wire) as? [String:Any],
+          let tools = jsonWire["tools"] as? [[String:Any]],
+          let schema = tools.first?["parameters"] as? [String:Any], schema["$defs"] == nil,
+          let properties = schema["properties"] as? [String:Any],
+          let query = properties["query"] as? [String:Any], query["properties"] != nil,
+          let alternatives = properties["alternatives"] as? [String:Any],
+          let items = alternatives["items"] as? [String:Any], items["properties"] != nil,
+          let input = jsonWire["input"] as? [[String:Any]], input[1]["arguments"] as? String == args
+    else { throw InferenceError("Resolved tool schema and exact argument encoding") }
+    request.tools = [FunctionTool(name:"bad",description:"Recursive",
+                                  foundationSchema:##"{"type":"object","properties":{"x":{"$ref":"#/$defs/a"}},"$defs":{"a":{"$ref":"#/$defs/a"}}}"##)]
+    do {
+        _ = try request.encode()
+        throw InferenceError("Recursive schema accepted",code:500)
+    } catch let error as InferenceError where error.code == 400 {}
+}
+
 @main
 struct LocalInferenceAudit {
     static func main() async throws {
         try ChatEvents.mutations()
+        try await exactToolHistoryAndSchema()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),
@@ -147,7 +191,8 @@ struct LocalInferenceAudit {
                 return String(decoding:call.arguments,as:UTF8.self)
             }
             guard try await numericTool.call(arguments:generated) == numbers,
-                  try await ledger.originalPayload(name:tool.name,callID:"large",generated:generated.jsonString) == large
+                  try await ledger.originalPayload(name:tool.name,callID:"large",generated:generated.jsonString) == large,
+                  try await ledger.historyPayload(name:tool.name,callID:"large",generated:generated.jsonString) == numbers
             else { throw InferenceError("Lost 64-bit tool arguments") }
             let changed = try GeneratedContent(json:large.replacingOccurrences(of:"9007199254740993",with:"7"))
             guard (try? await numericTool.call(arguments:changed)) == nil,

@@ -63,6 +63,7 @@ public enum ContentPart: Sendable {
 public enum ChatItem: Sendable {
     case message(ChatRole, [ContentPart])
     case call(id: String, name: String, arguments: [String:ChatValue])
+    case callJSON(id: String, name: String, arguments: String)
     case result(id: String, output: String)
 
     func object() throws -> [String: Any] {
@@ -71,6 +72,8 @@ public enum ChatItem: Sendable {
         case .call(let id, let name, let arguments):
             let data = try JSONSerialization.data(withJSONObject:arguments.mapValues(\.value), options:.sortedKeys)
             return ["type":"function_call", "name":name, "call_id":id, "arguments":String(decoding:data, as:UTF8.self)]
+        case .callJSON(let id, let name, let arguments):
+            return ["type":"function_call", "name":name, "call_id":id, "arguments":arguments]
         case .result(let id, let output): return ["type":"function_call_output", "call_id":id, "output":output]
         }
     }
@@ -78,11 +81,21 @@ public enum ChatItem: Sendable {
 
 public struct FunctionTool: Sendable {
     public let name: String, description: String, parameters: [String:ChatValue], strict: Bool?
+    let foundationSchema: String?
     public init(name: String, description: String, parameters: [String:ChatValue], strict: Bool? = nil) {
         self.name = name
         self.description = description
         self.parameters = parameters
         self.strict = strict
+        self.foundationSchema = nil
+    }
+
+    init(name: String, description: String, foundationSchema: String) {
+        self.name = name
+        self.description = description
+        self.parameters = [:]
+        self.strict = false
+        self.foundationSchema = foundationSchema
     }
 }
 
@@ -104,6 +117,7 @@ public struct ChatRequest: Sendable {
         body["tools"] = tools.map { tool -> [String:Any] in
             var f: [String:Any] = ["type":"function","name":tool.name,"description":tool.description,
                                    "parameters":tool.parameters.mapValues(\.value)]
+            if let raw = tool.foundationSchema { f["parameters"] = raw }
             if let strict = tool.strict { f["strict"] = strict }
             return f
         }
@@ -113,7 +127,13 @@ public struct ChatRequest: Sendable {
         case .required: body["tool_choice"] = "required"
         case .named(let name): body["tool_choice"] = ["type":"function","name":name]
         }
-        return try JSONSerialization.data(withJSONObject:body, options:.sortedKeys)
+        let data = try JSONSerialization.data(withJSONObject:body, options:.sortedKeys)
+        guard tools.contains(where: { $0.foundationSchema != nil }) else { return data }
+        let wire = String(decoding:data,as:UTF8.self)
+        guard let converted = ks_foundation_request_json(wire, KernstrideToolLedger.field) else {
+            throw InferenceError.current()
+        }
+        return Data(String(cString:converted).utf8)
     }
 }
 

@@ -22,6 +22,7 @@ public actor KernstrideToolLedger {
         let credential: UUID
         var state: String
         var result: String?
+        var replayArguments: String? = nil
     }
     private let root: URL
     fileprivate nonisolated let targets: [String:String]
@@ -147,8 +148,10 @@ public actor KernstrideToolLedger {
     }
     private func path(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString + ".json") }
     func authorize(callID: String, name: String, arguments: String) async throws -> String {
-        var values = try Self.arguments(Data(arguments.utf8))
-        guard let (request, scope) = active, values[Self.field] == nil else { throw InferenceError("Tool request unavailable") }
+        let supplied = try Self.arguments(Data(arguments.utf8))
+        guard let (request, scope) = active, supplied[Self.field] == nil else { throw InferenceError("Tool request unavailable") }
+        let replay = try ToolHistory.arguments(arguments)
+        var values = try Self.arguments(Data(replay.utf8))
         let canonical = try JSONSerialization.data(withJSONObject:values,options:.sortedKeys)
         guard let target = targets[name] else { throw InferenceError("Unbound tool target") }
         let call = Invocation(request:request,callID:callID,name:name,arguments:canonical,target:target,scope:scope,session:session)
@@ -161,11 +164,13 @@ public actor KernstrideToolLedger {
         calls = try restore(request, scope)
         let id: UUID
         if let prior = calls.values.first(where: { $0.invocation.callID == callID }) {
-            guard prior.invocation == call else { throw InferenceError("Conflicting tool replay") }
+            guard prior.invocation == call, prior.replayArguments == nil || prior.replayArguments == replay else {
+                throw InferenceError("Conflicting tool replay")
+            }
             id = prior.credential
         } else {
             id = UUID()
-            let record = Record(invocation:call,credential:id,state:"authorized")
+            let record = Record(invocation:call,credential:id,state:"authorized",replayArguments:replay)
             try store(record)
             calls[id] = record
         }
@@ -192,6 +197,24 @@ public actor KernstrideToolLedger {
         else { throw InferenceError("Modified tool arguments") }
         return payload
     }
+    // Authentication and dispatch continue to use the existing credential
+    // checks. Only history rendering consumes the exact native payload.
+    func historyPayload(name: String, callID: String, generated: String) throws -> String {
+        let payload = try originalPayload(name:name,callID:callID,generated:generated)
+        let fields = try Self.arguments(Data(payload.utf8))
+        guard let key = fields[Self.field] as? String, let id = UUID(uuidString:key) else {
+            throw InferenceError("Missing tool credential")
+        }
+        let record = try load(id)
+        if let exact = record.replayArguments {
+            let replay = try Self.arguments(Data(exact.utf8))
+            guard try JSONSerialization.data(withJSONObject:replay,options:.sortedKeys) == record.invocation.arguments
+            else { throw InferenceError("Changed tool replay arguments") }
+            return exact
+        }
+        return try ToolHistory.arguments(payload)
+    }
+
     public func dispatch(name: String, target: String, arguments: String,
                          operation: @escaping @Sendable (Invocation) async throws -> String) async throws -> String {
         var obj = try Self.arguments(Data(arguments.utf8))
