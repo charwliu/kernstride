@@ -309,31 +309,32 @@ def check_scaled_prores_422(base, codes, gray, clean):
 
     # Low-rate profiles blur glyph edges at 448x192. Encode enlarged
     # glyphs but keep the background pattern in coded pixel coordinates.
-    # Per frame: base Y, luma delta, chroma delta, cell width and height.
+    # Per frame: base Y, luma delta, Cb/Cr deltas, cell width and height.
     cases = (
-        ("prores_videotoolbox", 0, 8, ((935, 4, 0, 2, 8), (934, 1, 0, 4, 8), (933, 2, 0, 4, 8))),
-        ("prores_aw", 0, 8, ((934, 2, 0, 8, 4), (934, 0, 3, 4, 8), (934, 3, 0, 4, 8))),
-        ("prores_aw", 1, 4, ((938, 2, 0, 8, 1), (933, 4, 0, 1, 8), (934, 0, 3, 1, 8))),
-        ("prores_aw", 2, 4, ((933, 1, 0, 2, 8), (937, 2, 0, 8, 1), (938, 0, 3, 1, 8))),
+        ("prores_videotoolbox", 0, 8, ((935, 4, 0, 0, 2, 8), (934, 1, 0, 0, 4, 8), (933, 2, 0, 0, 4, 8))),
+        ("prores_aw", 0, 8, ((934, 2, 0, 0, 8, 4), (934, 0, 3, 3, 4, 8), (934, 3, 0, 0, 4, 8))),
+        ("prores_aw", 1, 4, ((938, 2, 0, 0, 8, 1), (933, 4, 0, 0, 1, 8), (934, 0, 3, 3, 1, 8))),
+        ("prores_aw", 2, 4, ((933, 1, 0, 0, 2, 8), (937, 2, 0, 0, 8, 1), (938, 0, 3, 3, 1, 8))),
+        ("prores_aw", 2, 4, ((938, 1, 0, 0, 8, 1), (938, 0, 2, -2, 1, 8), (938, 0, 1, -1, 8, 1))),
     )
     row, col = np.indices((16, 16))
-    for encoder, profile, scale, patterns in cases:
-        folder = base / f"scaled-{encoder}-{profile}"
+    for case, (encoder, profile, scale, patterns) in enumerate(cases):
+        folder = base / f"scaled-{encoder}-{profile}-{case}"
         folder.mkdir()
         path = folder / "clip.mp4"
         width, height = 448*scale, 192*scale
         with tempfile.TemporaryFile() as raw:
-            for i, (level, delta, tint, w, h) in enumerate(patterns):
+            for i, (level, delta, cb, cr, w, h) in enumerate(patterns):
                 sign = 1-2*((row//h+col//w) % 2)
                 tile = level + delta*sign
                 luma = np.rint(64+gray[i]*876/255).astype("<u2").repeat(scale, 0).repeat(scale, 1)
                 mask = clean[i].repeat(scale, 0).repeat(scale, 1)
                 np.copyto(luma, np.tile(tile.astype("<u2"), (height//16, width//16)), where=mask)
                 luma.tofile(raw)
-                chroma = np.tile((512+tint*sign).astype("<u2"), (height//16, width//32))
-                chroma[~mask[:, ::2]] = 512
-                chroma.tofile(raw)
-                chroma.tofile(raw)
+                for tint in (cb, cr):
+                    chroma = np.tile((512+tint*sign).astype("<u2"), (height//16, width//32))
+                    chroma[~mask[:, ::2]] = 512
+                    chroma.tofile(raw)
             raw.seek(0)
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}",
                             "-pix_fmt", "yuv422p10le", "-framerate", "1", "-i", "-", "-c:v", encoder,

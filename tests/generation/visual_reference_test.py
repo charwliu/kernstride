@@ -1180,13 +1180,17 @@ class VisualReferenceTests(unittest.TestCase):
         primary = np.full((1, 216), 1)
         alternate = primary.copy()
         alternate[0, :3] = [2, 1, 0]
-        with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(bytes(512))),
-              patch.object(audit, "prores_encoder", return_value=("prores_aw", "1")),
-              patch.object(audit, "prores_ramp"),
-              patch.object(audit, "prores_422_error", side_effect=[primary, alternate])):
-            ramp, pages, *_ = audit.calibration_data(None, 1, Path("."), probe=(stream, ([0], [0], 1)))
-        self.assertEqual(pages, 1)
-        self.assertEqual(np.flatnonzero(ramp.use_alternate).tolist(), [2])
+        for profile in ("0", "1", "2"):
+            with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(bytes(512))),
+                  patch.object(audit, "prores_encoder", return_value=("prores_aw", profile)),
+                  patch.object(audit, "prores_ramp") as encode,
+                  patch.object(audit, "prores_422_error", side_effect=[primary, alternate])):
+                ramp, pages, *_ = audit.calibration_data(None, 1, Path("."), probe=(stream, ([0], [0], 1)))
+            fallback = None if profile == "2" else ("prores_videotoolbox", profile)
+            self.assertEqual([call.kwargs["encoder"] for call in encode.call_args_list],
+                             [("prores_aw", profile), fallback])
+            self.assertEqual(pages, 1)
+            self.assertEqual(np.flatnonzero(ramp.use_alternate).tolist(), [2])
 
         def swatch(args, **kwargs):
             from types import SimpleNamespace

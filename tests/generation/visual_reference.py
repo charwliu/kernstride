@@ -772,7 +772,10 @@ def calibration_data(clip, count, temp, *, probe=None):
             error = prores_422_error(ramp, codes)
             if error.any():
                 alternate = temp / "alternate.mov"
-                prores_ramp(alternate, codes, sx, tags, False, encoder=("prores_videotoolbox", encoder[1]))
+                # Standard already preserves fine detail. If a block changes,
+                # avoid a second rate-controlled quantization of its texture.
+                fallback_encoder = None if encoder[1] == "2" else ("prores_videotoolbox", encoder[1])
+                prores_ramp(alternate, codes, sx, tags, False, encoder=fallback_encoder)
                 better = prores_422_error(alternate, codes) < error
                 if better.any():
                     ramp = ProResRamps(ramp, alternate, better)
