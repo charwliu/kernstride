@@ -537,21 +537,37 @@ def chroma_tiles(page, sx, sy):
         yield component[:, :, rows, :][:, :, :, cols].transpose(0, 2, 1, 3).tobytes()
 
 
-def calibration_blocks(raw, width, height, sx, sy, bounds):
+def calibration_blocks(raw, width, height, sx, sy, bounds, *, prores422=False):
     """Deduplicate bounded strips before combining neighborhoods across frames."""
     x0, y0, cols, rows = bounds
     size = width*height
     chroma = raw[size:].reshape(2, (height+sy-1)//sy, (width+sx-1)//sx)
     # Keep neighbors in coded coordinates even at a crop or strip boundary.
-    padded = np.pad(chroma, ((0, 0), (sy-1, sy-1), (sx-1, sx-1)), mode="edge")
-    windows = np.lib.stride_tricks.sliding_window_view(padded, (2*sy-1, 2*sx-1), axis=(1, 2))
+    if prores422:
+        # Group by chroma block before combining with luma. Expanding
+        # two 8x12 neighborhoods per pixel would multiply working memory.
+        right = (-chroma.shape[2]) % 8
+        padded = np.pad(chroma, ((0, 0), (0, (-height) % 8), (2, 2+right)), mode="edge")
+        windows = np.lib.stride_tricks.sliding_window_view(padded, (8, 12), axis=(1, 2))[:, ::8, ::8]
+        blocks = windows.transpose(1, 2, 0, 3, 4).reshape(-1, 192)
+        blocks, ids = np.unique(blocks, axis=0, return_inverse=True)
+        ids = ids.reshape(windows.shape[1:3])
+    else:
+        padded = np.pad(chroma, ((0, 0), (sy-1, sy-1), (sx-1, sx-1)), mode="edge")
+        windows = np.lib.stride_tricks.sliding_window_view(padded, (2*sy-1, 2*sx-1), axis=(1, 2))
     stride = max(1, 131072//cols)
     x = np.arange(x0, x0+cols)
     for start in range(y0, y0+rows, stride):
         stop = min(start+stride, y0+rows)
         y = np.arange(start, stop)[:, None]
-        nearby = windows[:, y//sy, x//sx].transpose(1, 2, 0, 3, 4)
         luma = raw[:size].reshape(height, width)[start:stop, x0:x0+cols]
+        if prores422:
+            keys = ids[y//8, x//16]*1024 + luma
+            unique, inverse = np.unique(keys.ravel(), return_inverse=True)
+            values = np.column_stack((unique % 1024, blocks[unique//1024])).astype("<u2")
+            yield values, inverse.reshape(luma.shape), (y % 8)*16 + x % 16
+            continue
+        nearby = windows[:, y//sy, x//sx].transpose(1, 2, 0, 3, 4)
         values = np.column_stack((luma.ravel(), nearby.reshape(luma.size, -1)))
         # Compare fixed-width rows as bytes. The order is immaterial.
         keys = values.view(np.dtype((np.void, values.strides[0]))).ravel()
@@ -613,7 +629,7 @@ def calibration_data(clip, count, temp, *, probe=None):
     width, height = stream["width"], stream["height"]
     geometry = display_geometry(stream)
     _, crop, _ = geometry
-    fallback = "-", 0, [None]*count, None
+    fallback = "-", 0, [None]*count, None, False
     formats = {stream["source_formats"][i] for i in sources}
     if not formats or len({f[1:] for f in formats}) != 1:
         return fallback
@@ -639,11 +655,16 @@ def calibration_data(clip, count, temp, *, probe=None):
     if len(formats) != 1 and not jpeg:
         return fallback
     sx, sy = (2, 2) if jpeg else layouts[fmt]
+    prores422 = prores and sx == 2
+    phases = 128 if prores422 else 4
     ten_bit = fmt.endswith("10le")
     dtype = "<u2" if ten_bit or prores else "u1"
     left, top, w, h = crop
     x0, y0 = math.floor(left), math.floor(top)
     cols, rows = math.ceil(left+w)-x0, math.ceil(top+h)-y0
+    # Each distinct combination reserves all of its positions, including
+    # those unused in the crop. Keep the intermediate strip offsets exact.
+    index_dtype = np.int64 if rows*cols*len(set(sources))*phases > np.iinfo(np.int32).max else np.int32
     local = geometry[0], (left-x0, top-y0, w, h), geometry[2]
     groups = {}
     for i in sorted(set(sources)):
@@ -675,11 +696,12 @@ def calibration_data(clip, count, temp, *, probe=None):
                     raw = np.minimum((raw+2) >> 2, 1023)
                 if jpeg:
                     raw = jpeg_420(raw, width, height, dx, dy)
-                plane = np.empty((rows, cols), dtype=np.int32)
+                plane = np.empty((rows, cols), dtype=index_dtype)
                 row = 0
-                for values, inverse, phase in calibration_blocks(raw, width, height, sx, sy, (x0, y0, cols, rows)):
+                strips = calibration_blocks(raw, width, height, sx, sy, (x0, y0, cols, rows), prores422=prores422)
+                for values, inverse, phase in strips:
                     blocks.append(values)
-                    plane[row:row+len(phase)] = (offset+inverse)*4+phase
+                    plane[row:row+len(phase)] = (offset+inverse)*phases+phase
                     offset += len(values)
                     row += len(phase)
                 planes[i] = plane
@@ -687,20 +709,16 @@ def calibration_data(clip, count, temp, *, probe=None):
     # Reuse swatches across strips and frames, retaining the position
     # of each luma pixel within its original chroma cell.
     colors, inverse = np.unique(np.concatenate(blocks), axis=0, return_inverse=True)
-    if prores and sx == 2:
-        # A ProRes 422 chroma DCT block spans 16 luma columns. Give
-        # each neighborhood its own block so adjacent swatches cannot
-        # change a constant color through coefficient quantization.
-        colors = colors.repeat(2, axis=0)
-        inverse = inverse*2
-    remap = (inverse.reshape(-1, 1)*4+np.arange(4)).astype(np.int32).ravel()
+    remap = inverse.ravel().astype(index_dtype)*phases
     for plane in planes.values():
         for row in range(0, rows, 64):
             part = plane[row:row+64]
-            part[:] = remap[part]
+            part[:] = remap[part//phases] + part%phases
     ramp = temp / "ramp.mp4"
-    pages = (len(colors)+1343)//1344
-    codes = np.resize(colors, (pages, 24, 56, colors.shape[1]))
+    columns = 9 if prores422 else 56
+    per_page = 24*columns
+    pages = (len(colors)+per_page-1)//per_page
+    codes = np.resize(colors, (pages, 24, columns, colors.shape[1]))
     full = color_range == "pc" or fmt.startswith("yuvj")
     tags = ["-color_range", "pc" if full else "tv"]
     tags.extend(color_tags(space, transfer, primaries, location))
@@ -708,12 +726,12 @@ def calibration_data(clip, count, temp, *, probe=None):
         ramp = temp / "ramp.mov"
         prores_ramp(ramp, codes, sx, tags, alpha is not None)
         return (ramp, pages+int(alpha is not None), [(planes[i], local) for i in sources],
-                [alpha[i] for i in sources] if alpha is not None else None)
+                [alpha[i] for i in sources] if alpha is not None else None, prores422)
     if jpeg:
         # Identical YCbCr codes in lossless AVC and JPEG do not necessarily
         # yield the same platform RGB bytes, even with constant chroma.
         mjpeg_ramp(ramp, codes, sx, sy, tags)
-        return ramp, pages, [(planes[i], local) for i in sources], None
+        return ramp, pages, [(planes[i], local) for i in sources], None, False
     params = "lossless=1:pools=1:log-level=error" + (":range=full" if full else "")
     codec = (["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", params]
              if ten_bit else ["-c:v", "libx264", "-qp", "0"])
@@ -727,7 +745,7 @@ def calibration_data(clip, count, temp, *, probe=None):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", fmt, "-s", "448x192",
                         "-framerate", "1", *tags, "-i", "-", *codec, "-g", "1", "-pix_fmt", "+"+fmt, *tags, ramp],
                        stdin=data, check=True)
-    return ramp, pages, [(planes[i], local) for i in sources], None
+    return ramp, pages, [(planes[i], local) for i in sources], None, False
 
 
 def calibrated_frames(table, planes, alpha=None):
@@ -791,6 +809,15 @@ def prores_ramp(ramp, codes, sx, tags, alpha):
     opaque = np.full((192, 448), 1023, dtype="<u2")
     with tempfile.TemporaryFile() as data:
         for page in codes:
+            if sx == 2:
+                # Nine 48-pixel swatches fit across a page. The center
+                # block is sampled, the flanking blocks supply its edges.
+                y = page[..., 0].repeat(48, 1)
+                data.write(np.pad(y, ((0, 0), (0, 16)), mode="edge").repeat(8, 0).tobytes())
+                for component in page[..., 1:].reshape(24, 9, 2, 8, 12).transpose(2, 0, 3, 1, 4):
+                    cells = np.pad(component.reshape(192, 9, 12), ((0, 0), (0, 0), (6, 6)), mode="edge")
+                    data.write(np.pad(cells.reshape(192, 216), ((0, 0), (0, 8)), mode="edge").tobytes())
+                continue
             data.write(page[..., 0].repeat(8, 0).repeat(8, 1).tobytes())
             data.writelines(chroma_tiles(page, sx, 1))
             if alpha:
@@ -827,14 +854,16 @@ def prores_srgb(clip, stream, sources, transforms):
         return display_srgb(frames(decoded), geometry, (stream["height"], stream["width"]), len(sources))
 
 
-def read_swatch_profiles(clip, times, ramp, pages, rgba=False):
+def read_swatch_profiles(clip, times, ramp, pages, rgba=False, prores422=False):
+    options = ["--prores422"] if prores422 else ["--rgba"] if rgba else []
     result = subprocess.run(["swift", Path(__file__).with_name("video_profiles.swift"), clip, ramp, str(pages),
-                             *(["--rgba"] if rgba else []), *map(str, times)],
+                             *options, *map(str, times)],
                             check=True, stdout=subprocess.PIPE, timeout=90)
     profiles = result.stdout.splitlines()
     require(len(profiles) == len(times)+pages, "missing video color profile")
     raw = b"".join(base64.b64decode(line, validate=True) for line in profiles[len(times):])
-    table = np.frombuffer(raw, np.uint8).reshape(pages, 24*56, 4, 4 if rgba else 3)
+    shape = (24*9, 128, 3) if prores422 else (24*56, 4, 4 if rgba else 3)
+    table = np.frombuffer(raw, np.uint8).reshape(pages, *shape)
     return profiles[:len(times)], table
 
 
@@ -845,8 +874,8 @@ def video_profiles(clip, times):
     stream, (sources, _, _) = probe
     require(len(sources) == len(times), "wrong color profile count")
     with tempfile.TemporaryDirectory() as temp:
-        ramp, pages, planes, alpha = calibration_data(clip, len(times), Path(temp), probe=probe)
-        profiles, table = read_swatch_profiles(clip, times, ramp, pages, rgba=alpha is not None)
+        ramp, pages, planes, alpha, prores422 = calibration_data(clip, len(times), Path(temp), probe=probe)
+        profiles, table = read_swatch_profiles(clip, times, ramp, pages, rgba=alpha is not None, prores422=prores422)
     if pages:
         if alpha is not None:
             transfer = table[-1, :1024, 0, 3]

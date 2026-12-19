@@ -331,14 +331,28 @@ def check_prores_ocr(base):
     clean = clean.repeat(8, 1).repeat(16, 2)
     y = np.where(clean, 938, np.rint(64+gray*876/255))
     for profile in range(6):
-        for bits in ((0,) if profile < 4 else (0, 8, 16)):
-            folder = base / f"prores-tint-{profile}-{bits}"
+        variants = ([(0, "flat"), (0, "horizontal"), (0, "vertical")] if profile < 4
+                    else [(bits, "flat") for bits in (0, 8, 16)])
+        for bits, pattern in variants:
+            folder = base / f"prores-tint-{profile}-{bits}-{pattern}"
             folder.mkdir()
             fmt = "yuv422p10le" if profile < 4 else "yuva444p10le" if bits else "yuv444p10le"
             with (folder / "tint.yuv").open("wb") as output:
                 for i, (cb, cr) in enumerate(((1, 0), (0, 1), (1, 1))):
                     mask = clean[i, :, ::2] if profile < 4 else clean[i]
-                    for plane in (y[i], 512+cb*mask, 512+cr*mask):
+                    luma = y[i]
+                    if pattern == "horizontal":
+                        # All eight cells share the same two codes, but
+                        # interpolation varies with the DCT block position.
+                        mask = mask*3*(1-2*(np.arange(224) % 2))
+                        cb, cr = ((1, -1), (-1, 1), (1, 1))[i]
+                    elif pattern == "vertical":
+                        luma = np.where(clean[i], 935, y[i])
+                        row, col = np.indices(mask.shape)
+                        sign = (row//(1, 4, 1)[i] + (col//8 if i < 2 else 0)) % 2
+                        mask = mask*3*(1-2*sign)
+                        cb = cr = 1
+                    for plane in (luma, 512+cb*mask, 512+cr*mask):
                         plane.astype("<u2").tofile(output)
                     if bits:
                         np.where(clean[i], (1023, 896, 512)[i], 1023).astype("<u2").tofile(output)

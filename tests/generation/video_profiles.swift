@@ -35,7 +35,8 @@ func generator(_ url: URL, composition: Bool) async throws -> AVAssetImageGenera
 let args = CommandLine.arguments
 let source = try await generator(URL(fileURLWithPath: args[1]), composition: false)
 let rgba = args.count > 4 && args[4] == "--rgba"
-for value in args.dropFirst(rgba ? 5 : 4) {
+let prores422 = args.count > 4 && args[4] == "--prores422"
+for value in args.dropFirst(rgba || prores422 ? 5 : 4) {
     guard let us = Int64(value) else { throw ProfileError.invalidTime }
     let time = CMTime(value: us, timescale: 1_000_000)
     let (image, actual) = try await source.image(at: time)
@@ -58,6 +59,17 @@ if args[2] != "-" {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         var table = Data()
         for y in stride(from: 4, to: h, by: 8) {
+            if prores422 {
+                // Each synthetic block has a guard block on either side.
+                for x in stride(from: 16, through: w-32, by: 48) {
+                    for row in y-4..<y+4 {
+                        for col in x..<x+16 {
+                            table.append(Data(bytes: bytes + 4*(row*w+col), count: 3))
+                        }
+                    }
+                }
+                continue
+            }
             for x in stride(from: 4, to: w, by: 8) {
                 // Preserve all four luma positions within a 4:2:0 cell.
                 for row in y...y+1 {
