@@ -325,6 +325,28 @@ def check_prores_ocr(base):
             "-quant_mat", "default", "-f", "mov", folder / "clip.mp4")
         check_ocr_pixels(folder, codes, "mov")
 
+    # Tint only complete white macroblocks, leaving glyph edges intact.
+    # Each sample must pass the independent OCR and PNG checks first.
+    clean = gray.reshape(3, 24, 8, 28, 16).min(axis=(2, 4)) == 255
+    clean = clean.repeat(8, 1).repeat(16, 2)
+    y = np.where(clean, 938, np.rint(64+gray*876/255))
+    for profile in range(6):
+        for bits in ((0,) if profile < 4 else (0, 8, 16)):
+            folder = base / f"prores-tint-{profile}-{bits}"
+            folder.mkdir()
+            fmt = "yuv422p10le" if profile < 4 else "yuva444p10le" if bits else "yuv444p10le"
+            with (folder / "tint.yuv").open("wb") as output:
+                for i, (cb, cr) in enumerate(((1, 0), (0, 1), (1, 1))):
+                    mask = clean[i, :, ::2] if profile < 4 else clean[i]
+                    for plane in (y[i], 512+cb*mask, 512+cr*mask):
+                        plane.astype("<u2").tofile(output)
+                    if bits:
+                        np.where(clean[i], (1023, 896, 512)[i], 1023).astype("<u2").tofile(output)
+            run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-s", "448x192", "-pix_fmt", fmt,
+                "-framerate", "1", "-i", folder / "tint.yuv", "-c:v", "prores_ks", "-profile:v", str(profile),
+                "-alpha_bits", str(bits), "-qscale:v", "1", "-quant_mat", "default", "-f", "mov", folder / "clip.mp4")
+            check_ocr_pixels(folder, codes, "mov")
+
     for profile in (4, 5):
         for bits in (8, 16):
             folder = base / f"prores-{profile}-{bits}"

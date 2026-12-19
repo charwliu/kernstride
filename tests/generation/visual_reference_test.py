@@ -978,46 +978,75 @@ class VisualReferenceTests(unittest.TestCase):
                 np.testing.assert_array_equal(plane[y-sy+1:y+sy, x-sx+1:x+sx], expected)
                 self.assertEqual(np.count_nonzero(plane), 64//(sx*sy))
 
-    def test_prores_gray_and_alpha_use_independent_high_precision_codes(self):
-        table = np.zeros((2, 1024, 4), dtype=np.uint8)
-        table[0, 932, :3] = 253
-        table[0, 1023, :3] = 255
-        table[1, [896, 900, 1023], 3] = [224, 225, 255]
-        raw = np.array([[[3728, 3728, 4095]], [[2048, 2047, 2048]],
-                        [[2048]*3], [[3587, 3600, 4095]]], dtype="<u2")
-        mask, gray, alpha = audit.prores_planes(raw, "yuva444p12le", table)
-        np.testing.assert_array_equal(mask, [[True, False, True]])
-        np.testing.assert_array_equal(gray, [[253]*3, [255]*3])
-        np.testing.assert_array_equal(alpha, [[224, 225, 255]])
-        self.assertIsNone(audit.prores_planes(raw[:3], "yuv444p12le", table[:1])[2])
+    def test_prores_gray_color_and_alpha_use_independent_high_precision_codes(self):
+        fmt = ("yuva444p12le", "tv", "bt709", "bt709", "bt709", "left")
+        stream = dict(codec_name="prores", width=3, height=1, source_formats={2: fmt})
+        raw = np.array([[3728, 3752, 4095], [2048, 2052, 2048],
+                        [2048, 2044, 2048], [3587, 3600, 4095]], dtype="<u2")
+        probe = stream, ([2, 2], [0, 1], 2)
+        with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(raw.tobytes())),
+              patch.object(audit, "prores_ramp") as encode):
+            _, pages, planes, alpha = audit.calibration_data(None, 2, Path("."), probe=probe)
+            self.assertEqual(pages, 2)
+            self.assertIs(planes[0][0], planes[1][0])
+            self.assertIs(alpha[0], alpha[1])
+            np.testing.assert_array_equal(alpha[0], [[896, 900, 1023]])
+            codes = encode.call_args.args[1].reshape(-1, 3)
+            np.testing.assert_array_equal(codes[planes[0][0][0]//4],
+                                          [[932, 512, 512], [938, 513, 511], [1023, 512, 512]])
 
     def test_prores_422_preserves_colored_neighbors_and_phase(self):
-        stream = dict(codec_name="prores")
-        geometry = (4, 1), (0, 0, 4, 1), (1, 0, 0, 1)
-        colors = np.full((2, 7), 512, dtype="<u2")
-        colors[:, 0] = 938
-        colors[1, -1] = 513
-        planes = [(np.array([[0, 1, 4, 5]]), geometry)]
-        gray = np.zeros((1, 1344, 4, 4), dtype=np.uint8)
-        gray[0, 938, :, :3] = 254
-        mixed = np.full((1, 1344, 4, 3), 255, dtype=np.uint8)
-        mixed[0, 1, 1] = [252, 253, 254]
-        with (patch.object(audit, "probe_data", return_value=(stream, ([2], [0], 1))),
-              patch.object(audit, "prores_ramp", return_value=("gray", 1, "yuv422p10le")),
-              patch.object(audit, "calibration_data", return_value=("mixed", 1, planes, colors)),
-              patch.object(audit, "read_swatch_profiles", side_effect=[([b"icc"], gray), ([], mixed)])):
-            rgb = audit.video_profiles(None, [0])[0][1]
-            np.testing.assert_array_equal(rgb[0], [[254]*3, [254]*3, [255]*3, [252, 253, 254]])
+        fmt = ("yuv422p10le", "tv", None, None, None, None)
+        stream = dict(codec_name="prores", width=4, height=1, source_formats={2: fmt})
+        raw = np.array([938]*4+[512, 513, 512, 512], dtype="<u2")
+        with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(raw.tobytes())),
+              patch.object(audit, "prores_ramp") as encode):
+            _, pages, planes, alpha = audit.calibration_data(None, 1, Path("."), probe=(stream, ([2], [0], 1)))
+            self.assertEqual(pages, 1)
+            self.assertIsNone(alpha)
+            indexes = planes[0][0][0]
+            np.testing.assert_array_equal(indexes % 8, [0, 1, 0, 1])
+            codes = encode.call_args.args[1].reshape(-1, 7)
+            np.testing.assert_array_equal(codes[::2], codes[1::2])
+            np.testing.assert_array_equal(codes[indexes[::2]//4, 1:4], [[512, 512, 513], [512, 513, 513]])
+
+    def test_prores_422_page_boundary_does_not_split_chroma_blocks(self):
+        fmt = ("yuv422p10le", "tv", None, None, None, None)
+        stream = dict(codec_name="prores", width=34, height=40, source_formats={0: fmt})
+        y = np.minimum(np.arange(680), 672).repeat(2)
+        raw = np.concatenate([y, np.full(680, 513), np.full(680, 512)]).astype("<u2")
+        with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(raw.tobytes())),
+              patch.object(audit, "prores_ramp") as encode):
+            _, pages, planes, _ = audit.calibration_data(None, 1, Path("."), probe=(stream, ([0], [0], 1)))
+            self.assertEqual(pages, 2)
+            codes = encode.call_args.args[1].reshape(-1, 7)
+            indexes = planes[0][0].ravel()
+            np.testing.assert_array_equal(codes[indexes//4, 0], y)
+            np.testing.assert_array_equal(indexes[-2:], [1344*4, 1344*4+1])
 
     def test_prores_calibration_only_considers_selected_sources(self):
         fmt = ("yuva444p12le", "tv", "bt709", "bt709", "bt709", "left")
-        stream = dict(source_formats={2: fmt, 3: ("yuv444p12le", *fmt[1:])})
-        with patch.object(audit.subprocess, "run") as run:
-            self.assertIsNone(audit.prores_ramp(stream, [2, 3], Path(".")))
+        stream = dict(codec_name="prores", width=1, height=1, source_formats={2: fmt, 3: ("yuv444p12le", *fmt[1:])})
+        with (patch.object(audit, "decode_sources", side_effect=lambda *a, stdout: stdout.write(bytes(8))),
+              patch.object(audit.subprocess, "run") as run):
+            root = Path(".")
+            self.assertEqual(audit.calibration(None, 2, root, probe=(stream, ([2, 3], [], 0)))[1], 0)
             run.assert_not_called()
-            _, pages, layout = audit.prores_ramp(stream, [2, 2], Path("."))
-            self.assertEqual((pages, layout), (2, fmt[0]))
+            _, pages, _ = audit.calibration(None, 2, root, probe=(stream, ([2, 2], [], 0)))
+            self.assertEqual(pages, 2)
             self.assertEqual(run.call_args.args[0].count("bt709"), 6)
+
+    def test_prores_alpha_uses_last_page_after_color_lookup(self):
+        geometry = (2, 1), (0, 0, 2, 1), (1, 0, 0, 1)
+        planes = [(np.array([[0, 1344*4]]), geometry)]
+        table = np.zeros((3, 1344, 4, 4), dtype=np.uint8)
+        table[1, 0, 0, :3] = [255, 0, 128]
+        table[2, [896, 1023], 0, 3] = [224, 255]
+        with (patch.object(audit, "probe_data", return_value=({}, ([0], [0], 1))),
+              patch.object(audit, "calibration_data", return_value=("ramp", 3, planes, [np.array([[896, 1023]])])),
+              patch.object(audit, "read_swatch_profiles", return_value=([], table))):
+            rgb = audit.video_profiles(None, [0])[0][1]
+            np.testing.assert_array_equal(rgb[0], [[31]*3, [255, 0, 128]])
 
     def test_prores_transforms_source_rgb_before_white_compositing(self):
         from PIL import Image, ImageCms
