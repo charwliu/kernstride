@@ -373,7 +373,7 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
                     if (const auto* projection = std::get_if<ks::S>(&parameters.data)) {
                         const auto projected = engine::json::parse(*projection);
                         ks::check(bool(projected), "Invalid Foundation schema projection");
-                        ks::FoundationSchema(*projected, true).check_original_source(inlined, encoded.string());
+                        ks::FoundationSchema(*projected, true).check_original_source(*projected, inlined, encoded.string());
                     }
                     fields.erase(original);
                 }

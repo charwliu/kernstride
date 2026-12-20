@@ -61,6 +61,7 @@ class FoundationSchema {
     std::string_view definitions_key = "$defs";
     bool sdk_encoded;
     using Path = std::vector<S>;
+    using BoundPaths = std::set<Path>;
     std::set<S> active;
     std::map<S, Path> inferred_paths;
     size_t expanded = 0;
@@ -146,9 +147,68 @@ class FoundationSchema {
         check(inserted || it->second == path, "Colliding Foundation schema paths require an inline tool schema");
     }
 
-    Json expand(const Json& node, size_t depth, Path& path) {
+    static void normalize_assertions(Object& schema) {
+        auto normalize_child = [](Json& value) {
+            normalize_assertions(std::get<Object>(value.data));
+        };
+        if (auto properties = schema.find("properties"); properties != schema.end()) {
+            for (auto& [name, child] : std::get<Object>(properties->second.data)) normalize_child(child);
+        }
+        for (const auto* key : {"items", "additionalProperties"}) {
+            if (auto child = schema.find(key); child != schema.end() && std::holds_alternative<Object>(child->second.data)) {
+                normalize_child(child->second);
+            }
+        }
+        if (auto branches = schema.find("anyOf"); branches != schema.end()) {
+            for (auto& branch : std::get<Json::Array>(branches->second.data)) normalize_child(branch);
+        }
+        auto sort_strings = [&](const char* key) {
+            const auto entry = schema.find(key);
+            if (entry == schema.end()) return;
+            auto* values = std::get_if<Json::Array>(&entry->second.data);
+            if (values && std::ranges::all_of(*values, [](const Json& value) {
+                    return std::holds_alternative<S>(value.data);
+                })) {
+                std::ranges::sort(*values, {}, [](const Json& value) -> const S& { return value.string(); });
+            }
+        };
+        sort_strings("required");
+        sort_strings("type");
+        sort_strings("enum");
+        if (auto type = schema.find("type"); type != schema.end()) {
+            if (const auto* types = std::get_if<Json::Array>(&type->second.data); types && types->size() == 1) {
+                auto only = types->front();
+                type->second = std::move(only);
+            }
+            // The SDK may omit the string type when a literal already implies it.
+            const auto literal = schema.find("const"), enumeration = schema.find("enum");
+            const auto* values = enumeration == schema.end() ? nullptr : std::get_if<Json::Array>(&enumeration->second.data);
+            if (const auto* name = std::get_if<S>(&type->second.data); name && *name == "string" &&
+                ((literal != schema.end() && std::holds_alternative<S>(literal->second.data)) ||
+                 (values && !values->empty() && std::ranges::all_of(*values, [](const Json& value) {
+                     return std::holds_alternative<S>(value.data);
+                 })))) {
+                schema.erase(type);
+            }
+        }
+        if (auto names = schema.find("required"); names != schema.end()) {
+            if (const auto* fields = std::get_if<Json::Array>(&names->second.data); fields && fields->empty()) {
+                schema.erase(names);
+            }
+        }
+        if (auto properties = schema.find("properties"); properties != schema.end() && properties->second.object().empty()) {
+            schema.erase(properties);
+        }
+        if (auto extra = schema.find("additionalProperties"); extra != schema.end()) {
+            const auto* allowed = std::get_if<bool>(&extra->second.data);
+            if (allowed && *allowed) schema.erase(extra);
+        }
+    }
+
+    Json expand(const Json& node, size_t depth, Path& path, const BoundPaths* bound = nullptr) {
         check(depth <= 64 && ++expanded <= 16384, "Foundation schema expansion limit");
         Object output;
+        if (bound && bound->contains(path)) return Json(std::move(output));
         const auto& source = node.object();
         // Inspect each schema node before a reference sibling can replace its metadata.
         // Literal data such as enum and const never goes through this traversal.
@@ -156,14 +216,15 @@ class FoundationSchema {
               "Foundation tool projection requires the original inline schema");
         if (auto ref = source.find("$ref"); ref != source.end()) {
             const auto& [name, definition] = target(ref->second.string());
-            check_origin(name, path);
+            if (!bound) check_origin(name, path);
             check(active.insert(name).second, "Recursive Foundation schema definition");
-            auto resolved = expand(definition, depth + 1, path);
+            auto resolved = expand(definition, depth + 1, path, bound);
             output = std::move(std::get<Object>(resolved.data));
             active.erase(name);
         }
         for (const auto& [key, input] : source) {
             if (key == "$ref" || key == "x-order" || (depth == 0 && key == definitions_key)) continue;
+            if (bound && (key == "title" || key == "description" || key == "default" || key == "examples")) continue;
             charge(key.size() + 4);
             Json value;
             if (key == "properties") {
@@ -172,21 +233,21 @@ class FoundationSchema {
                 for (const auto& [name, schema] : input.object()) {
                     charge(name.size() + 4);
                     path.push_back(name);
-                    fields.emplace(name, expand(schema, depth + 1, path));
+                    fields.emplace(name, expand(schema, depth + 1, path, bound));
                     path.pop_back();
                 }
                 path.pop_back();
                 value = Json(std::move(fields));
             } else if (key == "items" || (key == "additionalProperties" && std::holds_alternative<Object>(input.data))) {
                 path.push_back(key);
-                value = expand(input, depth + 1, path);
+                value = expand(input, depth + 1, path, bound);
                 path.pop_back();
             } else if (key == "anyOf") {
                 Json::Array branches;
                 path.push_back(key);
                 for (const auto& branch : input.array()) {
                     path.push_back(std::to_string(branches.size()));
-                    branches.push_back(expand(branch, depth + 1, path));
+                    branches.push_back(expand(branch, depth + 1, path, bound));
                     path.pop_back();
                 }
                 path.pop_back();
@@ -248,14 +309,14 @@ class FoundationSchema {
 
     // Match schema positions before flattening references or synthetic one-branch unions.
     void check_source(const Object& node, const Json* original, std::string_view original_bytes,
-                      bool root_scope, size_t depth) {
+                      Path& path, BoundPaths& bound, size_t depth) {
         check(depth <= 64 && ++expanded <= 16384, "Foundation schema expansion limit");
         const auto marker = foundation_source_marker(node);
         if (marker) {
             constexpr auto mismatch = "Original inline schema does not match Foundation projection";
             check(original && std::holds_alternative<Object>(original->data), mismatch);
             const auto identity = std::string_view(node.at("title").string()).substr(foundation_projection_prefix.size(), 64);
-            if (root_scope) {
+            if (path.empty()) {
                 check(identity == foundation_schema_digest(original_bytes), mismatch);
             } else {
                 auto canonical = engine::json::dump(*original);
@@ -267,36 +328,43 @@ class FoundationSchema {
                     check(*marker == digest, mismatch);
                 }
             }
+            bound.insert(path);
         }
         if (const auto ref = node.find("$ref"); ref != node.end()) {
             const auto& [name, definition] = target(ref->second.string());
             check(active.insert(name).second, "Recursive Foundation schema definition");
-            check_source(definition.object(), original, original_bytes, root_scope, depth + 1);
+            check_source(definition.object(), original, original_bytes, path, bound, depth + 1);
             active.erase(name);
         }
         if (marker) return; // The verified source covers the projection's synthetic wrapper.
         auto field = [](const Json* owner, std::string_view key) -> const Json* {
             return owner && std::holds_alternative<Object>(owner->data) ? owner->find(key) : nullptr;
         };
-        auto verify = [&](const Json& child, const Json* source) {
-            check_source(child.object(), source, original_bytes, false, depth + 1);
+        auto verify = [&](S key, const Json& child, const Json* source) {
+            path.push_back(std::move(key));
+            check_source(child.object(), source, original_bytes, path, bound, depth + 1);
+            path.pop_back();
         };
         if (const auto properties = node.find("properties"); properties != node.end()) {
             const auto* originals = field(original, "properties");
-            for (const auto& [name, schema] : properties->second.object()) verify(schema, field(originals, name));
+            path.emplace_back("properties");
+            for (const auto& [name, schema] : properties->second.object()) verify(name, schema, field(originals, name));
+            path.pop_back();
         }
         for (const auto* key : {"items", "additionalProperties"}) {
             if (const auto child = node.find(key); child != node.end() && std::holds_alternative<Object>(child->second.data)) {
-                verify(child->second, field(original, key));
+                verify(key, child->second, field(original, key));
             }
         }
         if (const auto alternatives = node.find("anyOf"); alternatives != node.end()) {
             const auto* source = field(original, "anyOf");
             const auto* originals = source ? std::get_if<Json::Array>(&source->data) : nullptr;
             const auto& branches = alternatives->second.array();
+            path.emplace_back("anyOf");
             for (size_t i = 0; i < branches.size(); ++i) {
-                verify(branches[i], originals && i < originals->size() ? &(*originals)[i] : nullptr);
+                verify(std::to_string(i), branches[i], originals && i < originals->size() ? &(*originals)[i] : nullptr);
             }
+            path.pop_back();
         }
     }
 
@@ -315,8 +383,18 @@ public:
         check(!root_uses_field(schema.object(), host_key, path, 0, visited), "Tool schema collision");
     }
 
-    void check_original_source(const Json& source, std::string_view original_bytes) {
-        check_source(root, &source, original_bytes, true, 0);
+    void check_original_source(const Json& projection, const Json& source, std::string_view original_bytes) {
+        Path path;
+        BoundPaths bound;
+        check_source(root, &source, original_bytes, path, bound, 0);
+        if (bound.empty() || bound.contains(Path{})) return;
+        auto expected = FoundationSchema(projection, true).expand(projection, 0, path, &bound);
+        auto supplied = FoundationSchema(source, false).expand(source, 0, path, &bound);
+        auto& sdk_shape = std::get<Object>(expected.data);
+        if (sdk_shape.contains("anyOf")) sdk_shape.try_emplace("type", Json(S("object")));
+        normalize_assertions(sdk_shape);
+        normalize_assertions(std::get<Object>(supplied.data));
+        check(same_json_value(expected, supplied), "Original inline schema does not match Foundation projection");
     }
 
     Json inline_schema(const Json& schema, const char* host_key) {

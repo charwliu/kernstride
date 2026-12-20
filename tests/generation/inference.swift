@@ -683,6 +683,45 @@ func composedFoundationSchemas() throws {
         }
     }
 
+    func verifyComposition(_ projection: Object, _ matching: Object, _ changed: [Object]) throws {
+        var schema = projection
+        schema["$defs"] = definitions
+        _ = try encode(schema,original:JSONSerialization.data(withJSONObject:matching))
+        for different in changed {
+            do {
+                _ = try encode(schema,original:JSONSerialization.data(withJSONObject:different))
+                throw InferenceError("Composition accepted mismatched unmarked constraints",code:500)
+            } catch let error as InferenceError where error.code == 400 {
+                guard error.description == "Original inline schema does not match Foundation projection" else { throw error }
+            }
+        }
+    }
+    let mode: Object = ["type":"string","enum":["fresh","steady"]]
+    var equivalentMode: Object = ["enum":["steady","fresh"],"description":"Business mode"]
+    var open = object(["x":exact,"mode":mode],required:["x","mode"])
+    open["additionalProperties"] = true
+    try verifyComposition(object(["x":marked,"mode":mode],required:["x","mode"]),
+                          object(["x":exact,"mode":equivalentMode],required:["mode","x"]),
+                          [object(["x":exact,"mode":mode],required:["x"]),open,
+                           object(["x":exact,"mode":["type":"string","enum":["stale"]]],required:["x","mode"]),
+                           object(["x":exact,"mode":["type":"integer"]],required:["x","mode"]),
+                           object(["x":exact],required:["x"]),
+                           object(["x":exact,"mode":mode,"extra":["type":"string"]],required:["x","mode"])])
+    let bounded: Object = ["type":"number","minimum":0,"maximum":1.25]
+    try verifyComposition(object(["x":marked,"n":bounded]),object(["x":exact,"n":bounded]),
+                          [object(["x":exact,"n":["type":"number","minimum":-1,"maximum":2]])])
+    func array(_ items: Object, _ low: Int, _ high: Int) -> Object {
+        object(["x":["type":"array","items":items,"minItems":low,"maxItems":high]])
+    }
+    try verifyComposition(array(marked,1,2),array(exact,1,2),[array(exact,0,2),array(exact,1,3)])
+    func alternative(_ branch: Object, _ other: Object) -> Object {
+        object(["x":["title":"Choice","anyOf":[branch,other]]])
+    }
+    equivalentMode["type"] = "string"
+    try verifyComposition(alternative(marked,mode),alternative(exact,equivalentMode),
+                          [alternative(exact,["type":"string","const":"stale"]),
+                           object(["x":["anyOf":[exact,mode,["type":"null"]]]])])
+
     var ordinary = object(["x":["type":"integer"]])
     ordinary["title"] = "KernstrideToolSchemaRequiresInline"
     guard try encode(ordinary)["title"] as? String == ordinary["title"] as? String else {
