@@ -14,7 +14,6 @@ public struct KernstrideLanguageModel: LanguageModel {
     public let namedTools: Bool
     public let runtime: KernstrideRuntime
     public let ledger: KernstrideToolLedger?
-    let toolHistory = ToolHistory()
     fileprivate let inlineToolSchemas: [String: Data]
     fileprivate var ledgerToolNames: Set<String>?
     /// Build an SDK-compatible projection with unique definition names.
@@ -142,6 +141,8 @@ public struct KernstrideExecutor: LanguageModelExecutor {
     public typealias Configuration = UUID
     private typealias Object = [String: Any]
     private let session: UUID
+    // Foundation creates one executor per session, even when the model is shared.
+    let toolHistory = ToolHistory()
     public init(configuration: UUID) throws { session = configuration }
 
     private static func text(_ segment: Transcript.Segment) throws -> String {
@@ -224,7 +225,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         return (input, historyIDs)
     }
 
-    static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws
+    func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws
         -> (body: ChatRequest, historyIDs: Set<String>) {
         guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
         if model.ledger != nil, !request.enabledToolDefinitions.isEmpty {
@@ -233,9 +234,9 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 throw InferenceError("Ledger tools require a session created with makeSession")
             }
         }
-        let (input, historyIDs) = try await renderHistory(request.transcript,ledger:model.ledger,toolHistory:model.toolHistory)
+        let (input, historyIDs) = try await Self.renderHistory(request.transcript,ledger:model.ledger,toolHistory:toolHistory)
         let tools = try request.enabledToolDefinitions.map { definition in
-            try tool(definition,originalSchema:model.inlineToolSchemas[definition.name])
+            try Self.tool(definition,originalSchema:model.inlineToolSchemas[definition.name])
         }
         let options = request.generationOptions
         var body = ChatRequest(input:input)
@@ -265,7 +266,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
 
     public func respond(to request: LanguageModelExecutorGenerationRequest, model: Model,
                         streamingInto channel: LanguageModelExecutorGenerationChannel) async throws {
-        let history = model.ledger == nil ? model.toolHistory : nil
+        let history = model.ledger == nil ? toolHistory : nil
         let id = await history?.beginRequest()
         do {
             let retained = try await stream(request, model:model, channel:channel)
@@ -283,7 +284,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         let entry = request.id.uuidString
         var seen = Set<String>()
         var group = [PendingToolCall]()
-        let (body, historyIDs) = try await Self.render(request, model:model)
+        let (body, historyIDs) = try await render(request, model:model)
         for try await bytes in model.runtime.events(.chat(body), session: session.uuidString) {
             try Task.checkCancellation()
             guard let event = try JSONSerialization.jsonObject(with: bytes) as? Object else {
@@ -315,7 +316,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                         payloads.append(try await ledger.authorize(callID:call.id,name:call.name,arguments:call.arguments))
                     }
                 } else {
-                    try await model.toolHistory.remember(group)
+                    try await toolHistory.remember(group)
                     payloads = group.map(\.arguments)
                 }
                 for (call, payload) in zip(group,payloads) {

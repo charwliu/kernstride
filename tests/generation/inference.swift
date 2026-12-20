@@ -1400,7 +1400,8 @@ func ledgerSessionRegistration(_ runtime: KernstrideRuntime) async throws {
         id:UUID(),transcript:Transcript(),enabledTools:[.init(tool:tool)],
         generationOptions:.init(),contextOptions:.init(),metadata:[:])
     do {
-        _ = try await KernstrideExecutor.render(request,model:model)
+        let executor = try KernstrideExecutor(configuration:model.executorConfiguration)
+        _ = try await executor.render(request,model:model)
         throw InferenceError("Unbound ledger model accepted a definition",code:500)
     } catch let error as InferenceError where error.code == 400 {
         guard error.description.contains("makeSession") else { throw error }
@@ -1408,12 +1409,79 @@ func ledgerSessionRegistration(_ runtime: KernstrideRuntime) async throws {
 }
 
 @available(macOS 27.2, *)
+func exactLedgerBinding() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:directory) }
+    let session = UUID(), request = UUID(), name = "read", callID = "call_binding"
+    let target = "resource/é", otherTarget = "resource/e\u{301}"
+    let scope = "scope/é", otherScope = "scope/e\u{301}"
+    let ledger = try KernstrideToolLedger(session:session,directory:directory,targets:[name:target])
+    let schema = try KernstrideLanguageModel.foundationToolSchema(
+        fromInlineJSON:Data(#"{"type":"object","additionalProperties":false}"#.utf8))
+    func rejects(_ reason: String, _ operation: () async throws -> Void) async throws {
+        do {
+            try await operation()
+            throw InferenceError("Accepted a different ledger binding",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == reason else { throw error }
+        }
+    }
+
+    try await ledger.start(request:request,scope:scope)
+    let payload = try await ledger.authorize(callID:callID,name:name,arguments:"{}")
+    let generated = try GeneratedContent(json:payload)
+    try await rejects("Tool target mismatch") {
+        _ = try KernstrideTool(name:name,target:otherTarget,description:"Read",schema:schema,ledger:ledger) { _ in "unexpected" }
+    }
+    try await rejects("Invalid tool credential") {
+        _ = try await ledger.dispatch(name:name,target:otherTarget,arguments:payload) { _ in "unexpected" }
+    }
+
+    let fields = try KernstrideToolLedger.arguments(Data(payload.utf8))
+    guard let key = fields[KernstrideToolLedger.field] as? String else { throw InferenceError("Missing test credential") }
+    let path = directory.appendingPathComponent(session.uuidString).appendingPathComponent(key + ".json")
+    let original = try Data(contentsOf:path)
+    let record = try KernstrideToolLedger.arguments(original)
+    guard let binding = record["invocation"] as? [String:Any] else { throw InferenceError("Missing test binding") }
+    for (field, replacement) in [("scope",otherScope),("target",otherTarget)] {
+        var changed = record
+        changed["invocation"] = binding.merging([field:replacement]) { _, replacement in replacement }
+        try JSONSerialization.data(withJSONObject:changed).write(to:path,options:.atomic)
+        try await rejects("Changed tool binding") {
+            _ = try await ledger.dispatch(name:name,target:target,arguments:payload) { _ in "unexpected" }
+        }
+    }
+    try original.write(to:path,options:.atomic)
+    guard try await ledger.dispatch(name:name,target:target,arguments:payload,operation:{ _ in "receipt" }) == "receipt"
+    else { throw InferenceError("Original tool binding failed to dispatch") }
+    try await ledger.finish(request:request)
+
+    for (registeredTarget, requestedScope) in [(otherTarget,scope),(target,otherScope)] {
+        let reopened = try KernstrideToolLedger(session:session,directory:directory,targets:[name:registeredTarget])
+        try await rejects("Tool request binding conflict") { try await reopened.start(request:request,scope:requestedScope) }
+    }
+    let other = try KernstrideToolLedger(session:session,directory:directory,targets:[name:otherTarget])
+    try await rejects("Tool binding mismatch") {
+        _ = try await other.historyCall(name:name,callID:callID,generated:generated.jsonString)
+    }
+    try await ledger.start(request:request,scope:scope)
+    try await rejects("Invalid tool credential") {
+        _ = try await ledger.resume(callID:callID,target:otherTarget) { _ in "unexpected" }
+    }
+    guard try await ledger.resume(callID:callID,target:target,operation:{ _ in "unexpected" }) == "receipt",
+          try await ledger.historyCall(name:name,callID:callID,generated:generated.jsonString).result == "receipt"
+    else { throw InferenceError("Exact ledger binding failed to recover") }
+    try await ledger.finish(request:request)
+}
+
+@available(macOS 27.2, *)
 func historyCleanupAtTerminal(_ runtime: KernstrideRuntime) async throws {
     let model = try KernstrideLanguageModel(runtime:runtime,inlineToolSchemas:["invalid":Data([0xff])])
     let executor = try KernstrideExecutor(configuration:model.executorConfiguration)
+    let otherSession = try KernstrideExecutor(configuration:model.executorConfiguration)
     let exact = #"{"count":42.0}"#
     let framework = try GeneratedContent(json:exact).jsonString
-    try await model.toolHistory.remember([.init(id:"exact",name:"read",arguments:exact)])
+    try await executor.toolHistory.remember([.init(id:"exact",name:"read",arguments:exact)])
     let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:
         Data(#"{"type":"object","properties":{},"additionalProperties":false}"#.utf8))
     let malformed = Transcript.ToolDefinition(name:"invalid",description:"Invalid inline schema",parameters:schema)
@@ -1423,16 +1491,16 @@ func historyCleanupAtTerminal(_ runtime: KernstrideRuntime) async throws {
               generationOptions:.init(maximumResponseTokens:max),contextOptions:.init(),metadata:[:])
     }
     func retained() async throws {
-        let replay = try await model.toolHistory.replay(id:"exact",name:"read",arguments:framework)
+        let replay = try await executor.toolHistory.replay(id:"exact",name:"read",arguments:framework)
         guard replay.utf8.elementsEqual(exact.utf8) else { throw InferenceError("Lost exact tool history") }
     }
-    func respond(_ limit: Int) async throws {
+    func respond(_ limit: Int, with session: KernstrideExecutor) async throws {
         let channel = LanguageModelExecutorGenerationChannel()
         let reader = Task {
             for try await _ in channel {}
         }
         defer { reader.cancel() }
-        try await executor.respond(to:request(limit),model:model,streamingInto:channel)
+        try await session.respond(to:request(limit),model:model,streamingInto:channel)
     }
     do {
         try await executor.respond(to:request(8,[malformed]),model:model,streamingInto:.init())
@@ -1451,10 +1519,16 @@ func historyCleanupAtTerminal(_ runtime: KernstrideRuntime) async throws {
     } catch is CancellationError {}
     try await retained()
 
-    try await respond(1)
+    try await respond(1,with:executor)
     try await retained()
-    try await respond(48)
-    let pruned = try await model.toolHistory.replay(id:"exact",name:"read",arguments:#"{"count":1}"#)
+    try await respond(48,with:otherSession)
+    try await retained()
+    do {
+        _ = try await executor.toolHistory.replay(id:"exact",name:"read",arguments:#"{"count":1}"#)
+        throw InferenceError("Another session cleared tool history validation",code:500)
+    } catch let error as InferenceError where error.description == "Modified tool history arguments" {}
+    try await respond(48,with:executor)
+    let pruned = try await executor.toolHistory.replay(id:"exact",name:"read",arguments:#"{"count":1}"#)
     guard pruned == #"{"count":1}"# else { throw InferenceError("Obsolete history survived completion") }
 }
 
@@ -1503,6 +1577,7 @@ struct LocalInferenceAudit {
         try rootFoundationMaps()
         try composedFoundationSchemas()
         try await ordinaryToolCredentialName()
+        try await exactLedgerBinding()
         try toolResultRequestBodyLimit()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),

@@ -16,6 +16,12 @@ public actor KernstrideToolLedger {
         public let target: String
         public let scope: String
         public let session: UUID
+
+        public static func == (lhs: Invocation, rhs: Invocation) -> Bool {
+            lhs.request == rhs.request && lhs.session == rhs.session && lhs.arguments == rhs.arguments &&
+                lhs.callID.utf8.elementsEqual(rhs.callID.utf8) && lhs.name.utf8.elementsEqual(rhs.name.utf8) &&
+                lhs.target.utf8.elementsEqual(rhs.target.utf8) && lhs.scope.utf8.elementsEqual(rhs.scope.utf8)
+        }
     }
     private struct Record: Codable {
         let invocation: Invocation
@@ -26,13 +32,16 @@ public actor KernstrideToolLedger {
         var nativeArguments: Bool? = nil
     }
     private let root: URL
-    fileprivate nonisolated let targets: [String:String]
+    private nonisolated let targets: [Data:String]
     public nonisolated let session: UUID
     private var active: (UUID,String)?
     private var calls = [UUID:Record]()
     private var running = Set<UUID>()
     public enum Resolution: Sendable {
         case completed(String), notExecuted, retryWithSameIdempotencyKey, unknown
+    }
+    fileprivate nonisolated func registeredTarget(for name: String) -> String? {
+        targets[Data(name.utf8)]
     }
     private func acquire(_ file: URL) throws -> Int32? {
         let fd = open(file.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -100,7 +109,7 @@ public actor KernstrideToolLedger {
     }
     private func restore(_ request: UUID, _ scope: String) throws -> [UUID:Record] {
         var records = [UUID:Record]()
-        var seen = Set<String>()
+        var seen = Set<Data>()
         for file in try FileManager.default.contentsOfDirectory(at:root, includingPropertiesForKeys:nil)
             where file.pathExtension == "json" {
             guard let id = UUID(uuidString:file.deletingPathExtension().lastPathComponent) else {
@@ -120,8 +129,9 @@ public actor KernstrideToolLedger {
             }
             if binding.invocation.request != request { continue }
             let entry = try load(id,data:bytes)
-            guard entry.invocation.scope == scope, targets[entry.invocation.name] == entry.invocation.target,
-                  seen.insert(entry.invocation.callID).inserted else {
+            guard entry.invocation.scope.utf8.elementsEqual(scope.utf8),
+                  registeredTarget(for:entry.invocation.name)?.utf8.elementsEqual(entry.invocation.target.utf8) == true,
+                  seen.insert(Data(entry.invocation.callID.utf8)).inserted else {
                 throw InferenceError("Tool request binding conflict")
             }
             records[id] = entry
@@ -139,7 +149,7 @@ public actor KernstrideToolLedger {
         guard targets.allSatisfy({ !$0.key.isEmpty && !$0.value.isEmpty && !$0.value.utf8.contains(0) }) else {
             throw InferenceError("Invalid tool target")
         }
-        self.targets = targets
+        self.targets = Dictionary(uniqueKeysWithValues:targets.map { (Data($0.key.utf8), $0.value) })
         self.session = session
         root = directory.appendingPathComponent(session.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
@@ -177,7 +187,7 @@ public actor KernstrideToolLedger {
         let id = UUID()
         let payload = try Self.payload(Data(arguments.utf8),credential:id.uuidString)
         let replay = try ToolHistory.arguments(arguments)
-        guard let target = targets[name] else { throw InferenceError("Unbound tool target") }
+        guard let target = registeredTarget(for:name) else { throw InferenceError("Unbound tool target") }
         guard !callID.isEmpty else { throw InferenceError("Missing tool call ID") }
         let waiter = UUID()
         running.insert(waiter)
@@ -185,7 +195,7 @@ public actor KernstrideToolLedger {
         let lock = try await locked(nil)
         defer { close(lock) }
         calls = try restore(request, scope)
-        let prior = calls.values.first(where: { $0.invocation.callID == callID })
+        let prior = calls.values.first(where: { $0.invocation.callID.utf8.elementsEqual(callID.utf8) })
         var canonical = Data(replay.utf8)
         if let prior, prior.nativeArguments != true {
             canonical = try JSONSerialization.data(withJSONObject:Self.arguments(canonical),options:.sortedKeys)
@@ -211,7 +221,8 @@ public actor KernstrideToolLedger {
         }
         let record = try load(id)
         let invocation = record.invocation
-        guard invocation.name.utf8.elementsEqual(name.utf8), invocation.target == targets[name],
+        guard invocation.name.utf8.elementsEqual(name.utf8),
+              registeredTarget(for:name)?.utf8.elementsEqual(invocation.target.utf8) == true,
               callID.map({ invocation.callID.utf8.elementsEqual($0.utf8) }) ?? true
         else { throw InferenceError("Tool binding mismatch") }
         let payload = try Self.payload(invocation.arguments,credential:key)
@@ -246,8 +257,10 @@ public actor KernstrideToolLedger {
                          operation: @escaping @Sendable (Invocation) async throws -> String) async throws -> String {
         guard let (request, scope) = active,
               let key = Self.credential(arguments), let id = UUID(uuidString:key),
-              let expected = calls[id]?.invocation, expected.request == request, expected.scope == scope,
-              expected.name == name, expected.target == target, targets[name] == target,
+              let expected = calls[id]?.invocation, expected.request == request,
+              expected.scope.utf8.elementsEqual(scope.utf8), expected.name.utf8.elementsEqual(name.utf8),
+              expected.target.utf8.elementsEqual(target.utf8),
+              registeredTarget(for:name)?.utf8.elementsEqual(target.utf8) == true,
               Self.equal(try ToolHistory.arguments(arguments,removing:Self.field),
                          String(decoding:expected.arguments,as:UTF8.self))
         else { throw InferenceError("Invalid tool credential") }
@@ -277,7 +290,7 @@ public actor KernstrideToolLedger {
     public func resume(callID: String, target: String,
                        operation: @escaping @Sendable (Invocation) async throws -> String) async throws -> String {
         guard let (request,scope) = active,
-              let prior = try restore(request, scope).values.first(where: { $0.invocation.callID == callID }) else {
+              let prior = try restore(request, scope).values.first(where: { $0.invocation.callID.utf8.elementsEqual(callID.utf8) }) else {
             throw InferenceError("Unknown tool invocation")
         }
         let invocation = prior.invocation
@@ -304,7 +317,7 @@ public actor KernstrideToolLedger {
     public func reconcile(callID: String,
                           query: @Sendable (Invocation) async throws -> Resolution) async throws -> String? {
         guard let (request,scope) = active,
-              let prior = try restore(request, scope).values.first(where: { $0.invocation.callID == callID })
+              let prior = try restore(request, scope).values.first(where: { $0.invocation.callID.utf8.elementsEqual(callID.utf8) })
         else { throw InferenceError("Unknown tool invocation") }
         let waiter = UUID()
         running.insert(waiter)
@@ -335,7 +348,8 @@ public struct KernstrideTool: Tool {
     private let operation: @Sendable (KernstrideToolLedger.Invocation) async throws -> String
     public init(name: String, target: String, description: String, schema: GenerationSchema, ledger: KernstrideToolLedger,
                 operation: @escaping @Sendable (KernstrideToolLedger.Invocation) async throws -> String) throws {
-        guard ledger.targets[name] == target else { throw InferenceError("Tool target mismatch") }
+        guard ledger.registeredTarget(for:name)?.utf8.elementsEqual(target.utf8) == true
+        else { throw InferenceError("Tool target mismatch") }
         self.name = name
         self.target = target
         self.description = description
