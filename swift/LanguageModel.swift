@@ -174,18 +174,12 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                             foundationSchema:json,original:originalSchema != nil)
     }
 
-    static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws
-        -> (body: ChatRequest, historyIDs: Set<String>) {
-        guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
-        if model.ledger != nil, !request.enabledToolDefinitions.isEmpty {
-            guard let names = model.ledgerToolNames,
-                  request.enabledToolDefinitions.allSatisfy({ names.contains($0.name) }) else {
-                throw InferenceError("Ledger tools require a session created with makeSession")
-            }
-        }
+    static func renderHistory(_ transcript: Transcript, ledger: KernstrideToolLedger?, toolHistory: ToolHistory)
+        async throws -> (input: [ChatItem], historyIDs: Set<String>) {
         var input = [ChatItem]()
         var historyIDs = Set<String>()
-        for entry in request.transcript {
+        var pending: [Data: (name: String, result: String?)] = [:]
+        for entry in transcript {
             switch entry {
             case .instructions(let message):
                 input.append(.message(.system, [.text(try message.segments.map(text).joined())]))
@@ -197,19 +191,46 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                 for call in calls {
                     let json = call.arguments.jsonString
                     historyIDs.insert(call.id)
-                    let arguments: String
-                    if let ledger = model.ledger {
-                        arguments = try await ledger.historyPayload(name:call.toolName,callID:call.id,generated:json)
+                    let arguments: String, result: String?
+                    if let ledger {
+                        let history = try await ledger.historyCall(name:call.toolName,callID:call.id,generated:json)
+                        arguments = history.arguments
+                        result = history.result
                     } else {
-                        arguments = try await model.toolHistory.replay(id:call.id,name:call.toolName,arguments:json)
+                        arguments = try await toolHistory.replay(id:call.id,name:call.toolName,arguments:json)
+                        result = nil
+                    }
+                    guard pending.updateValue((call.toolName, result),forKey:Data(call.id.utf8)) == nil else {
+                        throw InferenceError("Duplicate tool history call ID")
                     }
                     input.append(.callJSON(id:call.id,name:call.toolName,arguments:arguments))
                 }
             case .toolOutput(let output):
-                input.append(.result(id:output.id, output:try output.segments.map(text).joined()))
+                guard let call = pending.removeValue(forKey:Data(output.id.utf8)),
+                      call.name.utf8.elementsEqual(output.toolName.utf8) else {
+                    throw InferenceError("Tool history output does not match its call")
+                }
+                let rendered = try output.segments.map(text).joined()
+                if let result = call.result, !result.utf8.elementsEqual(rendered.utf8) {
+                    throw InferenceError("Tool history output does not match the ledger receipt")
+                }
+                input.append(.result(id:output.id, output:call.result ?? rendered))
             default: throw InferenceError("Unsupported transcript entry")
             }
         }
+        return (input, historyIDs)
+    }
+
+    static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws
+        -> (body: ChatRequest, historyIDs: Set<String>) {
+        guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
+        if model.ledger != nil, !request.enabledToolDefinitions.isEmpty {
+            guard let names = model.ledgerToolNames,
+                  request.enabledToolDefinitions.allSatisfy({ names.contains($0.name) }) else {
+                throw InferenceError("Ledger tools require a session created with makeSession")
+            }
+        }
+        let (input, historyIDs) = try await renderHistory(request.transcript,ledger:model.ledger,toolHistory:model.toolHistory)
         let tools = try request.enabledToolDefinitions.map { definition in
             try tool(definition,originalSchema:model.inlineToolSchemas[definition.name])
         }

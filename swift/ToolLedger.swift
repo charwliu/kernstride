@@ -204,25 +204,32 @@ public actor KernstrideToolLedger {
     }
     // GeneratedContent may render an exact JSON integer through Double. Verify
     // the framework's representation, then use only the authorized original.
-    func originalPayload(name: String, callID: String? = nil, generated: String) throws -> String {
+    private func verifiedPayload(name: String, callID: String?, generated: String) throws
+        -> (record: Record, payload: String) {
         guard let key = Self.credential(generated), let id = UUID(uuidString:key) else {
             throw InferenceError("Missing tool credential")
         }
-        let invocation = try load(id).invocation
-        guard invocation.name == name, invocation.target == targets[name],
-              callID == nil || invocation.callID == callID else { throw InferenceError("Tool binding mismatch") }
+        let record = try load(id)
+        let invocation = record.invocation
+        guard invocation.name.utf8.elementsEqual(name.utf8), invocation.target == targets[name],
+              callID.map({ invocation.callID.utf8.elementsEqual($0.utf8) }) ?? true
+        else { throw InferenceError("Tool binding mismatch") }
         let payload = try Self.payload(invocation.arguments,credential:key)
         let projected = try GeneratedContent(json:payload).jsonString
         guard Self.equal(projected,generated)
         else { throw InferenceError("Modified tool arguments") }
-        return payload
+        return (record, payload)
     }
-    func historyPayload(name: String, callID: String, generated: String) throws -> String {
-        let payload = try originalPayload(name:name,callID:callID,generated:generated)
-        guard let key = Self.credential(payload), let id = UUID(uuidString:key) else {
-            throw InferenceError("Missing tool credential")
+
+    func originalPayload(name: String, callID: String? = nil, generated: String) throws -> String {
+        try verifiedPayload(name:name,callID:callID,generated:generated).payload
+    }
+
+    func historyCall(name: String, callID: String, generated: String) throws -> (arguments: String, result: String) {
+        let (record, payload) = try verifiedPayload(name:name,callID:callID,generated:generated)
+        guard record.state == "completed", let result = record.result else {
+            throw InferenceError("Tool history requires a completed ledger call")
         }
-        let record = try load(id)
         if let exact = record.replayArguments {
             let bytes = Data(exact.utf8)
             // Legacy bindings were encoded through Foundation dictionaries.
@@ -230,9 +237,9 @@ public actor KernstrideToolLedger {
                 try JSONSerialization.data(withJSONObject:Self.arguments(bytes),options:.sortedKeys)
             guard bound == record.invocation.arguments
             else { throw InferenceError("Changed tool replay arguments") }
-            return exact
+            return (exact, result)
         }
-        return try ToolHistory.arguments(payload,removing:Self.field)
+        return (try ToolHistory.arguments(payload,removing:Self.field), result)
     }
 
     public func dispatch(name: String, target: String, arguments: String,

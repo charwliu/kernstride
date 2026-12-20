@@ -709,6 +709,9 @@ private struct RootToolTestExecutor: LanguageModelExecutor {
             }
             if case .toolOutput(let output) = entry {
                 guard model.ledger != nil || replayed else { throw InferenceError("Tool history was not replayed") }
+                if let ledger = model.ledger {
+                    _ = try await KernstrideExecutor.renderHistory(request.transcript,ledger:ledger,toolHistory:model.history)
+                }
                 for part in output.segments {
                     if case .text(let text) = part {
                         await channel.send(.response(entryID:request.id.uuidString,
@@ -862,6 +865,62 @@ func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
 }
 
 @available(macOS 27.2, *)
+func ledgerHistoryReceipts(_ ledger: KernstrideToolLedger) async throws {
+    let name = "readTaskStatus", target = "tasks/v1", history = ToolHistory()
+    let first = "receipt-first", second = "receipt-second"
+    let numbers = #"{"n":18446744073709551615}"#
+    let firstPayload = try await ledger.authorize(callID:first,name:name,arguments:numbers)
+    let secondPayload = try await ledger.authorize(callID:second,name:name,arguments:"{}")
+    let firstCall = Transcript.ToolCall(id:first,toolName:name,arguments:try GeneratedContent(json:firstPayload))
+    let secondCall = Transcript.ToolCall(id:second,toolName:name,arguments:try GeneratedContent(json:secondPayload))
+    func result(_ id: String, _ text: [String], toolName: String = "readTaskStatus") -> Transcript.Entry {
+        .toolOutput(.init(id:id,toolName:toolName,segments:text.map { .text(.init(content:$0)) }))
+    }
+    func expectRejection(_ entries: [Transcript.Entry], _ expected: String, ledger: KernstrideToolLedger?) async throws {
+        do {
+            _ = try await KernstrideExecutor.renderHistory(Transcript(entries:entries),ledger:ledger,toolHistory:history)
+            throw InferenceError("Invalid tool history accepted",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == expected else { throw error }
+        }
+    }
+
+    let firstGroup: Transcript.Entry = .toolCalls(.init([firstCall]))
+    let completedResult = "café\r\nready"
+    let claimed = result(first,["café\r\n","ready"])
+    let incomplete = "Tool history requires a completed ledger call"
+    try await expectRejection([firstGroup,claimed],incomplete,ledger:ledger)
+    do {
+        _ = try await ledger.dispatch(name:name,target:target,arguments:firstPayload) { _ in
+            throw InferenceError("No fixture receipt")
+        }
+    } catch let error as InferenceError where error.description == "No fixture receipt" {}
+    try await expectRejection([firstGroup,claimed],incomplete,ledger:ledger)
+    _ = try await ledger.reconcile(callID:first) { _ in .completed(completedResult) }
+    _ = try await ledger.dispatch(name:name,target:target,arguments:secondPayload) { _ in "" }
+
+    for changed in ["other", "cafe\u{0301}\r\nready", "café\nready"] {
+        try await expectRejection([firstGroup,result(first,[changed])],
+                                  "Tool history output does not match the ledger receipt",ledger:ledger)
+    }
+    let mismatch = "Tool history output does not match its call"
+    try await expectRejection([firstGroup,result(first,[completedResult],toolName:"other")],mismatch,ledger:ledger)
+    try await expectRejection([firstGroup,claimed,claimed],mismatch,ledger:ledger)
+    let ordinary = Transcript.ToolCall(id:first,toolName:name,arguments:try GeneratedContent(json:"{}"))
+    try await expectRejection([.toolCalls(.init([ordinary])),result(first,[],toolName:"other")],mismatch,ledger:nil)
+
+    let transcript = Transcript(entries:[.toolCalls(.init([firstCall,secondCall])),result(second,[]),claimed])
+    let rendered = try await KernstrideExecutor.renderHistory(transcript,ledger:ledger,toolHistory:history)
+    guard rendered.historyIDs == [first,second], rendered.input.count == 4,
+          case .callJSON(let id, _, let arguments) = rendered.input[0], id == first, arguments == numbers,
+          case .result(let secondID, let secondResult) = rendered.input[2], secondID == second, secondResult.isEmpty,
+          case .result(let firstID, let firstResult) = rendered.input[3], firstID == first,
+          firstResult.utf8.elementsEqual(completedResult.utf8) else {
+        throw InferenceError("Invalid rendering of exact receipts or out-of-order results")
+    }
+}
+
+@available(macOS 27.2, *)
 func ledgerSessionRegistration(_ runtime: KernstrideRuntime) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at:directory) }
@@ -998,6 +1057,7 @@ struct LocalInferenceAudit {
         try await ledger.start(request:request,scope:"read-only")
         if args.count == 1 {
             try await rootToolCredentialHandoff(ledger)
+            try await ledgerHistoryReceipts(ledger)
             for prefix in ["file://remote-host", "https://example.invalid"] {
                 let remote = URL(string:prefix + root.path)!
                 guard (try? KernstrideToolLedger(session:UUID(),directory:remote,targets:targets)) == nil else {
@@ -1016,14 +1076,14 @@ struct LocalInferenceAudit {
             }
             guard try await numericTool.call(arguments:generated) == numbers,
                   try await ledger.originalPayload(name:tool.name,callID:"large",generated:generated.jsonString) == large,
-                  try await ledger.historyPayload(name:tool.name,callID:"large",generated:generated.jsonString) == numbers
+                  try await ledger.historyCall(name:tool.name,callID:"large",generated:generated.jsonString).arguments == numbers
             else { throw InferenceError("Lost 64-bit tool arguments") }
             let distinct = #"{"café":"second","café":1,"nested":[{"café":2,"café":"first"}]}"#
             let exact = try ToolHistory.arguments(distinct)
             let both = try await ledger.authorize(callID:"unicode",name:tool.name,arguments:distinct)
             let sdkArgs = try GeneratedContent(json:both)
             let dispatch = try await numericTool.call(arguments:sdkArgs)
-            let replay = try await ledger.historyPayload(name:tool.name,callID:"unicode",generated:sdkArgs.jsonString)
+            let replay = try await ledger.historyCall(name:tool.name,callID:"unicode",generated:sdkArgs.jsonString).arguments
             let resumed = try await ledger.resume(callID:"unicode",target:"tasks/v1") { _ in
                 throw InferenceError("Completed call was dispatched again")
             }
@@ -1045,8 +1105,8 @@ struct LocalInferenceAudit {
             let oldAgain = try await ledger.authorize(callID:"legacy-bytes",name:tool.name,arguments:oldArguments)
             let oldProjected = try GeneratedContent(json:oldAgain)
             guard try await numericTool.call(arguments:oldProjected) == String(decoding:legacyBytes,as:UTF8.self),
-                  try await ledger.historyPayload(name:tool.name,callID:"legacy-bytes",
-                                                  generated:oldProjected.jsonString) == oldArguments else {
+                  try await ledger.historyCall(name:tool.name,callID:"legacy-bytes",
+                                               generated:oldProjected.jsonString).arguments == oldArguments else {
                 throw InferenceError("Legacy ledger arguments failed to replay")
             }
             let changed = try GeneratedContent(json:large.replacingOccurrences(of:"9007199254740993",with:"7"))
