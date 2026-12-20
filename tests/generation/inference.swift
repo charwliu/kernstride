@@ -271,6 +271,15 @@ func foundationDefinitionNames() throws {
     guard try JSONSerialization.data(withJSONObject:restored,options:.sortedKeys) == exact else {
         throw InferenceError("Inline schemas with repeated titles lost constraints")
     }
+    var staleWrapper = original
+    staleWrapper["required"] = [String]()
+    var staleMember = object(["changed":["type":"boolean"]])
+    staleMember["title"] = "Shared"
+    for changed in [staleWrapper, object(["a":staleMember,"b":staleMember])] {
+        let source = try JSONSerialization.data(withJSONObject:changed)
+        try expectRejection(KernstrideExecutor.tool(tool,originalSchema:source),
+                            message:"Original inline schema does not match Foundation projection")
+    }
 
     func notationFree(_ value: Any) -> Any {
         if var object = value as? Object {
@@ -721,6 +730,64 @@ func composedFoundationSchemas() throws {
     try verifyComposition(alternative(marked,mode),alternative(exact,equivalentMode),
                           [alternative(exact,["type":"string","const":"stale"]),
                            object(["x":["anyOf":[exact,mode,["type":"null"]]]])])
+
+    var opened = object(["x":mode],required:["x"])
+    opened["additionalProperties"] = true
+    let lossless: [(Object, [Object])] = [
+        (object(["x":mode],required:["x"]),
+         [object(["x":mode]),opened,
+          object(["x":["type":"string","enum":["stale"]]],required:["x"]),
+          object(["x":["type":"integer"]],required:["x"])]),
+        (object(["x":["type":"array","items":["type":"integer"],"minItems":1,"maxItems":2]]),
+         [object(["x":["type":"array","items":["type":"integer"],"minItems":0,"maxItems":3]])]),
+        (object(["x":bounded]),[object(["x":["type":"number","maximum":2]])]),
+        (["type":"object","additionalProperties":["type":"integer"]],
+         [["type":"object","additionalProperties":["type":"string"]]])
+    ]
+    for (original, changed) in lossless {
+        let projection = try encoded(projected(original))
+        _ = try encode(projection,original:JSONSerialization.data(withJSONObject:original))
+        for different in changed {
+            do {
+                _ = try encode(projection,original:JSONSerialization.data(withJSONObject:different))
+                throw InferenceError("Lossless projection accepted stale assertions",code:500)
+            } catch let error as InferenceError where error.code == 400 {
+                guard error.description == "Original inline schema does not match Foundation projection" else { throw error }
+            }
+        }
+    }
+
+    // Some SDK encodings discard reference siblings. Exercise the C bridge
+    // with siblings still present, as a client can supply the SDK JSON directly.
+    let markedRoot = try encoded(projected(exact))
+    let name = markedRoot["title"] as! String
+    let target = markedRoot.filter { $0.key != "$defs" }
+    var table = (markedRoot["$defs"] as? Object) ?? [:]
+    table[name] = target
+    let placements: [(Object) -> Object] = [{ $0 }] + forms.map { wrap in { object(["x":wrap($0)]) } }
+    for (index, wrap) in placements.enumerated() {
+        let source = index == 0 ? exactBytes : try JSONSerialization.data(withJSONObject:wrap(exact))
+        func bridgeReference(_ assertions: Object) throws {
+            var ref = assertions
+            ref["$ref"] = "#/$defs/" + name
+            var sdk = wrap(ref)
+            sdk["$defs"] = table
+            let wire = try JSONSerialization.data(withJSONObject:sdk)
+            var body = ChatRequest(input:[.message(.user,[.text("hi")])])
+            body.tools = [FunctionTool(name:"read",description:"Read",foundationSchema:String(decoding:source,as:UTF8.self),
+                                       original:true,projection:String(decoding:wire,as:UTF8.self))]
+            _ = try body.encode()
+        }
+        try bridgeReference(["additionalProperties":false,"description":"Reference annotation"])
+        for changed: Object in [["required":["n","other"]], ["additionalProperties":true], ["const":["n":1]]] {
+            do {
+                try bridgeReference(changed)
+                throw InferenceError("Bound reference accepted stale sibling assertions",code:500)
+            } catch let error as InferenceError where error.code == 400 {
+                guard error.description == "Original inline schema does not match Foundation projection" else { throw error }
+            }
+        }
+    }
 
     var ordinary = object(["x":["type":"integer"]])
     ordinary["title"] = "KernstrideToolSchemaRequiresInline"
