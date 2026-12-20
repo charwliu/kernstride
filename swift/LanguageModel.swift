@@ -16,6 +16,7 @@ public struct KernstrideLanguageModel: LanguageModel {
     public let ledger: KernstrideToolLedger?
     let toolHistory = ToolHistory()
     fileprivate let inlineToolSchemas: [String: Data]
+    fileprivate var ledgerToolNames: Set<String>?
     /// Build an SDK-compatible projection with unique definition names.
     /// When a constraint cannot be represented by the SDK, pass the same
     /// original bytes in inlineToolSchemas for native validation.
@@ -53,11 +54,31 @@ public struct KernstrideLanguageModel: LanguageModel {
             self.capabilities = .init(tools ? [.toolCalling] : [])
         }
     }
+
+    /// Registers the actual tool objects before enabling ledger-backed calls.
+    public func makeSession(tools: [any Tool] = [], instructions: Instructions? = nil) throws -> LanguageModelSession {
+        try LanguageModelSession(model:binding(tools),tools:tools,instructions:instructions)
+    }
+
+    public func makeSession(tools: [any Tool], transcript: Transcript) throws -> LanguageModelSession {
+        try LanguageModelSession(model:binding(tools),tools:tools,transcript:transcript)
+    }
+
+    private func binding(_ tools: [any Tool]) throws -> Self {
+        guard let ledger else { return self }
+        var model = self
+        model.ledgerToolNames = try ledger.registeredToolNames(tools)
+        return model
+    }
 }
 
-// Foundation Models may round numbers or collapse canonically equivalent keys
-// in the transcript. Keep the native JSON bound to the emitted call and compare
-// the framework projection before reusing it.
+@available(macOS 27.2, *)
+struct PendingToolCall: Sendable {
+    let id, name, arguments: String
+}
+
+// Ordinary tools consume GeneratedContent directly. Validate the entire SDK
+// projection before publishing it, then retain the original for history.
 @available(macOS 27.2, *)
 actor ToolHistory {
     private struct Entry {
@@ -74,9 +95,18 @@ actor ToolHistory {
         return String(cString:raw)
     }
 
-    func remember(id: String, name: String, arguments: String, delivered: String) throws {
-        let projected = try Self.arguments(GeneratedContent(json:delivered).jsonString)
-        calls[id] = Entry(name:name,arguments:try Self.arguments(arguments),projected:projected)
+    func remember(_ group: [PendingToolCall]) throws {
+        let entries = try group.map { call in
+            let arguments = try Self.arguments(call.arguments)
+            let projected = try Self.arguments(GeneratedContent(json:call.arguments).jsonString)
+            guard ks_tool_payload_equal(arguments,projected) == 1 else {
+                throw InferenceError("Foundation tool arguments cannot be delivered losslessly without a ledger")
+            }
+            return (call.id, Entry(name:call.name,arguments:arguments,projected:projected))
+        }
+        for (id, entry) in entries {
+            calls[id] = entry
+        }
     }
 
     func replay(id: String, name: String, arguments: String) throws -> String {
@@ -147,6 +177,12 @@ public struct KernstrideExecutor: LanguageModelExecutor {
     static func render(_ request: LanguageModelExecutorGenerationRequest, model: Model) async throws
         -> (body: ChatRequest, historyIDs: Set<String>) {
         guard request.schema == nil else { throw InferenceError("Guided generation unavailable") }
+        if model.ledger != nil, !request.enabledToolDefinitions.isEmpty {
+            guard let names = model.ledgerToolNames,
+                  request.enabledToolDefinitions.allSatisfy({ names.contains($0.name) }) else {
+                throw InferenceError("Ledger tools require a session created with makeSession")
+            }
+        }
         var input = [ChatItem]()
         var historyIDs = Set<String>()
         for entry in request.transcript {
@@ -222,6 +258,7 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         let allowed = Set(request.enabledToolDefinitions.map(\.name))
         let entry = request.id.uuidString
         var seen = Set<String>()
+        var group = [PendingToolCall]()
         let (body, historyIDs) = try await Self.render(request, model:model)
         for try await bytes in model.runtime.events(.chat(body), session: session.uuidString) {
             try Task.checkCancellation()
@@ -239,26 +276,35 @@ public struct KernstrideExecutor: LanguageModelExecutor {
                       let args = item["arguments"] as? String else {
                     throw InferenceError("Invalid tool call")
                 }
-                let payload: String
-                if let ledger = model.ledger {
-                    payload = try await ledger.authorize(callID:id,name:name,arguments:args)
-                } else {
-                    payload = args
-                    try await model.toolHistory.remember(id:id,name:name,arguments:args,delivered:payload)
-                }
-                await channel.send(.toolCalls(entryID:entry+"-tools",action:.toolCall(id:id,name:name,
-                    action:.appendArguments(payload,tokenCount:0))))
+                group.append(PendingToolCall(id:id,name:name,arguments:args))
             case "response.completed", "response.incomplete":
                 guard let response = event["response"] as? Object, let usage = response["usage"] as? Object,
                       let count = usage["input_tokens"] as? Int, let output = usage["output_tokens"] as? Int,
                       let detail = usage["input_tokens_details"] as? Object, let cached = detail["cached_tokens"] as? Int
                 else { throw InferenceError("Missing usage") }
+                let completed = event["type"] as? String == "response.completed"
+                guard completed || group.isEmpty else { throw InferenceError("Incomplete tool call group") }
+                var payloads = [String]()
+                if let ledger = model.ledger {
+                    for call in group {
+                        try Task.checkCancellation()
+                        payloads.append(try await ledger.authorize(callID:call.id,name:call.name,arguments:call.arguments))
+                    }
+                } else {
+                    try await model.toolHistory.remember(group)
+                    payloads = group.map(\.arguments)
+                }
+                for (call, payload) in zip(group,payloads) {
+                    try Task.checkCancellation()
+                    await channel.send(.toolCalls(entryID:entry+"-tools",action:.toolCall(id:call.id,name:call.name,
+                        action:.appendArguments(payload,tokenCount:0))))
+                }
                 let i = LanguageModelExecutorGenerationChannel.Usage.Input(totalTokenCount:count,cachedTokenCount:cached)
                 let o = LanguageModelExecutorGenerationChannel.Usage.Output(totalTokenCount:output,reasoningTokenCount:(usage["output_tokens_details"] as? Object)?["reasoning_tokens"] as? Int ?? 0)
                 if seen.isEmpty { await channel.send(.response(entryID:entry,action:.updateUsage(input:i,output:o))) }
                 else { await channel.send(.toolCalls(entryID:entry+"-tools",action:.updateUsage(input:i,output:o))) }
                 try Task.checkCancellation()
-                return event["type"] as? String == "response.completed" ? historyIDs.union(seen) : nil
+                return completed ? historyIDs.union(seen) : nil
             default: continue
             }
         }

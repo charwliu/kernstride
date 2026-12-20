@@ -161,6 +161,16 @@ public actor KernstrideToolLedger {
         active = nil
         calls.removeAll()
     }
+    nonisolated func registeredToolNames(_ tools: [any Tool]) throws -> Set<String> {
+        var names = Set<String>()
+        for tool in tools {
+            guard let wrapper = tool as? KernstrideTool, wrapper.ledger === self else {
+                throw InferenceError("Expected a tool wrapper for this ledger")
+            }
+            guard names.insert(wrapper.name).inserted else { throw InferenceError("Duplicate ledger tool name") }
+        }
+        return names
+    }
     private func path(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString + ".json") }
     func authorize(callID: String, name: String, arguments: String) async throws -> String {
         guard let (request, scope) = active else { throw InferenceError("Tool request unavailable") }
@@ -313,7 +323,7 @@ public actor KernstrideToolLedger {
 public struct KernstrideTool: Tool {
     public let name, description: String
     public let parameters: GenerationSchema
-    private let ledger: KernstrideToolLedger
+    fileprivate let ledger: KernstrideToolLedger
     private let target: String
     private let operation: @Sendable (KernstrideToolLedger.Invocation) async throws -> String
     public init(name: String, target: String, description: String, schema: GenerationSchema, ledger: KernstrideToolLedger,

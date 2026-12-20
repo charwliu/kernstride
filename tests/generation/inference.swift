@@ -96,12 +96,12 @@ struct NestedStatusQuery {
 
 @available(macOS 27.2, *)
 func exactToolHistoryAndSchema() async throws {
-    let json = #"{"n":9007199254740993.0,"é":1,"e\u0301":2,"arr":[{"n":18446744073709551615.0}]}"#
+    let json = #"{"n":9007199254740992.0,"é":1,"arr":[{"e\u0301":2,"n":42.0}]}"#
     let framework = try GeneratedContent(json:json).jsonString
     let history = ToolHistory()
-    try await history.remember(id:"exact",name:"read",arguments:json,delivered:json)
+    try await history.remember([.init(id:"exact",name:"read",arguments:json)])
     let args = try await history.replay(id:"exact",name:"read",arguments:framework)
-    guard args.contains("9007199254740993.0"), args.contains("18446744073709551615.0"),
+    guard args.contains("9007199254740992.0"), args.contains("42.0"),
           args.utf8.contains(0xcc), args.utf8.contains(0xc3)
     else { throw InferenceError("Exact tool argument replay") }
     do {
@@ -112,13 +112,30 @@ func exactToolHistoryAndSchema() async throws {
         ("{\"caf\u{00e9}\":1}", "{\"cafe\u{0301}\":1}"),
         ("{\"name\":\"caf\u{00e9}\"}", "{\"name\":\"cafe\u{0301}\"}"),
     ] {
-        try await history.remember(id:"unicode",name:"read",arguments:original,delivered:original)
+        try await history.remember([.init(id:"unicode",name:"read",arguments:original)])
         let projected = try GeneratedContent(json:original).jsonString
         let saved = try await history.replay(id:"unicode",name:"read",arguments:projected)
         guard saved.utf8.elementsEqual(original.utf8),
               (try? await history.replay(id:"unicode",name:"read",arguments:changed)) == nil else {
             throw InferenceError("Tool history accepted different UTF-8")
         }
+    }
+    for invalid in [
+        #"{"n":9007199254740993}"#,
+        #"{"nested":[18446744073709551615]}"#,
+        #"{"é":1,"e\u0301":2}"#,
+        #"{"nested":[{"é":1,"e\u0301":2}]}"#,
+    ] {
+        do {
+            try await history.remember([.init(id:"first",name:"read",arguments:#"{"n":4}"#),
+                                        .init(id:"second",name:"read",arguments:invalid)])
+            throw InferenceError("Lossy SDK call accepted",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description.contains("losslessly without a ledger") else { throw error }
+        }
+        // A failed group must not bind even its representable prefix.
+        let untouched = try await history.replay(id:"first",name:"read",arguments:#"{"n":5}"#)
+        guard untouched == #"{"n":5}"# else { throw InferenceError("Failed group changed history") }
     }
     let first = await history.beginRequest()
     let second = await history.beginRequest()
@@ -707,7 +724,7 @@ private struct RootToolTestExecutor: LanguageModelExecutor {
             payload = try await ledger.authorize(callID:id,name:"readTaskStatus",arguments:model.arguments)
         } else {
             payload = model.arguments
-            try await model.history.remember(id:id,name:"readTaskStatus",arguments:payload,delivered:payload)
+            try await model.history.remember([.init(id:id,name:"readTaskStatus",arguments:payload)])
         }
         await channel.send(.toolCalls(entryID:request.id.uuidString,action:.toolCall(id:id,name:"readTaskStatus",
             action:.appendArguments(payload,tokenCount:1))))
@@ -845,12 +862,47 @@ func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
 }
 
 @available(macOS 27.2, *)
+func ledgerSessionRegistration(_ runtime: KernstrideRuntime) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:directory) }
+    let id = UUID(), name = "readTaskStatus", target = "tasks/v1"
+    let ledger = try KernstrideToolLedger(session:id,directory:directory,targets:[name:target])
+    let other = try KernstrideToolLedger(session:id,directory:directory.appendingPathComponent("other"),targets:[name:target])
+    let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:
+        Data(#"{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}"#.utf8))
+    let tool = try KernstrideTool(name:name,target:target,description:"Read",schema:schema,ledger:ledger) { _ in "OK" }
+    let foreign = try KernstrideTool(name:name,target:target,description:"Read",schema:schema,ledger:other) { _ in "OK" }
+    let ordinary = PlainRootTool(parameters:schema)
+    let model = try KernstrideLanguageModel(runtime:runtime,session:id,ledger:ledger)
+    _ = try model.makeSession(tools:[tool],instructions:Instructions("Read."))
+    _ = try model.makeSession(tools:[tool],transcript:Transcript())
+    for tools: [any Tool] in [[ordinary],[foreign],[tool,tool]] {
+        do {
+            _ = try model.makeSession(tools:tools)
+            throw InferenceError("Invalid ledger tool registration accepted",code:500)
+        } catch let error as InferenceError where error.code == 400 {}
+    }
+
+    // Executor requests expose definitions alone. The public model has no binding
+    // until it is registered with its actual tools through makeSession.
+    let request = LanguageModelExecutorGenerationRequest(
+        id:UUID(),transcript:Transcript(),enabledTools:[.init(tool:tool)],
+        generationOptions:.init(),contextOptions:.init(),metadata:[:])
+    do {
+        _ = try await KernstrideExecutor.render(request,model:model)
+        throw InferenceError("Unbound ledger model accepted a definition",code:500)
+    } catch let error as InferenceError where error.code == 400 {
+        guard error.description.contains("makeSession") else { throw error }
+    }
+}
+
+@available(macOS 27.2, *)
 func historyCleanupAtTerminal(_ runtime: KernstrideRuntime) async throws {
     let model = try KernstrideLanguageModel(runtime:runtime,inlineToolSchemas:["invalid":Data([0xff])])
     let executor = try KernstrideExecutor(configuration:model.executorConfiguration)
-    let exact = #"{"count":18446744073709551615}"#
+    let exact = #"{"count":42.0}"#
     let framework = try GeneratedContent(json:exact).jsonString
-    try await model.toolHistory.remember(id:"exact",name:"read",arguments:exact,delivered:exact)
+    try await model.toolHistory.remember([.init(id:"exact",name:"read",arguments:exact)])
     let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:
         Data(#"{"type":"object","properties":{},"additionalProperties":false}"#.utf8))
     let malformed = Transcript.ToolDefinition(name:"invalid",description:"Invalid inline schema",parameters:schema)
@@ -1126,6 +1178,11 @@ struct LocalInferenceAudit {
         }
         let runtime = try KernstrideRuntime(executable:executable,checkpoint:args[2],
                                             context:8192,mode:args[3])
+        if ProcessInfo.processInfo.environment["KS_TEST_LEDGER_SESSION_ONLY"] == "1" {
+            try await ledgerSessionRegistration(runtime)
+            print("Foundation Models ledger session registration checks passed")
+            return
+        }
         if ProcessInfo.processInfo.environment["KS_TEST_HISTORY_ONLY"] == "1" {
             try await historyCleanupAtTerminal(runtime)
             print("Foundation Models history terminal checks passed")
@@ -1280,7 +1337,7 @@ struct LocalInferenceAudit {
             throw InferenceError("Reasoning isolation or usage")
         }
         print("Reasoning tokens \(result.reasoning), answer verified")
-        let session = LanguageModelSession(model:model, tools:[tool])
+        let session = try model.makeSession(tools:[tool])
         let reply = try await session.respond(to:"Call readTaskStatus exactly once for task test. Return the exact status received.")
         guard reply.content.contains("KS_VERIFIED_5821"), await count.calls == 1 else { throw InferenceError("Tool result missing") }
         try await ledger.finish(request:request)
