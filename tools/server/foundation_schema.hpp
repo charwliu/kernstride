@@ -157,39 +157,44 @@ class FoundationSchema {
         sort_strings("required");
         sort_strings("type");
         sort_strings("enum");
-        if (auto type = schema.find("type"); type != schema.end()) {
+        const auto type = schema.find("type");
+        const S* name = nullptr;
+        if (type != schema.end()) {
             if (const auto* types = std::get_if<Json::Array>(&type->second.data); types && types->size() == 1) {
                 auto only = types->front();
                 type->second = std::move(only);
             }
-            const auto* name = std::get_if<S>(&type->second.data);
-            if (name) {
-                // SDK encoding omits type-specific keywords on other types.
-                if (*name != "number" && *name != "integer") {
-                    schema.erase("minimum");
-                    schema.erase("maximum");
-                }
-                if (*name != "array") {
-                    schema.erase("items");
-                    schema.erase("minItems");
-                    schema.erase("maxItems");
-                }
-                if (*name != "object") {
-                    schema.erase("properties");
-                    schema.erase("required");
-                    schema.erase("additionalProperties");
-                }
+            name = std::get_if<S>(&type->second.data);
+        }
+        const auto literal = schema.find("const"), enumeration = schema.find("enum");
+        const auto* values = enumeration == schema.end() ? nullptr : std::get_if<Json::Array>(&enumeration->second.data);
+        const bool implies_string =
+            (literal != schema.end() && std::holds_alternative<S>(literal->second.data)) ||
+            (values && !values->empty() && std::ranges::all_of(*values, [](const Json& value) {
+                return std::holds_alternative<S>(value.data);
+            }));
+        // A finite string domain has no applicable non-string constraints,
+        // regardless of whether the SDK writes out the implied type.
+        const std::string_view kind = name ? std::string_view(*name) :
+            type == schema.end() && implies_string ? "string" : "";
+        if (!kind.empty()) {
+            if (kind != "number" && kind != "integer") {
+                schema.erase("minimum");
+                schema.erase("maximum");
             }
-            // The SDK may omit the string type when a literal already implies it.
-            const auto literal = schema.find("const"), enumeration = schema.find("enum");
-            const auto* values = enumeration == schema.end() ? nullptr : std::get_if<Json::Array>(&enumeration->second.data);
-            if (name && *name == "string" &&
-                ((literal != schema.end() && std::holds_alternative<S>(literal->second.data)) ||
-                 (values && !values->empty() && std::ranges::all_of(*values, [](const Json& value) {
-                     return std::holds_alternative<S>(value.data);
-                 })))) {
-                schema.erase(type);
+            if (kind != "array") {
+                schema.erase("items");
+                schema.erase("minItems");
+                schema.erase("maxItems");
             }
+            if (kind != "object") {
+                schema.erase("properties");
+                schema.erase("required");
+                schema.erase("additionalProperties");
+            }
+        }
+        if (type != schema.end() && kind == "string" && implies_string) {
+            schema.erase(type);
         }
         if (auto names = schema.find("required"); names != schema.end()) {
             if (const auto* fields = std::get_if<Json::Array>(&names->second.data); fields && fields->empty()) {

@@ -909,6 +909,10 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         return s;
     }
 } // namespace
+void validate_foundation_media_text(std::string_view text, const S& path) {
+    check_media_markers(text, path);
+}
+
 void validate_foundation_inline_schema(std::string_view input, const Json& source) {
     const S path = "parameters";
     auto schema = parse_precise(input, {}, path);
@@ -916,6 +920,7 @@ void validate_foundation_inline_schema(std::string_view input, const Json& sourc
     if (auto suffix = restore_tool_numbers(schema, source, ToolNode::schema)) {
         check(false, path + *suffix);
     }
+    check_media_markers(serialize(schema), path);
     // Foundation tool definitions are sent with strict:false. Validate a
     // separate copy so the projection still sees the original numeric tokens.
     spec(schema.as_object(), 0, path, {});

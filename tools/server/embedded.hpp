@@ -374,8 +374,17 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
             ks::check(std::holds_alternative<Json::Object>(input.data), error);
             return input;
         };
+        auto check_description = [](const Json::Object& fields, const ks::S& path) {
+            const auto description = fields.find("description");
+            if (description != fields.end()) {
+                if (const auto* text = std::get_if<ks::S>(&description->second.data)) {
+                    ks::validate_foundation_media_text(*text, path + ".description");
+                }
+            }
+        };
         auto convert = [&](Json::Object& fields, const ks::S& path) {
             ks::check(kind(fields) == "function", path + ".type");
+            check_description(fields, path);
             const auto parameters = fields.find("parameters");
             const auto original = fields.find("inline_parameters");
             std::optional<Json> decoded;
@@ -383,6 +392,7 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
                 if (parameters != fields.end()) {
                     const auto& schema = read_schema(parameters->second, path + ".parameters", decoded);
                     auto inlined = ks::FoundationSchema(schema, true).inline_schema(schema, host_key);
+                    ks::validate_foundation_media_text(engine::json::dump(inlined), path + ".parameters");
                     parameters->second = std::move(inlined);
                 }
                 return; // The language request supplies the default for omitted parameters.
@@ -420,6 +430,7 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
                     convert(fields, path);
                     continue;
                 }
+                check_description(fields, path);
                 const auto nested = fields.find("tools");
                 auto* functions = nested == fields.end() ? nullptr : std::get_if<Json::Array>(&nested->second.data);
                 ks::check(functions, path + ".tools");

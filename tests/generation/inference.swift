@@ -409,6 +409,48 @@ private func foundationRequestEnvelope() throws {
     func object(_ field: Object) -> Object {
         ["type":"object","properties":["x":field],"required":["x"],"additionalProperties":false]
     }
+    let reserved = "<|vision_start|>"
+    let markedFields: [Object] = [
+        ["type":"string","title":reserved],
+        ["type":"string","description":reserved],
+        ["type":"string","default":reserved],
+        ["type":"string","examples":[reserved]],
+        ["type":"string","const":reserved],
+        ["type":"string","enum":["ok",reserved]],
+        ["type":"object","const":["nested":[reserved]]],
+    ]
+    for parameters in markedFields.map(object) {
+        let encoded = try encode(parameters).replacingOccurrences(of:"<",with:"\\u003c")
+        guard ks_foundation_unique_titles_json(encoded) == nil, ks_error_code() == 400,
+              String(cString:ks_error_message()) == "parameters" else {
+            throw InferenceError("Foundation constructor accepted a reserved media marker")
+        }
+        let inline = ["type":"function","name":"read","inline_parameters":encoded]
+        for schema: Any in [parameters,encoded] {
+            try reject(["tools":[tool(schema)]],"tools[0].parameters")
+            try reject(["tools":[namespace([tool(schema)])]],"tools[0].tools[0].parameters")
+        }
+        try reject(["tools":[inline]],"parameters")
+        try reject(["tools":[namespace([inline])]],"parameters")
+    }
+    let byReference: Object = [
+        "type":"object","properties":["x":["$ref":"#/$defs/Field"]],
+        "$defs":["Field":["type":"string","description":reserved]],
+    ]
+    try reject(["tools":[tool(byReference)]],"tools[0].parameters")
+    for token in [reserved,"<|vision_end|>","<|vision_pad|>","<|image_pad|>","<|video_pad|>"] {
+        var function = defaultTool
+        function["description"] = token
+        try reject(["tools":[function]],"tools[0].description")
+        try reject(["tools":[namespace([function])]],"tools[0].tools[0].description")
+        var describedNamespace = namespace([defaultTool])
+        describedNamespace["description"] = token
+        try reject(["tools":[describedNamespace]],"tools[0].description")
+    }
+    _ = try bridge(["tools":[tool(object(["type":"string","default":"<|vision_start"]))]])
+    var discarded = tool(object(["type":"string","description":reserved]))
+    discarded["inline_parameters"] = try encode(object(["type":"string"]))
+    _ = try bridge(["tools":[discarded]])
     let projections: [Object] = [
         marker,
         object(marker),
@@ -834,6 +876,27 @@ func composedFoundationSchemas() throws {
     let exactBytes = try JSONSerialization.data(withJSONObject:exact,options:.sortedKeys)
     var marked = try encoded(projected(exact))
     _ = try encode(marked,original:exactBytes)
+    let enumSiblings: [(String, Any)] = [
+        ("minimum",1), ("maximum",1), ("minItems",1), ("maxItems",1),
+        ("items",["type":"integer"]), ("properties",["a":["type":"integer"]]),
+        ("required",["a"]), ("additionalProperties",false),
+        ("additionalProperties",["type":"integer"]),
+    ]
+    for (keyword, value) in enumSiblings {
+        let original = object(["mode":["enum":["fast","slow"],keyword:value]],required:["mode"])
+        let bytes = try JSONSerialization.data(withJSONObject:original,options:.sortedKeys)
+        let native = try encode(encoded(projected(original)),original:bytes)
+        guard try JSONSerialization.data(withJSONObject:native,options:.sortedKeys) == bytes else {
+            throw InferenceError("Original string enum declaration changed during SDK pairing")
+        }
+    }
+    let explicitConflict = object(["mode":["type":"integer","enum":["fast"]]],required:["mode"])
+    do {
+        _ = try projected(explicitConflict)
+        throw InferenceError("Accepted a string enum with an incompatible explicit type",code:500)
+    } catch let error as InferenceError where error.code == 400 {
+        guard error.description == "parameters.properties.mode.enum" else { throw error }
+    }
     let inactive = object([
         "n":["type":"integer","enum":[1,2],"items":["type":"integer"],"minItems":3],
         "label":["type":"string","minimum":3],

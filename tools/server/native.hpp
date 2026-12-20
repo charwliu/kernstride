@@ -197,6 +197,7 @@ inline std::optional<std::string_view> foundation_source_marker(std::string_view
 }
 
 void validate_foundation_inline_schema(std::string_view input, const engine::json::Value& source);
+void validate_foundation_media_text(std::string_view text, const S& path);
 inline constexpr unsigned default_verify_rows = 8;
 struct Options {
     int device_memory = 0, sessions = 2, memory = 0, port = 11435, rows = default_verify_rows, ram = 512, disk = 0,
