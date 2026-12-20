@@ -1553,7 +1553,48 @@ private func toolResultRequestBodyLimit() throws {
             throw InferenceError("Oversized request accepted")
         } catch let error as InferenceError where error.code == 413 && error.description == "body" {
         }
+        if !tools.isEmpty {
+            do {
+                _ = try encode(String(repeating:"\"",count:limit + 1))
+                throw InferenceError("Oversized Foundation result accepted")
+            } catch let error as InferenceError where error.code == 413 && error.description == "body" {
+                // Escapes make the SDK envelope exceed the generic JSON byte limit as well.
+            }
+        }
     }
+}
+
+private func foundationProjectionEnvelopeLimit() throws {
+    let count = 4 * 1024 * 1024
+    let description = String(repeating:"\"",count:count)
+    let source = try JSONSerialization.data(withJSONObject:[
+        "type":"object","additionalProperties":false,"description":description,
+    ],options:.sortedKeys)
+    let schema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:source)
+    var request = ChatRequest(input:[.message(.user,[.text("Read.")])])
+    request.tools = try ["left","right"].map { name in
+        try KernstrideExecutor.tool(.init(name:name,description:"Read",parameters:schema),originalSchema:source)
+    }
+    let native = try request.encode()
+    guard native.count <= ks_request_body_limit(),
+          let body = try JSONSerialization.jsonObject(with:native) as? [String:Any],
+          let tools = body["tools"] as? [[String:Any]], tools.count == 2,
+          tools.allSatisfy({ ($0["parameters"] as? [String:Any])?["description"] as? String == description })
+    else { throw InferenceError("Foundation wrapper changed the effective request") }
+
+    // Whitespace is part of the original declaration's bytes, not its native body.
+    let padded = #"{"type":"object","additionalProperties":false}"# + String(repeating:" ",count:64 * 1024 * 1024)
+    _ = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:Data(padded.utf8))
+    guard ks_foundation_check_tool_field(padded,KernstrideToolLedger.field) == 1 else { throw InferenceError.current() }
+    for original in [false,true] {
+        request.tools = [.init(name:"read",description:"Read",foundationSchema:padded,original:original)]
+        guard try request.encode().count < 1024 else { throw InferenceError("SDK JSON whitespace survived expansion") }
+    }
+
+    let nested = "{\"input\":" + String(repeating:"[",count:65) + "0" + String(repeating:"]",count:65) + "}"
+    guard ks_foundation_request_json(nested,nil) == nil, ks_error_code() == 400,
+          String(cString:ks_error_message()) == "Invalid JSON"
+    else { throw InferenceError("Foundation JSON structural limit changed") }
 }
 
 @main
@@ -1579,6 +1620,7 @@ struct LocalInferenceAudit {
         try await ordinaryToolCredentialName()
         try await exactLedgerBinding()
         try toolResultRequestBodyLimit()
+        try foundationProjectionEnvelopeLimit()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),

@@ -43,6 +43,14 @@ T boundary(F fn) noexcept {
     return {};
 }
 
+inline engine::json::Value parse_foundation_json(std::string_view wire, const S& invalid) {
+    // The SDK envelope and nested JSON strings may include escaping or
+    // projection metadata that will not be part of the native request.
+    auto parsed = engine::json::parse(wire, {.max_bytes = wire.size()});
+    check(bool(parsed), invalid);
+    return std::move(*parsed);
+}
+
 struct Input {
     std::shared_ptr<const Model> model{};
     Request request;
@@ -355,9 +363,7 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
     return embedded::boundary<const char*>([&] {
         ks::check(input, "Invalid Foundation request");
         using Json = engine::json::Value;
-        auto parsed = engine::json::parse(input);
-        ks::check(bool(parsed), "Invalid JSON");
-        auto& value = *parsed;
+        auto value = embedded::parse_foundation_json(input, "Invalid JSON");
         auto* object = std::get_if<Json::Object>(&value.data);
         ks::check(object, "JSON");
         auto kind = [](const Json::Object& fields) -> std::string_view {
@@ -367,9 +373,9 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
         };
         auto read_schema = [](const Json& input, const ks::S& error, std::optional<Json>& decoded) -> const Json& {
             if (const auto* text = std::get_if<ks::S>(&input.data)) {
-                auto parsed_schema = engine::json::parse(*text);
-                ks::check(parsed_schema && std::holds_alternative<Json::Object>(parsed_schema->data), error);
-                return decoded.emplace(std::move(*parsed_schema));
+                auto& schema = decoded.emplace(embedded::parse_foundation_json(*text, error));
+                ks::check(std::holds_alternative<Json::Object>(schema.data), error);
+                return schema;
             }
             ks::check(std::holds_alternative<Json::Object>(input.data), error);
             return input;
@@ -400,19 +406,19 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
 
             const auto* encoded = std::get_if<ks::S>(&original->second.data);
             ks::check(encoded, path + ".inline_parameters");
-            auto source = engine::json::parse(*encoded);
-            ks::check(source && std::holds_alternative<Json::Object>(source->data), path + ".inline_parameters");
-            ks::validate_foundation_inline_schema(*encoded, *source);
-            if (host_key) ks::FoundationSchema(*source, false).check_tool_field(*source, host_key);
+            auto source = embedded::parse_foundation_json(*encoded, path + ".inline_parameters");
+            ks::check(std::holds_alternative<Json::Object>(source.data), path + ".inline_parameters");
+            ks::validate_foundation_inline_schema(*encoded, source);
+            if (host_key) ks::FoundationSchema(source, false).check_tool_field(source, host_key);
             if (parameters != fields.end()) {
                 const auto& projection = read_schema(parameters->second, "Invalid Foundation schema projection", decoded);
                 // A direct empty object is the inline-only placeholder.
                 if (decoded || !projection.object().empty()) {
-                    ks::FoundationSchema(projection, true).check_original_source(projection, *source, *encoded);
+                    ks::FoundationSchema(projection, true).check_original_source(projection, source, *encoded);
                 }
             }
             fields.erase(original);
-            fields.insert_or_assign("parameters", std::move(*source));
+            fields.insert_or_assign("parameters", std::move(source));
         };
         auto as_tool = [](Json& value, const ks::S& path) -> Json::Object& {
             auto* fields = std::get_if<Json::Object>(&value.data);
@@ -440,9 +446,10 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
                 }
             }
         }
+        auto native = engine::json::dump(value);
+        ks::check(native.size() <= ks::requestBodyLimit, "body", 413);
         thread_local ks::S result;
-        result = engine::json::dump(value);
-        ks::check(result.size() <= ks::requestBodyLimit, "body", 413);
+        result = std::move(native);
         return result.c_str();
     });
 }
@@ -450,9 +457,8 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
 int ks_foundation_check_tool_field(const char* input, const char* host_key) {
     return embedded::boundary<int>([&] {
         ks::check(input && host_key, "Invalid Foundation tool schema");
-        const auto schema = engine::json::parse(input);
-        ks::check(bool(schema), "Invalid Foundation tool schema");
-        ks::FoundationSchema(*schema, true).check_tool_field(*schema, host_key);
+        const auto schema = embedded::parse_foundation_json(input, "Invalid Foundation tool schema");
+        ks::FoundationSchema(schema, true).check_tool_field(schema, host_key);
         return 1;
     });
 }
@@ -460,27 +466,26 @@ int ks_foundation_check_tool_field(const char* input, const char* host_key) {
 const char* ks_foundation_unique_titles_json(const char* input) {
     return embedded::boundary<const char*>([&] {
         ks::check(input, "Invalid Foundation tool schema");
-        auto value = engine::json::parse(input);
-        ks::check(bool(value), "Invalid Foundation tool schema");
-        ks::validate_foundation_inline_schema(input, *value);
+        auto value = embedded::parse_foundation_json(input, "Invalid Foundation tool schema");
+        ks::validate_foundation_inline_schema(input, value);
         const auto prefix = ks::S(ks::foundation_projection_prefix) + ks::foundation_schema_digest(input);
-        const auto canonical = engine::json::dump(*value);
+        const auto canonical = engine::json::dump(value);
         size_t serial = 0;
         bool needs_inline = false;
-        ks::project_foundation_schema(*value, prefix, serial, needs_inline);
+        ks::project_foundation_schema(value, prefix, serial, needs_inline);
         if (needs_inline) {
             using Json = engine::json::Value;
             // A single-branch union retains its identifying metadata even when
             // the projected shape is nested or is a typed map.
             Json::Array branches;
-            branches.emplace_back(std::move(*value));
-            *value = Json(Json::Object{{"anyOf", Json(std::move(branches))},
-                                       {"title", Json(prefix + "_source")},
-                                       {"description", Json(ks::S(ks::foundation_source_description) + "\n" +
-                                                            ks::foundation_schema_digest(canonical))}});
+            branches.emplace_back(std::move(value));
+            value = Json(Json::Object{{"anyOf", Json(std::move(branches))},
+                                      {"title", Json(prefix + "_source")},
+                                      {"description", Json(ks::S(ks::foundation_source_description) + "\n" +
+                                                           ks::foundation_schema_digest(canonical))}});
         }
         thread_local ks::S result;
-        result = engine::json::dump(*value);
+        result = engine::json::dump(value);
         return result.c_str();
     });
 }
