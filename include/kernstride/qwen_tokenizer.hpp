@@ -19,6 +19,8 @@ class QwenTokenizer {
     explicit QwenTokenizer(std::shared_ptr<const Impl> impl);
 
 public:
+    static constexpr size_t max_text_bytes = 16 * 1024 * 1024;
+
     /**
      * @brief 从固定元数据创建拥有全部表的编码器。
      * @param metadata gpt2/qwen4 GGUF 元数据。

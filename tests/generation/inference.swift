@@ -640,7 +640,19 @@ func composedFoundationSchemas() throws {
     }
 
     let exact = object(["n":["type":"integer","enum":[1,2]]],required:["n"])
+    let exactBytes = try JSONSerialization.data(withJSONObject:exact,options:.sortedKeys)
     var marked = try encoded(projected(exact))
+    _ = try encode(marked,original:exactBytes)
+    let stale = try JSONSerialization.data(withJSONObject:
+        object(["n":["type":"integer","enum":[3]]],required:["n"]),options:.sortedKeys)
+    for source in [stale, exactBytes + Data(" ".utf8)] {
+        do {
+            _ = try encode(marked,original:source)
+            throw InferenceError("Mismatched Foundation projection source accepted",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "Original inline schema does not match Foundation projection" else { throw error }
+        }
+    }
     let definitions = marked.removeValue(forKey:"$defs")
     let forms: [(Object, Object)] = [
         (marked, exact),
@@ -861,6 +873,33 @@ func rootToolCredentialHandoff(_ ledger: KernstrideToolLedger) async throws {
         } catch let error as InferenceError where error.code == 400 {
             guard error.description == "Tool schema collision" else { throw error }
         }
+    }
+
+    let literal = [key:"business text"]
+    for assertion in [["const":literal], ["enum":[["other":"ok"],literal]]] as [[String:Any]] {
+        var finite: [String:Any] = ["type":"object","properties":[String:Any]()]
+        finite.merge(assertion) { _, value in value }
+        for original in [finite, ["type":"object","anyOf":[control,finite]]] {
+            let data = try JSONSerialization.data(withJSONObject:original,options:.sortedKeys)
+            let projected = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data)
+            let tool = Transcript.ToolDefinition(name:wrapper.name,description:wrapper.description,parameters:projected)
+            request.tools = [try KernstrideExecutor.tool(tool,originalSchema:data)]
+            request.foundationUsesLedger = false
+            _ = try request.encode()
+            request.foundationUsesLedger = true
+            do {
+                _ = try request.encode()
+                throw InferenceError("Root finite schema accepted a credential field",code:500)
+            } catch let error as InferenceError where error.code == 400 {
+                guard error.description == "Tool schema collision" else { throw error }
+            }
+        }
+        let data = try JSONSerialization.data(withJSONObject:
+            ["type":"object","properties":["x":finite],"required":["x"],"additionalProperties":false],options:.sortedKeys)
+        let projected = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:data)
+        let tool = Transcript.ToolDefinition(name:wrapper.name,description:wrapper.description,parameters:projected)
+        request.tools = [try KernstrideExecutor.tool(tool,originalSchema:data)]
+        _ = try request.encode()
     }
 }
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "kernstride/comparison_fixture.hpp"
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #endif
@@ -6,6 +7,13 @@
 namespace ks {
 inline constexpr std::string_view foundation_projection_prefix = "KernstrideProjection_";
 inline constexpr std::string_view foundation_source_description = "Kernstride requires the original inline tool schema";
+
+inline S foundation_schema_prefix(std::string_view original) {
+    const auto bytes = std::as_bytes(std::span(original.data(), original.size()));
+    const auto digest = engine::validation::content_sha256(bytes);
+    check(bool(digest), "Cannot identify Foundation schema projection", 500);
+    return S(foundation_projection_prefix) + *digest;
+}
 
 inline bool foundation_source_marker(const engine::json::Value::Object& schema) {
     using Json = engine::json::Value;
@@ -192,6 +200,17 @@ class FoundationSchema {
             std::ranges::any_of(required->second.array(), [&](const Json& name) { return name.string() == field; })) {
             return true;
         }
+        const auto literal_uses_field = [&](const Json& literal) {
+            const auto* fields = std::get_if<Object>(&literal.data);
+            return fields && fields->contains(field);
+        };
+        if (const auto literal = schema.find("const"); literal != schema.end() && literal_uses_field(literal->second)) {
+            return true;
+        }
+        if (const auto enumeration = schema.find("enum"); enumeration != schema.end()) {
+            const auto* values = std::get_if<Json::Array>(&enumeration->second.data);
+            if (values && std::ranges::any_of(*values, literal_uses_field)) return true;
+        }
         if (const auto ref = schema.find("$ref"); ref != schema.end()) {
             const auto& [name, definition] = target(ref->second.string());
             check_origin(name, path);
@@ -228,6 +247,26 @@ public:
         size_t visited = 0;
         Path path;
         check(!root_uses_field(schema.object(), host_key, path, 0, visited), "Tool schema collision");
+    }
+
+    void check_original_source(std::string_view original) const {
+        const auto* node = &root;
+        std::optional<S> expected;
+        std::set<S> references;
+        for (;;) {
+            if (foundation_source_marker(*node)) {
+                if (!expected) {
+                    expected = foundation_schema_prefix(original) + "_source";
+                }
+                check(node->at("title").string() == *expected, "Original inline schema does not match Foundation projection");
+            }
+            const auto ref = node->find("$ref");
+            if (ref == node->end()) return;
+            const auto& [name, definition] = target(ref->second.string());
+            check(references.size() < 64, "Foundation schema expansion limit");
+            check(references.insert(name).second, "Recursive Foundation schema definition");
+            node = &definition.object();
+        }
     }
 
     Json inline_schema(const Json& schema, const char* host_key) {

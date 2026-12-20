@@ -186,6 +186,14 @@ struct Model {
     S digest;
     PreparedRequest prepare(Request& r, const MediaControl& control = {}) const {
         const int capacity = entry.at("context").to_number<int>();
+        const auto input_field = r.chat ? "messages" : "input";
+        for (const auto& segment : r.segments) {
+            control.check_service();
+            const auto& value = segment.at(1);
+            if (value.is_string() && value.as_string().size() > engine::QwenTokenizer::max_text_bytes) {
+                throw Error(input_field, 413, "input_segment_too_large");
+            }
+        }
         for (;;) {
             int count = 0;
             std::vector<PreparedRequest::VisualSpan> visual;
@@ -206,6 +214,9 @@ struct Model {
                     auto ids = tokenizer.encode_interruptibly(v.as_string(), segment.at(0).as_bool(),
                                                              [&] { control.check_service(); });
                     control.check_service();
+                    if (!ids && ids.error().code == engine::ErrorCode::resource_limit) {
+                        throw Error(input_field, 413, "input_tokenization_limit");
+                    }
                     check(bool(ids), "tokenization");
                     count += int(ids->size());
                     A encoded;
@@ -237,7 +248,7 @@ struct Model {
                 return {serialize_checked(payload, [&] { control.check_service(); }), count, budget, std::move(visual)};
             }
             if (!r.media.compact(r.segments)) {
-                throw Error(r.limit ? r.limit_field : r.chat ? "messages" : "input", 400, "context_length_exceeded");
+                throw Error(r.limit ? r.limit_field : input_field, 400, "context_length_exceeded");
             }
         }
     }

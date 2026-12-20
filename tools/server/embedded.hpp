@@ -4,7 +4,6 @@
 #pragma once
 
 #include "kernstride/inference_bridge.h"
-#include "kernstride/comparison_fixture.hpp"
 #include "speech_task.hpp"
 #include "tool_probe.hpp"
 #ifdef ENGINE_HAS_METAL_PROJECTION
@@ -367,6 +366,13 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
             const bool sdk = original == fields.end();
             const auto& encoded = sdk ? parameters : original->second;
             if (!sdk || std::holds_alternative<std::string>(encoded.data)) {
+                if (!sdk) {
+                    if (const auto* projection = std::get_if<ks::S>(&parameters.data)) {
+                        const auto projected = engine::json::parse(*projection);
+                        ks::check(bool(projected), "Invalid Foundation schema projection");
+                        ks::FoundationSchema(*projected, true).check_original_source(encoded.string());
+                    }
+                }
                 const auto source = engine::json::parse(encoded.string());
                 ks::check(bool(source), "Invalid Foundation schema");
                 parameters = ks::FoundationSchema(*source, sdk).inline_schema(*source, host_key);
@@ -396,11 +402,7 @@ const char* ks_foundation_unique_titles_json(const char* input) {
         auto value = engine::json::parse(input);
         ks::check(bool(value), "Invalid Foundation tool schema");
         ks::validate_foundation_inline_schema(input, *value);
-        const std::string_view source(input);
-        const auto bytes = std::as_bytes(std::span(source.data(), source.size()));
-        const auto digest = engine::validation::content_sha256(bytes);
-        ks::check(bool(digest), "Cannot identify Foundation schema projection", 500);
-        const auto prefix = ks::S(ks::foundation_projection_prefix) + *digest;
+        const auto prefix = ks::foundation_schema_prefix(input);
         size_t serial = 0;
         bool needs_inline = false;
         ks::project_foundation_schema(*value, prefix, serial, needs_inline);

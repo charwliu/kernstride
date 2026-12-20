@@ -81,7 +81,7 @@ public enum ChatItem: Sendable {
 
 public struct FunctionTool: Sendable {
     enum FoundationSchemaSource: Sendable {
-        case sdk(String), original(String)
+        case sdk(String), original(String, projection: String?)
     }
     public let name: String, description: String, parameters: [String:ChatValue], strict: Bool?
     let foundationSchema: FoundationSchemaSource?
@@ -93,12 +93,13 @@ public struct FunctionTool: Sendable {
         self.foundationSchema = nil
     }
 
-    init(name: String, description: String, foundationSchema: String, original: Bool = false) {
+    init(name: String, description: String, foundationSchema: String, original: Bool = false,
+         projection: String? = nil) {
         self.name = name
         self.description = description
         self.parameters = [:]
         self.strict = false
-        self.foundationSchema = original ? .original(foundationSchema) : .sdk(foundationSchema)
+        self.foundationSchema = original ? .original(foundationSchema, projection:projection) : .sdk(foundationSchema)
     }
 }
 
@@ -123,7 +124,9 @@ public struct ChatRequest: Sendable {
                                    "parameters":tool.parameters.mapValues(\.value)]
             switch tool.foundationSchema {
             case .sdk(let schema): f["parameters"] = schema
-            case .original(let schema): f["inline_parameters"] = schema
+            case .original(let schema, let projection):
+                f["inline_parameters"] = schema
+                if let projection { f["parameters"] = projection }
             case nil: break
             }
             if let strict = tool.strict { f["strict"] = strict }

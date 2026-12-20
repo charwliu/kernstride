@@ -166,12 +166,15 @@ public struct KernstrideExecutor: LanguageModelExecutor {
         return .text(try text(segment))
     }
     static func tool(_ definition: Transcript.ToolDefinition, originalSchema: Data?) throws -> FunctionTool {
-        let schema = try originalSchema ?? JSONEncoder().encode(definition.parameters)
-        guard let json = String(data:schema,encoding:.utf8), !json.utf8.contains(0) else {
+        let projection = String(decoding:try JSONEncoder().encode(definition.parameters),as:UTF8.self)
+        guard let originalSchema else {
+            return FunctionTool(name:definition.name,description:definition.description,foundationSchema:projection)
+        }
+        guard let json = String(data:originalSchema,encoding:.utf8), !json.utf8.contains(0) else {
             throw InferenceError("Invalid inline tool schema")
         }
         return FunctionTool(name:definition.name,description:definition.description,
-                            foundationSchema:json,original:originalSchema != nil)
+                            foundationSchema:json,original:true,projection:projection)
     }
 
     static func renderHistory(_ transcript: Transcript, ledger: KernstrideToolLedger?, toolHistory: ToolHistory)

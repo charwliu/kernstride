@@ -2770,6 +2770,44 @@ static void reply_boundaries(const std::shared_ptr<Model>& model) {
     expect_error(503, "invalid_worker_reply", [&] { child.send("next"); });
 }
 
+static void verify_text_limits(const Model& fixture) {
+    constexpr size_t segment_limit = 16 * 1024 * 1024;
+    auto model = fixture;
+    model.entry["context"] = 128;
+    S many_tokens;
+    for (int i = 0; i < 512; ++i) many_tokens += " x";
+    const O call{{"type", "function_call"}, {"name", "read"}, {"call_id", "a"}, {"arguments", "{}"}};
+    auto receipt = [](S text) {
+        return O{{"type", "function_call_output"}, {"call_id", "a"}, {"output", std::move(text)}};
+    };
+    for (const auto* field : {"message", "result", "declaration"}) {
+        auto prepare = [&](size_t length) {
+            O body{{"model", "q"}, {"input", many_tokens}};
+            if (S(field) == "declaration") {
+                body["tools"] = A{O{{"type", "function"}, {"name", "read"}, {"description", S(length, 'x')}}};
+            } else {
+                auto& input = (body["input"] = A{O{{"role", "user"}, {"content", many_tokens}}}).as_array();
+                if (S(field) == "result") {
+                    input.push_back(call);
+                    input.push_back(receipt(S(length, 'x')));
+                } else {
+                    input.emplace_back(O{{"role", "assistant"}, {"content", S(length, 'x')}});
+                }
+            }
+            Request request(body, false, false);
+            (void)model.prepare(request);
+        };
+        expect_error(413, "input_segment_too_large", [&] { prepare(segment_limit + 1); });
+        expect_error(400, "context_length_exceeded", [&] { prepare(16); });
+        if (S(field) == "result") {
+            expect_error(400, "context_length_exceeded", [&] { prepare(segment_limit); });
+        }
+    }
+    O body{{"model", "q"}, {"input", A{call, receipt(S(1024 * 1024 + 1, 'x'))}}};
+    Request request(body, false, false);
+    expect_error(413, "input_tokenization_limit", [&] { (void)model.prepare(request); });
+}
+
 static void interrupt_verification(const std::shared_ptr<Model>& fixture) {
     using namespace std::chrono_literals;
     auto model = std::make_shared<Model>(*fixture);
@@ -3599,6 +3637,7 @@ int main(int argc, char** argv) try {
     fixture->entry["path"] = argv[1];
     fixture->entry["manifest"] = O{{"draft", A{}}};
     fixture->files = inventory(argv[1]);
+    verify_text_limits(*fixture);
     interrupt_verification(fixture);
     startup_replies(fixture);
     drop_replies(fixture);

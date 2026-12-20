@@ -16,7 +16,6 @@
 #include "qwen_mlx_vocab.hpp"
 namespace engine {
 namespace {
-    constexpr size_t text_budget = 16 * 1024 * 1024; ///< 总输入字节预算。
     constexpr size_t no_node = SIZE_MAX;             ///< 符号链哨兵。
     constexpr std::string_view user_prefix = "<|im_start|>user\n";
     constexpr std::string_view qwen4_suffix = "<|im_end|>\n<|im_start|>assistant\n<think></think>";
@@ -48,7 +47,7 @@ namespace {
         uint8_t flags; ///< 固定参考分类及模板空白标志。
     };
     void validate_text(std::string_view text, Poll& poll) {
-        require(text.size() <= text_budget, ErrorCode::resource_limit, "Qwen text exceeds16MiB");
+        require(text.size() <= QwenTokenizer::max_text_bytes, ErrorCode::resource_limit, "Qwen text exceeds16MiB");
         // Validate complete UTF-8 scalars before runes() indexes continuation bytes.
         for (size_t first = 0; first < text.size();) {
             if (poll.probe && text.size() > 65536) poll.probe();
@@ -502,7 +501,7 @@ Result<std::string> QwenTokenizer::user_prompt(std::string_view content) const {
     return attempt([&] {
         require(bool(impl_), ErrorCode::invalid_argument, "Moved Qwen tokenizer");
         require(json::valid_utf8(content), ErrorCode::invalid_argument, "Invalid Qwen4 user text");
-        require(content.size() <= text_budget - user_prefix.size() - qwen4_suffix.size(),
+        require(content.size() <= max_text_bytes - user_prefix.size() - qwen4_suffix.size(),
                 ErrorCode::resource_limit,
                 "Qwen rendered prompt exceeds16MiB");
         return std::string(user_prefix) + std::string(content) + std::string(qwen4_suffix);
@@ -511,7 +510,7 @@ Result<std::string> QwenTokenizer::user_prompt(std::string_view content) const {
 Result<std::vector<uint32_t>> QwenTokenizer::encode_user_prompt(std::string_view content) const {
     return attempt([&] {
         require(bool(impl_), ErrorCode::invalid_argument, "Moved Qwen tokenizer");
-        require(content.size() <= text_budget - user_prefix.size() - qwen4_suffix.size(),
+        require(content.size() <= max_text_bytes - user_prefix.size() - qwen4_suffix.size(),
                 ErrorCode::resource_limit,
                 "Qwen rendered prompt exceeds16MiB");
         auto ids = take(encode(user_prefix, true));
