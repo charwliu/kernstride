@@ -1803,7 +1803,7 @@ void Output::start() {
         }
     }
 }
-void Output::append(S t) {
+S Output::confirm_text(S t) {
     // Check the same visible concatenation that history will replay, including
     // joins across hidden reasoning. Never stream a reserved marker prefix.
     if (!media_prefix.empty()) {
@@ -1822,7 +1822,7 @@ void Output::append(S t) {
             t.resize(start);
         }
     }
-    publish_text(std::move(t));
+    return t;
 }
 void Output::publish_text(S t) {
     if (t.empty()) {
@@ -1856,7 +1856,7 @@ void Output::push(S piece) {
                 segment = {};
             }
         };
-        parser.push(piece, [&](S t) { append(std::move(t)); }, observe);
+        parser.push(piece, [&](S t) { publish_text(confirm_text(std::move(t))); }, observe);
     }
     catch (const engine::cli::OutputParser::Invalid& e) {
         throw Error(e.message, 502, e.code);
@@ -1868,15 +1868,9 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
     if (reasoningTokens < 0 || reasoningTokens > n) {
         throw Error("Invalid reasoning segment", 502, "invalid_model_output");
     }
+    S tail;
     try {
-        parser.finish(stopped, [&](S t) { append(std::move(t)); });
-        // EOS confirms that a proper prefix cannot become a reserved marker.
-        // The output budget can cut a marker short, so discard its pending bytes.
-        if (stopped) {
-            publish_text(std::exchange(media_prefix, {}));
-        } else {
-            media_prefix.clear();
-        }
+        parser.finish(stopped, [&](S t) { tail += confirm_text(std::move(t)); });
     }
     catch (const engine::cli::OutputParser::Invalid& e) {
         throw Error(e.message, 502, e.code);
@@ -1896,6 +1890,10 @@ O Output::finish(int n, bool stopped, int reasoningTokens, O diagnostics, size_t
     }
     if (probe) probe();
     require_accounting(calls.size() <= max_calls);
+    // EOS disambiguates pending text. Publish it only after terminal validation.
+    if (stopped) tail += media_prefix;
+    media_prefix.clear();
+    publish_text(std::move(tail));
     O usage{{"total_tokens", tokens + n}}, details{{"cached_tokens", cached}};
     if (r.chat) {
         usage["prompt_tokens"] = tokens;

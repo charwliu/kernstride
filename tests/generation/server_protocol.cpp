@@ -2722,6 +2722,52 @@ int main(int argc, char** argv) {
                 }
             }
 
+            auto check_failed_tail = [&](const S& suffix, uint64_t count, const S& code, int status,
+                                         const std::function<void()>& probe = {}) {
+                A events;
+                Output sample{request, [&](O e) { events.emplace_back(std::move(e)); }, 10, 0};
+                sample.start();
+                sample.push("safe<|image_pa");
+                sample.push(suffix);
+                const auto before = events.size();
+                sample.probe = probe;
+                uint64_t position = 7;
+                try {
+                    sample.finish_worker(A{count, true, 9 + count, 0, zero}, 64, position);
+                    throw std::runtime_error("accepted invalid terminal record");
+                } catch (const Error& e) {
+                    check(e.status == status && e.code == code, "media prefix terminal failure classification");
+                    check(events.size() == before && sample.text == "safe" && position == 7 && !sample.terminal,
+                          "terminal validation published a pending media prefix");
+                    sample.failed(O{{"code", e.code}});
+                }
+                check(events.size() == before + 1, "rejected terminal should emit only one failure event");
+                if (!chat) {
+                    check(events.back().at("response").at("output").at(0).at("content").at(0).at("text") == "safe",
+                          "failed response must retain only confirmed text");
+                }
+            };
+            check_failed_tail("<tool_call><function=unknown></function></tool_call>", 64, "invalid_tool_call", 502);
+            check_failed_tail(ping + ping, 5, "invalid_model_output", 502);
+            check_failed_tail(ping, 64, "cancelled", 499, [] { throw Error("cancelled", 499, "cancelled"); });
+            check_failed_tail(ping, 64, "service_timeout", 504, [] { throw Error("timeout", 504, "service_timeout"); });
+            request.required = true;
+            check_failed_tail("", 64, "invalid_tool_call", 502);
+            check_failed_tail("<", 64, "invalid_tool_call", 502);
+            request.required = false;
+
+            A completed_events;
+            Output completed{request, [&](O e) { completed_events.emplace_back(std::move(e)); }, 10, 0};
+            completed.start();
+            completed.push("safe<|image_pa" + ping);
+            const auto before_tail = completed_events.size();
+            uint64_t completed_position = 7;
+            completed.finish_worker(A{64, true, 73, 0, zero}, 64, completed_position);
+            const auto& tail_event = completed_events.at(before_tail);
+            const auto& delta = chat ? tail_event.at("choices").at(0).at("delta").at("content") : tail_event.at("delta");
+            check(delta == "<|image_pa" && completed.text == "safe<|image_pa" && completed.terminal,
+                  "validated tool group must publish the pending prefix before its tool events");
+
             Output failed{request, [&](O event) { emitted.emplace_back(std::move(event)); }, 10, 5};
             failed.start();
             failed.push("prefix");

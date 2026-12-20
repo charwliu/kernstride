@@ -344,7 +344,7 @@ struct Output {
     void failed(O error);
     void start();
     void push(S);
-    void append(S);
+    S confirm_text(S);
     void publish_text(S);
     O finish(int, bool, int reasoningTokens = 0, O diagnostics = {}, size_t max_calls = SIZE_MAX);
     O response(S, V = nullptr, V = nullptr);
