@@ -201,7 +201,7 @@ struct Temp {
         fs::remove_all(path, e);
     }
 };
-inline constexpr size_t httpBodyLimit = 32 * 1024 * 1024;
+inline constexpr size_t requestBodyLimit = 32 * 1024 * 1024;
 struct MediaLimits {
     static constexpr unsigned items = 16, visualTokens = 4096, imageTokens = 1024, videoGroupTokens = 512;
     static constexpr unsigned decodedBytes = 536870912, originalPixels = 1048576;

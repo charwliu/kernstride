@@ -1497,9 +1497,9 @@ stream_idle_timeout_ms = 600000
             const std::streamoff length = input.tellg();
             check(length > 0, arg + " file");
             // Base64 alone must leave space for the JSON envelope and data URL prefixes.
-            check(length <= httpBodyLimit, "request body too large", 413);
+            check(length <= requestBodyLimit, "request body too large", 413);
             encoded_bytes += 4 * ((size_t(length) + 2) / 3);
-            check(encoded_bytes < httpBodyLimit, "request body too large", 413);
+            check(encoded_bytes < requestBodyLimit, "request body too large", 413);
             S raw(size_t(length), '\0');
             input.seekg(0);
             check(input.read(raw.data(), length) && input.peek() == std::char_traits<char>::eof() && !input.bad(),
@@ -1516,7 +1516,7 @@ stream_idle_timeout_ms = 600000
         }
         A input{O{{"role", "user"}, {"content", std::move(parts)}}};
         auto body = serialize(O{{"model", name}, {"input", std::move(input)}, {"stream", true}});
-        check(body.size() <= httpBodyLimit, "request body too large", 413);
+        check(body.size() <= requestBodyLimit, "request body too large", 413);
         return {std::move(body), video};
     }
 
@@ -1550,7 +1550,7 @@ stream_idle_timeout_ms = 600000
             } else {
                 messages.emplace_back(O{{"role", "user"}, {"content", std::move(line)}});
                 body = serialize(O{{"model", name}, {"messages", messages}, {"stream", true}});
-                if (body.size() > httpBodyLimit) {
+                if (body.size() > requestBodyLimit) {
                     if (!interactive) throw Error("request body too large", 413);
                     messages.pop_back();
                     std::cerr << "request body too large\n";

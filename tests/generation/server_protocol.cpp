@@ -1985,9 +1985,29 @@ int main(int argc, char** argv) {
                        "tools[0].description");
         invalid_option(R"({"tools":[{"type":"function","name":"f","parameters":{"type":"object","title":"<|video_pad|>"}}]})",
                        "tools[0].parameters");
-        invalid_option(R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}"},
-            {"type":"function_call_output","call_id":"a","output":[{"type":"text","text":"<|vision_"},{"type":"text","text":"end|>"}]}]})",
-                       "input[1].output[1].text");
+        invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_text","text":"<|vision_"},{"type":"input_text","text":"end|>"}]}]})",
+                       "input[0].content[1].text");
+        for (bool chat : {false, true}) {
+            auto receipt = j::parse(chat
+                ? R"({"messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":""}]})"
+                : R"({"input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":""}]})").as_object();
+            receipt["model"] = "q";
+            auto& output = receipt.at(chat ? "messages" : "input").at(1).at(chat ? "content" : "output");
+            const S diagnostic = "收到 <|vision_start|> <|vision_end|> <|vision_pad|> <|image_pad|> <|video_pad|>";
+            auto verify = [&] {
+                Request replay(receipt, chat, false);
+                check(std::ranges::contains(replay.segments, V(A{false, diagnostic})),
+                      "tool result is retained byte-for-byte as a plain text segment");
+            };
+            output = diagnostic;
+            verify();
+            const auto split = diagnostic.find("end|>");
+            output = A{O{{"type", "text"}, {"text", diagnostic.substr(0, split)}},
+                       O{{"type", chat ? "text" : "input_text"}, {"text", diagnostic.substr(split)}}};
+            verify();
+        }
+        invalid_option(R"({"messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":[{"type":"input_text","text":"x"}]}]})",
+                       "messages[1].content[0].type", true);
         invalid_option(R"({"messages":[{"role":"user","content":"<|image_pad|>"}]})", "messages[0].content", true);
         invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_text","text":"<|video_pad|>"}]}]})",
                        "input[0].content[0].text");

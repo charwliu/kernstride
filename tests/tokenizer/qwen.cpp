@@ -124,6 +124,13 @@ void qwen4_tokenizer(const std::filesystem::path& path) {
             ErrorCode::numerical, "Qwen4 text template or EOS differs");
     require(take(tokenizer.encode("<think>", true)) == std::vector<uint32_t>{248068},
             ErrorCode::numerical, "Qwen4 explicit control token");
+    for (std::string_view marker :
+         {"<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"}) {
+        const auto ids = take(tokenizer.encode(marker, false));
+        std::string text;
+        for (auto id : ids) text += take(decoder.piece(id, SpecialTokenRendering::omit_control));
+        require(ids.size() > 1 && text == marker, ErrorCode::numerical, "Tool result must use ordinary Qwen tokens");
+    }
     // BPE yields err + aw + ing, but er + rawing is also a legal generation.
     QwenTokenizer::MinimumTokens minimum;
     minimum.push(tokenizer, "err");

@@ -996,7 +996,7 @@ namespace {
                 const auto id =
                     path.starts_with(prefix) ? decode_model_id(std::string_view(path).substr(prefix.size())) : S{};
                 check(!id.empty() || path == "/v1/models", "endpoint", 404);
-                check(parser.content_length().value_or(0) <= httpBodyLimit, "body", 413);
+                check(parser.content_length().value_or(0) <= requestBodyLimit, "body", 413);
                 check_upload_headers();
                 auto media_model = [&](const S& name) {
                     return O{{"object", "model"},
@@ -1038,8 +1038,8 @@ namespace {
                   "endpoint",
                   404);
 
-            check(parser.content_length().value_or(0) <= httpBodyLimit, "body", 413);
-            parser.body_limit(httpBodyLimit);
+            check(parser.content_length().value_or(0) <= requestBodyLimit, "body", 413);
+            parser.body_limit(requestBodyLimit);
             // Finish route and header validation before inviting a client to upload its body.
             S target;
             if (!media_request) {

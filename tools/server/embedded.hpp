@@ -290,6 +290,9 @@ const char* ks_error_message() {
 int ks_error_code() {
     return embedded::code;
 }
+size_t ks_request_body_limit() {
+    return ks::requestBodyLimit;
+}
 int ks_validate_json(const void* bytes, size_t length) {
     return embedded::boundary<int>([&] {
         ks::check(bytes && length && engine::json::parse({static_cast<const char*>(bytes), length}), "Invalid JSON");
@@ -372,7 +375,7 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
         }
         thread_local ks::S result;
         result = engine::json::dump(value);
-        ks::check(result.size() <= 32 * 1024 * 1024, "Foundation request body limit", 413);
+        ks::check(result.size() <= ks::requestBodyLimit, "body", 413);
         return result.c_str();
     });
 }
@@ -614,7 +617,9 @@ KSPrepared* ks_prepare(const KSModel* m, KSTask task, const char* body, const KS
         }
 #endif
         check(m && m->model && body && !image && task == KS_CHAT, "expected chat request");
-        auto obj = Request::parse_body(body, "JSON");
+        const std::string_view wire{body};
+        check(wire.size() <= requestBodyLimit, "body", 413);
+        auto obj = Request::parse_body(wire, "JSON");
         obj["model"] = "embedded";
         obj["stream"] = true;
         return new KSPrepared{std::make_shared<embedded::Input>(m->model, obj)};

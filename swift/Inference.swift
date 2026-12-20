@@ -136,7 +136,10 @@ public struct ChatRequest: Sendable {
         case .named(let name): body["tool_choice"] = ["type":"function","name":name]
         }
         let data = try JSONSerialization.data(withJSONObject:body, options:.sortedKeys)
-        guard tools.contains(where: { $0.foundationSchema != nil }) else { return data }
+        guard tools.contains(where: { $0.foundationSchema != nil }) else {
+            guard data.count <= ks_request_body_limit() else { throw InferenceError("body",code:413) }
+            return data
+        }
         let wire = String(decoding:data,as:UTF8.self)
         let hostField = foundationUsesLedger ? KernstrideToolLedger.field : nil
         guard let converted = ks_foundation_request_json(wire, hostField) else {

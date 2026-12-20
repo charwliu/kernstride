@@ -886,8 +886,8 @@ func ledgerHistoryReceipts(_ ledger: KernstrideToolLedger) async throws {
     }
 
     let firstGroup: Transcript.Entry = .toolCalls(.init([firstCall]))
-    let completedResult = "café\r\nready"
-    let claimed = result(first,["café\r\n","ready"])
+    let completedResult = "café\r\nready <|image_pad|>"
+    let claimed = result(first,["café\r\n","ready <|image_","pad|>"])
     let incomplete = "Tool history requires a completed ledger call"
     try await expectRejection([firstGroup,claimed],incomplete,ledger:ledger)
     do {
@@ -899,7 +899,7 @@ func ledgerHistoryReceipts(_ ledger: KernstrideToolLedger) async throws {
     _ = try await ledger.reconcile(callID:first) { _ in .completed(completedResult) }
     _ = try await ledger.dispatch(name:name,target:target,arguments:secondPayload) { _ in "" }
 
-    for changed in ["other", "cafe\u{0301}\r\nready", "café\nready"] {
+    for changed in ["other", "cafe\u{0301}\r\nready <|image_pad|>", "café\nready <|image_pad|>"] {
         try await expectRejection([firstGroup,result(first,[changed])],
                                   "Tool history output does not match the ledger receipt",ledger:ledger)
     }
@@ -1006,6 +1006,30 @@ func historyCleanupAtTerminal(_ runtime: KernstrideRuntime) async throws {
     guard pruned == #"{"count":1}"# else { throw InferenceError("Obsolete history survived completion") }
 }
 
+private func toolResultRequestBodyLimit() throws {
+    let schema = try KernstrideLanguageModel.foundationToolSchema(
+        fromInlineJSON: Data(#"{"type":"object","properties":{},"additionalProperties":false}"#.utf8))
+    let sdk = FunctionTool(name:"read",description:"Read",
+                           foundationSchema:String(decoding:try JSONEncoder().encode(schema),as:UTF8.self))
+    let limit = 32 * 1024 * 1024
+    for tools: [FunctionTool] in [[], [sdk]] {
+        func encode(_ output: String) throws -> Data {
+            var request = ChatRequest(input:[.call(id:"a",name:"read",arguments:[:]), .result(id:"a",output:output)])
+            request.tools = tools
+            return try request.encode()
+        }
+        let empty = try encode("").count
+        let text = String(repeating:"é",count:(limit - empty) / 2)
+        let exact = text + ((limit - empty).isMultiple(of:2) ? "" : "a")
+        guard try encode(exact).count == limit else { throw InferenceError("Exact request byte limit") }
+        do {
+            _ = try encode(exact + "a")
+            throw InferenceError("Oversized request accepted")
+        } catch let error as InferenceError where error.code == 413 && error.description == "body" {
+        }
+    }
+}
+
 @main
 struct LocalInferenceAudit {
     static func main() async throws {
@@ -1018,6 +1042,7 @@ struct LocalInferenceAudit {
         try rootFoundationMaps()
         try composedFoundationSchemas()
         try await ordinaryToolCredentialName()
+        try toolResultRequestBodyLimit()
         var typed = ChatRequest(input:[
             .message(.user, [.text("before"), .image(dataURL:"data:image/png;base64,AA==",detail:.high),
                              .video(dataURL:"data:video/mp4;base64,AA==",intervalUs:10..<20,temporal:.paired)]),

@@ -12,6 +12,8 @@ typedef struct KSPermit KSPermit;
 typedef struct KSGeneration KSGeneration;
 const char* ks_error_message(void);
 int ks_error_code(void);
+// Maximum serialized request body size in bytes, excluding the terminating NUL.
+size_t ks_request_body_limit(void);
 // Check UTF-8 JSON including duplicate object keys before Foundation creates dictionaries.
 int ks_validate_json(const void* bytes, size_t length);
 // Copy each result before the next call on the same thread. NULL reports a bridge error.

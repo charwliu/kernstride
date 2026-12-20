@@ -2777,8 +2777,16 @@ static void interrupt_verification(const std::shared_ptr<Model>& fixture) {
     model->entry["descriptor"] = O{{"bits", 4}};
     KSModel handle{};
     handle.model = model;
-    auto prepared = ks_prepare(&handle, KS_CHAT, R"({"input":"hello"})", nullptr);
+    const auto body_limit = ks_request_body_limit();
+    S body = R"({"input":"hello"})";
+    body.resize(body_limit, ' ');
+    auto prepared = ks_prepare(&handle, KS_CHAT, body.c_str(), nullptr);
     check(prepared, ks_error_message());
+    body.push_back(' ');
+    auto oversized = std::unique_ptr<KSPrepared, decltype(&ks_prepared_close)>(
+        ks_prepare(&handle, KS_CHAT, body.c_str(), nullptr), ks_prepared_close);
+    check(!oversized && ks_error_code() == 413 && S(ks_error_message()) == "body",
+          "embedded request body limit");
     for (bool language : {false, true}) {
         for (bool cancel : {false, true}) {
             std::unique_lock held(runtime.mutex);

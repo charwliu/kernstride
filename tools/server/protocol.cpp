@@ -861,12 +861,19 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         chat,
         user,
         assistant,
-        instruction
+        instruction,
+        chat_tool_result,
+        responses_tool_result
     };
+    bool is_tool_result(TextContext context) {
+        return context == TextContext::chat_tool_result || context == TextContext::responses_tool_result;
+    }
     void append_text(S& text, const O& part, const S& path, TextContext context, const PreparationPoll& poll = {}) {
         auto type = get(part, "type");
-        check((type == "text" && (context == TextContext::chat || context == TextContext::instruction)) ||
-                  (type == "input_text" && context != TextContext::chat) ||
+        const bool chat = context == TextContext::chat || context == TextContext::chat_tool_result;
+        check((type == "text" && (chat || context == TextContext::instruction ||
+                                 context == TextContext::responses_tool_result)) ||
+                  (type == "input_text" && !chat) ||
                   (type == "output_text" && context == TextContext::assistant),
               path + ".type");
         keys(part, type == "output_text" ? "type text annotations logprobs" : "type text", path + ".");
@@ -878,11 +885,11 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         check(get(part, "text").is_string(), path + ".text");
         auto offset = text.size();
         text += part.at("text").as_string();
-        check_media_markers(text, path + ".text", offset, poll);
+        if (!is_tool_result(context)) check_media_markers(text, path + ".text", offset, poll);
     }
     S content(const V& v, const S& path, TextContext context, const PreparationPoll& poll = {}) {
         if (v.is_string()) {
-            check_media_markers(v.as_string(), path, 0, poll);
+            if (!is_tool_result(context)) check_media_markers(v.as_string(), path, 0, poll);
             return str(v);
         }
         check(v.is_array(), path);
@@ -1278,8 +1285,9 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             check(get(o, key).is_string(), path + "." + key);
             auto call = pending.find(field(o, key));
             check(call != pending.end(), path + "." + key);
+            // This result becomes a plain-text segment. Only media parts can add visual spans.
             auto result = content(o.contains(output) ? o.at(output) : missing, path + "." + output,
-                                  chat ? TextContext::chat : TextContext::instruction, poll);
+                                  chat ? TextContext::chat_tool_result : TextContext::responses_tool_result, poll);
             if (groupSize > 1) {
                 result = "Result for tool call #" + std::to_string(call->second.ordinal) + ":\n" + result;
             }
