@@ -358,38 +358,74 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
         auto parsed = engine::json::parse(input);
         ks::check(bool(parsed), "Invalid JSON");
         auto& value = *parsed;
-        auto& object = std::get<Json::Object>(value.data);
-        for (auto& tool : std::get<Json::Array>(object.at("tools").data)) {
-            auto& fields = std::get<Json::Object>(tool.data);
-            auto& parameters = fields.at("parameters");
+        auto* object = std::get_if<Json::Object>(&value.data);
+        ks::check(object, "JSON");
+        auto kind = [](const Json::Object& fields) -> std::string_view {
+            const auto type = fields.find("type");
+            const auto* name = type == fields.end() ? nullptr : std::get_if<ks::S>(&type->second.data);
+            return name ? std::string_view(*name) : std::string_view{};
+        };
+        auto read_schema = [](const Json& input, const ks::S& error, std::optional<Json>& decoded) -> const Json& {
+            if (const auto* text = std::get_if<ks::S>(&input.data)) {
+                auto parsed_schema = engine::json::parse(*text);
+                ks::check(parsed_schema && std::holds_alternative<Json::Object>(parsed_schema->data), error);
+                return decoded.emplace(std::move(*parsed_schema));
+            }
+            ks::check(std::holds_alternative<Json::Object>(input.data), error);
+            return input;
+        };
+        auto convert = [&](Json::Object& fields, const ks::S& path) {
+            ks::check(kind(fields) == "function", path + ".type");
+            const auto parameters = fields.find("parameters");
             const auto original = fields.find("inline_parameters");
-            const bool sdk = original == fields.end();
-            const auto& encoded = sdk ? parameters : original->second;
-            if (!sdk || std::holds_alternative<std::string>(encoded.data)) {
-                const auto source = engine::json::parse(encoded.string());
-                ks::check(bool(source), "Invalid Foundation schema");
-                auto inlined = ks::FoundationSchema(*source, sdk).inline_schema(*source, host_key);
-                if (!sdk) {
-                    std::optional<Json> decoded_projection;
-                    const Json* projection_schema = &parameters;
-                    if (const auto* projection = std::get_if<ks::S>(&parameters.data)) {
-                        auto projected = engine::json::parse(*projection);
-                        ks::check(projected && std::holds_alternative<Json::Object>(projected->data),
-                                  "Invalid Foundation schema projection");
-                        projection_schema = &decoded_projection.emplace(std::move(*projected));
-                    } else {
-                        const auto* projected = std::get_if<Json::Object>(&parameters.data);
-                        ks::check(projected, "Invalid Foundation schema projection");
-                        // The typed client sends an empty object when it supplies only an inline schema.
-                        if (projected->empty()) projection_schema = nullptr;
-                    }
-                    if (projection_schema) {
-                        ks::FoundationSchema(*projection_schema, true)
-                            .check_original_source(*projection_schema, inlined, encoded.string());
-                    }
-                    fields.erase(original);
+            std::optional<Json> decoded;
+            if (original == fields.end()) {
+                if (parameters != fields.end()) {
+                    const auto& schema = read_schema(parameters->second, path + ".parameters", decoded);
+                    auto inlined = ks::FoundationSchema(schema, true).inline_schema(schema, host_key);
+                    parameters->second = std::move(inlined);
                 }
-                parameters = std::move(inlined);
+                return; // The language request supplies the default for omitted parameters.
+            }
+
+            const auto* encoded = std::get_if<ks::S>(&original->second.data);
+            ks::check(encoded, path + ".inline_parameters");
+            const auto source = engine::json::parse(*encoded);
+            ks::check(source && std::holds_alternative<Json::Object>(source->data), path + ".inline_parameters");
+            auto inlined = ks::FoundationSchema(*source, false).inline_schema(*source, host_key);
+            if (parameters != fields.end()) {
+                const auto& projection = read_schema(parameters->second, "Invalid Foundation schema projection", decoded);
+                // A direct empty object is the inline-only placeholder.
+                if (decoded || !projection.object().empty()) {
+                    ks::FoundationSchema(projection, true).check_original_source(projection, inlined, *encoded);
+                }
+            }
+            fields.erase(original);
+            fields.insert_or_assign("parameters", std::move(inlined));
+        };
+        auto as_tool = [](Json& value, const ks::S& path) -> Json::Object& {
+            auto* fields = std::get_if<Json::Object>(&value.data);
+            ks::check(fields, path);
+            return *fields;
+        };
+        if (const auto tools = object->find("tools");
+            tools != object->end() && !std::holds_alternative<std::nullptr_t>(tools->second.data)) {
+            auto* definitions = std::get_if<Json::Array>(&tools->second.data);
+            ks::check(definitions, "tools");
+            for (size_t i = 0; i < definitions->size(); ++i) {
+                const auto path = "tools[" + std::to_string(i) + "]";
+                auto& fields = as_tool((*definitions)[i], path);
+                if (kind(fields) != "namespace") {
+                    convert(fields, path);
+                    continue;
+                }
+                const auto nested = fields.find("tools");
+                auto* functions = nested == fields.end() ? nullptr : std::get_if<Json::Array>(&nested->second.data);
+                ks::check(functions, path + ".tools");
+                for (size_t j = 0; j < functions->size(); ++j) {
+                    const auto child = path + ".tools[" + std::to_string(j) + "]";
+                    convert(as_tool((*functions)[j], child), child);
+                }
             }
         }
         thread_local ks::S result;

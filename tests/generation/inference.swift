@@ -352,6 +352,106 @@ private func foundationProjectionWireShapes() throws {
     _ = try bridge(Object(),fresh)
 }
 
+private func foundationRequestEnvelope() throws {
+    typealias Object = [String: Any]
+    func encode(_ value: Any) throws -> String {
+        String(decoding:try JSONSerialization.data(withJSONObject:value,options:[.fragmentsAllowed,.sortedKeys]),as:UTF8.self)
+    }
+    func bridge(_ input: Any) throws -> Object {
+        let encoded = try encode(input)
+        guard let result = ks_foundation_request_json(encoded,nil) else { throw InferenceError.current() }
+        guard let body = try JSONSerialization.jsonObject(with:Data(String(cString:result).utf8)) as? Object else {
+            throw InferenceError("Missing Foundation request")
+        }
+        return body
+    }
+    func reject(_ input: Any, _ message: String) throws {
+        do {
+            _ = try bridge(input)
+            throw InferenceError("Accepted an invalid Foundation request",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == message else { throw error }
+        }
+    }
+    func tool(_ parameters: Any) -> Object {
+        ["type":"function","name":"read","parameters":parameters]
+    }
+    func namespace(_ tools: Any) -> Object {
+        ["type":"namespace","name":"reports","tools":tools]
+    }
+    let defaultTool: Object = ["type":"function","name":"read"]
+    for valid: Object in [[:], ["tools":NSNull()], ["tools":[Object]()], ["tools":[defaultTool]],
+                          ["tools":[namespace([defaultTool])]]] {
+        guard try encode(bridge(valid)) == encode(valid) else {
+            throw InferenceError("Bridge changed omitted or default tool declarations")
+        }
+    }
+    for bad: Any in [NSNull(), [String](), false, 1, "request"] { try reject(bad,"JSON") }
+    for bad: Any in [Object(), 1, false, "tools"] { try reject(["tools":bad],"tools") }
+    for bad: Any in [NSNull(), [String](), false, 1, "tool"] {
+        try reject(["tools":[bad]],"tools[0]")
+        try reject(["tools":[namespace([bad])]],"tools[0].tools[0]")
+        try reject(["tools":[tool(bad)]],"tools[0].parameters")
+    }
+    for bad: Any in [NSNull(), Object(), 1, false, "tools"] {
+        try reject(["tools":[namespace(bad)]],"tools[0].tools")
+    }
+    try reject(["tools":[["type":"namespace","name":"reports"]]],"tools[0].tools")
+
+    let original: Object = ["type":"object","properties":["n":["type":"integer","enum":[1]]],
+                            "required":["n"],"additionalProperties":false]
+    let source = try encode(original)
+    guard let generated = ks_foundation_unique_titles_json(source),
+          let marker = try JSONSerialization.jsonObject(with:Data(String(cString:generated).utf8)) as? Object,
+          let title = marker["title"] as? String else {
+        throw InferenceError("Missing Foundation source marker")
+    }
+    func object(_ field: Object) -> Object {
+        ["type":"object","properties":["x":field],"required":["x"],"additionalProperties":false]
+    }
+    let projections: [Object] = [
+        marker,
+        object(marker),
+        object(["type":"array","items":marker]),
+        object(["type":"object","additionalProperties":marker]),
+        object(["anyOf":[marker,["type":"null"]]]),
+        ["type":"object","properties":["x":["$ref":"#/$defs/"+title]],"$defs":[title:marker]]
+    ]
+    for projection in projections {
+        for parameters: Any in [projection, try encode(projection)] {
+            for wrapped in [tool(parameters),namespace([tool(parameters)])] {
+                try reject(["tools":[wrapped]],"Foundation tool projection requires the original inline schema")
+            }
+        }
+    }
+    let data = object(["type":"object","default":marker,"examples":[marker]])
+    let plain = ["tools":[tool(data)]]
+    guard try encode(bridge(plain)) == encode(plain) else {
+        throw InferenceError("Projection validation traversed literal data")
+    }
+    var referencing = object(["$ref":"#/$defs/Text"])
+    referencing["$defs"] = ["Text":["type":"string"]]
+    let expected = ["tools":[namespace([tool(object(["type":"string"]))])]]
+    for parameters: Any in [referencing, try encode(referencing)] {
+        guard try encode(bridge(["tools":[namespace([tool(parameters)])]])) == encode(expected) else {
+            throw InferenceError("Bridge did not expand the namespace tool's local definition")
+        }
+    }
+    let inlineOnly = ["tools":[["type":"function","name":"read","inline_parameters":source]]]
+    guard try encode(bridge(inlineOnly)) == encode(["tools":[tool(original)]]) else {
+        throw InferenceError("Bridge did not preserve the inline-only schema")
+    }
+    var withSource = tool(marker)
+    withSource["inline_parameters"] = source
+    let resolved = try bridge(["tools":[namespace([withSource])]])
+    guard let containers = resolved["tools"] as? [Object],
+          let children = containers.first?["tools"] as? [Object],
+          let schema = children.first?["parameters"] as? Object,
+          try encode(schema) == source, children.first?["inline_parameters"] == nil else {
+        throw InferenceError("Namespace tool lost its original schema")
+    }
+}
+
 @available(macOS 27.2, *)
 func foundationProjectionConstraints() throws {
     let rules = [
@@ -1245,6 +1345,7 @@ struct LocalInferenceAudit {
         try await exactToolHistoryAndSchema()
         try foundationDefinitionNames()
         try foundationProjectionWireShapes()
+        try foundationRequestEnvelope()
         try foundationProjectionConstraints()
         try foundationOriginalValidationAndArrayShape()
         try untypedAndUnicodeToolSchemas()
