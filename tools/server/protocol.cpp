@@ -1567,7 +1567,11 @@ A Request::calls(std::string_view raw, const std::function<void()>& probe) const
             poll.step();
             check_media_markers(render_argument(field.value(), "arguments", poll), "arguments", 0, poll);
         }
-        O call{{"name", name}, {"arguments", serialize_checked(args, probe)}, {"call_id", uid("call_")}};
+        auto arguments = serialize_checked(args, probe);
+        // Per-parameter parsing does not account for the enclosing object or
+        // the total document budget that replay applies to its arguments.
+        check(bool(engine::json::parse_interruptibly(arguments, probe)), "arguments");
+        O call{{"name", name}, {"arguments", std::move(arguments)}, {"call_id", uid("call_")}};
         if (namespaces.contains(name)) {
             auto pos = name.find('.');
             call["namespace"] = name.substr(0, pos);

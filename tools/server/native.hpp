@@ -16,12 +16,12 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "kernstride/json.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
 #include "../decimal_order.hpp"
 #include "../output_parser.hpp"
 #include "image_grid.hpp"
 #include "server_limits.hpp"
-namespace engine::json { struct Value; }
 namespace engine::cli {
 int media_command(int, char**);
 int serve_worker(const char*, const char*);
@@ -70,8 +70,14 @@ inline void check(bool yes, S field, int status = 400) {
         throw Error(field, status);
     }
 }
+// Engine JSON starts at depth zero. Boost counts open containers, including
+// the root and an empty container at the maximum engine depth.
+inline constexpr j::parse_options precise_json_options{
+    .max_depth = engine::json::Limits{}.max_depth + 1,
+    .numbers = j::number_precision::precise,
+};
 inline V parse_precise(std::string_view body, const std::function<void()>& probe, boost::system::error_code& ec) {
-    j::stream_parser parser(j::storage_ptr{}, j::parse_options{.numbers = j::number_precision::precise});
+    j::stream_parser parser(j::storage_ptr{}, precise_json_options);
     while (!body.empty()) {
         if (probe) probe();
         auto block = body.substr(0, 16 << 10);

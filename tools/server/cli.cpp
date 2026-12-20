@@ -873,7 +873,7 @@ namespace {
         auto raw = engine::json::parse(response);
         check(bool(raw), "invalid probe JSON");
         validate_probe_scores(*raw);
-        return j::parse(response, {}, {.numbers = j::number_precision::precise});
+        return j::parse(response, {}, precise_json_options);
     }
 
     void verify_capabilities(const V& report, const O& entry) {
@@ -1335,7 +1335,7 @@ stream_idle_timeout_ms = 600000
             }
             auto raw = engine::json::parse(payload);
             check(bool(raw), "invalid stream JSON");
-            auto value = j::parse(payload, {}, {.numbers = j::number_precision::precise});
+            auto value = j::parse(payload, {}, precise_json_options);
             const auto& frame = value.as_object();
             if (auto e = frame.if_contains("error"); e && !e->is_null()) {
                 check(!responses && !frame.contains("choices") && !frame.contains("type") &&

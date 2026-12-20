@@ -1595,6 +1595,21 @@ private func foundationProjectionEnvelopeLimit() throws {
     guard ks_foundation_request_json(nested,nil) == nil, ks_error_code() == 400,
           String(cString:ks_error_message()) == "Invalid JSON"
     else { throw InferenceError("Foundation JSON structural limit changed") }
+
+    let nestedArray = String(repeating:#"{"type":"array","items":"#,count:40)
+        + #"{"type":"string"}"# + String(repeating:"}",count:40)
+    let deepSource = Data((#"{"type":"object","additionalProperties":false,"properties":{"x":"#
+                           + nestedArray + "}}").utf8)
+    let deepSchema = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:deepSource)
+    request.tools = [try KernstrideExecutor.tool(.init(name:"read",description:"Read",parameters:deepSchema),
+                                                originalSchema:deepSource)]
+    let expected = try JSONSerialization.jsonObject(with:deepSource)
+    guard let deepRequest = try JSONSerialization.jsonObject(with:request.encode()) as? [String:Any],
+          let deepTools = deepRequest["tools"] as? [[String:Any]], let parameters = deepTools.first?["parameters"],
+          try JSONSerialization.data(withJSONObject:parameters,options:.sortedKeys) ==
+              JSONSerialization.data(withJSONObject:expected,options:.sortedKeys) else {
+        throw InferenceError("Deep Foundation tool schema changed during projection")
+    }
 }
 
 @main

@@ -2780,6 +2780,62 @@ int main(int argc, char** argv) {
                   "single failure terminal");
         }
     }
+    {
+        const O field{{"type", "array"}};
+        const auto tool = [](const V& item) {
+            return O{{"name", "read"}, {"strict", false},
+                     {"parameters", O{{"type", "object"}, {"properties", O{{"x", item}}}, {"required", A{"x"}}}}};
+        };
+        auto request = [&](const V& item, bool chat) {
+            O definition = tool(item);
+            O input{{"model", "fixture"}};
+            if (chat) {
+                input["messages"] = A{O{{"role", "user"}, {"content", "read"}}};
+                input["tools"] = A{O{{"type", "function"}, {"function", definition}}};
+            } else {
+                input["input"] = "read";
+                definition["type"] = "function";
+                input["tools"] = A{definition};
+            }
+            return Request(Request::parse_body(serialize(input), "deep tool declaration"), chat, false);
+        };
+        V deep = O{{"type", "string"}};
+        for (size_t depth = 0; depth < 40; ++depth) {
+            deep = O{{"type", "array"}, {"items", std::move(deep)}};
+        }
+        for (bool chat : {false, true}) {
+            check(request(deep, chat).tools.size() == 1, "deep tool declaration must pass both JSON parsers");
+        }
+        auto responses = request(field, false);
+        auto generated = [&](size_t depth, std::string_view leaf) {
+            return responses.calls("<tool_call><function=read><parameter=x>" + S(depth, '[') + S(leaf) +
+                                   S(depth, ']') + "</parameter></function></tool_call>");
+        };
+        constexpr auto depth_limit = engine::json::Limits{}.max_depth;
+        for (const auto& [depth, leaf] : std::array<std::pair<size_t, const char*>, 4>{{
+                 {32, "\"ok\""}, {40, "\"ok\""}, {depth_limit - 1, "1"}, {depth_limit, ""},
+             }}) {
+            auto calls = generated(depth, leaf);
+            auto call = calls.at(0).as_object();
+            const auto id = call.at("call_id"), arguments = call.at("arguments");
+            call["type"] = "function_call";
+            const O output{{"type", "function_call_output"}, {"call_id", id}, {"output", "done"}};
+            const O chat_call{{"id", id}, {"type", "function"},
+                              {"function", O{{"name", "read"}, {"arguments", arguments}}}};
+            const O assistant{{"role", "assistant"}, {"tool_calls", A{chat_call}}};
+            const O chat_output{{"role", "tool"}, {"tool_call_id", id}, {"content", "done"}};
+            Request recorded(Request::parse_body(serialize(O{{"model", "fixture"},
+                {"input", A{call, output}}}),
+                "Responses history"), false, false);
+            Request chat_recorded(Request::parse_body(serialize(O{{"model", "fixture"},
+                {"messages", A{assistant, chat_output}}}),
+                "Chat history"), true, false);
+            check(!recorded.segments.empty() && !chat_recorded.segments.empty(),
+                  "generated arguments must replay in both protocols");
+        }
+        rejects([&] { generated(depth_limit, "1"); });
+        rejects([&] { generated(depth_limit + 1, ""); });
+    }
     auto huge = body;
     huge.at("tools").at(0).at("parameters").at("properties").at("n").as_object()["maximum"] = 9007199254740992LL;
     Request numericLimit(huge, false, false);

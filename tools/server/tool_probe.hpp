@@ -184,7 +184,7 @@ bool probe_tools(const S& model, int mode, Send send) {
             return false;
         }
         boost::system::error_code ec;
-        auto args = j::parse(encoded, ec);
+        auto args = j::parse(encoded, ec, {}, precise_json_options);
         auto id = field(call, "call_id");
         if (ec || !args.is_object() || args.as_object().size() != 1 || !get(args.as_object(), "task").is_string() ||
             !expected.erase(field(args.as_object(), "task"))) {

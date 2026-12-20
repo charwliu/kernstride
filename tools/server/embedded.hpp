@@ -976,7 +976,7 @@ int ks_model_probe_tools(const KSModel* model, int probe) {
                 ks_begin(input.get(), permit.get()), ks_generation_close);
             check(bool(generation), "probe activation");
             while (auto raw = ks_next(generation.get())) {
-                auto event = j::parse(raw, {}, {.numbers = j::number_precision::precise});
+                auto event = j::parse(raw, {}, precise_json_options);
                 if (event.at("type") == "response.completed") {
                     auto source = engine::json::parse(raw);
                     check(bool(source), "invalid probe JSON");
