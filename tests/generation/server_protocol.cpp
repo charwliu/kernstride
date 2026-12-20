@@ -3199,7 +3199,19 @@ int main(int argc, char** argv) {
         return !segment.at(0).as_bool() && str(segment.at(1)).contains("Do not add indentation to the value");
     });
     check(prompt_keeps_argument_bytes, "tool prompt must explain indentation semantics");
-    // Replay through the history template, which frames arguments with LF.
+    auto historical_value = [&](const Request& replayed, std::string_view function, std::string_view field) {
+        const auto fn = std::ranges::find_if(replayed.segments, [&](const V& v) {
+            return !v.at(0).as_bool() && str(v.at(1)).starts_with("<function=" + S(function) + ">");
+        });
+        check(fn != replayed.segments.end(), "rendered historical function");
+        const auto body = str(fn->at(1));
+        const S opening = "<parameter=" + S(field) + ">\n";
+        const auto start = body.find(opening);
+        check(start != S::npos, "rendered historical parameter");
+        const auto end = body.find("\n</parameter>", start + opening.size());
+        check(end != S::npos, "closed historical parameter");
+        return j::parse(body.substr(start + opening.size(), end - start - opening.size()));
+    };
     for (const S original : {"\r"s, "\r\n"s, "\nstart\r\nend\r"s, " \v\f\t "s}) {
         auto confirmed = collect(status_request, wire_call(false, "\n", "\n" + original + "\n"));
         auto input = confirmed.at("output").as_array();
@@ -3207,12 +3219,22 @@ int main(int argc, char** argv) {
         auto history = status;
         history["input"] = std::move(input);
         Request replayed(history, false, false);
-        const auto fn = std::ranges::find_if(replayed.segments, [](const V& v) {
-            return !v.at(0).as_bool() && str(v.at(1)).starts_with("<function=readTaskStatus>");
-        });
-        check(fn != replayed.segments.end(), "rendered historical function");
-        auto result = collect(status_request, "<tool_call>\n" + str(fn->at(1)) + "</tool_call>");
-        check(task_argument(result) == original, "argument bytes changed through history replay");
+        check(historical_value(replayed, "readTaskStatus", "task") == V(original),
+              "argument bytes changed through history replay");
+    }
+    for (bool chat : {false, true}) {
+        auto history = j::parse(chat
+            ? R"({"model":"q","messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]})"
+            : R"({"model":"q","input":[{"type":"function_call","name":"read","call_id":"a","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"ok"}]})").as_object();
+        auto& first = history.at(chat ? "messages" : "input").at(0);
+        auto& args = chat ? first.at("tool_calls").at(0).at("function").at("arguments") : first.at("arguments");
+        for (const V& value : {V(UINT64_MAX), V(true), V(nullptr), V(A{1}), V(O{{"k",1}})}) {
+            for (const V& input : {value, V(serialize(value))}) {
+                args = serialize(O{{"x", input}});
+                const auto replayed = historical_value(Request(history, chat, false), "read", "x");
+                check(serialize(replayed) == serialize(input), "replayed parameter lost its JSON type or precision");
+            }
+        }
     }
     auto forced = body;
     forced.at("tools").as_array().emplace_back(O{{"type", "function"}, {"name", "ping"}});

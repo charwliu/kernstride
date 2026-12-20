@@ -654,14 +654,15 @@ func composedFoundationSchemas() throws {
         }
     }
     let definitions = marked.removeValue(forKey:"$defs")
-    let forms: [(Object, Object)] = [
-        (marked, exact),
-        (["type":"array","items":marked], ["type":"array","items":exact]),
-        (["type":"object","additionalProperties":marked], ["type":"object","additionalProperties":exact]),
-        (["title":"Choice","anyOf":[marked,["type":"null"]]], ["anyOf":[exact,["type":"null"]]]),
+    let oldChild = object(["n":["type":"integer","enum":[3]]],required:["n"])
+    let forms: [(Object) -> Object] = [
+        { $0 },
+        { ["type":"array","items":$0] },
+        { ["type":"object","additionalProperties":$0] },
+        { ["title":"Choice","anyOf":[$0,["type":"null"]]] },
     ]
-    for (sdk, unprojected) in forms {
-        var outer = object(["x":sdk])
+    for wrap in forms {
+        var outer = object(["x":wrap(marked)])
         outer["$defs"] = definitions
         do {
             _ = try encode(outer)
@@ -669,7 +670,17 @@ func composedFoundationSchemas() throws {
         } catch let error as InferenceError where error.code == 400 {
             guard error.description.contains("requires the original inline schema") else { throw error }
         }
-        _ = try encode(outer,original:JSONSerialization.data(withJSONObject:object(["x":unprojected])))
+        let original = try JSONSerialization.data(withJSONObject:object(["x":wrap(exact)]),options:.prettyPrinted)
+        _ = try encode(outer,original:original)
+        for fields in [["x":wrap(oldChild)], ["missing":wrap(exact)]] {
+            let invalid = try JSONSerialization.data(withJSONObject:object(fields))
+            do {
+                _ = try encode(outer,original:invalid)
+                throw InferenceError("Nested projection accepted a stale or missing source",code:500)
+            } catch let error as InferenceError where error.code == 400 {
+                guard error.description == "Original inline schema does not match Foundation projection" else { throw error }
+            }
+        }
     }
 
     var ordinary = object(["x":["type":"integer"]])

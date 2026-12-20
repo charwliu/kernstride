@@ -366,17 +366,18 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
             const bool sdk = original == fields.end();
             const auto& encoded = sdk ? parameters : original->second;
             if (!sdk || std::holds_alternative<std::string>(encoded.data)) {
+                const auto source = engine::json::parse(encoded.string());
+                ks::check(bool(source), "Invalid Foundation schema");
+                auto inlined = ks::FoundationSchema(*source, sdk).inline_schema(*source, host_key);
                 if (!sdk) {
                     if (const auto* projection = std::get_if<ks::S>(&parameters.data)) {
                         const auto projected = engine::json::parse(*projection);
                         ks::check(bool(projected), "Invalid Foundation schema projection");
-                        ks::FoundationSchema(*projected, true).check_original_source(encoded.string());
+                        ks::FoundationSchema(*projected, true).check_original_source(inlined, encoded.string());
                     }
+                    fields.erase(original);
                 }
-                const auto source = engine::json::parse(encoded.string());
-                ks::check(bool(source), "Invalid Foundation schema");
-                parameters = ks::FoundationSchema(*source, sdk).inline_schema(*source, host_key);
-                if (!sdk) fields.erase(original);
+                parameters = std::move(inlined);
             }
         }
         thread_local ks::S result;
@@ -402,7 +403,8 @@ const char* ks_foundation_unique_titles_json(const char* input) {
         auto value = engine::json::parse(input);
         ks::check(bool(value), "Invalid Foundation tool schema");
         ks::validate_foundation_inline_schema(input, *value);
-        const auto prefix = ks::foundation_schema_prefix(input);
+        const auto prefix = ks::S(ks::foundation_projection_prefix) + ks::foundation_schema_digest(input);
+        const auto canonical = engine::json::dump(*value);
         size_t serial = 0;
         bool needs_inline = false;
         ks::project_foundation_schema(*value, prefix, serial, needs_inline);
@@ -414,7 +416,8 @@ const char* ks_foundation_unique_titles_json(const char* input) {
             branches.emplace_back(std::move(*value));
             *value = Json(Json::Object{{"anyOf", Json(std::move(branches))},
                                        {"title", Json(prefix + "_source")},
-                                       {"description", Json(ks::S(ks::foundation_source_description))}});
+                                       {"description", Json(ks::S(ks::foundation_source_description) + "\n" +
+                                                            ks::foundation_schema_digest(canonical))}});
         }
         thread_local ks::S result;
         result = engine::json::dump(*value);

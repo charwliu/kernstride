@@ -8,28 +8,40 @@ namespace ks {
 inline constexpr std::string_view foundation_projection_prefix = "KernstrideProjection_";
 inline constexpr std::string_view foundation_source_description = "Kernstride requires the original inline tool schema";
 
-inline S foundation_schema_prefix(std::string_view original) {
+inline S foundation_schema_digest(std::string_view original) {
     const auto bytes = std::as_bytes(std::span(original.data(), original.size()));
     const auto digest = engine::validation::content_sha256(bytes);
     check(bool(digest), "Cannot identify Foundation schema projection", 500);
-    return S(foundation_projection_prefix) + *digest;
+    return *digest;
 }
 
-inline bool foundation_source_marker(const engine::json::Value::Object& schema) {
+// A legacy marker has only the byte-exact digest in the title.
+inline std::optional<std::string_view> foundation_source_marker(const engine::json::Value::Object& schema) {
     using Json = engine::json::Value;
     const auto title = schema.find("title");
     const auto description = schema.find("description");
     const auto choices = schema.find("anyOf");
-    if (title == schema.end() || description == schema.end() || choices == schema.end()) return false;
+    if (title == schema.end() || description == schema.end() || choices == schema.end()) return std::nullopt;
     const auto* name = std::get_if<S>(&title->second.data);
     const auto* text = std::get_if<S>(&description->second.data);
     const auto* branches = std::get_if<Json::Array>(&choices->second.data);
     constexpr std::string_view suffix = "_source";
-    if (!name || !text || *text != foundation_source_description || !branches || branches->size() != 1 ||
+    if (!name || !text || !branches || branches->size() != 1 ||
         !name->starts_with(foundation_projection_prefix) || !name->ends_with(suffix) ||
-        name->size() != foundation_projection_prefix.size() + 64 + suffix.size()) return false;
+        name->size() != foundation_projection_prefix.size() + 64 + suffix.size()) return std::nullopt;
+    auto hex_digest = [](std::string_view value) {
+        return value.size() == 64 &&
+               std::ranges::all_of(value, [](char c) { return std::string_view("0123456789abcdef").contains(c); });
+    };
     const auto identity = std::string_view(*name).substr(foundation_projection_prefix.size(), 64);
-    return std::ranges::all_of(identity, [](char c) { return std::string_view("0123456789abcdef").contains(c); });
+    if (!hex_digest(identity)) return std::nullopt;
+    if (*text == foundation_source_description) return std::string_view{};
+    if (text->starts_with(foundation_source_description) &&
+        text->size() > foundation_source_description.size() && (*text)[foundation_source_description.size()] == '\n') {
+        auto digest = std::string_view(*text).substr(foundation_source_description.size() + 1);
+        if (hex_digest(digest)) return digest;
+    }
+    return std::nullopt;
 }
 
 inline bool foundation_typed_map(const engine::json::Value::Object& schema) {
@@ -234,6 +246,60 @@ class FoundationSchema {
         return reserved;
     }
 
+    // Match schema positions before flattening references or synthetic one-branch unions.
+    void check_source(const Object& node, const Json* original, std::string_view original_bytes,
+                      bool root_scope, size_t depth) {
+        check(depth <= 64 && ++expanded <= 16384, "Foundation schema expansion limit");
+        const auto marker = foundation_source_marker(node);
+        if (marker) {
+            constexpr auto mismatch = "Original inline schema does not match Foundation projection";
+            check(original && std::holds_alternative<Object>(original->data), mismatch);
+            const auto identity = std::string_view(node.at("title").string()).substr(foundation_projection_prefix.size(), 64);
+            if (root_scope) {
+                check(identity == foundation_schema_digest(original_bytes), mismatch);
+            } else {
+                auto canonical = engine::json::dump(*original);
+                charge(canonical.size());
+                const auto digest = foundation_schema_digest(canonical);
+                if (marker->empty()) {
+                    check(identity == digest, "Rebuild the nested Foundation projection from its original inline schema");
+                } else {
+                    check(*marker == digest, mismatch);
+                }
+            }
+        }
+        if (const auto ref = node.find("$ref"); ref != node.end()) {
+            const auto& [name, definition] = target(ref->second.string());
+            check(active.insert(name).second, "Recursive Foundation schema definition");
+            check_source(definition.object(), original, original_bytes, root_scope, depth + 1);
+            active.erase(name);
+        }
+        if (marker) return; // The verified source covers the projection's synthetic wrapper.
+        auto field = [](const Json* owner, std::string_view key) -> const Json* {
+            return owner && std::holds_alternative<Object>(owner->data) ? owner->find(key) : nullptr;
+        };
+        auto verify = [&](const Json& child, const Json* source) {
+            check_source(child.object(), source, original_bytes, false, depth + 1);
+        };
+        if (const auto properties = node.find("properties"); properties != node.end()) {
+            const auto* originals = field(original, "properties");
+            for (const auto& [name, schema] : properties->second.object()) verify(schema, field(originals, name));
+        }
+        for (const auto* key : {"items", "additionalProperties"}) {
+            if (const auto child = node.find(key); child != node.end() && std::holds_alternative<Object>(child->second.data)) {
+                verify(child->second, field(original, key));
+            }
+        }
+        if (const auto alternatives = node.find("anyOf"); alternatives != node.end()) {
+            const auto* source = field(original, "anyOf");
+            const auto* originals = source ? std::get_if<Json::Array>(&source->data) : nullptr;
+            const auto& branches = alternatives->second.array();
+            for (size_t i = 0; i < branches.size(); ++i) {
+                verify(branches[i], originals && i < originals->size() ? &(*originals)[i] : nullptr);
+            }
+        }
+    }
+
 public:
     FoundationSchema(const Json& schema, bool sdk) : root(schema.object()), sdk_encoded(sdk) {
         // GenerationSchema encodes definitions under a different key for a root typed map.
@@ -249,24 +315,8 @@ public:
         check(!root_uses_field(schema.object(), host_key, path, 0, visited), "Tool schema collision");
     }
 
-    void check_original_source(std::string_view original) const {
-        const auto* node = &root;
-        std::optional<S> expected;
-        std::set<S> references;
-        for (;;) {
-            if (foundation_source_marker(*node)) {
-                if (!expected) {
-                    expected = foundation_schema_prefix(original) + "_source";
-                }
-                check(node->at("title").string() == *expected, "Original inline schema does not match Foundation projection");
-            }
-            const auto ref = node->find("$ref");
-            if (ref == node->end()) return;
-            const auto& [name, definition] = target(ref->second.string());
-            check(references.size() < 64, "Foundation schema expansion limit");
-            check(references.insert(name).second, "Recursive Foundation schema definition");
-            node = &definition.object();
-        }
+    void check_original_source(const Json& source, std::string_view original_bytes) {
+        check_source(root, &source, original_bytes, true, 0);
     }
 
     Json inline_schema(const Json& schema, const char* host_key) {

@@ -1377,13 +1377,19 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
             for (auto& [k, x] : args.as_object()) {
                 poll.step();
                 check(parameter_name(k), base + ".arguments");
-                body += "<parameter=" + S(k) + ">\n" + render_argument(x, base + ".arguments", poll) + "\n</parameter>\n";
+                const auto json = serialize_checked(x, probe);
+                check(safe_argument_text(json, poll), base + ".arguments");
+                body += "<parameter=" + S(k) + ">\n" + json + "\n</parameter>\n";
             }
             check_media_markers(body, base + ".arguments", 0, poll);
             turns.back().calls.push_back(body + "</function>\n");
         }
     }
     require_results();
+    if (!seen.empty() && !tools.empty()) {
+        sys.emplace_back("Historical tool calls display all argument values as JSON. "
+                         "For new tool calls, use raw text for string arguments.");
+    }
     if (!sys.empty()) {
         turns.insert(turns.begin(), Turn{"system", join(sys, "\n\n", probe), {}});
     }
