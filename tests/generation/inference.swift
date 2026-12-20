@@ -834,6 +834,50 @@ func composedFoundationSchemas() throws {
     let exactBytes = try JSONSerialization.data(withJSONObject:exact,options:.sortedKeys)
     var marked = try encoded(projected(exact))
     _ = try encode(marked,original:exactBytes)
+    let inactive = object([
+        "n":["type":"integer","enum":[1,2],"items":["type":"integer"],"minItems":3],
+        "label":["type":"string","minimum":3],
+        "enabled":["type":"boolean","properties":["x":["type":"string"]],"required":["x"],
+                   "additionalProperties":false],
+    ],required:["n"])
+    _ = try encode(encoded(projected(inactive)),original:JSONSerialization.data(withJSONObject:inactive,options:.sortedKeys))
+    let rawProjection = try String(decoding:exactBytes,as:UTF8.self).withCString { input in
+        guard let result = ks_foundation_unique_titles_json(input),
+              let projection = try JSONSerialization.jsonObject(with:Data(String(cString:result).utf8)) as? Object else {
+            throw InferenceError("Missing raw Foundation projection")
+        }
+        return projection
+    }
+    guard let projectedBranch = (rawProjection["anyOf"] as? [Object])?.first else {
+        throw InferenceError("Missing projected branch")
+    }
+    func withBranch(_ branch: Object) -> Object {
+        rawProjection.merging(["anyOf":[branch]]) { _, replacement in replacement }
+    }
+    func rejectChangedBranch(_ projection: Object, source: Data) throws {
+        do {
+            _ = try encode(projection,original:source)
+            throw InferenceError("Modified Foundation branch accepted with its original source",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "Original inline schema does not match Foundation projection" else { throw error }
+        }
+    }
+    var annotated = projectedBranch
+    annotated["description"] = "Display annotation"
+    _ = try encode(withBranch(annotated),original:exactBytes)
+    let wrongType = object(["n":["type":"string"]],required:["n"])
+    let changedBranches = [
+        wrongType,
+        object(["n":["type":"integer","minimum":2]],required:["n"]),
+        object(["n":["type":"integer"],"other":["type":"string"]],required:["n","other"]),
+        object(["n":["type":"integer"]]),
+        object([:]),
+    ]
+    for branch in changedBranches {
+        var replacement = branch
+        replacement["title"] = projectedBranch["title"]
+        try rejectChangedBranch(withBranch(replacement),source:exactBytes)
+    }
     let stale = try JSONSerialization.data(withJSONObject:
         object(["n":["type":"integer","enum":[3]]],required:["n"]),options:.sortedKeys)
     for source in [stale, exactBytes + Data(" ".utf8)] {
@@ -863,6 +907,9 @@ func composedFoundationSchemas() throws {
         }
         let original = try JSONSerialization.data(withJSONObject:object(["x":wrap(exact)]),options:.prettyPrinted)
         _ = try encode(outer,original:original)
+        var replacement = wrongType
+        replacement["title"] = projectedBranch["title"]
+        try rejectChangedBranch(object(["x":wrap(withBranch(replacement))]),source:original)
         for fields in [["x":wrap(oldChild)], ["missing":wrap(exact)]] {
             let invalid = try JSONSerialization.data(withJSONObject:object(fields))
             do {

@@ -5,6 +5,8 @@
 #endif
 
 namespace ks {
+inline void project_foundation_schema(engine::json::Value& value, const S& prefix, size_t& serial, bool& needs_inline);
+
 inline S foundation_schema_digest(std::string_view original) {
     const auto bytes = std::as_bytes(std::span(original.data(), original.size()));
     const auto digest = engine::validation::content_sha256(bytes);
@@ -160,10 +162,28 @@ class FoundationSchema {
                 auto only = types->front();
                 type->second = std::move(only);
             }
+            const auto* name = std::get_if<S>(&type->second.data);
+            if (name) {
+                // SDK encoding omits type-specific keywords on other types.
+                if (*name != "number" && *name != "integer") {
+                    schema.erase("minimum");
+                    schema.erase("maximum");
+                }
+                if (*name != "array") {
+                    schema.erase("items");
+                    schema.erase("minItems");
+                    schema.erase("maxItems");
+                }
+                if (*name != "object") {
+                    schema.erase("properties");
+                    schema.erase("required");
+                    schema.erase("additionalProperties");
+                }
+            }
             // The SDK may omit the string type when a literal already implies it.
             const auto literal = schema.find("const"), enumeration = schema.find("enum");
             const auto* values = enumeration == schema.end() ? nullptr : std::get_if<Json::Array>(&enumeration->second.data);
-            if (const auto* name = std::get_if<S>(&type->second.data); name && *name == "string" &&
+            if (name && *name == "string" &&
                 ((literal != schema.end() && std::holds_alternative<S>(literal->second.data)) ||
                  (values && !values->empty() && std::ranges::all_of(*values, [](const Json& value) {
                      return std::holds_alternative<S>(value.data);
@@ -341,6 +361,20 @@ class FoundationSchema {
                     check(*marker == digest, source_mismatch);
                 }
             }
+            // A valid source marker does not attest to the SDK-visible branch.
+            auto projected = *original;
+            size_t serial = 0;
+            bool needs_inline = false;
+            project_foundation_schema(projected, S(foundation_projection_prefix) + S(identity), serial, needs_inline);
+            const BoundPaths unmasked;
+            path.push_back("anyOf");
+            path.push_back("0");
+            auto supplied = expand(branches->front(), depth + 1, path, &unmasked);
+            path.pop_back();
+            path.pop_back();
+            Path projected_path;
+            auto expected = FoundationSchema(projected, false).expand(projected, 0, projected_path, &unmasked);
+            check(same_assertions(std::move(expected), std::move(supplied)), source_mismatch);
             bound.insert(path);
         }
         if (const auto ref = node.find("$ref"); ref != node.end()) {
