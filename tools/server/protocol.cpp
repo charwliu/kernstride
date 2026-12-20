@@ -510,6 +510,7 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         schema,
         properties,
         literal,
+        length,
         lower,
         upper
     };
@@ -529,6 +530,9 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
             }
             if (key == "items" || key == "additionalProperties" || key == "anyOf") {
                 return ToolNode::schema;
+            }
+            if (key == "minItems" || key == "maxItems") {
+                return ToolNode::length;
             }
             if (key == "minimum" || key == "maximum") {
                 auto type = object.if_contains("type");
@@ -590,8 +594,7 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
             if (node != ToolNode::lower && node != ToolNode::upper) return false;
             digits.resize(std::max<int64_t>(0, static_cast<int64_t>(digits.size()) + exponent));
         } else {
-            // Preserve the JSON storage kind for exact small doubles. Array
-            // length keywords still require an integer literal.
+            // Preserve the JSON storage kind for exact small doubles.
             if (std::abs(value.as_double()) < 0x1p53) return true;
             if (digits.size() + exponent > 20) return false;
             digits.append(exponent, '0');
@@ -622,6 +625,18 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
     std::optional<S> restore_tool_numbers(V& value, const engine::json::Value& source, ToolNode node,
                                           const PreparationPoll& poll = {}) {
         poll.step();
+        if (node == ToolNode::length) {
+            // Validate the token before restoring mathematically integral doubles.
+            const auto* number = std::get_if<engine::json::Number>(&source.data);
+            if (!number) return S{};
+            const std::string_view token = number->text == "-0" ? std::string_view("0") : number->text;
+            uint64_t length = 0;
+            const auto end = token.data() + token.size();
+            const auto parsed = std::from_chars(token.data(), end, length);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return S{};
+            value = length;
+            return std::nullopt;
+        }
         if (auto array = value.if_array()) {
             const auto& raw = source.array();
             for (size_t i = 0; i < array->size(); ++i) {

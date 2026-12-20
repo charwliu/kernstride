@@ -667,7 +667,9 @@ func foundationOriginalValidationAndArrayShape() throws {
         (#"{"anyOf":[{"type":"string","examples":null}]}"#, "anyOf[0].examples"),
         (#"{"type":"object","additionalProperties":{"type":"number","maximum":null}}"#, "additionalProperties.maximum"),
     ] + ["minItems", "maxItems"].flatMap { key in
-        ["18446744073709551616", "2.0", "2e0", "-1", "-0.0", "null"].map { literal in
+        ["18446744073709551616", "2.0", "2e0", "-1", "-0.0", "null",
+         "9007199254740992.0", "9007199254740992e0", "18446744073709551615.0",
+         "1.8446744073709551615e19"].map { literal in
             (#"{"type":"array","items":{"type":"integer"},""# + key + #"":"# + literal + "}", key)
         }
     }
@@ -683,6 +685,8 @@ func foundationOriginalValidationAndArrayShape() throws {
 
     let values = #"{"type":"object","additionalProperties":false,"properties":{"format":{"const":"ok"},"x":{"const":{"format":"literal","not":"literal"}}}}"#
     _ = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:Data(values.utf8))
+    let lengthKeysAsData = #"{"type":"object","properties":{"x":{"const":{"minItems":9007199254740992.0,"maxItems":18446744073709551615e0}}}}"#
+    _ = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:Data(lengthKeysAsData.utf8))
 
     let titleSource = Data(#"{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","title":"Text","description":"Free text"},"y":{"type":"string","title":"Choice","enum":["a","b"]},"z":{"type":"string","title":"Fixed","const":"yes"}}}"#.utf8)
     let titled = try KernstrideLanguageModel.foundationToolSchema(fromInlineJSON:titleSource)

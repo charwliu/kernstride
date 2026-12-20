@@ -3065,7 +3065,7 @@ int main(int argc, char** argv) {
             const S prefix = "\"" + key + "\":";
             auto zero = prepare(prefix + "-0");
             check(valid_array(zero, "[]"), "negative zero length is zero");
-            for (const S literal : {"9223372036854775808", "18446744073709551615"}) {
+            for (const S literal : {"9007199254740992", "9223372036854775808", "18446744073709551615"}) {
                 auto request = prepare(prefix + literal);
                 if (key == "minItems") {
                     rejects([&] { valid_array(request, "[1]"); });
@@ -3073,13 +3073,37 @@ int main(int argc, char** argv) {
                     check(valid_array(request, "[1]"), "unsigned maximum must admit a short array");
                 }
             }
-            for (const S invalid : {"2.0", "2e0", "-1", "-0.0", "null", "18446744073709551616"}) {
+            for (const S invalid : {"2.0", "2e0", "-1", "-0.0", "null", "18446744073709551616",
+                                    "9007199254740991.0", "9007199254740992.0", "9007199254740992e0",
+                                    "18446744073709551615.0", "1.8446744073709551615e19"}) {
                 try {
                     prepare(prefix + invalid);
                     check(false, "Accepted invalid length literal");
                 } catch (const Error& e) {
                     check(e.status == 400 && e.param == "tools[0].parameters.properties.x." + key,
                           "array length error must identify the original bound");
+                }
+            }
+            const S array = R"({"type":"array",)"s + prefix + "9007199254740992.0}";
+            for (const auto& [body, path] : std::array<std::pair<S, S>, 4>{{
+                     {R"("items":)"s + array, "items."},
+                     {R"("additionalProperties":)"s + array, "additionalProperties."},
+                     {R"("anyOf":[)"s + array + "]", "anyOf[0]."},
+                     {prefix + "9007199254740992.0", ""},
+                 }}) {
+                const S schema = R"({"type":"object",)"s + body + "}";
+                for (bool chat : {false, true}) {
+                    const S request = chat ? R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":)"s +
+                                             schema + "}}]}"
+                                           : R"({"input":"hi","tools":[{"type":"namespace","name":"reports","tools":[{"type":"function","name":"f","parameters":)"s +
+                                             schema + "}]}]}";
+                    const S expected = chat ? "tools[0].function.parameters." : "tools[0].tools[0].parameters.";
+                    try {
+                        Request::parse_body(request, "original schema");
+                        check(false, "Accepted invalid nested length literal");
+                    } catch (const Error& e) {
+                        check(e.status == 400 && e.param == expected + path + key, "precise array length error path");
+                    }
                 }
             }
         }
