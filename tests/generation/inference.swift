@@ -441,6 +441,24 @@ private func foundationRequestEnvelope() throws {
     guard try encode(bridge(inlineOnly)) == encode(["tools":[tool(original)]]) else {
         throw InferenceError("Bridge did not preserve the inline-only schema")
     }
+    let rawMarker = marker.merging(["type":"object"]) { current, _ in current }
+    var withOrder = original
+    withOrder["x-order"] = ["n"]
+    for (inline, path) in [(rawMarker,"parameters"), (object(marker),"parameters.properties.x"),
+                           (withOrder,"parameters.x-order"), (referencing,"parameters.$defs"),
+                           (object(["$ref":"#/$defs/Text"]),"parameters.properties.x.$ref")] {
+        let declaration = ["type":"function","name":"read","inline_parameters":try encode(inline)]
+        try reject(["tools":[declaration]],path)
+        guard ks_foundation_unique_titles_json(try encode(inline)) == nil,
+              ks_error_code() == 400, String(cString:ks_error_message()) == path else {
+            throw InferenceError("Inline validation disagrees with the projection constructor")
+        }
+    }
+    let namedData = object(["type":"object","default":["$defs":marker,"x-order":["data"]]])
+    let dataOnly = ["tools":[["type":"function","name":"read","inline_parameters":try encode(namedData)]]]
+    guard try encode(bridge(dataOnly)) == encode(["tools":[tool(namedData)]]) else {
+        throw InferenceError("Inline validation changed annotation data")
+    }
     var withSource = tool(marker)
     withSource["inline_parameters"] = source
     let resolved = try bridge(["tools":[namespace([withSource])]])

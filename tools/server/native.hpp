@@ -9,6 +9,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -172,6 +173,29 @@ inline bool tool_schema_keyword(std::string_view key) {
         "minItems maxItems anyOf const examples ";
     return !key.empty() && !key.contains(' ') && allowed.contains(" " + S(key) + " ");
 }
+inline constexpr std::string_view foundation_projection_prefix = "KernstrideProjection_";
+inline constexpr std::string_view foundation_source_description = "Kernstride requires the original inline tool schema";
+
+// The empty digest identifies the legacy marker. Callers also check that the
+// schema node has the synthetic single-branch union.
+inline std::optional<std::string_view> foundation_source_marker(std::string_view name, std::string_view text) {
+    constexpr std::string_view suffix = "_source";
+    auto hex_digest = [](std::string_view value) {
+        return value.size() == 64 &&
+               std::ranges::all_of(value, [](char c) { return std::string_view("0123456789abcdef").contains(c); });
+    };
+    if (!name.starts_with(foundation_projection_prefix) || !name.ends_with(suffix) ||
+        name.size() != foundation_projection_prefix.size() + 64 + suffix.size() ||
+        !hex_digest(name.substr(foundation_projection_prefix.size(), 64))) return std::nullopt;
+    if (text == foundation_source_description) return std::string_view{};
+    const auto separator = foundation_source_description.size();
+    if (text.starts_with(foundation_source_description) && text.size() > separator && text[separator] == '\n') {
+        const auto digest = text.substr(separator + 1);
+        if (hex_digest(digest)) return digest;
+    }
+    return std::nullopt;
+}
+
 void validate_foundation_inline_schema(std::string_view input, const engine::json::Value& source);
 inline constexpr unsigned default_verify_rows = 8;
 struct Options {

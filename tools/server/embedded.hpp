@@ -390,18 +390,19 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
 
             const auto* encoded = std::get_if<ks::S>(&original->second.data);
             ks::check(encoded, path + ".inline_parameters");
-            const auto source = engine::json::parse(*encoded);
+            auto source = engine::json::parse(*encoded);
             ks::check(source && std::holds_alternative<Json::Object>(source->data), path + ".inline_parameters");
-            auto inlined = ks::FoundationSchema(*source, false).inline_schema(*source, host_key);
+            ks::validate_foundation_inline_schema(*encoded, *source);
+            if (host_key) ks::FoundationSchema(*source, false).check_tool_field(*source, host_key);
             if (parameters != fields.end()) {
                 const auto& projection = read_schema(parameters->second, "Invalid Foundation schema projection", decoded);
                 // A direct empty object is the inline-only placeholder.
                 if (decoded || !projection.object().empty()) {
-                    ks::FoundationSchema(projection, true).check_original_source(projection, inlined, *encoded);
+                    ks::FoundationSchema(projection, true).check_original_source(projection, *source, *encoded);
                 }
             }
             fields.erase(original);
-            fields.insert_or_assign("parameters", std::move(inlined));
+            fields.insert_or_assign("parameters", std::move(*source));
         };
         auto as_tool = [](Json& value, const ks::S& path) -> Json::Object& {
             auto* fields = std::get_if<Json::Object>(&value.data);

@@ -163,6 +163,13 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
     void spec(O& o, int strict, const S& path, const PreparationPoll& poll, bool parameters = true) {
         poll.step();
         const auto prefix = path + ".";
+        const auto* title = o.if_contains("title");
+        const auto* description = o.if_contains("description");
+        const auto* choices = o.if_contains("anyOf");
+        if (title && title->is_string() && description && description->is_string() &&
+            choices && choices->is_array() && choices->as_array().size() == 1) {
+            check(!foundation_source_marker(title->as_string(), description->as_string()), path);
+        }
         for (const auto& [name, value] : o) {
             check(tool_schema_keyword(name), prefix + S(name));
             if (value.is_null()) {
@@ -1135,12 +1142,17 @@ Request::Request(const O& b, bool c, bool native, image_grid::VisionProfile prof
         check(!f.contains("strict") || f.at("strict").is_bool(), path + ".strict");
         auto name = ns + field(f, "name");
         check(function_name(name) && !tools.contains(name), path + ".name");
-        auto schema = get(f, "parameters", O{{"type", "object"}, {"properties", O{}}});
+        const int strict = f.contains("strict") ? f.at("strict").as_bool() : chat ? 0 : -1;
+        O defaults{{"type", "object"}, {"properties", O{}}};
+        if (strict > 0) {
+            defaults["additionalProperties"] = false;
+            defaults["required"] = A{};
+        }
+        auto schema = get(f, "parameters", std::move(defaults));
         check(schema.is_object() && get(schema.as_object(), "type") == "object", path + ".parameters");
         check_media_markers(field(f, "description"), path + ".description", 0, poll);
         check_media_markers(serialize_checked(schema, probe), path + ".parameters", 0, poll);
-        spec(schema.as_object(), f.contains("strict") ? f.at("strict").as_bool() : chat ? 0 : -1,
-             path + ".parameters", poll);
+        spec(schema.as_object(), strict, path + ".parameters", poll);
         if (!ns.empty()) {
             namespaces.insert(name);
         }

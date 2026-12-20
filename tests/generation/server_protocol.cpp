@@ -1985,6 +1985,59 @@ int main(int argc, char** argv) {
                        "tools[0].description");
         invalid_option(R"({"tools":[{"type":"function","name":"f","parameters":{"type":"object","title":"<|video_pad|>"}}]})",
                        "tools[0].parameters");
+        const S identity(64, 'a');
+        O marker{{"title", S(foundation_projection_prefix) + identity + "_source"},
+                 {"description", S(foundation_source_description)},
+                 {"anyOf", A{O{{"type", "object"}}}}};
+        for (const S description : {S(foundation_source_description), S(foundation_source_description) + "\n" + identity}) {
+            marker["description"] = description;
+            O root = marker;
+            root["type"] = "object";
+            for (const auto& [schema, suffix] : std::initializer_list<std::pair<O, S>>{
+                     {root, ""},
+                     {O{{"type", "object"}, {"properties", O{{"x", marker}}}}, ".properties.x"},
+                     {O{{"type", "object"}, {"properties", O{{"x", O{{"type", "array"}, {"items", marker}}}}}},
+                      ".properties.x.items"},
+                     {O{{"type", "object"}, {"additionalProperties", marker}}, ".additionalProperties"},
+                     {O{{"type", "object"}, {"anyOf", A{marker, O{{"type", "null"}}}}}, ".anyOf[0]"}}) {
+                const O function{{"name", "read"}, {"parameters", schema}};
+                auto response = function;
+                response["type"] = "function";
+                invalid_option(serialize(O{{"tools", A{response}}}),
+                               "tools[0].parameters" + suffix, false, true);
+                invalid_option(serialize(O{{"tools", A{O{{"type", "function"}, {"function", function}}}}}),
+                               "tools[0].function.parameters" + suffix, true);
+                invalid_option(serialize(O{{"tools", A{O{{"type", "namespace"}, {"name", "reports"},
+                                                        {"tools", A{response}}}}}}),
+                               "tools[0].tools[0].parameters" + suffix);
+            }
+        }
+        auto literal = body;
+        literal["tools"] = A{O{{"type", "function"}, {"name", "read"}, {"strict", false},
+                               {"parameters", O{{"type", "object"}, {"const", marker}}}}};
+        Request literal_marker(literal, false, false);
+        for (const bool chat : {false, true}) {
+            const O strict_function{{"name", "read"}, {"strict", true}};
+            auto response = strict_function;
+            response["type"] = "function";
+            auto strict = body;
+            strict["tools"] = chat ? A{O{{"type", "function"}, {"function", strict_function}}} : A{response};
+            if (chat) {
+                strict.erase("input");
+                strict["messages"] = A{O{{"role", "user"}, {"content", "Read."}}};
+            }
+            Request no_arguments(strict, chat, false);
+            check(no_arguments.calls("<tool_call><function=read></function></tool_call>").at(0).at("arguments") == "{}",
+                  "strict function with omitted parameters");
+            rejects([&] {
+                no_arguments.calls("<tool_call><function=read><parameter=x>data</parameter></function></tool_call>");
+            });
+            auto& tool = strict.at("tools").at(0).as_object();
+            auto& fields = chat ? tool.at("function").as_object() : tool;
+            fields["parameters"] = O{{"type", "object"}};
+            invalid_option(serialize(strict), chat ? "tools[0].function.parameters.additionalProperties" :
+                                                   "tools[0].parameters.additionalProperties", chat);
+        }
         invalid_option(R"({"input":[{"role":"user","content":[{"type":"input_text","text":"<|vision_"},{"type":"input_text","text":"end|>"}]}]})",
                        "input[0].content[1].text");
         for (bool chat : {false, true}) {

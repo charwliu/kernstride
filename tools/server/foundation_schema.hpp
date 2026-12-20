@@ -5,9 +5,6 @@
 #endif
 
 namespace ks {
-inline constexpr std::string_view foundation_projection_prefix = "KernstrideProjection_";
-inline constexpr std::string_view foundation_source_description = "Kernstride requires the original inline tool schema";
-
 inline S foundation_schema_digest(std::string_view original) {
     const auto bytes = std::as_bytes(std::span(original.data(), original.size()));
     const auto digest = engine::validation::content_sha256(bytes);
@@ -25,23 +22,8 @@ inline std::optional<std::string_view> foundation_source_marker(const engine::js
     const auto* name = std::get_if<S>(&title->second.data);
     const auto* text = std::get_if<S>(&description->second.data);
     const auto* branches = std::get_if<Json::Array>(&choices->second.data);
-    constexpr std::string_view suffix = "_source";
-    if (!name || !text || !branches || branches->size() != 1 ||
-        !name->starts_with(foundation_projection_prefix) || !name->ends_with(suffix) ||
-        name->size() != foundation_projection_prefix.size() + 64 + suffix.size()) return std::nullopt;
-    auto hex_digest = [](std::string_view value) {
-        return value.size() == 64 &&
-               std::ranges::all_of(value, [](char c) { return std::string_view("0123456789abcdef").contains(c); });
-    };
-    const auto identity = std::string_view(*name).substr(foundation_projection_prefix.size(), 64);
-    if (!hex_digest(identity)) return std::nullopt;
-    if (*text == foundation_source_description) return std::string_view{};
-    if (text->starts_with(foundation_source_description) &&
-        text->size() > foundation_source_description.size() && (*text)[foundation_source_description.size()] == '\n') {
-        auto digest = std::string_view(*text).substr(foundation_source_description.size() + 1);
-        if (hex_digest(digest)) return digest;
-    }
-    return std::nullopt;
+    if (!name || !text || !branches || branches->size() != 1) return std::nullopt;
+    return foundation_source_marker(*name, *text);
 }
 
 inline bool foundation_typed_map(const engine::json::Value::Object& schema) {
