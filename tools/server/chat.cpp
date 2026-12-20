@@ -1,77 +1,77 @@
 #include <array>
-#include <boost/json.hpp>
+#include <cmath>
+#include <stdexcept>
 
 #include "kernstride/inference.hpp"
 
 namespace kernstride {
 namespace {
-    namespace j = boost::json;
-    using O = j::object;
-    using A = j::array;
+    namespace json = engine::json;
+    using V = json::Value;
+    using O = V::Object;
+    using A = V::Array;
 
-    j::value field(const engine::json::Value& value) {
-        return std::visit(
-            [](const auto& item) -> j::value {
-                using T = std::decay_t<decltype(item)>;
-                if constexpr (std::is_same_v<T, engine::json::Number>) {
-                    auto n = j::parse(item.text);
-                    if (!n.is_number()) {
-                        throw std::invalid_argument("Expected a JSON number");
-                    }
-                    return n;
-                } else if constexpr (std::is_same_v<T, Fields>) {
-                    O result;
-                    for (const auto& [key, v] : item) {
-                        result[key] = field(v);
-                    }
-                    return result;
-                } else if constexpr (std::is_same_v<T, engine::json::Value::Array>) {
-                    A result;
-                    for (const auto& v : item) {
-                        result.emplace_back(field(v));
-                    }
-                    return result;
-                } else {
-                    return j::value(item);
-                }
-            },
-            value.data);
+    V stringValue(std::string_view value) {
+        return V(std::string(value));
     }
 
-    O part(const std::string& text) {
-        return {{"type", "input_text"}, {"text", text}};
-    }
-    O part(const ImageInput& image) {
-        constexpr std::array detail{"auto", "low", "high", "original"};
-        return {{"type", "input_image"}, {"image_url", image.dataURL}, {"detail", detail.at(size_t(image.detail))}};
-    }
-    O part(const VideoInput& video) {
-        constexpr std::array temporal{"auto", "paired"};
-        O result{{"type", "input_video"},
-                 {"video_data", video.dataURL},
-                 {"temporal_mode", temporal.at(size_t(video.temporal))}};
-        if (video.interval) {
-            result["start_us"] = video.interval->startUs;
-            result["end_us"] = video.interval->endUs;
+    // Number is a public, manually constructible type. Validate its grammar
+    // before dumping the fields while retaining the exact parsed lexeme.
+    void checkNumbers(V& value) {
+        if (auto* number = std::get_if<json::Number>(&value.data)) {
+            auto parsed = json::parse(number->text);
+            if (!parsed || !std::holds_alternative<json::Number>(parsed->data)) {
+                throw std::invalid_argument("Expected a JSON number");
+            }
+            *number = std::get<json::Number>(std::move(parsed->data));
+        } else if (auto* object = std::get_if<O>(&value.data)) {
+            for (auto& [key, child] : *object) checkNumbers(child);
+        } else if (auto* array = std::get_if<A>(&value.data)) {
+            for (auto& child : *array) checkNumbers(child);
         }
-        return result;
     }
-    O encodeItem(const Message& message) {
+
+    V checkedFields(const Fields& fields) {
+        V value(fields);
+        checkNumbers(value);
+        return value;
+    }
+
+    V part(const std::string& value) {
+        return V(O{{"type", stringValue("input_text")}, {"text", V(value)}});
+    }
+    V part(const ImageInput& image) {
+        constexpr std::array detail{"auto", "low", "high", "original"};
+        return V(O{{"type", stringValue("input_image")}, {"image_url", V(image.dataURL)},
+                   {"detail", stringValue(detail.at(size_t(image.detail)))}});
+    }
+    V part(const VideoInput& video) {
+        constexpr std::array temporal{"auto", "paired"};
+        O result{{"type", stringValue("input_video")},
+                 {"video_data", V(video.dataURL)},
+                 {"temporal_mode", stringValue(temporal.at(size_t(video.temporal)))}};
+        if (video.interval) {
+            result["start_us"] = json::number(video.interval->startUs);
+            result["end_us"] = json::number(video.interval->endUs);
+        }
+        return V(std::move(result));
+    }
+    V encodeItem(const Message& message) {
         constexpr std::array roles{"system", "user", "assistant", "developer"};
         A content;
         for (const auto& p : message.content) {
             content.emplace_back(std::visit([](const auto& v) { return part(v); }, p));
         }
-        return {{"role", roles.at(size_t(message.role))}, {"content", content}};
+        return V(O{{"role", stringValue(roles.at(size_t(message.role)))}, {"content", V(std::move(content))}});
     }
-    O encodeItem(const ToolCall& call) {
-        return {{"type", "function_call"},
-                {"call_id", call.id},
-                {"name", call.name},
-                {"arguments", j::serialize(field(engine::json::Value(call.arguments)))}};
+    V encodeItem(const ToolCall& call) {
+        return V(O{{"type", stringValue("function_call")},
+                   {"call_id", V(call.id)},
+                   {"name", V(call.name)},
+                   {"arguments", V(json::dump(checkedFields(call.arguments)))}});
     }
-    O encodeItem(const ToolResult& result) {
-        return {{"type", "function_call_output"}, {"call_id", result.id}, {"output", result.output}};
+    V encodeItem(const ToolResult& result) {
+        return V(O{{"type", stringValue("function_call_output")}, {"call_id", V(result.id)}, {"output", V(result.output)}});
     }
 } // namespace
 
@@ -84,33 +84,33 @@ Result<std::string> ChatRequest::encode() const try {
         history.emplace_back(std::visit([](const auto& v) { return encodeItem(v); }, item));
     }
     for (const auto& f : tools) {
-        O tool{{"type", "function"},
-               {"name", f.name},
-               {"description", f.description},
-               {"parameters", field(engine::json::Value(f.parameters))}};
+        O tool{{"type", stringValue("function")}, {"name", V(f.name)}, {"description", V(f.description)}};
+        if (!f.parameters.empty()) {
+            tool["parameters"] = checkedFields(f.parameters);
+        }
         if (f.strict) {
-            tool["strict"] = *f.strict;
+            tool["strict"] = V(*f.strict);
         }
         functions.emplace_back(std::move(tool));
     }
-    O body{{"input", std::move(history)},
-           {"tools", std::move(functions)},
-           {"temperature", options.temperature},
-           {"top_p", options.topP},
-           {"parallel_tool_calls", options.parallelTools}};
+    O body{{"input", V(std::move(history))},
+           {"tools", V(std::move(functions))},
+           {"temperature", json::number(options.temperature)},
+           {"top_p", json::number(options.topP)},
+           {"parallel_tool_calls", V(options.parallelTools)}};
     if (options.maxOutputTokens) {
-        body["max_output_tokens"] = *options.maxOutputTokens;
+        body["max_output_tokens"] = json::number(uint64_t(*options.maxOutputTokens));
     }
     if (options.reasoning) {
-        body["reasoning"] = O{{"effort", "medium"}};
+        body["reasoning"] = V(O{{"effort", stringValue("medium")}});
     }
     if (auto named = std::get_if<std::string>(&options.toolChoice)) {
-        body["tool_choice"] = O{{"type", "function"}, {"name", *named}};
+        body["tool_choice"] = V(O{{"type", stringValue("function")}, {"name", V(*named)}});
     } else {
         constexpr std::array choices{"auto", "none", "required"};
-        body["tool_choice"] = choices.at(size_t(std::get<ToolChoice>(options.toolChoice)));
+        body["tool_choice"] = stringValue(choices.at(size_t(std::get<ToolChoice>(options.toolChoice))));
     }
-    return j::serialize(body);
+    return json::dump(V(std::move(body)));
 }
 catch (const std::exception& e) {
     return std::unexpected(Error{400, e.what()});

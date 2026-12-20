@@ -459,6 +459,18 @@ private func foundationRequestEnvelope() throws {
     guard try encode(bridge(dataOnly)) == encode(["tools":[tool(namedData)]]) else {
         throw InferenceError("Inline validation changed annotation data")
     }
+    var lifted = (marker["anyOf"] as! [Object])[0]
+    lifted["title"] = marker["title"]
+    lifted["description"] = marker["description"]
+    var extended = marker
+    extended["anyOf"] = (marker["anyOf"] as! [Object]) + [["type":"object","additionalProperties":false]]
+    for changed in [lifted,extended] {
+        let sdk = try JSONDecoder().decode(GenerationSchema.self,from:Data(try encode(changed).utf8))
+        let encoded = String(decoding:try JSONEncoder().encode(sdk),as:UTF8.self)
+        try reject(["tools":[tool(encoded)]],"Foundation tool projection requires the original inline schema")
+        try reject(["tools":[["type":"function","name":"read","parameters":encoded,"inline_parameters":source]]],
+                   "Rebuild the modified Foundation projection from its original inline schema")
+    }
     var withSource = tool(marker)
     withSource["inline_parameters"] = source
     let resolved = try bridge(["tools":[namespace([withSource])]])
@@ -1364,6 +1376,13 @@ struct LocalInferenceAudit {
         try foundationDefinitionNames()
         try foundationProjectionWireShapes()
         try foundationRequestEnvelope()
+        var noArguments = ChatRequest(input:[.message(.user,[.text("Call ping.")])])
+        noArguments.tools = [.init(name:"ping",description:"Check availability",parameters:[:],strict:true)]
+        let noArgumentsJSON = try JSONSerialization.jsonObject(with:noArguments.encode()) as? [String:Any]
+        guard let tools = noArgumentsJSON?["tools"] as? [[String:Any]], tools.first?["parameters"] == nil,
+              tools.first?["strict"] as? Bool == true else {
+            throw InferenceError("Empty typed tool parameters must be omitted")
+        }
         try foundationProjectionConstraints()
         try foundationOriginalValidationAndArrayShape()
         try untypedAndUnicodeToolSchemas()

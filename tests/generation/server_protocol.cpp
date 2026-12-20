@@ -2012,6 +2012,22 @@ int main(int argc, char** argv) {
                                "tools[0].tools[0].parameters" + suffix);
             }
         }
+        O extended = marker;
+        extended["type"] = "object";
+        extended.at("anyOf").as_array().emplace_back(O{{"type", "null"}});
+        O lifted = marker.at("anyOf").at(0).as_object();
+        lifted["title"] = marker.at("title");
+        lifted["description"] = marker.at("description");
+        for (const auto& altered : {extended, lifted}) {
+            const O function{{"name", "read"}, {"parameters", altered}};
+            auto response = function;
+            response["type"] = "function";
+            invalid_option(serialize(O{{"tools", A{response}}}), "tools[0].parameters", false, true);
+            invalid_option(serialize(O{{"tools", A{O{{"type", "function"}, {"function", function}}}}}),
+                           "tools[0].function.parameters", true);
+            response["parameters"] = O{{"type", "object"}, {"properties", O{{"nested", altered}}}};
+            invalid_option(serialize(O{{"tools", A{response}}}), "tools[0].parameters.properties.nested");
+        }
         auto literal = body;
         literal["tools"] = A{O{{"type", "function"}, {"name", "read"}, {"strict", false},
                                {"parameters", O{{"type", "object"}, {"const", marker}}}}};

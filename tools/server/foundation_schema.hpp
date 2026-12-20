@@ -17,12 +17,10 @@ inline std::optional<std::string_view> foundation_source_marker(const engine::js
     using Json = engine::json::Value;
     const auto title = schema.find("title");
     const auto description = schema.find("description");
-    const auto choices = schema.find("anyOf");
-    if (title == schema.end() || description == schema.end() || choices == schema.end()) return std::nullopt;
+    if (title == schema.end() || description == schema.end()) return std::nullopt;
     const auto* name = std::get_if<S>(&title->second.data);
     const auto* text = std::get_if<S>(&description->second.data);
-    const auto* branches = std::get_if<Json::Array>(&choices->second.data);
-    if (!name || !text || !branches || branches->size() != 1) return std::nullopt;
+    if (!name || !text) return std::nullopt;
     return foundation_source_marker(*name, *text);
 }
 
@@ -326,6 +324,9 @@ class FoundationSchema {
         check(depth <= 64 && ++expanded <= 16384, "Foundation schema expansion limit");
         const auto marker = foundation_source_marker(node);
         if (marker) {
+            const auto choices = node.find("anyOf");
+            const auto* branches = choices == node.end() ? nullptr : std::get_if<Json::Array>(&choices->second.data);
+            check(branches && branches->size() == 1, "Rebuild the modified Foundation projection from its original inline schema");
             check(original && std::holds_alternative<Object>(original->data), source_mismatch);
             const auto identity = std::string_view(node.at("title").string()).substr(foundation_projection_prefix.size(), 64);
             if (path.empty()) {

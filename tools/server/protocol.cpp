@@ -165,9 +165,7 @@ Spaces and tabs inside a string parameter are part of its value. Do not add inde
         const auto prefix = path + ".";
         const auto* title = o.if_contains("title");
         const auto* description = o.if_contains("description");
-        const auto* choices = o.if_contains("anyOf");
-        if (title && title->is_string() && description && description->is_string() &&
-            choices && choices->is_array() && choices->as_array().size() == 1) {
+        if (title && title->is_string() && description && description->is_string()) {
             check(!foundation_source_marker(title->as_string(), description->as_string()), path);
         }
         for (const auto& [name, value] : o) {

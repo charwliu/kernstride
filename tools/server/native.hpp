@@ -176,8 +176,8 @@ inline bool tool_schema_keyword(std::string_view key) {
 inline constexpr std::string_view foundation_projection_prefix = "KernstrideProjection_";
 inline constexpr std::string_view foundation_source_description = "Kernstride requires the original inline tool schema";
 
-// The empty digest identifies the legacy marker. Callers also check that the
-// schema node has the synthetic single-branch union.
+// The empty digest identifies the legacy marker. Shape validation is separate
+// so rewriting a union cannot hide its source identity.
 inline std::optional<std::string_view> foundation_source_marker(std::string_view name, std::string_view text) {
     constexpr std::string_view suffix = "_source";
     auto hex_digest = [](std::string_view value) {

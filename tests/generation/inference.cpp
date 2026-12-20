@@ -27,6 +27,45 @@ int main(int argc, char** argv) try {
         !encoded.contains("\"end_us\":20") || !encoded.contains("\"temporal_mode\":\"paired\"") ||
         !encoded.contains("\"detail\":\"high\"") || !encoded.contains("function_call_output") ||
         !encoded.contains("\"effort\":\"medium\"")) return 10;
+    {
+        using J = engine::json::Value;
+        using N = engine::json::Number;
+        auto check = [](bool matches, const char* message) {
+            if (!matches) throw std::runtime_error(message);
+        };
+        auto no_arguments = ChatRequest::text("Call ping.");
+        no_arguments.tools = {FunctionTool{"ping", "Check availability", {}, true}};
+        auto empty = engine::json::parse(take(no_arguments.encode()));
+        check(empty && !empty->at("tools").array().front().find("parameters"),
+              "Empty typed tool parameters must be omitted");
+
+        // An integer written as a decimal, and an exact fractional literal
+        // that would round in binary64, must reach native validation unchanged.
+        auto precise = ChatRequest::text("Read x.");
+        const auto bound = J(N{"9007199254740993.0"});
+        precise.tools = {FunctionTool{"read", "Read", {
+            {"type", J(std::string("object"))},
+            {"properties", J(Fields{{"x", J(Fields{{"minimum", bound}})}})},
+        }, false}};
+        precise.input.emplace_back(ToolCall{"a", "read", {
+            {"values", J(J::Array{J(N{"0.100000000000000005"}), J(N{"18446744073709551615.0"}), bound})},
+        }});
+        precise.input.emplace_back(ToolResult{"a", "ok"});
+        const auto wire = engine::json::parse(take(precise.encode()));
+        check(bool(wire), "Typed chat produced invalid JSON");
+        const auto& minimum = wire->at("tools").array().front().at("parameters").at("properties").at("x").at("minimum");
+        check(std::get<N>(minimum.data).text == "9007199254740993.0", "Typed tool bound lost its decimal lexeme");
+        const auto args = engine::json::parse(wire->at("input").array().at(1).at("arguments").string());
+        check(args && engine::json::dump(args->at("values")) ==
+              "[0.100000000000000005,18446744073709551615.0,9007199254740993.0]",
+              "Typed replay arguments lost numeric precision");
+        auto& call = std::get<ToolCall>(precise.input.at(1));
+        for (const auto* invalid : {"1,\"extra\":2", "true", "01", "1."}) {
+            call.arguments["values"] = J(N{invalid});
+            auto malformed = precise.encode();
+            check(!malformed && malformed.error().code == 400, "Malformed typed number accepted");
+        }
+    }
     if (argc == 1) {
         if (Model::open("", "", 0) || ks_begin(nullptr, nullptr) || ks_next(nullptr) || ks_reset(nullptr, nullptr)) {
             return 1;

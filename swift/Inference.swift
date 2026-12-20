@@ -120,14 +120,14 @@ public struct ChatRequest: Sendable {
         if let maxOutputTokens { body["max_output_tokens"] = maxOutputTokens }
         if reasoning { body["reasoning"] = ["effort":"medium"] }
         body["tools"] = tools.map { tool -> [String:Any] in
-            var f: [String:Any] = ["type":"function","name":tool.name,"description":tool.description,
-                                   "parameters":tool.parameters.mapValues(\.value)]
+            var f: [String:Any] = ["type":"function","name":tool.name,"description":tool.description]
             switch tool.foundationSchema {
             case .sdk(let schema): f["parameters"] = schema
             case .original(let schema, let projection):
                 f["inline_parameters"] = schema
                 if let projection { f["parameters"] = projection }
-            case nil: break
+            case nil:
+                if !tool.parameters.isEmpty { f["parameters"] = tool.parameters.mapValues(\.value) }
             }
             if let strict = tool.strict { f["strict"] = strict }
             return f
