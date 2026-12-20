@@ -62,7 +62,6 @@ class FoundationSchema {
     bool sdk_encoded;
     using Path = std::vector<S>;
     using BoundPaths = std::set<Path>;
-    using AliasSources = std::map<S, std::map<Path, const Json*>>;
     std::set<S> active;
     std::map<S, Path> inferred_paths;
     size_t expanded = 0;
@@ -131,7 +130,7 @@ class FoundationSchema {
         return *raw;
     }
 
-    static bool inferred_name(const S& name, const Path& path) {
+    void check_origin(const S& name, const Path& path) {
         S inferred;
         S unindexed;
         for (size_t i = 0; i < path.size(); ++i) {
@@ -143,11 +142,7 @@ class FoundationSchema {
             if (!unindexed.empty()) unindexed += '.';
             unindexed += path[i];
         }
-        return inferred == name || unindexed == name;
-    }
-
-    void check_origin(const S& name, const Path& path) {
-        if (!inferred_name(name, path)) return;
+        if (inferred != name && unindexed != name) return;
         const auto [it, inserted] = inferred_paths.emplace(name, path);
         check(inserted || it->second == path, "Colliding Foundation schema paths require an inline tool schema");
     }
@@ -345,7 +340,7 @@ class FoundationSchema {
 
     // Match schema positions before flattening references or synthetic one-branch unions.
     void check_source(const Object& node, const Json* original, std::string_view original_bytes,
-                      Path& path, BoundPaths& bound, AliasSources& aliases, size_t depth) {
+                      Path& path, BoundPaths& bound, size_t depth) {
         check(depth <= 64 && ++expanded <= 16384, "Foundation schema expansion limit");
         const auto marker = foundation_source_marker(node);
         if (marker) {
@@ -368,26 +363,15 @@ class FoundationSchema {
         if (const auto ref = node.find("$ref"); ref != node.end()) {
             const auto& [name, definition] = target(ref->second.string());
             check(active.insert(name).second, "Recursive Foundation schema definition");
-            check_source(definition.object(), original, original_bytes, path, bound, aliases, depth + 1);
+            check_source(definition.object(), original, original_bytes, path, bound, depth + 1);
             active.erase(name);
-            if (original && std::holds_alternative<Object>(original->data) && !bound.contains(path) &&
-                !definition.object().contains("$ref") &&
-                std::ranges::all_of(node, [](const auto& field) {
-                    return field.first == "$ref" || nonassertion(field.first);
-                })) {
-                const auto* title = original->find("title");
-                const auto* explicit_name = title ? std::get_if<S>(&title->data) : nullptr;
-                if (inferred_name(name, path) || (explicit_name && *explicit_name == name)) {
-                    aliases[name].emplace(path, original);
-                }
-            }
         }
         auto field = [](const Json* owner, std::string_view key) -> const Json* {
             return owner && std::holds_alternative<Object>(owner->data) ? owner->find(key) : nullptr;
         };
         auto verify = [&](S key, const Json& child, const Json* source) {
             path.push_back(std::move(key));
-            check_source(child.object(), source, original_bytes, path, bound, aliases, depth + 1);
+            check_source(child.object(), source, original_bytes, path, bound, depth + 1);
             path.pop_back();
         };
         if (const auto properties = node.find("properties"); properties != node.end()) {
@@ -414,24 +398,6 @@ class FoundationSchema {
         if (bound.contains(path)) check_bound_siblings(node, *original, path, bound, bool(marker), depth);
     }
 
-    // Older SDK declarations can merge independently named nodes into one definition.
-    // Preserve source recovery only at the collapsed aliases, and require the SDK's
-    // surviving definition to correspond to one of the supplied source nodes.
-    void bind_colliding_aliases(const AliasSources& aliases, BoundPaths& bound) {
-        for (const auto& [name, locations] : aliases) {
-            if (locations.size() < 2) continue;
-            const auto& definition = root.find(definitions_key)->second.at(name);
-            auto matches_sdk = [&](const auto& location) {
-                auto path = location.first;
-                auto expanded_sdk = expand(definition, 1, path, &bound);
-                auto source = FoundationSchema(*location.second, false).expand(*location.second, 1, path, &bound);
-                return same_assertions(std::move(expanded_sdk), std::move(source));
-            };
-            check(std::ranges::any_of(locations, matches_sdk), source_mismatch);
-            for (const auto& [path, original] : locations) bound.insert(path);
-        }
-    }
-
 public:
     FoundationSchema(const Json& schema, bool sdk) : root(schema.object()), sdk_encoded(sdk) {
         // GenerationSchema encodes definitions under a different key for a root typed map.
@@ -450,10 +416,10 @@ public:
     void check_original_source(const Json& projection, const Json& source, std::string_view original_bytes) {
         Path path;
         BoundPaths bound;
-        AliasSources aliases;
-        check_source(root, &source, original_bytes, path, bound, aliases, 0);
+        check_source(root, &source, original_bytes, path, bound, 0);
         if (bound.contains(Path{})) return;
-        bind_colliding_aliases(aliases, bound);
+        // Each reference use must agree at its own position. A shared SDK
+        // definition carries no evidence of a prior name collision.
         auto expected = FoundationSchema(projection, true).expand(projection, 0, path, &bound);
         auto supplied = FoundationSchema(source, false).expand(source, 0, path, &bound);
         auto& sdk_shape = std::get<Object>(expected.data);

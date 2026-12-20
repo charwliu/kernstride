@@ -1,5 +1,6 @@
 import Foundation
 import FoundationModels
+import KernStrideInference
 
 @Generable
 struct StatusQuery {
@@ -248,10 +249,8 @@ func foundationDefinitionNames() throws {
         let tool = try definition(original)
         try expectRejection(KernstrideExecutor.tool(tool,originalSchema:nil),message:"Colliding Foundation schema paths")
         let data = try JSONSerialization.data(withJSONObject:original,options:.sortedKeys)
-        let schema = try encode(KernstrideExecutor.tool(tool,originalSchema:data))
-        guard try JSONSerialization.data(withJSONObject:schema,options:.sortedKeys) == data else {
-            throw InferenceError("Original inline tool schema changed")
-        }
+        try expectRejection(KernstrideExecutor.tool(tool,originalSchema:data),
+                            message:"Original inline schema does not match Foundation projection")
     }
 
     var namedFirst = first
@@ -266,10 +265,20 @@ func foundationDefinitionNames() throws {
           try JSONSerialization.data(withJSONObject:a,options:.sortedKeys) ==
               JSONSerialization.data(withJSONObject:b,options:.sortedKeys)
     else { throw InferenceError("Expected the SDK to merge repeated titles") }
+    let identityError = "Original inline schema does not match Foundation projection"
     let exact = try JSONSerialization.data(withJSONObject:original,options:.sortedKeys)
-    let restored = try encode(KernstrideExecutor.tool(tool,originalSchema:exact))
-    guard try JSONSerialization.data(withJSONObject:restored,options:.sortedKeys) == exact else {
-        throw InferenceError("Inline schemas with repeated titles lost constraints")
+    try expectRejection(KernstrideExecutor.tool(tool,originalSchema:exact),message:identityError)
+    let shared: [(Object, Object)] = [
+        (object(["a":namedFirst,"b":namedFirst]),original),
+        (object(["a.properties.b":first,"a":object(["b":first])]),nested),
+        (object(["a.items":first,"a":["type":"array","items":first]]),array),
+    ]
+    for (matching, different) in shared {
+        let sharedTool = try definition(matching)
+        let source = try JSONSerialization.data(withJSONObject:matching)
+        _ = try encode(KernstrideExecutor.tool(sharedTool,originalSchema:source))
+        let stale = try JSONSerialization.data(withJSONObject:different)
+        try expectRejection(KernstrideExecutor.tool(sharedTool,originalSchema:stale),message:identityError)
     }
     var staleWrapper = original
     staleWrapper["required"] = [String]()
@@ -277,8 +286,7 @@ func foundationDefinitionNames() throws {
     staleMember["title"] = "Shared"
     for changed in [staleWrapper, object(["a":staleMember,"b":staleMember])] {
         let source = try JSONSerialization.data(withJSONObject:changed)
-        try expectRejection(KernstrideExecutor.tool(tool,originalSchema:source),
-                            message:"Original inline schema does not match Foundation projection")
+        try expectRejection(KernstrideExecutor.tool(tool,originalSchema:source),message:identityError)
     }
 
     func notationFree(_ value: Any) -> Any {
@@ -297,7 +305,51 @@ func foundationDefinitionNames() throws {
         guard try JSONSerialization.data(withJSONObject:notationFree(safe),options:.sortedKeys) ==
                   JSONSerialization.data(withJSONObject:notationFree(source),options:.sortedKeys)
         else { throw InferenceError("SDK lost constraints despite unique definition names") }
+        let bound = try encode(KernstrideExecutor.tool(safeTool,originalSchema:data))
+        guard try JSONSerialization.data(withJSONObject:bound,options:.sortedKeys) == data else {
+            throw InferenceError("Rebuilt Foundation projection did not preserve its original schema")
+        }
     }
+}
+
+private func foundationProjectionWireShapes() throws {
+    typealias Object = [String: Any]
+    let fresh: Object = ["type":"object","properties":["x":["type":"string","enum":["fresh"]]],
+                         "required":["x"],"additionalProperties":false]
+    let stale: Object = ["type":"object","properties":["x":["type":"string","enum":["stale"]]],
+                         "required":["x"],"additionalProperties":false]
+    func encode(_ value: Any) throws -> String {
+        String(decoding:try JSONSerialization.data(withJSONObject:value),as:UTF8.self)
+    }
+    func bridge(_ projection: Any, _ source: Object) throws -> Object {
+        let input = try encode(["tools":[["type":"function","name":"read","parameters":projection,
+                                         "inline_parameters":try encode(source)]]])
+        guard let result = ks_foundation_request_json(input,nil) else { throw InferenceError.current() }
+        let body = try JSONSerialization.jsonObject(with:Data(String(cString:result).utf8)) as? Object
+        guard let tools = body?["tools"] as? [Object], let tool = tools.first,
+              tool["inline_parameters"] == nil, let schema = tool["parameters"] as? Object else {
+            throw InferenceError("Missing resolved Foundation declaration")
+        }
+        return schema
+    }
+    for projection: Any in [fresh, try encode(fresh)] {
+        _ = try bridge(projection,fresh)
+        do {
+            _ = try bridge(projection,stale)
+            throw InferenceError("Foundation wire shape accepted stale assertions",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "Original inline schema does not match Foundation projection" else { throw error }
+        }
+    }
+    for invalid: Any in [NSNull(), 1, false, [String](), "null", "1", "false", "[]", "{"] {
+        do {
+            _ = try bridge(invalid,fresh)
+            throw InferenceError("Invalid Foundation projection accepted",code:500)
+        } catch let error as InferenceError where error.code == 400 {
+            guard error.description == "Invalid Foundation schema projection" else { throw error }
+        }
+    }
+    _ = try bridge(Object(),fresh)
 }
 
 @available(macOS 27.2, *)
@@ -1192,6 +1244,7 @@ struct LocalInferenceAudit {
         try ChatEvents.mutations()
         try await exactToolHistoryAndSchema()
         try foundationDefinitionNames()
+        try foundationProjectionWireShapes()
         try foundationProjectionConstraints()
         try foundationOriginalValidationAndArrayShape()
         try untypedAndUnicodeToolSchemas()

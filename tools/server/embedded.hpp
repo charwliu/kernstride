@@ -370,10 +370,22 @@ const char* ks_foundation_request_json(const char* input, const char* host_key) 
                 ks::check(bool(source), "Invalid Foundation schema");
                 auto inlined = ks::FoundationSchema(*source, sdk).inline_schema(*source, host_key);
                 if (!sdk) {
+                    std::optional<Json> decoded_projection;
+                    const Json* projection_schema = &parameters;
                     if (const auto* projection = std::get_if<ks::S>(&parameters.data)) {
-                        const auto projected = engine::json::parse(*projection);
-                        ks::check(bool(projected), "Invalid Foundation schema projection");
-                        ks::FoundationSchema(*projected, true).check_original_source(*projected, inlined, encoded.string());
+                        auto projected = engine::json::parse(*projection);
+                        ks::check(projected && std::holds_alternative<Json::Object>(projected->data),
+                                  "Invalid Foundation schema projection");
+                        projection_schema = &decoded_projection.emplace(std::move(*projected));
+                    } else {
+                        const auto* projected = std::get_if<Json::Object>(&parameters.data);
+                        ks::check(projected, "Invalid Foundation schema projection");
+                        // The typed client sends an empty object when it supplies only an inline schema.
+                        if (projected->empty()) projection_schema = nullptr;
+                    }
+                    if (projection_schema) {
+                        ks::FoundationSchema(*projection_schema, true)
+                            .check_original_source(*projection_schema, inlined, encoded.string());
                     }
                     fields.erase(original);
                 }
