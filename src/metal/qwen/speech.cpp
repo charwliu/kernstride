@@ -252,6 +252,22 @@ namespace {
 #endif
             return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
         }
+        X talkerLogits(X x, bool allowEnd) {
+#ifdef KS_EMBEDDED_TTS
+            (void)allowEnd;
+            return fc(x, "talker.codec_head");
+#else
+            const S key = "talker.codec_head.weight";
+            const auto& t = tensor(key);
+            ensure(t.shape.size() == 2 && t.shape[0] == speech_talker_vocab_size &&
+                       t.shape[1] == x.c && x.c % 4 == 0 && t.bytes == t.shape[0] * x.c * 2,
+                   "Speech codec head extent");
+            const auto& w = projection(key, t);
+            // Sampling reads the final position and only codebook IDs or EOS.
+            const auto out = allowEnd ? speech_codec_eos + 1 : speech_codebook_size;
+            return denseBF16(x, w.buffer, out, w.offset, true);
+#endif
+        }
         X norm(X x, const S& key, unsigned width = 0, bool ln = false) {
             if (!width) {
                 width = x.c;
@@ -308,7 +324,8 @@ namespace {
             }
         }
         unsigned sample(X logits, const std::set<unsigned>* history = nullptr, bool allowEnd = false) {
-            ensure(logits.c == (history ? speech_talker_vocab_size : speech_codebook_size), "Speech logits extent");
+            const auto eligible = history && allowEnd ? speech_codec_eos + 1 : speech_codebook_size;
+            ensure(logits.c == eligible || (history && logits.c == speech_talker_vocab_size), "Speech logits extent");
             auto v = logits.data() + (logits.n - 1) * logits.c;
             std::vector<unsigned> ids(speech_codebook_size);
             std::iota(ids.begin(), ids.end(), 0);
@@ -696,10 +713,11 @@ namespace {
             m.start();
             auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, speech_context);
             pos += x.n;
-            auto logits = m.fc(x, "talker.codec_head");
+            const bool allowEnd = step >= speech_min_frames;
+            auto logits = m.talkerLogits(x, allowEnd);
             m.sync();
             Frame f{};
-            f[0] = m.sample(logits, &history, step >= speech_min_frames);
+            f[0] = m.sample(logits, &history, allowEnd);
             if (f[0] == speech_codec_eos) {
                 flush();
                 return;
