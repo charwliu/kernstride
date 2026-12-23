@@ -1,0 +1,4 @@
+module KernStrideTTS {
+    header "../../include/kernstride/tts.h"
+    export *
+}

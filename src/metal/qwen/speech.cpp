@@ -1,5 +1,10 @@
 #include "speech.hpp"
+#ifdef KS_EMBEDDED_TTS
+#include "speech_int8.hpp"
+#include <unistd.h>
+#endif
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <numeric>
 #include <random>
@@ -122,6 +127,44 @@ namespace {
             return convolution(
                 x, it->second, bias ? vector(key + ".bias", out) : Buffer{}, stride, dilation, centered, edge);
         }
+#ifdef KS_EMBEDDED_TTS
+        bool int8 = true;
+        // The checkpoint mapping outlives these buffers. Bind the containing
+        // VM pages, then address only the original matrix from the shader.
+        X denseMapped(X x, const S& key, unsigned out) {
+            const auto& t = tensor(key);
+            const size_t page = getpagesize();
+            const size_t prefix = t.offset % page;
+            auto& b = weights[key];
+            if (!b) {
+                ensure(prefix % 8 == 0, "Unaligned BF16 projection");
+                auto* base = t.owner->slice(t.offset - prefix, 0).data();
+                size_t bytes = (prefix + t.bytes + page - 1) / page * page;
+                b = NS::TransferPtr(device->newBuffer(base, bytes, MTL::ResourceStorageModeShared, nullptr));
+                ensure(b.get(), "Cannot map BF16 matrix into Metal");
+            }
+            auto y = allocate(x.n, out);
+            run("audio_dense_mapped", {x.buf(), b, y.buf()}, {x.c, y.c, unsigned(prefix / 8)}, size_t(y.n) * y.c * 32);
+            return y;
+        }
+        struct Packed { Buffer values, scales; };
+        std::map<S, Packed> packed;
+        X denseInt8(X x, const S& key, unsigned out) {
+            ensure(x.c % 128 == 0, "Qwen3-TTS block alignment");
+            auto& entry = packed[key];
+            if (!entry.values) {
+                size_t count = size_t(out) * x.c;
+                Packed next{buffer(count), buffer(count / 128 * sizeof(float))};
+                pack_speech_int8(tensor(key).data(), static_cast<int8_t*>(next.values->contents()),
+                                 static_cast<float*>(next.scales->contents()));
+                entry = std::move(next);
+            }
+            auto y = allocate(x.n, out);
+            run("audio_dense_int8", {x.buf(), entry.values, y.buf(), entry.scales},
+                {x.c, y.c}, size_t(y.n) * y.c * 32);
+            return y;
+        }
+#endif
         X fc(X x, const S& key, bool bias = false) {
             if (!key.starts_with("talker.")) {
                 return conv(x, key, 1, 1, false, false, false, bias);
@@ -129,8 +172,12 @@ namespace {
             S k = key + ".weight";
             auto& a = tensor(k).shape;
             ensure(a.size() == 2 && a[1] == x.c && x.c % 4 == 0 && a[0] <= 16384, "Speech dense extent");
+#ifdef KS_EMBEDDED_TTS
+            auto y = int8 ? denseInt8(x, k, a[0]) : denseMapped(x, k, a[0]);
+#else
             weight(k);
             auto y = denseBF16(x, views.at(k), a[0]);
+#endif
             return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
         }
         X norm(X x, const S& key, unsigned width = 0, bool ln = false) {
@@ -448,7 +495,8 @@ namespace {
     }
     void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, unsigned id,
                   std::span<const float> ref, const S& transcript,
-                  const std::function<void(std::span<const float>)>& emit) {
+                  const std::function<void(std::span<const float>)>& emit,
+                  const std::atomic_bool* cancelled = nullptr) {
         using F = AudioTensor::F;
         auto target = tokenizer.encode(text);
         ensure(target && !target->empty(), "Invalid speech text");
@@ -513,6 +561,7 @@ namespace {
             pending = 0;
         };
         for (unsigned step = 0; step < speech_step_limit; step++) {
+            if (cancelled && cancelled->load()) return;
             m.start();
             auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, speech_context);
             pos += x.n;
@@ -528,7 +577,15 @@ namespace {
             in = m.predict(f, x);
             TTS::add(in, textRow(textIndex++));
             codes.push_back(f);
-            if (++pending == (step < 4 ? 4 : 8)) {
+            // Send a short first block, then grow only once playback has a lead.
+            // The CLI keeps its established chunk boundaries.
+            unsigned block = step < 4 ? 4 : 8;
+#ifdef KS_EMBEDDED_TTS
+            if (!m.int8) block = step < 20 ? 4 : 6;
+            else if (step < 4) block = 2;
+            else if (step < 8) block = 4;
+#endif
+            if (++pending == block) {
                 flush();
             }
         }
@@ -561,3 +618,7 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
     model.cached = 0;
 }
 } // namespace engine::gpu
+
+#ifdef KS_EMBEDDED_TTS
+#include "speech_session.inc"
+#endif
