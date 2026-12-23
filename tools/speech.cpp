@@ -256,7 +256,9 @@ int qwen_tts_worker() {
             unsigned id = 0;
             std::vector<float> ref;
             const bool clone = field(config, "tts_model_type") == "base";
-            if (clone != (voice == "clone") ||
+            const bool packed = get(q, "precision") == "int8";
+            if ((q.contains("precision") && (!packed || clone || field(config, "tts_model_type") != "custom_voice")) ||
+                clone != (voice == "clone") ||
                 (!clone && (q.contains("reference") || q.contains("reference_frames") ||
                             q.contains("reference_sample_rate")))) return invalid_speech_request();
             // The two transcript sources are mutually exclusive. Derive the
@@ -300,7 +302,7 @@ int qwen_tts_worker() {
                         frames += n;
                         signal = signal.subspan(n);
                     }
-                });
+                }, packed);
             engine::runtime::memory.sample();
             rusage usage{};
             getrusage(RUSAGE_SELF, &usage);

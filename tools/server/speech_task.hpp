@@ -136,6 +136,7 @@ struct SpeechPlan {
             }
             qwen->verify(connected);
             request["model"] = qwen->root.string();
+            if (qwen->packed) request["precision"] = "int8";
             request["language"] = qwen->options.language(locale);
         } else {
             check(reference.empty() && transcript.empty(), "voice cloning requires Qwen3-TTS Base");

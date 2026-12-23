@@ -9,7 +9,7 @@ KernStride 是面向 Apple Silicon 的 C++23 本地推理引擎。可以直接�
 | 文本生成、图像与视频理解 | [Qwen4-35B-A3B](docs/design.md#qwen4-35b-a3b) | oQ4e、AF8 Safetensors 使用 Metal 整图。官方 BF16 Safetensors 和 GGUF 可使用 CPU 或 Metal 投影。视觉输入需要完整视觉塔和处理器配置。 |
 | 文生图、多图编辑 | [Qwen-Image 2.1](docs/design.md#qwen-image-21) | 官方 BF16、MLX 4bit 和本地校准的混合精度快照。使用 Metal 推理和 FP32 VAE 解码。 |
 | 离线转写、语音合成 | macOS 本机语音 | 使用已安装的识别资源和音色。 |
-| 预设音色、声音克隆 | [Qwen3-TTS](docs/design.md#qwen3-tts-预设音色与声音克隆) | 12Hz 1.7B CustomVoice 或 Base 的 BF16 快照，输出 24 kHz 单声道音频。 |
+| 预设音色、声音克隆 | [Qwen3-TTS](docs/design.md#qwen3-tts-预设音色与声音克隆) | 12Hz 1.7B CustomVoice（BF16 或预量化 INT8）和 Base（BF16），输出 24 kHz 单声道音频。 |
 
 ## 构建
 
@@ -110,6 +110,8 @@ build/kernstride speech synthesize --model "$BASE" --reference-audio reference.w
 ```
 
 `CUSTOM_VOICE` 和 `BASE` 分别指向 `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` 与 `Qwen/Qwen3-TTS-12Hz-1.7B-Base` 的 BF16 快照。仅使用有权使用的参考声音。建议提供准确逐字稿。省略逐字稿时优先用指定语言的本机离线转录，无对应识别资源时只提取说话人特征。详情见[模型、接口与验收](docs/design.md#qwen3-tts-预设音色与声音克隆)。
+
+预量化 INT8 CustomVoice 可以直接使用 [iPad 打包工具](packaging/ios/README.md#预量化-int8) 生成的同一个目录。在该目录中保留 `model.int8.safetensors` 作为唯一的主模型权重文件。CLI 通过 `--model` 传入目录，服务通过 `--tts-model` 登记目录。服务模型描述中的 `precision` 为 `int8` 或 `bf16`。
 
 ## 本地推理服务与 Codex
 

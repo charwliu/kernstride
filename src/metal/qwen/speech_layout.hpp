@@ -154,6 +154,33 @@ template<class Error> struct SpeechLayout {
         conv("decoder.decoder.6.conv", 1, 96, 7);
     }
 
+    void packedTalker() const {
+        const auto* format = weights.metadata.find("kernstride");
+        if (!format || format->string() != speech_int8_format) {
+            throw Error("Unsupported Qwen3-TTS INT8 format");
+        }
+        talker();
+        size_t matrices = 0, tensors = 0;
+        for (const auto& [key, t] : weights.tensors) {
+            if (key.ends_with(".scales")) continue;
+            ++tensors;
+            if (!key.starts_with("talker.") || t.shape.size() != 2 || key.find("embedding") != S::npos) {
+                if (t.dtype != DType::bf16) throw Error("Expected BF16 speech tensor: " + key);
+                continue;
+            }
+            ++matrices;
+            const auto scale = weights.tensors.find(key + ".scales");
+            if (t.dtype != DType::u8 || t.offset % 4 || t.shape[1] % 128 || scale == weights.tensors.end() ||
+                scale->second.dtype != DType::f32 || scale->second.offset % 4 ||
+                scale->second.shape != std::vector<uint64_t>{t.shape[0], t.shape[1] / 128}) {
+                throw Error("Invalid Qwen3-TTS INT8 projection or scale: " + key);
+            }
+        }
+        if (tensors != 404 || weights.tensors.size() != tensors + matrices) {
+            throw Error("Unexpected Qwen3-TTS INT8 tensors");
+        }
+    }
+
     void talker() const {
         auto transformer = [&](const S& prefix, const engine::gpu::SpeechTransformer& spec) {
             const auto width = spec.hidden;

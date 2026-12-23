@@ -4,6 +4,8 @@
 #include <functional>
 #include <span>
 namespace engine::gpu {
+inline constexpr char speech_int8_file[] = "model.int8.safetensors";
+inline constexpr char speech_int8_format[] = "tts-int8-symmetric-128-v1";
 inline constexpr unsigned speech_im_start = 151644;
 inline constexpr unsigned speech_im_end = 151645;
 inline constexpr unsigned speech_newline = 198;
@@ -50,5 +52,5 @@ inline constexpr SpeechTransformer speech_encoder{512, 2048, 8, 8, 8, 64, 10000}
 inline constexpr SpeechTransformer speech_decoder{512, 1024, 8, 16, 16, 64, 10000};
 
 void speech(const std::filesystem::path&, const std::string&, unsigned, unsigned, std::span<const float>,
-            const std::string&, const std::function<void(std::span<const float>)>&);
+            const std::string&, const std::function<void(std::span<const float>)>&, bool packed = false);
 }

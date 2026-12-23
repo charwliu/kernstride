@@ -138,7 +138,7 @@ struct QwenSpeech {
     S executable;
     Files mainFiles, codecFiles;
     S identity;
-    bool base;
+    bool base, packed;
     QwenSpeechOptions options;
     uint64_t deviceBytes = 0;
 
@@ -196,6 +196,11 @@ struct QwenSpeech {
         }
     }
 
+    static void check_vocabulary_digest(const S& ranked) {
+        check(sha(ranked) == "60a117084c8d00c323d318ca390e52dd455fafda25c730b974583abe39cfabad",
+              "unsupported Qwen3-TTS vocabulary ranks");
+    }
+
     static void check_merges(const P& root) {
         // The native tokenizer derives BPE ranks from vocab.json. Verify that the
         // explicit merge table defines the same ordered vocabulary.
@@ -236,8 +241,24 @@ struct QwenSpeech {
             ++rank;
         }
         check(input.eof() && !input.bad() && rank == vocab.size(), "incomplete Qwen3-TTS merges.txt");
-        check(sha(ranked) == "60a117084c8d00c323d318ca390e52dd455fafda25c730b974583abe39cfabad",
-              "unsupported Qwen3-TTS vocabulary ranks");
+        check_vocabulary_digest(ranked);
+    }
+
+    static void check_compact_vocabulary(const P& root) {
+        const auto vocab = config_object(root / "vocab.json");
+        std::vector<std::string_view> pieces(vocab.size());
+        for (const auto& [piece, value] : vocab) {
+            check(value.is_int64() || value.is_uint64(), "invalid Qwen3-TTS vocabulary rank");
+            const auto rank = value.to_number<uint64_t>();
+            check(rank < pieces.size() && !piece.empty() && piece.find('\0') == std::string_view::npos && pieces[rank].empty(), "invalid Qwen3-TTS vocabulary rank");
+            pieces[rank] = piece;
+        }
+        S ranked;
+        for (const auto piece : pieces) {
+            ranked.append(piece);
+            ranked.push_back('\0');
+        }
+        check_vocabulary_digest(ranked);
     }
 
     static void check_preprocessor(const P& path, bool audio) {
@@ -251,7 +272,7 @@ struct QwenSpeech {
         }
     }
 
-    static void check_tokenizer(const P& root) {
+    static void check_tokenizer_config(const P& root) {
         const auto cfg = config_object(root / "tokenizer_config.json");
         require_value(cfg, "tokenizer_class", "Qwen2Tokenizer");
         require_value(cfg, "add_bos_token", false);
@@ -324,12 +345,17 @@ struct QwenSpeech {
             }
         }
         check(listed.empty(), "unknown additional_special_tokens");
+    }
+
+    static void check_tokenizer(const P& root, bool compact) {
+        if (!compact || fs::exists(root / "tokenizer_config.json")) check_tokenizer_config(root);
         const auto tokenizer = engine::QwenTokenizer::load_qwen3_vl(root);
         check(bool(tokenizer), "invalid Qwen3-TTS vocabulary");
         const auto prompt = tokenizer->encode("assistant\n");
         check(prompt && *prompt == std::vector<uint32_t>{engine::gpu::speech_assistant, engine::gpu::speech_newline},
               "invalid Qwen3-TTS assistant or newline vocabulary mapping");
-        check_merges(root);
+        if (!compact || fs::exists(root / "merges.txt")) check_merges(root);
+        else check_compact_vocabulary(root);
     }
 
     static void require_rates(const O& cfg, const char* key, std::span<const unsigned> expected) {
@@ -468,17 +494,25 @@ struct QwenSpeech {
     QwenSpeech(P model, const O& config, S binary, const std::function<void()>& probe = {}) :
         root(fs::canonical(model)), codec(root / "speech_tokenizer"), executable(std::move(binary)),
         mainFiles(inventory(root, probe)), codecFiles(inventory(codec, probe)), base(is_base(config)),
-        options(talker_config(config), base) {
+        packed(mainFiles.contains(engine::gpu::speech_int8_file)), options(talker_config(config), base) {
         require_value(config, "model_type", "qwen3_tts");
         require_value(config, "tts_model_size", "1b7");
+        check(!base || !packed, "Qwen3-TTS INT8 requires CustomVoice");
         if (base) {
             const auto& speaker = section(config, "speaker_encoder_config");
             check_precision(speaker, "bfloat16");
             require_value(speaker, "enc_dim", engine::gpu::speech_talker.hidden);
             require_value(speaker, "sample_rate", engine::gpu::speech_sample_rate);
         }
-        for (auto name : {"model.safetensors", "vocab.json", "merges.txt", "tokenizer_config.json", "config.json"}) {
+        const auto* mainWeight = packed ? engine::gpu::speech_int8_file : "model.safetensors";
+        check(mainFiles.contains(mainWeight), "missing Qwen3-TTS weights");
+        for (auto name : {"vocab.json", "config.json"}) {
             check(mainFiles.contains(name), "missing Qwen3-TTS file: "s + name);
+        }
+        if (!packed) {
+            for (auto name : {"merges.txt", "tokenizer_config.json"}) {
+                check(mainFiles.contains(name), "missing Qwen3-TTS file: "s + name);
+            }
         }
         check(codecFiles.contains("model.safetensors") && codecFiles.contains("config.json"),
               "missing speech tokenizer");
@@ -488,26 +522,28 @@ struct QwenSpeech {
         if (mainFiles.contains("generation_config.json")) {
             check_generation(config_object(root / "generation_config.json"));
         }
-        auto inspect = [](const P& directory, const Files& files, engine::DType dtype) {
+        auto inspect = [](const P& directory, const Files& files, const char* filename,
+                          std::optional<engine::DType> dtype) {
             for (const auto& [name, _] : files) {
-                check(!name.ends_with(".safetensors") || name == "model.safetensors",
+                check(!name.ends_with(".safetensors") || name == filename,
                       "expected one weight file per component");
             }
-            auto weights = engine::read_safetensors(directory / "model.safetensors");
+            auto weights = engine::read_safetensors(directory / filename);
             check(bool(weights), "invalid Qwen3-TTS weights");
             for (const auto& [name, tensor] : weights->tensors) {
-                check(tensor.dtype == dtype, "invalid Qwen3-TTS precision");
+                check(!dtype || tensor.dtype == *dtype, "invalid Qwen3-TTS precision");
             }
             return std::move(*weights);
         };
-        check_tokenizer(root);
-        auto main = inspect(root, mainFiles, engine::DType::bf16);
-        SpeechTensors{main}.talker();
+        check_tokenizer(root, packed);
+        auto main = inspect(root, mainFiles, mainWeight, packed ? std::nullopt : std::optional{engine::DType::bf16});
+        if (packed) SpeechTensors{main}.packedTalker();
+        else SpeechTensors{main}.talker();
         if (base) SpeechTensors{main}.speaker();
-        auto tokenizer = inspect(codec, codecFiles, engine::DType::f32);
+        auto tokenizer = inspect(codec, codecFiles, "model.safetensors", engine::DType::f32);
         SpeechTensors{tokenizer}.encoder();
         SpeechTensors{tokenizer}.decoder();
-        check(main.tensors.size() == (base ? 480 : 404) && tokenizer.tensors.size() == 496,
+        check((packed || main.tensors.size() == (base ? 480 : 404)) && tokenizer.tensors.size() == 496,
               "unexpected Qwen3-TTS tensors");
         // Include the leading partial page of eligible mapped projections. The audio allocator
         // retains up to 512 MiB. Reserve room for growing K/V and live tiles.
@@ -515,8 +551,9 @@ struct QwenSpeech {
         for (auto& [key, t] : main.tensors) {
             auto bytes = t.bytes * (t.shape.size() == 2 ? 1 : 2);
             const bool predictorEmbedding = key.starts_with("talker.code_predictor.model.codec_embedding.");
-            if (t.shape.size() == 2 && key.starts_with("talker.") && key.ends_with(".weight") &&
-                (predictorEmbedding || key.find("embedding") == S::npos) && t.offset % 8 == 0) {
+            if (t.dtype == engine::DType::u8 || key.ends_with(".scales") ||
+                (t.shape.size() == 2 && key.starts_with("talker.") && key.ends_with(".weight") &&
+                 (predictorEmbedding || key.find("embedding") == S::npos) && t.offset % 8 == 0)) {
                 bytes += t.offset % page;
             }
             deviceBytes += (bytes + page - 1) / page * page;
@@ -562,6 +599,7 @@ struct QwenSpeech {
                            {"backend", "metal-tensor"},
                            {"identity", identity},
                            {"variant", base ? "base" : "custom_voice"},
+                           {"precision", packed ? "int8" : "bf16"},
                            {"sample_rate", engine::gpu::speech_sample_rate},
                            {"tasks", A{"speech.synthesize"}},
                            {"inputs", base ? A{"text", "audio"} : A{"text"}},

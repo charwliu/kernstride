@@ -1,4 +1,4 @@
-#include "speech.hpp"
+#include "speech_layout.hpp"
 #ifdef KS_EMBEDDED_TTS
 #include "speech_int8.hpp"
 #endif
@@ -160,25 +160,11 @@ namespace {
             return convolution(
                 x, it->second, bias ? vector(key + ".bias", out) : Buffer{}, stride, dilation, centered, edge);
         }
-#ifdef KS_EMBEDDED_TTS
-        bool int8 = true;
+        bool int8 = false;
         bool prepacked = false;
         void validatePacked() {
-            const auto* format = model.metadata.find("kernstride");
-            ensure(format && format->string() == "tts-int8-symmetric-128-v1", "Unsupported TTS INT8 format");
-            for (auto& [key, t] : model.tensors) {
-                if (!key.starts_with("talker.") || key.ends_with(".scales")) continue;
-                if (t.shape.size() != 2 || key.find("embedding") != S::npos) {
-                    ensure(t.dtype == DType::bf16, "Expected BF16 speech embedding or vector");
-                    continue;
-                }
-                const auto scale = model.tensors.find(key + ".scales");
-                ensure(t.dtype == DType::u8 && t.shape[1] % 128 == 0 && scale != model.tensors.end() &&
-                       scale->second.dtype == DType::f32 && scale->second.shape.size() == 2 &&
-                       scale->second.shape[0] == t.shape[0] && scale->second.shape[1] == t.shape[1] / 128,
-                       "Invalid INT8 projection or scale");
-            }
-            prepacked = true;
+            SpeechLayout<std::runtime_error>{model}.packedTalker();
+            int8 = prepacked = true;
         }
         // The checkpoint mapping outlives these buffers. Bind the containing
         // VM pages, then address only the original matrix from the shader.
@@ -189,40 +175,49 @@ namespace {
             auto& b = weights[key];
             if (!b) {
                 ensure(prefix % stride == 0, "Unaligned speech projection");
-                auto* base = t.owner->slice(t.offset - prefix, 0).data();
-                size_t bytes = (prefix + t.bytes + page - 1) / page * page;
-                b = NS::TransferPtr(device->newBuffer(base, bytes, MTL::ResourceStorageModeShared, nullptr));
+                const auto owner = t.owner;
+                const auto* base = owner->slice(t.offset - prefix, 0).data();
+                const auto bytes = align_up(checked_add(prefix, t.bytes), page);
+                auto release = ^(void*, NS::UInteger) { (void)owner; };
+                b = NS::TransferPtr(budgeted_buffer<BudgetFailure::signal>(device.get(), bytes, [&] {
+                    return device->newBuffer(base, bytes, MTL::ResourceStorageModeShared, release);
+                }));
                 ensure(b.get(), "Cannot map speech matrix into Metal");
             }
             return {b, unsigned(prefix / stride)};
         }
-        X denseMapped(X x, const S& key, unsigned out) {
+        X denseMapped(X x, const S& key, unsigned out, bool lastRow = false) {
             auto [b, offset] = mapped(key, prepacked ? 4 : 8);
-            auto y = allocate(x.n, out);
+            const size_t inputOffset = lastRow ? size_t(x.n - 1) * x.c * sizeof(float) : 0;
+            auto y = allocate(lastRow ? 1 : x.n, out);
             if (prepacked) {
                 auto [scales, scaleOffset] = mapped(key + ".scales", 4);
                 run("audio_dense_int8", {x.buf(), b, y.buf(), scales},
-                    {x.c, y.c, offset, scaleOffset}, size_t(y.n) * y.c * 32);
+                    {x.c, y.c, offset, scaleOffset}, size_t(y.n) * y.c * 32, 128, 0, 0, {}, 0, inputOffset);
             } else {
-                run("audio_dense_mapped", {x.buf(), b, y.buf()}, {x.c, y.c, offset}, size_t(y.n) * y.c * 32);
+                run("audio_dense_mapped", {x.buf(), b, y.buf()},
+                    {x.c, y.c, offset}, size_t(y.n) * y.c * 32, 128, 0, 0, {}, 0, inputOffset);
             }
             return y;
         }
+#ifdef KS_EMBEDDED_TTS
         struct Packed { Buffer values, scales; };
         std::map<S, Packed> packed;
-        X denseInt8(X x, const S& key, unsigned out) {
+        X denseInt8(X x, const S& key, unsigned out, bool lastRow = false) {
             ensure(x.c % 128 == 0, "Qwen3-TTS block alignment");
             auto& entry = packed[key];
             if (!entry.values) {
-                size_t count = size_t(out) * x.c;
+                const auto& t = tensor(key);
+                size_t count = t.bytes / sizeof(uint16_t);
                 Packed next{buffer(count), buffer(count / 128 * sizeof(float))};
-                pack_speech_int8(tensor(key).data(), static_cast<int8_t*>(next.values->contents()),
+                pack_speech_int8(t.data(), static_cast<int8_t*>(next.values->contents()),
                                  static_cast<float*>(next.scales->contents()));
                 entry = std::move(next);
             }
-            auto y = allocate(x.n, out);
+            const size_t inputOffset = lastRow ? size_t(x.n - 1) * x.c * sizeof(float) : 0;
+            auto y = allocate(lastRow ? 1 : x.n, out);
             run("audio_dense_int8", {x.buf(), entry.values, y.buf(), entry.scales},
-                {x.c, y.c, 0, 0}, size_t(y.n) * y.c * 32);
+                {x.c, y.c, 0, 0}, size_t(y.n) * y.c * 32, 128, 0, 0, {}, 0, inputOffset);
             return y;
         }
 #endif
@@ -231,14 +226,12 @@ namespace {
                 return conv(x, key, 1, 1, false, false, false, bias);
             }
             S k = key + ".weight";
-#ifdef KS_EMBEDDED_TTS
             if (prepacked) {
                 const auto& shape = model.tensors.at(k).shape;
                 ensure(shape.size() == 2 && shape[1] == x.c && shape[0] <= 16384, "Packed speech dense extent");
                 auto y = denseMapped(x, k, shape[0]);
                 return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
             }
-#endif
             const auto& weightTensor = tensor(k);
             const auto& a = weightTensor.shape;
             ensure(a.size() == 2 && a[1] == x.c && x.c % 4 == 0 && a[0] <= 16384 &&
@@ -253,18 +246,25 @@ namespace {
             return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
         }
         X talkerLogits(X x, bool allowEnd) {
-#ifdef KS_EMBEDDED_TTS
-            (void)allowEnd;
-            return fc(x, "talker.codec_head");
-#else
             const S key = "talker.codec_head.weight";
+            // Sampling reads the final position and only codebook IDs or EOS.
+            const auto out = allowEnd ? speech_codec_eos + 1 : speech_codebook_size;
+            if (prepacked) {
+                return denseMapped(x, key, out, true);
+            }
+#ifdef KS_EMBEDDED_TTS
+            if (!int8) return fc(x, "talker.codec_head");
+            const auto& t = tensor(key);
+            ensure(t.shape.size() == 2 && t.shape[0] == speech_talker_vocab_size && t.shape[1] == x.c &&
+                       x.c % 128 == 0 && t.bytes == t.shape[0] * x.c * 2,
+                   "Speech codec head extent");
+            return denseInt8(x, key, out, true);
+#else
             const auto& t = tensor(key);
             ensure(t.shape.size() == 2 && t.shape[0] == speech_talker_vocab_size &&
                        t.shape[1] == x.c && x.c % 4 == 0 && t.bytes == t.shape[0] * x.c * 2,
                    "Speech codec head extent");
             const auto& w = projection(key, t);
-            // Sampling reads the final position and only codebook IDs or EOS.
-            const auto out = allowEnd ? speech_codec_eos + 1 : speech_codebook_size;
             return denseBF16(x, w.buffer, out, w.offset, true);
 #endif
         }
@@ -354,7 +354,7 @@ namespace {
             x = transformer(x, prefix + "model", predictor, group == 1 ? 0 : group, speech_code_groups);
             return fc(x, prefix + "lm_head." + to_string(group - 1));
         }
-#if !defined(KS_EMBEDDED_TTS) && !defined(KS_TTS_AUDIT) && defined(_LIBCPP_VERSION)
+#if !defined(KS_TTS_AUDIT) && defined(_LIBCPP_VERSION)
         unsigned predictBatch(Frame& frame, F& input, F& sum) {
             // libc++ discrete_distribution draws one uniform double per step.
             // Preview those draws and verify every proposal with the original
@@ -385,10 +385,17 @@ namespace {
                 const auto& t = tensor(key);
                 ensure(t.shape.size() == 2 && t.shape[0] >= speech_codebook_size &&
                            t.shape[1] == speech_talker.hidden, "Speech embedding extent");
+#ifdef KS_EMBEDDED_TTS
+                auto [weights, offset] = t.offset % 8 == 0 ? mapped(key, 8) : std::pair{weight(key), 0u};
+                const size_t weightOffset = size_t(offset) * 8;
+#else
                 const auto& w = projection(key, t);
+                const auto& weights = w.buffer;
+                const size_t weightOffset = w.offset;
+#endif
                 x = allocate(1, speech_talker.hidden);
-                run("audio_predictor_embed", {proposals.buf(), w.buffer, x.buf()},
-                    {g, x.c}, x.c, 128, 0, 0, {}, w.offset);
+                run("audio_predictor_embed", {proposals.buf(), weights, x.buf()},
+                    {g, x.c}, x.c, 128, 0, 0, {}, weightOffset);
             }
             sync();
 
@@ -412,8 +419,11 @@ namespace {
             F sum = embedding(frame[0]), input(h, h + hidden.c);
             input.insert(input.end(), sum.begin(), sum.end());
             unsigned g = 1;
-#if !defined(KS_EMBEDDED_TTS) && !defined(KS_TTS_AUDIT) && defined(_LIBCPP_VERSION)
-            g = predictBatch(frame, input, sum);
+#if !defined(KS_TTS_AUDIT) && defined(_LIBCPP_VERSION)
+#ifdef KS_EMBEDDED_TTS
+            if (int8)
+#endif
+                g = predictBatch(frame, input, sum);
 #endif
             for (; g < speech_code_groups; ++g) {
                 start();
@@ -729,10 +739,13 @@ namespace {
             // Send a short first block, then grow only once playback has a lead.
             // The CLI keeps its established chunk boundaries.
             unsigned block = step < 4 ? 4 : 8;
+            if (m.int8) {
+                block = step < 4 ? 2 : step < 8 ? 4 : 8;
+            }
 #ifdef KS_EMBEDDED_TTS
-            if (!m.int8) block = step < 20 ? 4 : 6;
-            else if (step < 4) block = 2;
-            else if (step < 8) block = 4;
+            else {
+                block = step < 20 ? 4 : 6;
+            }
 #endif
             if (++pending == block) {
                 flush();
@@ -742,15 +755,21 @@ namespace {
     }
 } // namespace
 void speech(const std::filesystem::path& root, const S& text, unsigned language, unsigned id,
-            std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit) {
+            std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit, bool packed) {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     // The dedicated worker is bound to one verified snapshot. Any exception
     // terminates it, so a partially encoded stream is never reused.
     static const auto snapshot = root;
-    ensure(root == snapshot, "Speech checkpoint changed");
+    static const bool snapshotPacked = packed;
+    ensure(root == snapshot && packed == snapshotPacked, "Speech checkpoint changed");
+    ensure(!packed || (ref.empty() && transcript.empty()), "INT8 speech requires CustomVoice");
     static auto tokenizer = QwenTokenizer::load_qwen3_vl(root);
     ensure(bool(tokenizer), "Invalid Qwen tokenizer");
-    static TTS model(root);
+    static TTS model = [&] {
+        TTS next(root, packed ? speech_int8_file : "model.safetensors");
+        if (packed) next.validatePacked();
+        return next;
+    }();
     model.random.seed(42);
     try {
         generate(model, *tokenizer, text, language, id, ref, transcript, emit);
