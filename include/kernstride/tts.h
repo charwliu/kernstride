@@ -8,8 +8,9 @@ extern "C" {
 // Return zero to continue or nonzero to cancel the utterance.
 typedef struct ks_tts ks_tts;
 typedef int (*ks_tts_pcm)(void *context, const float *samples, size_t count);
-// Both modes read the official BF16 CustomVoice snapshot. INT8 packs dense
-// weights once on first use. BF16 maps them read-only, without conversion.
+// INT8 maps KernStride model.int8.safetensors when present. Direct C clients
+// may also provide a BF16-only snapshot for packing on first use.
+// BF16 always maps the official CustomVoice model.safetensors.
 typedef enum { KS_TTS_INT8 = 8, KS_TTS_BF16 = 16 } ks_tts_precision;
 ks_tts *ks_tts_open(const char *checkpoint, ks_tts_precision precision, char *error, size_t capacity);
 // Names are the checkpoint keys (e.g. "chinese" and "vivian").

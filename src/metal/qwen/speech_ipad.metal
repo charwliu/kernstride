@@ -9,7 +9,7 @@ kernel void audio_dense_int8(device const float4* x [[buffer(0)]], device const 
     float sum = 0;
     for (uint j = lane; j < width; j += 32) {
         uint index = c * width + j;
-        sum += dot(x[(row / p.y) * width + j], float4(w[index])) * scales[index / 32];
+        sum += dot(x[(row / p.y) * width + j], float4(w[p.z + index])) * scales[p.w + index / 32];
     }
     float value = simd_sum(sum);
     if (!lane) y[row] = value;

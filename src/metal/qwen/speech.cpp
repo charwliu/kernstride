@@ -61,8 +61,8 @@ namespace {
         std::map<S, Matrix> views;
         std::mt19937 random{42};
         Cache talker{speech_talker.layers}, predictor{speech_predictor.layers};
-        TTS(const std::filesystem::path& root) {
-            auto a = read_safetensors(root / "model.safetensors"),
+        TTS(const std::filesystem::path& root, const char* filename = "model.safetensors") {
+            auto a = read_safetensors(root / filename),
                  b = read_safetensors(root / "speech_tokenizer/model.safetensors");
             ensure(a && b, "Invalid speech weights");
             model = std::move(*a);
@@ -129,22 +129,50 @@ namespace {
         }
 #ifdef KS_EMBEDDED_TTS
         bool int8 = true;
+        bool prepacked = false;
+        void validatePacked() {
+            const auto* format = model.metadata.find("kernstride");
+            ensure(format && format->string() == "tts-int8-symmetric-128-v1", "Unsupported TTS INT8 format");
+            for (auto& [key, t] : model.tensors) {
+                if (!key.starts_with("talker.") || key.ends_with(".scales")) continue;
+                if (t.shape.size() != 2 || key.find("embedding") != S::npos) {
+                    ensure(t.dtype == DType::bf16, "Expected BF16 speech embedding or vector");
+                    continue;
+                }
+                const auto scale = model.tensors.find(key + ".scales");
+                ensure(t.dtype == DType::u8 && t.shape[1] % 128 == 0 && scale != model.tensors.end() &&
+                       scale->second.dtype == DType::f32 && scale->second.shape.size() == 2 &&
+                       scale->second.shape[0] == t.shape[0] && scale->second.shape[1] == t.shape[1] / 128,
+                       "Invalid INT8 projection or scale");
+            }
+            prepacked = true;
+        }
         // The checkpoint mapping outlives these buffers. Bind the containing
         // VM pages, then address only the original matrix from the shader.
-        X denseMapped(X x, const S& key, unsigned out) {
-            const auto& t = tensor(key);
+        std::pair<Buffer, unsigned> mapped(const S& key, unsigned stride) {
+            const auto& t = model.tensors.at(key);
             const size_t page = getpagesize();
             const size_t prefix = t.offset % page;
             auto& b = weights[key];
             if (!b) {
-                ensure(prefix % 8 == 0, "Unaligned BF16 projection");
+                ensure(prefix % stride == 0, "Unaligned speech projection");
                 auto* base = t.owner->slice(t.offset - prefix, 0).data();
                 size_t bytes = (prefix + t.bytes + page - 1) / page * page;
                 b = NS::TransferPtr(device->newBuffer(base, bytes, MTL::ResourceStorageModeShared, nullptr));
-                ensure(b.get(), "Cannot map BF16 matrix into Metal");
+                ensure(b.get(), "Cannot map speech matrix into Metal");
             }
+            return {b, unsigned(prefix / stride)};
+        }
+        X denseMapped(X x, const S& key, unsigned out) {
+            auto [b, offset] = mapped(key, prepacked ? 4 : 8);
             auto y = allocate(x.n, out);
-            run("audio_dense_mapped", {x.buf(), b, y.buf()}, {x.c, y.c, unsigned(prefix / 8)}, size_t(y.n) * y.c * 32);
+            if (prepacked) {
+                auto [scales, scaleOffset] = mapped(key + ".scales", 4);
+                run("audio_dense_int8", {x.buf(), b, y.buf(), scales},
+                    {x.c, y.c, offset, scaleOffset}, size_t(y.n) * y.c * 32);
+            } else {
+                run("audio_dense_mapped", {x.buf(), b, y.buf()}, {x.c, y.c, offset}, size_t(y.n) * y.c * 32);
+            }
             return y;
         }
         struct Packed { Buffer values, scales; };
@@ -161,7 +189,7 @@ namespace {
             }
             auto y = allocate(x.n, out);
             run("audio_dense_int8", {x.buf(), entry.values, y.buf(), entry.scales},
-                {x.c, y.c}, size_t(y.n) * y.c * 32);
+                {x.c, y.c, 0, 0}, size_t(y.n) * y.c * 32);
             return y;
         }
 #endif
@@ -170,6 +198,14 @@ namespace {
                 return conv(x, key, 1, 1, false, false, false, bias);
             }
             S k = key + ".weight";
+#ifdef KS_EMBEDDED_TTS
+            if (prepacked) {
+                const auto& shape = model.tensors.at(k).shape;
+                ensure(shape.size() == 2 && shape[1] == x.c && shape[0] <= 16384, "Packed speech dense extent");
+                auto y = denseMapped(x, k, shape[0]);
+                return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
+            }
+#endif
             auto& a = tensor(k).shape;
             ensure(a.size() == 2 && a[1] == x.c && x.c % 4 == 0 && a[0] <= 16384, "Speech dense extent");
 #ifdef KS_EMBEDDED_TTS

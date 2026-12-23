@@ -12,7 +12,9 @@ struct ks_tts {
     std::atomic_bool cancelled{false};
 
     void load() {
-        auto next = std::make_unique<engine::gpu::TTS>(root);
+        bool packed = precision == KS_TTS_INT8 && std::filesystem::exists(root / "model.int8.safetensors");
+        auto next = std::make_unique<engine::gpu::TTS>(root, packed ? "model.int8.safetensors" : "model.safetensors");
+        if (packed) next->validatePacked();
         using Layout = engine::gpu::SpeechLayout<std::runtime_error>;
         Layout{next->model}.talker();
         Layout{next->codec}.decoder();
