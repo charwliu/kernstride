@@ -269,6 +269,18 @@ namespace {
             return denseBF16(x, w.buffer, out, w.offset, true);
 #endif
         }
+        X predictorSwiGLU(X x, const S& prefix) {
+            static_assert(speech_predictor.hidden == 1024);
+            const auto gate = prefix + "gate_proj.weight", up = prefix + "up_proj.weight";
+            const auto [g, gOffset] = mapped(gate, 4);
+            const auto [gs, gsOffset] = mapped(gate + ".scales", 4);
+            const auto [u, uOffset] = mapped(up, 4);
+            const auto [us, usOffset] = mapped(up + ".scales", 4);
+            auto y = allocate(1, speech_predictor.intermediate);
+            run("audio_predictor_int8_swiglu", {x.buf(), g, gs, u, us, y.buf()},
+                {gOffset, gsOffset, uOffset, usOffset}, size_t(y.c) * 32);
+            return y;
+        }
         X norm(X x, const S& key, unsigned width = 0, bool ln = false) {
             if (!width) {
                 width = x.c;
@@ -298,8 +310,15 @@ namespace {
                 };
                 x = residual(fc(a, s + "o_proj"), "self_attn");
                 u = norm(x, p + "post_attention_layernorm", 0, enc);
-                auto h = enc ? fc(point(fc(u, m + "fc1"), Gelu), m + "fc2")
-                             : fc(point(fc(u, m + "gate_proj"), SwiGLU, fc(u, m + "up_proj")), m + "down_proj");
+                X h;
+                if (enc) {
+                    h = fc(point(fc(u, m + "fc1"), Gelu), m + "fc2");
+                } else {
+                    auto gate = prepacked && &spec == &speech_predictor && u.n == 1
+                        ? predictorSwiGLU(u, m)
+                        : point(fc(u, m + "gate_proj"), SwiGLU, fc(u, m + "up_proj"));
+                    h = fc(gate, m + "down_proj");
+                }
                 x = residual(h, "mlp");
                 tap(prefix + "." + to_string(i), x);
             }

@@ -505,6 +505,34 @@ kernel void audio_dense_int8_decode(device const float4* x [[buffer(0)]], device
     if (!lane) y[row] = value;
 }
 
+// The Code Predictor MLP projects a 1024-element activation into gate
+// and up. Each lane keeps the original accumulator and scale order.
+kernel void audio_predictor_int8_swiglu(device const float4* x [[buffer(0)]],
+                                       device const char4* gate [[buffer(1)]],
+                                       device const float* gateScales [[buffer(2)]],
+                                       device const char4* up [[buffer(3)]],
+                                       device const float* upScales [[buffer(4)]],
+                                       device float* y [[buffer(5)]],
+                                       constant uint4& p [[buffer(7)]],
+                                       uint i [[thread_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = i / 32;
+    gate += p.x + row * 256;
+    gateScales += p.y + row * 8;
+    up += p.z + row * 256;
+    upScales += p.w + row * 8;
+    float gateSum = 0, upSum = 0;
+#pragma unroll 4
+    for (uint block = 0; block < 8; ++block) {
+        const uint j = block * 32 + lane;
+        const float4 input = x[j];
+        gateSum += dot(input, float4(gate[j])) * gateScales[block];
+        upSum += dot(input, float4(up[j])) * upScales[block];
+    }
+    const float g = simd_sum(gateSum), u = simd_sum(upSum);
+    if (!lane) y[row] = g / (1 + exp(-g)) * u;
+}
+
 kernel void audio_dense_mapped(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
                                device float* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
                                uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
