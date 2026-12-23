@@ -227,6 +227,42 @@ kernel void audio_causal(device const float* q, device const float* k, device co
         y[h * dim + l + 32 * j] = b[j] / z;
     }
 }
+// The single-row Predictor has 128-wide heads and attends to its entire
+// short KV prefix. One of the online softmax multipliers is always one.
+kernel void audio_predictor_causal(device const float* q, device const float* k,
+                                    device const float* v, device float* y, AL) {
+    constexpr uint dim = 128;
+    const uint head = i / 32, kvHead = head / (p.y / p.z);
+    float4 a, b = 0;
+#pragma unroll
+    for (uint j = 0; j < dim / 32; ++j) {
+        a[j] = q[head * dim + l + 32 * j] * rsqrt(float(dim));
+    }
+    float m = -INFINITY, z = 0;
+    for (uint r = 0; r <= p.w; ++r) {
+        const uint offset = (r * p.z + kvHead) * dim + l;
+        float u = 0;
+#pragma unroll
+        for (uint j = 0; j < dim / 32; ++j) {
+            u += a[j] * k[offset + 32 * j];
+        }
+        u = simd_sum(u);
+        const float mx = max(m, u);
+        const bool newMax = u > m;
+        const float scale = exp(newMax ? m - mx : u - mx);
+        const float f = newMax ? scale : 1.f, g = newMax ? 1.f : scale;
+        z = z * f + g;
+        m = mx;
+#pragma unroll
+        for (uint j = 0; j < dim / 32; ++j) {
+            b[j] = b[j] * f + g * v[offset + 32 * j];
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < dim / 32; ++j) {
+        y[head * dim + l + 32 * j] = b[j] / z;
+    }
+}
 #undef AP
 #undef AL
 #define AP                                                                                                             \
