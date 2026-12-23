@@ -89,10 +89,9 @@ struct AudioTensor : VisionTensor {
             x.n * x.c);
         return y;
     }
-    X denseBF16(X x, const Matrix& w, unsigned out) {
-        ensure(x.c % 4 == 0 && w->buffer()->length() == size_t(out) * x.c * 2, "Audio dense extent");
+    X denseBF16(X x, const Buffer& w, unsigned out, size_t offset) {
         auto y = allocate(x.n, out);
-        run("audio_dense", {x.buf(), NS::RetainPtr(w->buffer()), y.buf()}, {x.c, y.c}, size_t(y.n) * y.c * 32);
+        run("audio_dense", {x.buf(), w, y.buf()}, {x.c, y.c}, size_t(y.n) * y.c * 32, 128, 0, 0, {}, offset);
         return y;
     }
     X normRows(X x, Buffer w, Buffer b, unsigned width, float eps) {

@@ -509,11 +509,16 @@ struct QwenSpeech {
         SpeechTensors{tokenizer}.decoder();
         check(main.tensors.size() == (base ? 480 : 404) && tokenizer.tensors.size() == 496,
               "unexpected Qwen3-TTS tensors");
-        // Match TTS::weight expansion and page rounding. The audio allocator
+        // Include the leading partial page of eligible mapped projections. The audio allocator
         // retains up to 512 MiB. Reserve room for growing K/V and live tiles.
         const uint64_t page = getpagesize();
         for (auto& [key, t] : main.tensors) {
             auto bytes = t.bytes * (t.shape.size() == 2 ? 1 : 2);
+            const bool predictorEmbedding = key.starts_with("talker.code_predictor.model.codec_embedding.");
+            if (t.shape.size() == 2 && key.starts_with("talker.") && key.ends_with(".weight") &&
+                (predictorEmbedding || key.find("embedding") == S::npos) && t.offset % 8 == 0) {
+                bytes += t.offset % page;
+            }
             deviceBytes += (bytes + page - 1) / page * page;
             if (key.starts_with("talker.model.layers.") && key.ends_with("self_attn.k_proj.weight")) {
                 deviceBytes += 2 * 2 * engine::gpu::speech_context * t.shape[1] * sizeof(float);

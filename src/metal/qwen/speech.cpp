@@ -1,8 +1,8 @@
 #include "speech.hpp"
 #ifdef KS_EMBEDDED_TTS
 #include "speech_int8.hpp"
-#include <unistd.h>
 #endif
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -58,7 +58,13 @@ namespace {
         Container model, codec;
         std::map<S, Buffer> weights;
         std::map<S, ConvFilter> filters;
-        std::map<S, Matrix> views;
+#ifndef KS_EMBEDDED_TTS
+        struct Projection {
+            Buffer buffer;
+            size_t offset = 0;
+        };
+        std::map<S, Projection> projections;
+#endif
         std::mt19937 random{42};
         Cache talker{speech_talker.layers}, predictor{speech_predictor.layers};
         TTS(const std::filesystem::path& root, const char* filename = "model.safetensors") {
@@ -96,12 +102,39 @@ namespace {
                 } else {
                     memcpy(b->contents(), t.data().data(), t.bytes);
                 }
-                if (t.dtype == DType::bf16 && !expand) {
-                    views[key] = matrix(b, t.shape[0], t.shape[1]);
-                }
             }
             return b;
         }
+#ifndef KS_EMBEDDED_TTS
+        const Projection& projection(const S& key, const Tensor& t) {
+            auto& entry = projections[key];
+            if (!entry.buffer) {
+                const auto data = t.data();
+                // Metal binds whole VM pages, while the BF16 kernel reads bfloat4.
+                if (device->hasUnifiedMemory() && t.offset % 8 == 0) {
+                    const auto page = size_t(getpagesize());
+                    const auto offset = t.offset % page;
+                    const auto length = align_up(checked_add(offset, data.size()), page);
+                    if (length <= device->maxBufferLength()) {
+                        const auto owner = t.owner;
+                        const auto* base = owner->slice(t.offset - offset, 0).data();
+                        auto release = ^(void*, NS::UInteger) { (void)owner; };
+                        entry.buffer = NS::TransferPtr(budgeted_buffer<BudgetFailure::optional>(device.get(), length, [&] {
+                            return device->newBuffer(base, length, MTL::ResourceStorageModeShared, release);
+                        }));
+                        if (entry.buffer) {
+                            entry.offset = offset;
+                        }
+                    }
+                }
+                if (!entry.buffer) {
+                    entry.buffer = buffer(data.size());
+                    std::memcpy(entry.buffer->contents(), data.data(), data.size());
+                }
+            }
+            return entry;
+        }
+#endif
         Buffer vector(const S& key, unsigned c) {
             ensure(tensor(key).shape == std::vector<uint64_t>{c}, "Speech vector extent");
             return weight(key);
@@ -206,13 +239,16 @@ namespace {
                 return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
             }
 #endif
-            auto& a = tensor(k).shape;
-            ensure(a.size() == 2 && a[1] == x.c && x.c % 4 == 0 && a[0] <= 16384, "Speech dense extent");
+            const auto& weightTensor = tensor(k);
+            const auto& a = weightTensor.shape;
+            ensure(a.size() == 2 && a[1] == x.c && x.c % 4 == 0 && a[0] <= 16384 &&
+                       weightTensor.bytes == a[0] * x.c * 2,
+                   "Speech dense extent");
 #ifdef KS_EMBEDDED_TTS
             auto y = int8 ? denseInt8(x, k, a[0]) : denseMapped(x, k, a[0]);
 #else
-            weight(k);
-            auto y = denseBF16(x, views.at(k), a[0]);
+            const auto& w = projection(k, weightTensor);
+            auto y = denseBF16(x, w.buffer, a[0], w.offset);
 #endif
             return bias ? point(y, Bias, row(key + ".bias", y.c)) : y;
         }
@@ -295,17 +331,76 @@ namespace {
             }
             return ids[std::discrete_distribution<unsigned>(w, w + speech_top_k)(random)];
         }
+        X predictorStep(X input, unsigned group) {
+            const S prefix = "talker.code_predictor.";
+            auto x = fc(input, prefix + "small_to_mtp_projection", true);
+            x = transformer(x, prefix + "model", predictor, group == 1 ? 0 : group, speech_code_groups);
+            return fc(x, prefix + "lm_head." + to_string(group - 1));
+        }
+#if !defined(KS_EMBEDDED_TTS) && !defined(KS_TTS_AUDIT) && defined(_LIBCPP_VERSION)
+        unsigned predictBatch(Frame& frame, F& input, F& sum) {
+            // libc++ discrete_distribution draws one uniform double per step.
+            // Preview those draws and verify every proposal with the original
+            // sampler, which alone advances the request's RNG.
+            auto preview = random;
+            std::uniform_real_distribution<double> uniform;
+            std::array<float, speech_code_groups - 2> draws;
+            for (auto& u : draws) {
+                u = float(uniform(preview));
+            }
+
+            start();
+            auto x = upload(input, speech_talker.hidden);
+            auto uniforms = upload(draws, 1);
+            auto proposals = allocate(1, speech_code_groups);
+            std::array<X, speech_code_groups - 1> logits;
+            for (unsigned g = 1; g < speech_code_groups; ++g) {
+                auto& scores = logits[g - 1];
+                scores = predictorStep(x, g);
+                ensure(scores.c == speech_codebook_size, "Speech logits extent");
+                if (g + 1 == speech_code_groups) {
+                    break;
+                }
+                run("audio_predictor_propose",
+                    {scores.buf(), uniforms.buf(), proposals.buf()},
+                    {(scores.n - 1) * scores.c, g}, 256, 256);
+                const auto key = "talker.code_predictor.model.codec_embedding." + to_string(g - 1) + ".weight";
+                const auto& t = tensor(key);
+                ensure(t.shape.size() == 2 && t.shape[0] >= speech_codebook_size &&
+                           t.shape[1] == speech_talker.hidden, "Speech embedding extent");
+                const auto& w = projection(key, t);
+                x = allocate(1, speech_talker.hidden);
+                run("audio_predictor_embed", {proposals.buf(), w.buffer, x.buf()},
+                    {g, x.c}, x.c, 128, 0, 0, {}, w.offset);
+            }
+            sync();
+
+            const auto* ids = static_cast<const uint32_t*>(proposals.buf()->contents());
+            for (unsigned g = 1; g < speech_code_groups; ++g) {
+                frame[g] = sample(logits[g - 1]);
+                input = embedding(frame[g], g);
+                add(sum, input);
+                if (g + 1 < speech_code_groups && frame[g] != ids[g]) {
+                    // The KV prefix through this step used verified inputs.
+                    // The scalar continuation overwrites later speculative rows.
+                    return g + 1;
+                }
+            }
+            return speech_code_groups;
+        }
+#endif
         F predict(Frame& frame, X hidden) {
-            ensure(hidden.c == 2048, "Speech hidden extent");
-            auto h = hidden.data() + (hidden.n - 1) * 2048;
-            F sum = embedding(frame[0]), input(h, h + 2048);
+            ensure(hidden.c == speech_talker.hidden, "Speech hidden extent");
+            auto h = hidden.data() + (hidden.n - 1) * hidden.c;
+            F sum = embedding(frame[0]), input(h, h + hidden.c);
             input.insert(input.end(), sum.begin(), sum.end());
-            S p = "talker.code_predictor.";
-            for (unsigned g = 1; g < speech_code_groups; g++) {
+            unsigned g = 1;
+#if !defined(KS_EMBEDDED_TTS) && !defined(KS_TTS_AUDIT) && defined(_LIBCPP_VERSION)
+            g = predictBatch(frame, input, sum);
+#endif
+            for (; g < speech_code_groups; ++g) {
                 start();
-                auto x = fc(upload(input, 2048), p + "small_to_mtp_projection", true);
-                x = transformer(x, p + "model", predictor, g == 1 ? 0 : g, speech_code_groups);
-                auto logits = fc(x, p + "lm_head." + to_string(g - 1));
+                auto logits = predictorStep(upload(input, speech_talker.hidden), g);
                 sync();
                 frame[g] = sample(logits);
                 input = embedding(frame[g], g);

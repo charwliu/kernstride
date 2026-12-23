@@ -395,3 +395,66 @@ kernel void audio_conv_mono(device const float* x, device const float* w, device
         *reinterpret_cast<device float4*>(out + offset + 4) = beta + *reinterpret_cast<device const float4*>(b + c + 4);
     }
 }
+
+// Propose with FP32 arithmetic. The host verifies each proposal against its
+// original top-k distribution and only consumes logits from verified prefixes.
+kernel void audio_predictor_propose(device const float* logits, device const float* draws,
+                                    device uint* proposals, constant uint4& p [[buffer(7)]],
+                                    uint i [[thread_index_in_threadgroup]]) {
+    constexpr uint count = 2048, top = 50, threads = 256;
+    threadgroup float scores[count];
+    threadgroup ushort ids[count];
+    threadgroup float weights[top];
+    for (uint j = i; j < count; j += threads) {
+        float v = logits[p.x + j];
+        scores[j] = isfinite(v) ? v : -INFINITY;
+        ids[j] = ushort(j);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint width = 2; width <= count; width *= 2) {
+        for (uint halfWidth = width / 2; halfWidth; halfWidth /= 2) {
+            for (uint pair = i; pair < count / 2; pair += threads) {
+                uint left = (pair / halfWidth) * (2 * halfWidth) + pair % halfWidth;
+                uint right = left + halfWidth;
+                float a = scores[left], b = scores[right];
+                ushort ai = ids[left], bi = ids[right];
+                bool below = a < b || (a == b && ai > bi);
+                if (below == ((left & width) == 0)) {
+                    scores[left] = b;
+                    scores[right] = a;
+                    ids[left] = bi;
+                    ids[right] = ai;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (i < top) {
+        weights[i] = exp((scores[i] - scores[0]) / 0.9f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i == 0) {
+        float total = 0;
+        for (uint j = 0; j < top; ++j) {
+            total += weights[j];
+        }
+        float threshold = draws[p.y - 1] * total;
+        float cumulative = 0;
+        uint selected = top - 1;
+        for (uint j = 0; j < top; ++j) {
+            cumulative += weights[j];
+            if (cumulative > threshold) {
+                selected = j;
+                break;
+            }
+        }
+        proposals[p.y] = ids[selected];
+    }
+}
+
+kernel void audio_predictor_embed(device const uint* proposals, device const ushort* weights,
+                                  device uint* output, constant uint4& p [[buffer(7)]],
+                                  uint i [[thread_position_in_grid]]) {
+    // Match the host's BF16 expansion bit for bit.
+    output[i] = uint(weights[proposals[p.x] * p.y + i]) << 16;
+}
