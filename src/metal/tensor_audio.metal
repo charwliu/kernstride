@@ -71,6 +71,33 @@ kernel void audio_norm(device const float* x, device const float* w, device cons
         y[a + j] = (x[a + j] - m) * v * w[j] + (p.y ? b[j] : 0.f);
     }
 }
+// Produce both the residual stream and the RMS-normalized projection input.
+kernel void audio_predictor_add_rms(device const float* x [[buffer(0)]],
+                                    device const float* delta [[buffer(1)]],
+                                    device const float* weight [[buffer(2)]],
+                                    device float* residual [[buffer(3)]],
+                                    device float* normalized [[buffer(4)]],
+                                    constant uint4& p [[buffer(7)]],
+                                    uint l [[thread_index_in_simdgroup]]) {
+    constexpr uint width = 1024, lanes = 32;
+    float sums[width / lanes];
+    float sumSquares = 0;
+#pragma unroll
+    for (uint block = 0; block < width / lanes; ++block) {
+        const uint j = block * lanes + l;
+        const float value = x[j] + delta[j];
+        sums[block] = value;
+        sumSquares += value * value;
+    }
+    const float inverseRms = rsqrt(simd_sum(sumSquares) / width + as_type<float>(p.x));
+#pragma unroll
+    for (uint block = 0; block < width / lanes; ++block) {
+        const uint j = block * lanes + l;
+        const float value = sums[block];
+        residual[j] = value;
+        normalized[j] = value * inverseRms * weight[j];
+    }
+}
 kernel void audio_point(device const float* x, device const float* b, device const float* g, device float* y, AP) {
     float a = x[i];
     uint c = i % p.x;

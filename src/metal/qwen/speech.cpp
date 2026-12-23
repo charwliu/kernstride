@@ -10,6 +10,7 @@
 #include <random>
 #include <ranges>
 #include <set>
+#include <tuple>
 #include "../tensor_audio.hpp"
 #include "kernstride/container.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
@@ -291,16 +292,26 @@ namespace {
                             width,
                             key.starts_with("talker.") ? float(speech_language_eps) : float(speech_codec_eps));
         }
+        std::pair<X, X> predictorAddRms(X x, X delta, const S& normKey) {
+            static_assert(speech_predictor.hidden == 1024);
+            auto residual = allocate(1, x.c), normalized = allocate(1, x.c);
+            run("audio_predictor_add_rms",
+                {x.buf(), delta.buf(), vector(normKey + ".weight", x.c), residual.buf(), normalized.buf()},
+                {std::bit_cast<unsigned>(float(speech_language_eps))}, 32);
+            return {std::move(residual), std::move(normalized)};
+        }
         X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit) {
             bool lang = prefix.starts_with("talker."), enc = prefix.starts_with("encoder.");
             const auto& spec = lang ? (prefix == "talker.model" ? speech_talker : speech_predictor)
                                     : (enc ? speech_encoder : speech_decoder);
+            const bool fusedPredictor = prepacked && &spec == &speech_predictor && x.n == 1;
+            X nextNormalized;
             for (unsigned i = 0; i < cache.size(); i++) {
                 S p = prefix + ".layers." + to_string(i) + ".", s = p + "self_attn.", m = p + "mlp.";
-                auto u = norm(x, p + "input_layernorm", 0, enc);
+                auto u = nextNormalized.storage ? std::move(nextNormalized) : norm(x, p + "input_layernorm", 0, enc);
                 auto q = fc(u, s + "q_proj"), k = fc(u, s + "k_proj"), v = fc(u, s + "v_proj");
                 Buffer qNorm, kNorm;
-                if (prepacked && &spec == &speech_predictor && q.n == 1) {
+                if (fusedPredictor) {
                     static_assert(speech_language_eps == 1e-6);
                     qNorm = vector(s + "q_norm.weight", spec.head_dim);
                     kNorm = vector(s + "k_norm.weight", spec.head_dim);
@@ -313,20 +324,33 @@ namespace {
                     return lang ? point(x, Add, delta)
                                 : point(x, ScaledAdd, delta, vector(p + name + "_layer_scale.scale", x.c));
                 };
-                x = residual(fc(a, s + "o_proj"), "self_attn");
-                u = norm(x, p + "post_attention_layernorm", 0, enc);
+                auto delta = fc(a, s + "o_proj");
+                if (fusedPredictor) {
+                    std::tie(x, u) = predictorAddRms(x, delta, p + "post_attention_layernorm");
+                } else {
+                    x = residual(delta, "self_attn");
+                    u = norm(x, p + "post_attention_layernorm", 0, enc);
+                }
                 X h;
                 if (enc) {
                     h = fc(point(fc(u, m + "fc1"), Gelu), m + "fc2");
                 } else {
-                    auto gate = prepacked && &spec == &speech_predictor && u.n == 1
+                    auto gate = fusedPredictor
                         ? predictorSwiGLU(u, m)
                         : point(fc(u, m + "gate_proj"), SwiGLU, fc(u, m + "up_proj"));
                     h = fc(gate, m + "down_proj");
                 }
-                x = residual(h, "mlp");
+                if (fusedPredictor) {
+                    const auto nextNormKey = i + 1 == cache.size()
+                        ? prefix + ".norm"
+                        : prefix + ".layers." + to_string(i + 1) + ".input_layernorm";
+                    std::tie(x, nextNormalized) = predictorAddRms(x, h, nextNormKey);
+                } else {
+                    x = residual(h, "mlp");
+                }
                 tap(prefix + "." + to_string(i), x);
             }
+            if (fusedPredictor) return nextNormalized;
             return enc ? x : norm(x, prefix + ".norm");
         }
         F embedding(unsigned id, int group = 0) {
