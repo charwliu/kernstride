@@ -263,6 +263,51 @@ kernel void audio_predictor_causal(device const float* q, device const float* k,
         y[head * dim + l + 32 * j] = b[j] / z;
     }
 }
+// Two neighboring query heads share one KV head. Keep the two online
+// softmax states independent and reuse the K/V loads within each lane.
+kernel void audio_predictor_causal_pair(device const float* q, device const float* k,
+                                        device const float* v, device float* y, AL) {
+    constexpr uint dim = 128;
+    const uint kvHead = i / 32, qBase = 2 * kvHead * dim + l;
+    float4 q0, q1, v0 = 0, v1 = 0;
+#pragma unroll
+    for (uint j = 0; j < dim / 32; ++j) {
+        const uint offset = qBase + 32 * j;
+        q0[j] = q[offset] * rsqrt(float(dim));
+        q1[j] = q[offset + dim] * rsqrt(float(dim));
+    }
+    float2 maximum = -INFINITY, denominator = 0;
+    for (uint r = 0; r <= p.w; ++r) {
+        const uint offset = (r * p.z + kvHead) * dim + l;
+        float2 score = 0;
+#pragma unroll
+        for (uint j = 0; j < dim / 32; ++j) {
+            const float key = k[offset + 32 * j];
+            score.x += q0[j] * key;
+            score.y += q1[j] * key;
+        }
+        score = float2(simd_sum(score.x), simd_sum(score.y));
+        const float2 nextMax = max(maximum, score);
+        const bool2 newMax = score > maximum;
+        const float2 scale = exp(select(score - nextMax, maximum - nextMax, newMax));
+        const float2 f = select(float2(1), scale, newMax);
+        const float2 g = select(scale, float2(1), newMax);
+        denominator = denominator * f + g;
+        maximum = nextMax;
+#pragma unroll
+        for (uint j = 0; j < dim / 32; ++j) {
+            const float value = v[offset + 32 * j];
+            v0[j] = v0[j] * f.x + g.x * value;
+            v1[j] = v1[j] * f.y + g.y * value;
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < dim / 32; ++j) {
+        const uint offset = qBase + 32 * j;
+        y[offset] = v0[j] / denominator.x;
+        y[offset + dim] = v1[j] / denominator.y;
+    }
+}
 #undef AP
 #undef AL
 #define AP                                                                                                             \

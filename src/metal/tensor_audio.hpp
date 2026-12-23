@@ -178,10 +178,11 @@ struct AudioTensor : VisionTensor {
             run("audio_store", {v.buf(), cache.value.buf()}, {pos * v.c}, v.n * v.c);
         }
         const bool shortPredictor = qNorm && pos < window;
-        run(shortPredictor ? "audio_predictor_causal" : "audio_causal",
+        const bool paired = shortPredictor && q.c == 2 * k.c;
+        run(paired ? "audio_predictor_causal_pair" : shortPredictor ? "audio_predictor_causal" : "audio_causal",
             {qr.buf(), cache.key.buf(), cache.value.buf(), y.buf()},
             {d | (window << 8), q.c / d, k.c / d, pos},
-            q.n * (q.c / d) * 32);
+            q.n * ((paired ? k.c : q.c) / d) * 32);
         return y;
     }
     Buffer spectrumBasis;
