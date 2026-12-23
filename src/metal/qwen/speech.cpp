@@ -86,10 +86,13 @@ namespace {
             ensure(t.dtype == (&map == &model.tensors ? DType::bf16 : DType::f32), "Speech dtype");
             return t;
         }
-        static float bf(const Tensor& t, size_t j) {
+        static float bf(const std::byte* data) {
             uint16_t b;
-            memcpy(&b, t.data().data() + 2 * j, 2);
+            std::memcpy(&b, data, sizeof(b));
             return std::bit_cast<float>(unsigned(b) << 16);
+        }
+        static float bf(const Tensor& t, size_t j) {
+            return bf(t.data().data() + sizeof(uint16_t) * j);
         }
         Buffer weight(const S& key) {
             auto& b = weights[key];
@@ -354,18 +357,30 @@ namespace {
             if (fusedPredictor) return nextNormalized;
             return enc ? x : norm(x, prefix + ".norm");
         }
-        F embedding(unsigned id, int group = 0) {
+        std::span<const std::byte> embeddingRow(unsigned id, int group) {
             S key = group < 0    ? "talker.model.text_embedding.weight"
                     : group == 0 ? "talker.model.codec_embedding.weight"
                                  : "talker.code_predictor.model.codec_embedding." + to_string(group - 1) + ".weight";
             auto& t = tensor(key);
             ensure(t.shape.size() == 2 && t.shape[1] == speech_talker.hidden && id < t.shape[0],
                    "Speech embedding extent");
+            constexpr size_t rowBytes = speech_talker.hidden * sizeof(uint16_t);
+            return t.data().subspan(id * rowBytes, rowBytes);
+        }
+        F embedding(unsigned id, int group = 0) {
+            const auto row = embeddingRow(id, group);
             F f(speech_talker.hidden);
-            for (unsigned i = 0; i < f.size(); i++) {
-                f[i] = bf(t, id * f.size() + i);
+            for (size_t i = 0; i < f.size(); ++i) {
+                f[i] = bf(row.data() + i * sizeof(uint16_t));
             }
             return f;
+        }
+        void addEmbedding(F& sum, unsigned id, int group) {
+            ensure(sum.size() == speech_talker.hidden, "Speech embedding size");
+            const auto row = embeddingRow(id, group);
+            for (size_t i = 0; i < sum.size(); ++i) {
+                sum[i] += bf(row.data() + i * sizeof(uint16_t));
+            }
         }
         static void add(F& a, const F& b) {
             ensure(a.size() == b.size(), "Speech embedding size");
@@ -487,9 +502,14 @@ namespace {
                     ranks = {topIds + (g - 1) * speech_top_k, speech_top_k};
                 }
                 frame[g] = sample(logits[g - 1], nullptr, false, ranks);
-                input = embedding(frame[g], g);
-                add(sum, input);
-                if (g + 1 < speech_code_groups && frame[g] != ids[g]) {
+                const bool mismatch = g + 1 < speech_code_groups && frame[g] != ids[g];
+                if (int8 && !mismatch) {
+                    addEmbedding(sum, frame[g], g);
+                } else {
+                    input = embedding(frame[g], g);
+                    add(sum, input);
+                }
+                if (mismatch) {
                     // The KV prefix through this step used verified inputs.
                     // The scalar continuation overwrites later speculative rows.
                     return g + 1;
