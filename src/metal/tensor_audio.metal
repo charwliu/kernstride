@@ -131,6 +131,48 @@ kernel void audio_rope(device const float* x, device float* y, AP) {
 kernel void audio_store(device const float* x, device float* y, AP) {
     y[p.x + i] = x[i];
 }
+// A SIMD group normalizes and rotates one Q/K head, or copies a V head.
+kernel void audio_predictor_norm_rope_store(device const float* q [[buffer(0)]],
+                                            device const float* k [[buffer(1)]],
+                                            device const float* v [[buffer(2)]],
+                                            device const float* qNorm [[buffer(3)]],
+                                            device const float* kNorm [[buffer(4)]],
+                                            device float* query [[buffer(5)]],
+                                            device float* keys [[buffer(6)]],
+                                            device float* values [[buffer(7)]],
+                                            constant uint4& p [[buffer(8)]],
+                                            uint i [[thread_position_in_grid]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint dim = 128, halfDim = dim / 2;
+    const uint head = i / 32;
+    if (head >= p.x + p.y) {
+        const uint source = (head - p.x - p.y) * dim;
+        const uint target = p.z * p.y * dim + source;
+        for (uint j = lane; j < dim; j += 32) {
+            values[target + j] = v[source + j];
+        }
+        return;
+    }
+
+    const bool isQuery = head < p.x;
+    device const float* input = isQuery ? q + head * dim : k + (head - p.x) * dim;
+    device const float* weight = isQuery ? qNorm : kNorm;
+    device float* output = isQuery ? query + head * dim : keys + (p.z * p.y + head - p.x) * dim;
+    float sumSquares = 0;
+    for (uint j = lane; j < dim; j += 32) {
+        const float value = input[j];
+        sumSquares += value * value;
+    }
+    const float inverseRms = rsqrt(simd_sum(sumSquares) / dim + 1e-6f);
+    for (uint j = lane; j < halfDim; j += 32) {
+        const float lo = input[j] * inverseRms * weight[j];
+        const float hi = input[j + halfDim] * inverseRms * weight[j + halfDim];
+        const float angle = float(p.z) * pow(float(p.w), -float(j) / halfDim);
+        const float c = cos(angle), s = sin(angle);
+        output[j] = c * lo - s * hi;
+        output[j + halfDim] = s * lo + c * hi;
+    }
+}
 // One SIMD group per causal query head. Each lane holds 2 or 4 dimensions.
 kernel void audio_causal(device const float* q, device const float* k, device const float* v, device float* y, AL) {
     uint h = i / 32, t = h / p.y + p.w, kv = (h % p.y) / (p.y / p.z), dim = p.x & 255, window = p.x >> 8;

@@ -148,7 +148,8 @@ struct AudioTensor : VisionTensor {
     struct KV {
         X key, value;
     };
-    X attention(X q, X k, X v, KV& cache, unsigned pos, unsigned limit, unsigned d, unsigned theta, unsigned window) {
+    X attention(X q, X k, X v, KV& cache, unsigned pos, unsigned limit, unsigned d, unsigned theta, unsigned window,
+                Buffer qNorm = {}, Buffer kNorm = {}) {
         ensure((d == 64 || d == 128) && q.c % k.c == 0 && k.c % d == 0 && k.c == v.c && q.n == k.n && k.n == v.n &&
                    pos + k.n <= limit,
                "Audio attention");
@@ -166,9 +167,16 @@ struct AudioTensor : VisionTensor {
         }
         ensure(cache.key.n >= pos + k.n && cache.key.c == k.c, "Audio KV extent");
         auto qr = allocate(q.n, q.c), y = allocate(q.n, q.c);
-        run("audio_rope", {q.buf(), qr.buf()}, {d, q.c / d, pos, theta | 0x80000000u}, q.n * q.c / 2);
-        run("audio_rope", {k.buf(), cache.key.buf()}, {d, k.c / d, pos, theta}, k.n * k.c / 2);
-        run("audio_store", {v.buf(), cache.value.buf()}, {pos * v.c}, v.n * v.c);
+        if (qNorm) {
+            ensure(kNorm && q.n == 1 && d == 128, "Predictor Q/K normalization extent");
+            run("audio_predictor_norm_rope_store",
+                {q.buf(), k.buf(), v.buf(), qNorm, kNorm, qr.buf(), cache.key.buf(), cache.value.buf()},
+                {q.c / d, k.c / d, pos, theta}, (q.c + 2 * k.c) / d * 32);
+        } else {
+            run("audio_rope", {q.buf(), qr.buf()}, {d, q.c / d, pos, theta | 0x80000000u}, q.n * q.c / 2);
+            run("audio_rope", {k.buf(), cache.key.buf()}, {d, k.c / d, pos, theta}, k.n * k.c / 2);
+            run("audio_store", {v.buf(), cache.value.buf()}, {pos * v.c}, v.n * v.c);
+        }
         run("audio_causal",
             {qr.buf(), cache.key.buf(), cache.value.buf(), y.buf()},
             {d | (window << 8), q.c / d, k.c / d, pos},

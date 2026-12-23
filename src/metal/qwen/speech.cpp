@@ -299,11 +299,16 @@ namespace {
                 S p = prefix + ".layers." + to_string(i) + ".", s = p + "self_attn.", m = p + "mlp.";
                 auto u = norm(x, p + "input_layernorm", 0, enc);
                 auto q = fc(u, s + "q_proj"), k = fc(u, s + "k_proj"), v = fc(u, s + "v_proj");
-                if (lang) {
+                Buffer qNorm, kNorm;
+                if (prepacked && &spec == &speech_predictor && q.n == 1) {
+                    static_assert(speech_language_eps == 1e-6);
+                    qNorm = vector(s + "q_norm.weight", spec.head_dim);
+                    kNorm = vector(s + "k_norm.weight", spec.head_dim);
+                } else if (lang) {
                     q = norm(q, s + "q_norm", spec.head_dim);
                     k = norm(k, s + "k_norm", spec.head_dim);
                 }
-                auto a = attention(q, k, v, cache[i], pos, limit, spec.head_dim, spec.rope_theta, limit);
+                auto a = attention(q, k, v, cache[i], pos, limit, spec.head_dim, spec.rope_theta, limit, qNorm, kNorm);
                 auto residual = [&](X delta, S name) {
                     return lang ? point(x, Add, delta)
                                 : point(x, ScaledAdd, delta, vector(p + name + "_layer_scale.scale", x.c));
