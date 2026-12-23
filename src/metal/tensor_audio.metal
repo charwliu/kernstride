@@ -561,7 +561,10 @@ kernel void audio_predictor_propose(device const float* logits, device const flo
         ids[j] = ushort(j);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint width = 2; width <= count; width *= 2) {
+    // Keep 64 candidates per block so every merge can discard its lower
+    // half. The final block contains the full top 50 in their original order.
+    constexpr uint kept = 64;
+    for (uint width = 2; width <= kept; width *= 2) {
         for (uint halfWidth = width / 2; halfWidth; halfWidth /= 2) {
             for (uint pair = i; pair < count / 2; pair += threads) {
                 uint left = (pair / halfWidth) * (2 * halfWidth) + pair % halfWidth;
@@ -569,7 +572,38 @@ kernel void audio_predictor_propose(device const float* logits, device const flo
                 float a = scores[left], b = scores[right];
                 ushort ai = ids[left], bi = ids[right];
                 bool below = a < b || (a == b && ai > bi);
-                if (below == ((left & width) == 0)) {
+                if (below == (width == kept || (left & width) == 0)) {
+                    scores[left] = b;
+                    scores[right] = a;
+                    ids[left] = bi;
+                    ids[right] = ai;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint span = 2 * kept; span <= count; span *= 2) {
+        for (uint j = i; j < count / span * kept; j += threads) {
+            const uint base = j / kept * span, rank = j % kept;
+            const uint left = base + rank, right = base + span / 2 + kept - 1 - rank;
+            const float a = scores[left], b = scores[right];
+            const ushort ai = ids[left], bi = ids[right];
+            if (a < b || (a == b && ai > bi)) {
+                scores[left] = b;
+                ids[left] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Comparing a descending block with a reversed one leaves a bitonic
+        // sequence of winners. Merge only those winners in descending order.
+        for (uint halfWidth = kept / 2; halfWidth; halfWidth /= 2) {
+            for (uint j = i; j < count / span * (kept / 2); j += threads) {
+                const uint base = j / (kept / 2) * span, pair = j % (kept / 2);
+                const uint left = base + pair / halfWidth * (2 * halfWidth) + pair % halfWidth;
+                const uint right = left + halfWidth;
+                const float a = scores[left], b = scores[right];
+                const ushort ai = ids[left], bi = ids[right];
+                if (a < b || (a == b && ai > bi)) {
                     scores[left] = b;
                     scores[right] = a;
                     ids[left] = bi;
