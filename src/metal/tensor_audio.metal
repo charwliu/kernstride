@@ -474,6 +474,37 @@ kernel void audio_dense_int8(device const float4* x [[buffer(0)]], device const 
     if (!lane) y[row] = value;
 }
 
+template <uint Width>
+inline float audio_int8_decode_dot(device const float4* x, device const char4* weights,
+                                   device const float* scales, uint lane) {
+    float sum = 0;
+#pragma unroll 4
+    for (uint block = 0; block < Width / 32; ++block) {
+        const uint j = block * 32 + lane;
+        sum += dot(x[j], float4(weights[j])) * scales[block];
+    }
+    return simd_sum(sum);
+}
+
+// Single-row projections use fixed widths so the compiler can unroll the
+// loads. Keep one accumulator per lane and the original SIMD reduction.
+kernel void audio_dense_int8_decode(device const float4* x [[buffer(0)]], device const char4* w [[buffer(1)]],
+                                    device float* y [[buffer(2)]], device const float* scales [[buffer(3)]],
+                                    constant uint4& p [[buffer(7)]], uint i [[thread_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = i / 32, width = p.x / 4;
+    w += p.z + row * width;
+    scales += p.w + row * (width / 32);
+    float value;
+    switch (p.x) {
+    case 1024: value = audio_int8_decode_dot<256>(x, w, scales, lane); break;
+    case 2048: value = audio_int8_decode_dot<512>(x, w, scales, lane); break;
+    case 3072: value = audio_int8_decode_dot<768>(x, w, scales, lane); break;
+    default: value = audio_int8_decode_dot<1536>(x, w, scales, lane); break;
+    }
+    if (!lane) y[row] = value;
+}
+
 kernel void audio_dense_mapped(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
                                device float* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
                                uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {

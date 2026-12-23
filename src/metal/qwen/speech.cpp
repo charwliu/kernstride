@@ -192,7 +192,8 @@ namespace {
             auto y = allocate(lastRow ? 1 : x.n, out);
             if (prepacked) {
                 auto [scales, scaleOffset] = mapped(key + ".scales", 4);
-                run("audio_dense_int8", {x.buf(), b, y.buf(), scales},
+                const bool decode = y.n == 1 && (x.c == 1024 || x.c == 2048 || x.c == 3072 || x.c == 6144);
+                run(decode ? "audio_dense_int8_decode" : "audio_dense_int8", {x.buf(), b, y.buf(), scales},
                     {x.c, y.c, offset, scaleOffset}, size_t(y.n) * y.c * 32, 128, 0, 0, {}, 0, inputOffset);
             } else {
                 run("audio_dense_mapped", {x.buf(), b, y.buf()},
