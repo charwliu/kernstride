@@ -549,7 +549,7 @@ kernel void audio_conv_mono(device const float* x, device const float* w, device
 // Propose with FP32 arithmetic. The host verifies each proposal against its
 // original top-k distribution and only consumes logits from verified prefixes.
 kernel void audio_predictor_propose(device const float* logits, device const float* draws,
-                                    device uint* proposals, constant uint4& p [[buffer(7)]],
+                                    device uint* proposals, device uint* ranked, constant uint4& p [[buffer(7)]],
                                     uint i [[thread_index_in_threadgroup]]) {
     constexpr uint count = 2048, top = 50, threads = 256;
     threadgroup float scores[count];
@@ -615,6 +615,7 @@ kernel void audio_predictor_propose(device const float* logits, device const flo
     }
     if (i < top) {
         weights[i] = exp((scores[i] - scores[0]) / 0.9f);
+        if (p.z) ranked[(p.y - 1) * top + i] = ids[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (i == 0) {

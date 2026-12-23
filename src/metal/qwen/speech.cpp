@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <ranges>
@@ -372,11 +373,43 @@ namespace {
                 a[i] += b[i];
             }
         }
-        unsigned sample(X logits, const std::set<unsigned>* history = nullptr, bool allowEnd = false) {
+        static bool verifyPredictorRanks(const float* values, std::span<const uint32_t> ranks) {
+            float previous = std::numeric_limits<float>::infinity();
+            for (const auto id : ranks) {
+                if (id >= speech_codebook_size || !(values[id] < previous)) {
+                    return false;
+                }
+                previous = values[id];
+            }
+            // Strict order makes every supplied ID distinct. Counting all
+            // logits at or above the cutoff proves membership and rejects
+            // ties at the boundary, where partial_sort may differ.
+            unsigned atOrAbove = 0;
+            bool finite = true;
+            for (unsigned j = 0; j < speech_codebook_size; ++j) {
+                const float value = values[j];
+                atOrAbove += value >= previous;
+                finite &= std::isfinite(value);
+            }
+            ensure(finite, "Nonfinite speech logits");
+            return atOrAbove == speech_top_k;
+        }
+        unsigned drawSpeechRanks(const float* v, std::span<const uint32_t> ranks) {
+            float w[speech_top_k];
+            for (unsigned i = 0; i < speech_top_k; i++) {
+                w[i] = std::exp((v[ranks[i]] - v[ranks[0]]) / float(speech_temperature));
+            }
+            return ranks[std::discrete_distribution<unsigned>(w, w + speech_top_k)(random)];
+        }
+        unsigned sample(X logits, const std::set<unsigned>* history = nullptr, bool allowEnd = false,
+                        std::span<const uint32_t> ranks = {}) {
             const auto eligible = history && allowEnd ? speech_codec_eos + 1 : speech_codebook_size;
             ensure(logits.c == eligible || (history && logits.c == speech_talker_vocab_size), "Speech logits extent");
             auto v = logits.data() + (logits.n - 1) * logits.c;
-            std::vector<unsigned> ids(speech_codebook_size);
+            if (!history && ranks.size() == speech_top_k && verifyPredictorRanks(v, ranks)) {
+                return drawSpeechRanks(v, ranks);
+            }
+            std::vector<uint32_t> ids(speech_codebook_size);
             std::iota(ids.begin(), ids.end(), 0);
             if (history) {
                 if (allowEnd) {
@@ -391,11 +424,7 @@ namespace {
             }
             std::partial_sort(ids.begin(), ids.begin() + speech_top_k, ids.end(),
                               [&](auto a, auto b) { return v[a] > v[b]; });
-            float w[speech_top_k];
-            for (unsigned i = 0; i < speech_top_k; i++) {
-                w[i] = std::exp((v[ids[i]] - v[ids[0]]) / float(speech_temperature));
-            }
-            return ids[std::discrete_distribution<unsigned>(w, w + speech_top_k)(random)];
+            return drawSpeechRanks(v, ids);
         }
         X predictorStep(X input, unsigned group) {
             const S prefix = "talker.code_predictor.";
@@ -419,6 +448,8 @@ namespace {
             auto x = upload(input, speech_talker.hidden);
             auto uniforms = upload(draws, 1);
             auto proposals = allocate(1, speech_code_groups);
+            X ranked;
+            if (int8) ranked = allocate(speech_code_groups - 2, speech_top_k);
             std::array<X, speech_code_groups - 1> logits;
             for (unsigned g = 1; g < speech_code_groups; ++g) {
                 auto& scores = logits[g - 1];
@@ -428,8 +459,8 @@ namespace {
                     break;
                 }
                 run("audio_predictor_propose",
-                    {scores.buf(), uniforms.buf(), proposals.buf()},
-                    {(scores.n - 1) * scores.c, g}, 256, 256);
+                    {scores.buf(), uniforms.buf(), proposals.buf(), int8 ? ranked.buf() : proposals.buf()},
+                    {(scores.n - 1) * scores.c, g, unsigned(int8)}, 256, 256);
                 const auto key = "talker.code_predictor.model.codec_embedding." + to_string(g - 1) + ".weight";
                 const auto& t = tensor(key);
                 ensure(t.shape.size() == 2 && t.shape[0] >= speech_codebook_size &&
@@ -449,8 +480,13 @@ namespace {
             sync();
 
             const auto* ids = static_cast<const uint32_t*>(proposals.buf()->contents());
+            const auto* topIds = int8 ? static_cast<const uint32_t*>(ranked.buf()->contents()) : nullptr;
             for (unsigned g = 1; g < speech_code_groups; ++g) {
-                frame[g] = sample(logits[g - 1]);
+                std::span<const uint32_t> ranks;
+                if (topIds && g + 1 < speech_code_groups) {
+                    ranks = {topIds + (g - 1) * speech_top_k, speech_top_k};
+                }
+                frame[g] = sample(logits[g - 1], nullptr, false, ranks);
                 input = embedding(frame[g], g);
                 add(sum, input);
                 if (g + 1 < speech_code_groups && frame[g] != ids[g]) {
