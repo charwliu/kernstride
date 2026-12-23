@@ -690,6 +690,49 @@ kernel void audio_dense_int8_decode(device const float4* x [[buffer(0)]], device
     if (!lane) y[row] = value;
 }
 
+// Each SIMD group produces two Q channels and one K and V channel,
+// loading each activation lane once for all four dot products.
+kernel void audio_predictor_int8_qkv(device const float4* x [[buffer(0)]],
+                                    device const char4* q [[buffer(1)]],
+                                    device const float* qScales [[buffer(2)]],
+                                    device const char4* k [[buffer(3)]],
+                                    device const float* kScales [[buffer(4)]],
+                                    device const char4* v [[buffer(5)]],
+                                    device const float* vScales [[buffer(6)]],
+                                    device float* qOut [[buffer(7)]],
+                                    device float* kOut [[buffer(8)]],
+                                    device float* vOut [[buffer(9)]],
+                                    constant uint4& p [[buffer(10)]],
+                                    uint i [[thread_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint width = 256, blocks = width / 32;
+    const uint row = i / 32;
+    q += (p.x & 0xffff) + 2 * row * width;
+    k += (p.y & 0xffff) + row * width;
+    v += (p.z & 0xffff) + row * width;
+    qScales += (p.x >> 16) + 2 * row * blocks;
+    kScales += (p.y >> 16) + row * blocks;
+    vScales += (p.z >> 16) + row * blocks;
+    float q0Sum = 0, q1Sum = 0, kSum = 0, vSum = 0;
+#pragma unroll 4
+    for (uint block = 0; block < blocks; ++block) {
+        const uint j = block * 32 + lane;
+        const float4 input = x[j];
+        q0Sum += dot(input, float4(q[j])) * qScales[block];
+        q1Sum += dot(input, float4(q[width + j])) * qScales[blocks + block];
+        kSum += dot(input, float4(k[j])) * kScales[block];
+        vSum += dot(input, float4(v[j])) * vScales[block];
+    }
+    const float q0 = simd_sum(q0Sum), q1 = simd_sum(q1Sum);
+    const float key = simd_sum(kSum), value = simd_sum(vSum);
+    if (!lane) {
+        qOut[2 * row] = q0;
+        qOut[2 * row + 1] = q1;
+        kOut[row] = key;
+        vOut[row] = value;
+    }
+}
+
 // The Code Predictor MLP projects a 1024-element activation into gate
 // and up. Each lane keeps the original accumulator and scale order.
 kernel void audio_predictor_int8_swiglu(device const float4* x [[buffer(0)]],

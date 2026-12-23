@@ -274,6 +274,27 @@ namespace {
             return denseBF16(x, w.buffer, out, w.offset, true);
 #endif
         }
+        std::array<X, 3> predictorQKV(X x, const S& prefix) {
+            constexpr auto spec = speech_predictor;
+            static_assert(spec.hidden == 1024 && spec.heads == 2 * spec.kv_heads);
+            const auto packedProjection = [&](const char* name) {
+                const auto key = prefix + name;
+                const auto [weight, weightOffset] = mapped(key, 4);
+                const auto [scales, scaleOffset] = mapped(key + ".scales", 4);
+                ensure(weightOffset <= UINT16_MAX && scaleOffset <= UINT16_MAX, "Predictor QKV offset");
+                return std::tuple{weight, scales, weightOffset | (scaleOffset << 16)};
+            };
+            const auto [qw, qs, qOffset] = packedProjection("q_proj.weight");
+            const auto [kw, ks, kOffset] = packedProjection("k_proj.weight");
+            const auto [vw, vs, vOffset] = packedProjection("v_proj.weight");
+            auto q = allocate(1, spec.heads * spec.head_dim);
+            auto k = allocate(1, spec.kv_heads * spec.head_dim);
+            auto v = allocate(1, k.c);
+            run("audio_predictor_int8_qkv",
+                {x.buf(), qw, qs, kw, ks, vw, vs, q.buf(), k.buf(), v.buf()},
+                {qOffset, kOffset, vOffset}, size_t(k.c) * 32);
+            return {std::move(q), std::move(k), std::move(v)};
+        }
         X predictorSwiGLU(X x, const S& prefix) {
             static_assert(speech_predictor.hidden == 1024);
             const auto gate = prefix + "gate_proj.weight", up = prefix + "up_proj.weight";
@@ -313,7 +334,8 @@ namespace {
             for (unsigned i = 0; i < cache.size(); i++) {
                 S p = prefix + ".layers." + to_string(i) + ".", s = p + "self_attn.", m = p + "mlp.";
                 auto u = nextNormalized.storage ? std::move(nextNormalized) : norm(x, p + "input_layernorm", 0, enc);
-                auto q = fc(u, s + "q_proj"), k = fc(u, s + "k_proj"), v = fc(u, s + "v_proj");
+                auto [q, k, v] = fusedPredictor ? predictorQKV(u, s)
+                    : std::array{fc(u, s + "q_proj"), fc(u, s + "k_proj"), fc(u, s + "v_proj")};
                 Buffer qNorm, kNorm;
                 if (fusedPredictor) {
                     static_assert(speech_language_eps == 1e-6);
