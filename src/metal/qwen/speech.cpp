@@ -16,6 +16,7 @@
 #include <tuple>
 #include "../tensor_audio.hpp"
 #include "kernstride/container.hpp"
+#include "kernstride/json.hpp"
 #include "kernstride/qwen_tokenizer.hpp"
 
 namespace engine::gpu {
@@ -829,13 +830,11 @@ namespace {
         return tokens && tokens->size() == 1;
     }
 
-    void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, bool chinese, unsigned id,
+    void generate(TTS& m, const QwenTokenizer& tokenizer, std::string_view conditioning, unsigned language, unsigned id,
                   std::span<const float> ref, const S& transcript,
                   const std::function<void(std::span<const float>)>& emit,
                   const std::atomic_bool* cancelled = nullptr) {
         using F = AudioTensor::F;
-        const auto prepared = prepareSpeechConditioning(text, chinese);
-        const std::string_view conditioning(prepared);
         auto target = tokenizer.encode(conditioning);
         ensure(target && !target->empty(), "Invalid speech text");
         const bool shortCustomVoice = ref.empty() && transcript.empty() &&
@@ -1017,6 +1016,33 @@ namespace {
         }
         throw std::runtime_error("Qwen3-TTS generation limit exceeded");
     }
+
+    void synthesize(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, bool chinese,
+                    unsigned id, std::span<const float> ref, const S& transcript,
+                    const std::function<void(std::span<const float>)>& emit,
+                    const std::atomic_bool* cancelled = nullptr) {
+        const auto prepared = prepareSpeechConditioning(text, chinese);
+        const auto speak = [&](std::string_view segment) {
+            m.random.seed(42);
+            generate(m, tokenizer, segment, language, id, ref, transcript, emit, cancelled);
+            // Keep model weights warm and release each segment's growing KV caches.
+            m.talker = Cache(speech_talker.layers);
+            m.predictor = Cache(speech_predictor.layers);
+            m.freeBuffers.clear();
+            m.cached = 0;
+        };
+        if (!m.prepacked || prepared.size() <= speech_segment_bytes) {
+            speak(prepared);
+            return;
+        }
+        ensure(json::valid_utf8(prepared), "Invalid Qwen UTF-8 input");
+        const auto segments = speechSegments(prepared);
+        ensure(!segments.empty(), "Invalid speech text");
+        for (auto segment : segments) {
+            if (cancelled && cancelled->load()) return;
+            speak(segment);
+        }
+    }
 } // namespace
 void speech(const std::filesystem::path& root, const S& text, unsigned language, bool chinese, unsigned id,
             std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit, bool packed) {
@@ -1034,9 +1060,8 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
         if (packed) next.validatePacked();
         return next;
     }();
-    model.random.seed(42);
     try {
-        generate(model, *tokenizer, text, language, chinese, id, ref, transcript, emit);
+        synthesize(model, *tokenizer, text, language, chinese, id, ref, transcript, emit);
     } catch (...) {
         // A failed batch skips sync(). The static model must not retain its
         // inner pool past the request pool or submit a partially encoded buffer.
@@ -1044,10 +1069,6 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
         model.pool.reset();
         throw;
     }
-    model.talker = Cache(speech_talker.layers);
-    model.predictor = Cache(speech_predictor.layers);
-    model.freeBuffers.clear();
-    model.cached = 0;
 }
 } // namespace engine::gpu
 

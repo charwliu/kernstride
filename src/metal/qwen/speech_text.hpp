@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace engine::gpu {
 
@@ -111,6 +112,102 @@ inline std::string prepareSpeechConditioning(std::string_view source, bool chine
     }
     if (result.empty()) return std::string(text);
     return result;
+}
+
+inline constexpr size_t speech_segment_bytes = 768;
+
+inline std::vector<std::string_view> speechSegments(std::string_view text) {
+    constexpr auto whitespace = " \t\r\n";
+    constexpr std::string_view endings[] = {"。", "！", "？", ".", "!", "?"};
+    constexpr std::string_view closings[] = {"”", "’", "」", "』", "》", "〉", "）", "\"", "'", ")", "]"};
+    constexpr std::string_view pauses[] = {"，", "、", "；", "：", ",", ";", ":"};
+    constexpr std::string_view titles[] = {"Mr", "Mrs", "Ms", "Dr", "Prof", "Sr", "Jr"};
+    const auto continuation = [](char c) { return (static_cast<unsigned char>(c) & 0xc0) == 0x80; };
+    const auto lengthOf = [](std::string_view rest, auto& marks) -> size_t {
+        for (auto mark : marks) {
+            if (rest.starts_with(mark)) return mark.size();
+        }
+        return 0;
+    };
+    const auto dialogueEnd = [](std::string_view rest) {
+        constexpr std::string_view open = "“", close = "”";
+        size_t pos = open.size(), depth = 1;
+        while (depth) {
+            const auto nextOpen = rest.find(open, pos), nextClose = rest.find(close, pos);
+            if (nextClose == rest.npos) return rest.npos;
+            if (nextOpen < nextClose) {
+                ++depth;
+                pos = nextOpen + open.size();
+            } else {
+                --depth;
+                pos = nextClose + close.size();
+            }
+        }
+        return pos;
+    };
+    std::vector<std::string_view> segments;
+    while (!(text = trimSpeechSpace(text)).empty()) {
+        size_t limit = std::min(text.size(), speech_segment_bytes);
+        while (limit < text.size() && continuation(text[limit])) --limit;
+        size_t split = 0, fallback = 0;
+        for (size_t i = 0; i < limit;) {
+            const auto rest = text.substr(i);
+            if (rest.starts_with('\r') || rest.starts_with('\n')) {
+                split = i;
+                break;
+            }
+            if (rest.starts_with("“")) {
+                const auto dialogue = dialogueEnd(rest);
+                if (dialogue != rest.npos) {
+                    size_t end = i + dialogue;
+                    if (end <= limit) {
+                        while (const auto mark = lengthOf(text.substr(end), endings)) {
+                            if (end + mark > limit) break;
+                            end += mark;
+                        }
+                        split = end;
+                        break;
+                    }
+                    if (i) {
+                        split = i;
+                        break;
+                    }
+                }
+            }
+            if (const auto mark = lengthOf(rest, endings)) {
+                size_t end = i + mark;
+                while (const auto next = lengthOf(text.substr(end), endings)) end += next;
+                const auto punctuationEnd = end;
+                while (const auto close = lengthOf(text.substr(end), closings)) end += close;
+                const bool separated = end == text.size() || std::string_view(whitespace).find(text[end]) != text.npos;
+                bool abbreviation = false;
+                if (rest.starts_with('.') && punctuationEnd == i + 1) {
+                    const auto before = text.substr(0, i);
+                    const auto space = before.find_last_of(whitespace);
+                    const auto word = before.substr(space == text.npos ? 0 : space + 1);
+                    abbreviation = std::ranges::find(titles, word) != std::end(titles) ||
+                        (word.size() == 1 && word.front() >= 'A' && word.front() <= 'Z') ||
+                        (i > 1 && text[i - 2] == '.');
+                }
+                // A period inside a decimal or initials is not a sentence boundary.
+                // Keep an adjacent attribution with other types of closing quote.
+                if (end <= limit && !abbreviation && (separated || (mark > 1 && end == punctuationEnd))) {
+                    split = end;
+                    break;
+                }
+                i = end;
+                continue;
+            }
+            if (const auto pause = lengthOf(rest, pauses)) fallback = i + pause;
+            if (rest.starts_with(' ') || rest.starts_with('\t')) fallback = i + 1;
+            ++i;
+            while (i < limit && continuation(text[i])) ++i;
+        }
+        if (!split) split = limit < text.size() && fallback > limit / 2 ? fallback : limit;
+        segments.push_back(trimSpeechSpace(text.substr(0, split)));
+        text.remove_prefix(split);
+    }
+    return segments;
 }
 
 } // namespace engine::gpu

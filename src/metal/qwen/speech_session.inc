@@ -55,8 +55,12 @@ ks_tts* ks_tts_open(const char* checkpoint, ks_tts_precision precision, char* er
 int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* speaker,
                  ks_tts_pcm emit, void* context, char* error, size_t capacity) {
     using namespace engine::gpu;
-    if (!s || !text || !*text || std::strlen(text) > 4096 || !language || !speaker || !emit) {
+    if (!s || !text || !*text || !language || !speaker || !emit) {
         report(error, capacity, "Invalid speech request");
+        return -1;
+    }
+    if (std::strlen(text) > 8192) {
+        report(error, capacity, "Speech input exceeds 8192 UTF-8 bytes");
         return -1;
     }
     s->cancelled = false;
@@ -68,15 +72,10 @@ int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* 
         ensure(lang < speech_talker_vocab_size && voice < speech_talker_vocab_size, "Invalid voice or language");
         if (!s->model) s->load();
         auto& m = *s->model;
-        m.random.seed(42);
         try {
-            generate(m, s->tokenizer, text, lang, std::string_view(language) == "chinese", voice, {}, {}, [&](auto samples) {
+            synthesize(m, s->tokenizer, text, lang, std::string_view(language) == "chinese", voice, {}, {}, [&](auto samples) {
                 if (!s->cancelled && emit(context, samples.data(), samples.size())) s->cancelled = true;
             }, &s->cancelled);
-            m.talker = Cache(speech_talker.layers);
-            m.predictor = Cache(speech_predictor.layers);
-            m.freeBuffers.clear();
-            m.cached = 0;
         } catch (...) {
             m.commands = nullptr;
             m.pool.reset();

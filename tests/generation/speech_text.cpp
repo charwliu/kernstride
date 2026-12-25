@@ -52,4 +52,28 @@ int main() {
             return 1;
         }
     }
+
+    const auto segmented = engine::gpu::speechSegments(
+        "  温度是3.14度。Dr. Li checked the meter.\r\n乌龟说：“先等等。听完再走！”他站了起来。 Ready?!  ");
+    const std::vector<std::string_view> expected = {
+        "温度是3.14度。", "Dr. Li checked the meter.", "乌龟说：“先等等。听完再走！”", "他站了起来。", "Ready?!"};
+    if (segmented != expected) {
+        std::fprintf(stderr, "Unexpected speech sentence boundaries\n");
+        return 1;
+    }
+    const auto longText = std::string(engine::gpu::speech_segment_bytes - 2, 'a') + "界尾。";
+    const auto fragmented = engine::gpu::speechSegments(longText);
+    if (fragmented.size() != 2 || fragmented[0].size() != engine::gpu::speech_segment_bytes - 2 ||
+        fragmented[1] != "界尾。") {
+        std::fprintf(stderr, "Speech split broke a UTF-8 character\n");
+        return 1;
+    }
+    const std::string prefix = "接着他说：";
+    const auto dialogue = "“" + std::string(engine::gpu::speech_segment_bytes - 8, 'a') + "”";
+    const auto combined = prefix + dialogue + "然后他走了。";
+    const auto quoted = engine::gpu::speechSegments(combined);
+    if (quoted != std::vector<std::string_view>{prefix, dialogue, "然后他走了。"}) {
+        std::fprintf(stderr, "Speech split broke a paired quotation\n");
+        return 1;
+    }
 }
