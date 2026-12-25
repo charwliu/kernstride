@@ -1,4 +1,5 @@
 #include "speech_layout.hpp"
+#include "speech_text.hpp"
 #ifdef KS_EMBEDDED_TTS
 #include "speech_int8.hpp"
 #endif
@@ -790,13 +791,6 @@ namespace {
         memcpy(result.data(), ids.data(), result.size() * sizeof(Frame));
         return result;
     }
-    std::string_view trimSpeechSpace(std::string_view text) {
-        constexpr auto space = " \t\r\n";
-        const auto first = text.find_first_not_of(space);
-        if (first == text.npos) return {};
-        return text.substr(first, text.find_last_not_of(space) - first + 1);
-    }
-
     std::string_view unwrapSpeechQuotes(std::string_view text) {
         constexpr std::pair<std::string_view, std::string_view> quotes[] = {
             {"“", "”"}, {"‘", "’"}, {"「", "」"}, {"『", "』"}, {"\"", "\""}, {"'", "'"}
@@ -831,20 +825,22 @@ namespace {
                   const std::function<void(std::span<const float>)>& emit,
                   const std::atomic_bool* cancelled = nullptr) {
         using F = AudioTensor::F;
-        auto target = tokenizer.encode(text);
+        const auto stripped = stripDanglingSpeechQuotes(text);
+        const std::string_view conditioning = stripped ? std::string_view(*stripped) : std::string_view(text);
+        auto target = tokenizer.encode(conditioning);
         ensure(target && !target->empty(), "Invalid speech text");
         const bool shortCustomVoice = ref.empty() && transcript.empty() &&
-            target->size() <= 6 && isSingleSpeechToken(tokenizer, text);
+            target->size() <= 6 && isSingleSpeechToken(tokenizer, conditioning);
         if (shortCustomVoice) {
-            const auto trimmed = trimSpeechSpace(text);
+            const auto trimmed = trimSpeechSpace(conditioning);
             const auto unquoted = unwrapSpeechQuotes(trimmed);
             if (unquoted.size() < trimmed.size()) {
                 // Keep the original punctuation and whitespace. They are part
                 // of the conditioning that determines the short word's EOS.
-                const auto offset = size_t(trimmed.data() - text.data());
-                S unquotedText = text.substr(0, offset);
+                const auto offset = size_t(trimmed.data() - conditioning.data());
+                S unquotedText(conditioning.substr(0, offset));
                 unquotedText.append(unquoted);
-                unquotedText.append(text, offset + trimmed.size());
+                unquotedText.append(conditioning.substr(offset + trimmed.size()));
                 target = tokenizer.encode(unquotedText);
                 ensure(target && !target->empty(), "Invalid speech text");
             }
