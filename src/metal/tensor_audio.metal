@@ -941,3 +941,35 @@ kernel void audio_dense_mapped(device const float4* x [[buffer(0)]], device cons
     float value = simd_sum(sum.x + sum.y + sum.z + sum.w);
     if (!lane) y[row] = value;
 }
+
+// Reuse a weight vector for four prefill rows. Each row keeps the same
+// per-lane multiply-accumulate and SIMD reduction as audio_dense_mapped.
+kernel void audio_dense_mapped_rows4(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
+                                     device float* y [[buffer(2)]], constant uint4& p [[buffer(7)]],
+                                     uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint rowsPerGroup = 4;
+    const uint group = i / 32;
+    const uint channel = group % p.y;
+    const uint first = (group / p.y) * rowsPerGroup;
+    const uint width = p.x / 4;
+    uint offsets[rowsPerGroup];
+    float4 sums[rowsPerGroup];
+    #pragma unroll
+    for (uint r = 0; r < rowsPerGroup; ++r) {
+        offsets[r] = min(first + r, p.w - 1) * width;
+        sums[r] = 0;
+    }
+    for (uint j = lane; j < width; j += 32) {
+        const float4 weight = float4(w[p.z + channel * width + j]);
+        #pragma unroll
+        for (uint r = 0; r < rowsPerGroup; ++r) {
+            sums[r] += weight * x[offsets[r] + j];
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < rowsPerGroup; ++r) {
+        const float4 sum = sums[r];
+        const float value = simd_sum(sum.x + sum.y + sum.z + sum.w);
+        if (!lane && first + r < p.w) y[(first + r) * p.y + channel] = value;
+    }
+}

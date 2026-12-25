@@ -204,6 +204,13 @@ namespace {
                 const bool decode = y.n == 1 && (x.c == 1024 || x.c == 2048 || x.c == 3072 || x.c == 6144);
                 run(decode ? "audio_dense_int8_decode" : "audio_dense_int8", {x.buf(), b, y.buf(), scales},
                     {x.c, y.c, offset, scaleOffset}, size_t(y.n) * y.c * 32, 128, 0, 0, {}, 0, inputOffset);
+#if defined(KS_EMBEDDED_TTS) && TARGET_OS_IOS
+            } else if (y.n >= 32) {
+                constexpr unsigned rowsPerGroup = 4;
+                const auto rowGroups = (y.n + rowsPerGroup - 1) / rowsPerGroup;
+                run("audio_dense_mapped_rows4", {x.buf(), b, y.buf()},
+                    {x.c, y.c, offset, y.n}, size_t(rowGroups) * y.c * 32, 128);
+#endif
             } else {
                 run("audio_dense_mapped", {x.buf(), b, y.buf()},
                     {x.c, y.c, offset}, size_t(y.n) * y.c * 32, 128, 0, 0, {}, 0, inputOffset);
