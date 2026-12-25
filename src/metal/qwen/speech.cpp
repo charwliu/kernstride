@@ -802,7 +802,7 @@ namespace {
         text = trimSpeechSpace(text);
         for (auto [open, close] : quotes) {
             if (text.size() >= open.size() + close.size() && text.starts_with(open) && text.ends_with(close)) {
-                return trimSpeechSpace(text.substr(open.size(), text.size() - open.size() - close.size()));
+                return text.substr(open.size(), text.size() - open.size() - close.size());
             }
         }
         return text;
@@ -824,28 +824,29 @@ namespace {
         return tokens && tokens->size() == 1;
     }
 
-    S shortHanExclamation(std::string_view text) {
-        auto word = unwrapSpeechQuotes(text);
-        if (word.ends_with("！")) word.remove_suffix(std::string_view("！").size());
-        else if (word.ends_with("!")) word.remove_suffix(1);
-        else return {};
-        word = trimSpeechSpace(word);
-        constexpr std::string_view firstHan = "\u4e00", lastHan = "\u9fff";
-        if (word.size() != firstHan.size() || word < firstHan || word > lastHan) return {};
-        // Keep the exclamatory prosody, without conditioning the model on
-        // typographic quote marks or a full-width punctuation token.
-        return S(word) + "!";
-    }
-
     void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, unsigned id,
                   std::span<const float> ref, const S& transcript,
                   const std::function<void(std::span<const float>)>& emit,
                   const std::atomic_bool* cancelled = nullptr) {
         using F = AudioTensor::F;
-        const bool customVoice = ref.empty() && transcript.empty();
-        const S normalized = customVoice ? shortHanExclamation(text) : S{};
-        auto target = tokenizer.encode(normalized.empty() ? text : normalized);
+        auto target = tokenizer.encode(text);
         ensure(target && !target->empty(), "Invalid speech text");
+        const bool shortCustomVoice = ref.empty() && transcript.empty() &&
+            target->size() <= 6 && isSingleSpeechToken(tokenizer, text);
+        if (shortCustomVoice) {
+            const auto trimmed = trimSpeechSpace(text);
+            const auto unquoted = unwrapSpeechQuotes(trimmed);
+            if (unquoted.size() < trimmed.size()) {
+                // Keep the original punctuation and whitespace. They are part
+                // of the conditioning that determines the short word's EOS.
+                const auto offset = size_t(trimmed.data() - text.data());
+                S unquotedText = text.substr(0, offset);
+                unquotedText.append(unquoted);
+                unquotedText.append(text, offset + trimmed.size());
+                target = tokenizer.encode(unquotedText);
+                ensure(target && !target->empty(), "Invalid speech text");
+            }
+        }
         std::vector<unsigned> ids{speech_im_start, speech_assistant, speech_newline, speech_tts_pad, speech_tts_bos};
         Codes codes;
         if (!transcript.empty()) {
@@ -891,7 +892,6 @@ namespace {
             }
             append(e, textIndex++);
         }
-        const bool shortCustomVoice = customVoice && target->size() <= 6 && isSingleSpeechToken(tokenizer, text);
         constexpr unsigned minShortFrames = 6, endHintFrames = 4, quietFramesRequired = 2;
         unsigned endHint = 0, quietFrames = 0, inspectedFrames = 0;
         std::array<EndHint, 8> endHints{};
