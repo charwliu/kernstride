@@ -20,7 +20,7 @@ namespace engine::gpu {
 namespace {
     using S = std::string;
     using std::to_string;
-    enum class EndHint { None, Ranked, Near };
+    enum class EndHint { None, Ranked, BriefPause, Near };
     using Frame = std::array<unsigned, speech_code_groups>;
     using Codes = std::vector<Frame>;
     using Cache = std::vector<AudioTensor::KV>;
@@ -467,8 +467,10 @@ namespace {
                 constexpr float endMargin = 3.5f;
                 const auto top = std::span(ids).first(endRank);
                 if (std::ranges::find(top, speech_codec_eos) != top.end()) {
-                    *endHint = v[ids.front()] - v[speech_codec_eos] <= endMargin
-                        ? EndHint::Near : EndHint::Ranked;
+                    constexpr float briefPauseMargin = 5;
+                    const float margin = v[ids.front()] - v[speech_codec_eos];
+                    *endHint = margin <= endMargin ? EndHint::Near
+                        : margin <= briefPauseMargin ? EndHint::BriefPause : EndHint::Ranked;
                 }
             }
             return drawSpeechRanks(v, ids);
@@ -895,7 +897,7 @@ namespace {
         constexpr unsigned minShortFrames = 6, endHintFrames = 4, quietFramesRequired = 2;
         unsigned endHint = 0, quietFrames = 0, inspectedFrames = 0;
         std::array<EndHint, 8> endHints{};
-        unsigned rankedEnd = 0;
+        unsigned rankedEnd = 0, briefPauseEnd = 0;
         double speechPeak = 0;
         bool heardSpeech = false;
         unsigned pos = 0, pending = 0;
@@ -924,6 +926,7 @@ namespace {
                     const auto hint = endHints[offset / speech_samples_per_frame];
                     if (hint == EndHint::Near) endHint = inspectedFrames;
                     if (hint != EndHint::None) rankedEnd = inspectedFrames;
+                    if (hint == EndHint::BriefPause) briefPauseEnd = inspectedFrames;
                     double sum = 0;
                     for (float value : pcm.subspan(offset, speech_samples_per_frame)) {
                         sum += double(value) * value;
@@ -942,7 +945,11 @@ namespace {
                         // Only use lookahead already present in this PCM block.
                         constexpr unsigned restartQuietFrames = 3, restartLookaheadFrames = 3;
                         constexpr double minRestartPower = 0.001; // -30 dBFS RMS
-                        if (quietFrames >= restartQuietFrames && rankedEnd &&
+                        // For a two-frame gap, require a stronger ranked
+                        // EOS hint immediately before the first quiet frame.
+                        const bool briefPause = quietFrames == quietFramesRequired && briefPauseEnd &&
+                            inspectedFrames - briefPauseEnd == quietFrames;
+                        if ((quietFrames >= restartQuietFrames || briefPause) && rankedEnd &&
                             inspectedFrames - rankedEnd <= 5 && heardSpeech) {
                             quietCut = offset + speech_samples_per_frame;
                             restartPower = std::max(minRestartPower, 2 * speechPeak);
