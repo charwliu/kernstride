@@ -169,6 +169,7 @@ int speech_command(int argc, char** argv) {
 #include "server/speech_text.hpp"
 #include "kernstride/json.hpp"
 #include "speech.hpp"
+#include "speech_text.hpp"
 // The Swift worker has exited. Validate the exact samples handed to Metal.
 static bool read_reference_pcm(const ks::O& request, std::vector<float>& samples) {
     using namespace ks;
@@ -281,9 +282,12 @@ int qwen_tts_worker() {
             } else {
                 id = cfg.at("spk_id").as_object().at(voice).to_number<unsigned>();
             }
+            const S speechText = field(q, "text");
+            const auto samplingSeed = engine::gpu::usesContractionSeed(speechText, languageName, voice, packed)
+                ? 43u : engine::gpu::speech_default_seed;
             unsigned frames = 0;
             engine::gpu::speech(
-                root, field(q, "text"), language, languageName == "chinese", id, ref, str(text), [&](std::span<const float> signal) {
+                root, speechText, language, languageName == "chinese", id, ref, str(text), [&](std::span<const float> signal) {
                     while (!signal.empty()) {
                         unsigned n = std::min<size_t>(4096, signal.size());
                         std::vector<int16_t> pcm(n);
@@ -303,7 +307,7 @@ int qwen_tts_worker() {
                         frames += n;
                         signal = signal.subspan(n);
                     }
-                }, packed);
+                }, packed, samplingSeed);
             engine::runtime::memory.sample();
             rusage usage{};
             getrusage(RUSAGE_SELF, &usage);

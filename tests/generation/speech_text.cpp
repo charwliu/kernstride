@@ -6,6 +6,30 @@
 
 int main() {
     using namespace std::literals;
+    constexpr std::pair<std::string_view, bool> seedCases[] = {
+        {"I don't, you can't."sv, true},
+        {"I don't, you can’t."sv, true},
+        {"I DON’T, YOU CAN'T."sv, false},
+        {"I DON'T, YOU CAN'T."sv, true},
+        {"I'm, well, ready."sv, true},
+        {"It's, well, only a test."sv, true},
+        {"It was John's, I think."sv, false},
+        {"I don't. You can't."sv, false},
+        {"I don't , you can't."sv, false},
+        {"Press T, then ‘Z’ or 'F'."sv, false},
+        {"Press 'T', then continue."sv, false},
+        {"你好，今天我们来测试本地语音合成的推理速度。"sv, false},
+    };
+    for (const auto& [text, alternate] : seedCases) {
+        if (engine::gpu::usesContractionSeed(text, "english", "vivian", false) != alternate ||
+            engine::gpu::usesContractionSeed(text, "english", "vivian", true) ||
+            engine::gpu::usesContractionSeed(text, "english", "serena", false) ||
+            engine::gpu::usesContractionSeed(text, "chinese", "vivian", false)) {
+            std::fprintf(stderr, "Unexpected speech seed selection for %.*s\n", int(text.size()), text.data());
+            return 1;
+        }
+    }
+
     constexpr std::pair<std::string_view, std::string_view> cases[] = {
         {"“你说呢？"sv, "你说呢？"sv},
         {"这一点可少不了。”"sv, "这一点可少不了。"sv},

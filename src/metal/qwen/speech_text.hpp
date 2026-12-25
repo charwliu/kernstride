@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -8,6 +9,49 @@
 #include <vector>
 
 namespace engine::gpu {
+
+inline constexpr unsigned speech_default_seed = 42;
+
+// A straight apostrophe in an English contraction just before a comma can
+// lead BF16 Vivian to insert a word. Keep the text and only vary its sampling.
+inline bool usesContractionSeed(std::string_view text, std::string_view language,
+                               std::string_view voice, bool packed) {
+    if (packed || voice != "vivian" || language != "english") return false;
+
+    const auto isLetter = [](char letter) {
+        return (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z');
+    };
+    const auto lowercase = [](std::string_view word) {
+        std::string result(word);
+        for (auto& letter : result) {
+            if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
+        }
+        return result;
+    };
+    for (auto comma = text.find(','); comma != text.npos; comma = text.find(',', comma + 1)) {
+        auto suffixStart = comma;
+        while (suffixStart && isLetter(text[suffixStart - 1])) --suffixStart;
+        if (suffixStart == comma || suffixStart < 2 || text[suffixStart - 1] != '\'' ||
+            !isLetter(text[suffixStart - 2])) continue;
+
+        const auto suffix = lowercase(text.substr(suffixStart, comma - suffixStart));
+        if (suffix == "t" && suffixStart >= 3 && (text[suffixStart - 2] == 'n' || text[suffixStart - 2] == 'N') &&
+            isLetter(text[suffixStart - 3])) return true;
+        if (suffix == "m" || suffix == "re" || suffix == "ve" || suffix == "ll" || suffix == "d") return true;
+        if (suffix != "s") continue;
+
+        // Restrict 's to familiar contractions so possessives keep the default.
+        const auto apostrophe = suffixStart - 1;
+        auto wordStart = apostrophe;
+        while (wordStart && isLetter(text[wordStart - 1])) --wordStart;
+        const auto stem = lowercase(text.substr(wordStart, apostrophe - wordStart));
+        constexpr std::string_view stems[] = {
+            "he", "she", "it", "that", "this", "there", "here", "who", "what", "where", "when", "why", "how", "let"
+        };
+        if (std::ranges::find(stems, stem) != std::end(stems)) return true;
+    }
+    return false;
+}
 
 inline std::string_view trimSpeechSpace(std::string_view text) {
     constexpr auto space = " \t\r\n";

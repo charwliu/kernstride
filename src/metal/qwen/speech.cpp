@@ -71,7 +71,7 @@ namespace {
         };
         std::map<S, Projection> projections;
 #endif
-        std::mt19937 random{42};
+        std::mt19937 random{speech_default_seed};
         Cache talker{speech_talker.layers}, predictor{speech_predictor.layers};
         TTS(const std::filesystem::path& root, const char* filename = "model.safetensors") {
             auto a = read_safetensors(root / filename),
@@ -1020,10 +1020,10 @@ namespace {
     void synthesize(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, bool chinese,
                     unsigned id, std::span<const float> ref, const S& transcript,
                     const std::function<void(std::span<const float>)>& emit,
-                    const std::atomic_bool* cancelled = nullptr) {
+                    const std::atomic_bool* cancelled = nullptr, unsigned samplingSeed = speech_default_seed) {
         const auto prepared = prepareSpeechConditioning(text, chinese);
         const auto speak = [&](std::string_view segment) {
-            m.random.seed(42);
+            m.random.seed(samplingSeed);
             generate(m, tokenizer, segment, language, id, ref, transcript, emit, cancelled);
             // Keep model weights warm and release each segment's growing KV caches.
             m.talker = Cache(speech_talker.layers);
@@ -1045,7 +1045,8 @@ namespace {
     }
 } // namespace
 void speech(const std::filesystem::path& root, const S& text, unsigned language, bool chinese, unsigned id,
-            std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit, bool packed) {
+            std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit, bool packed,
+            unsigned samplingSeed) {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     // The dedicated worker is bound to one verified snapshot. Any exception
     // terminates it, so a partially encoded stream is never reused.
@@ -1061,7 +1062,7 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
         return next;
     }();
     try {
-        synthesize(model, *tokenizer, text, language, chinese, id, ref, transcript, emit);
+        synthesize(model, *tokenizer, text, language, chinese, id, ref, transcript, emit, nullptr, samplingSeed);
     } catch (...) {
         // A failed batch skips sync(). The static model must not retain its
         // inner pool past the request pool or submit a partially encoded buffer.
