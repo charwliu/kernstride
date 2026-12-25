@@ -9,6 +9,7 @@ struct ks_tts {
     engine::QwenTokenizer tokenizer;
     std::unique_ptr<engine::gpu::TTS> model;
     ks_tts_precision precision;
+    bool clone;
     std::atomic_bool cancelled{false};
     engine::gpu::SpeechContinuation continuation;
     uint32_t preceding = 0;
@@ -20,6 +21,10 @@ struct ks_tts {
         if (packed) next->validatePacked();
         else Layout{next->model}.talker();
         Layout{next->codec}.decoder();
+        if (clone) {
+            Layout{next->model}.speaker();
+            Layout{next->codec}.encoder();
+        }
         next->int8 = precision == KS_TTS_INT8;
         model = std::move(next);
     }
@@ -29,9 +34,7 @@ namespace {
 void report(char* error, size_t capacity, const char* message) {
     if (error && capacity) std::snprintf(error, capacity, "%s", message);
 }
-}
-
-ks_tts* ks_tts_open(const char* checkpoint, ks_tts_precision precision, char* error, size_t capacity) {
+ks_tts* open(const char* checkpoint, ks_tts_precision precision, bool clone, char* error, size_t capacity) {
     using namespace engine;
     try {
         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -39,11 +42,13 @@ ks_tts* ks_tts_open(const char* checkpoint, ks_tts_precision precision, char* er
         gpu::ensure(precision == KS_TTS_INT8 || precision == KS_TTS_BF16, "Unsupported precision");
         std::filesystem::path root(checkpoint);
         auto config = read_json_file(root / "config.json");
-        gpu::ensure(config && config->at("tts_model_type").string() == "custom_voice" &&
-                    config->at("tts_model_size").string() == "1b7", "Expected Qwen3-TTS 1.7B CustomVoice");
+        gpu::ensure(config && config->at("tts_model_type").string() == (clone ? "base" : "custom_voice") &&
+                    config->at("tts_model_size").string() == "1b7",
+                    clone ? "Expected Qwen3-TTS 1.7B Base" : "Expected Qwen3-TTS 1.7B CustomVoice");
         auto tokenizer = QwenTokenizer::load_qwen3_vl(root);
         gpu::ensure(bool(tokenizer), "Invalid speech tokenizer vocabulary");
-        std::unique_ptr<ks_tts> session(new ks_tts{root, std::move(*config), std::move(*tokenizer), nullptr, precision});
+        std::unique_ptr<ks_tts> session(
+            new ks_tts{root, std::move(*config), std::move(*tokenizer), nullptr, precision, clone});
         session->load();
         return session.release();
     } catch (const std::exception& e) {
@@ -54,11 +59,12 @@ ks_tts* ks_tts_open(const char* checkpoint, ks_tts_precision precision, char* er
     return nullptr;
 }
 
-namespace {
 int speak(ks_tts* s, const char* text, const char* language, const char* speaker, uint32_t paragraph,
+          std::span<const float> reference, std::string_view transcript,
           const std::function<int(std::span<const float>, uint64_t)>& emit, char* error, size_t capacity) {
     using namespace engine::gpu;
-    if (!s || !text || !*text || !language || !speaker || !emit) {
+    if (!s || !text || !*text || !language || !emit || s->clone != !reference.empty() ||
+        (s->clone ? paragraph != 0 : speaker == nullptr)) {
         report(error, capacity, "Invalid speech request");
         return -1;
     }
@@ -71,14 +77,15 @@ int speak(ks_tts* s, const char* text, const char* language, const char* speaker
         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         auto& talker = s->config.at("talker_config");
         auto lang = talker.at("codec_language_id").at(language).u64();
-        auto voice = talker.at("spk_id").at(speaker).u64();
+        auto voice = s->clone ? 0 : talker.at("spk_id").at(speaker).u64();
         ensure(lang < speech_talker_vocab_size && voice < speech_talker_vocab_size, "Invalid voice or language");
         if (!s->model) s->load();
         auto& m = *s->model;
         if (paragraph <= 1 || s->preceding == UINT32_MAX || paragraph != s->preceding + 1) s->continuation = {};
         uint64_t frames = 0;
         try {
-            synthesize(m, s->tokenizer, text, lang, std::string_view(language) == "chinese", voice, {}, {}, [&](auto samples) {
+            synthesize(m, s->tokenizer, text, lang, std::string_view(language) == "chinese",
+                       voice, reference, std::string(transcript), [&](auto samples) {
                 if (!s->cancelled && emit(samples, frames)) s->cancelled = true;
                 frames += samples.size();
             }, &s->cancelled, paragraph ? &s->continuation : nullptr, speech_default_seed, speech_embedded_context);
@@ -102,14 +109,44 @@ int speak(ks_tts* s, const char* text, const char* language, const char* speaker
 }
 } // namespace
 
+ks_tts* ks_tts_open(const char* checkpoint, ks_tts_precision precision, char* error, size_t capacity) {
+    return open(checkpoint, precision, false, error, capacity);
+}
+
+ks_tts* ks_tts_open_clone(const char* checkpoint, char* error, size_t capacity) {
+    return open(checkpoint, KS_TTS_BF16, true, error, capacity);
+}
+
 int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* speaker,
                  ks_tts_pcm emit, void* context, char* error, size_t capacity) {
     if (!emit) {
         report(error, capacity, "Missing speech callback");
         return -1;
     }
-    return speak(s, text, language, speaker, 0, [&](auto samples, auto) {
+    return speak(s, text, language, speaker, 0, {}, {}, [&](auto samples, auto) {
         return emit(context, samples.data(), samples.size());
+    }, error, capacity);
+}
+
+int ks_tts_speak_clone(ks_tts* s, const char* text, const char* language,
+                       const float* reference, size_t referenceFrames, const char* transcript,
+                       ks_tts_pcm emit, void* context, char* error, size_t capacity) {
+    using namespace engine::gpu;
+    if (!s || !s->clone || !emit || !reference ||
+        referenceFrames < speech_sample_rate || referenceFrames > 30 * speech_sample_rate) {
+        report(error, capacity, "Expected 1 to 30 seconds of reference speech for Qwen3-TTS Base");
+        return -1;
+    }
+    std::span<const float> samples(reference, referenceFrames);
+    auto referenceText = std::string_view(transcript ? transcript : "");
+    if (referenceText.size() > 8192 || !engine::json::valid_utf8(referenceText) ||
+        !std::ranges::all_of(samples, [](float sample) { return std::isfinite(sample); }) ||
+        !std::ranges::any_of(samples, [](float sample) { return std::abs(sample) > 0.0001f; })) {
+        report(error, capacity, "Invalid reference speech or transcript");
+        return -1;
+    }
+    return speak(s, text, language, nullptr, 0, samples, referenceText, [&](auto pcm, auto) {
+        return emit(context, pcm.data(), pcm.size());
     }, error, capacity);
 }
 
@@ -119,7 +156,7 @@ int ks_tts_speak_paragraph(ks_tts* s, const char* text, const char* language, co
         report(error, capacity, "Missing paragraph ID or speech callback");
         return -1;
     }
-    return speak(s, text, language, speaker, paragraph, [&](auto samples, auto start) {
+    return speak(s, text, language, speaker, paragraph, {}, {}, [&](auto samples, auto start) {
         return emit(context, paragraph, start, samples.data(), samples.size());
     }, error, capacity);
 }
