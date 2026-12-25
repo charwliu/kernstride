@@ -357,8 +357,17 @@ namespace {
                     q = norm(q, s + "q_norm", spec.head_dim);
                     k = norm(k, s + "k_norm", spec.head_dim);
                 }
-                auto a = attention(q, k, v, cache[i], pos, limit, spec.head_dim, spec.rope_theta,
-                                   limit, qNorm, kNorm, history);
+                X a;
+#if defined(KS_EMBEDDED_TTS)
+                if (&spec == &speech_talker) {
+                    a = attentionHalfKV(q, k, v, cache[i].compact, pos, limit, spec.rope_theta,
+                                        limit, history, speech_embedded_context);
+                } else
+#endif
+                {
+                    a = attention(q, k, v, cache[i], pos, limit, spec.head_dim, spec.rope_theta,
+                                  limit, qNorm, kNorm, history);
+                }
                 auto residual = [&](X delta, S name) {
                     return lang ? point(x, Add, delta)
                                 : point(x, ScaledAdd, delta, vector(p + name + "_layer_scale.scale", x.c));

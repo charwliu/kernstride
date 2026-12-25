@@ -30,9 +30,8 @@ inline constexpr unsigned speech_samples_per_frame = 1920;
 inline constexpr unsigned speech_min_frames = 2;
 inline constexpr unsigned speech_step_limit = 8192;
 inline constexpr unsigned speech_context = 8704;
-// Limit retained FP32 Talker keys and values on devices sharing memory with
-// the host App. A 2048-position cache uses at most 448 MiB across 28 layers.
-inline constexpr unsigned speech_embedded_context = 2048;
+// Retained FP16 Talker keys and values use 448 MiB at 4096 positions.
+inline constexpr unsigned speech_embedded_context = 4096;
 inline constexpr unsigned speech_top_k = 50;
 inline constexpr double speech_temperature = 0.9;
 inline constexpr double speech_repetition_penalty = 1.05;

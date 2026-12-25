@@ -148,14 +148,27 @@ kernel void audio_point(device const float* x, device const float* b, device con
     }
     y[i] = a;
 }
-kernel void audio_rope(device const float* x, device float* y, AP) {
+template<typename Store>
+inline void audio_rotate(device const float* x, device Store* y, uint4 p, uint i) {
     uint h = p.x / 2, j = i % h, a = i / h * p.x;
     float angle = float(p.z + i / h / p.y) * pow(float(p.w & 0x7fffffff), -float(j) / h);
     float c = cos(angle), s = sin(angle);
-    y[(p.w >> 31 ? 0 : p.z) * p.x * p.y + a + j] = c * x[a + j] - s * x[a + j + h];
-    y[(p.w >> 31 ? 0 : p.z) * p.x * p.y + a + j + h] = s * x[a + j] + c * x[a + j + h];
+    y[(p.w >> 31 ? 0 : p.z) * p.x * p.y + a + j] = Store(c * x[a + j] - s * x[a + j + h]);
+    y[(p.w >> 31 ? 0 : p.z) * p.x * p.y + a + j + h] = Store(s * x[a + j] + c * x[a + j + h]);
+}
+kernel void audio_rope(device const float* x, device float* y, AP) {
+    audio_rotate(x, y, p, i);
+}
+kernel void audio_rope_store_half(device const float* x, device half* y, AP) {
+    audio_rotate(x, y, p, i);
 }
 kernel void audio_store(device const float* x, device float* y, AP) {
+    y[p.x + i] = x[i];
+}
+kernel void audio_store_half(device const float* x, device half* y, AP) {
+    y[p.x + i] = half(x[i]);
+}
+kernel void audio_copy_half(device const half* x, device half* y, AP) {
     y[p.x + i] = x[i];
 }
 // A SIMD group normalizes and rotates one Q/K head, or copies a V head.
@@ -229,8 +242,9 @@ kernel void audio_causal(device const float* q, device const float* k, device co
 }
 // For a long Talker prefix, process disjoint KV tiles in parallel. The two
 // query heads sharing each KV head reuse the same key and value loads.
-kernel void audio_causal_tiles(device const float* q, device const float* k, device const float* v,
-                               device float* partial, AL) {
+template<typename Store>
+inline void audio_causal_tile(device const float* q, device const Store* k, device const Store* v,
+                              device float* partial, uint4 p, uint i, uint l) {
     constexpr uint dim = 128, tileSize = 128, stride = dim + 2;
     const uint group = i / 32, tiles = p.x & 255, tile = group % tiles;
     const uint history = p.x >> 8;
@@ -288,6 +302,16 @@ kernel void audio_causal_tiles(device const float* q, device const float* k, dev
         first[dim + 1] = denominator.x;
         second[dim + 1] = denominator.y;
     }
+}
+
+kernel void audio_causal_tiles(device const float* q, device const float* k, device const float* v,
+                               device float* partial, AL) {
+    audio_causal_tile(q, k, v, partial, p, i, l);
+}
+
+kernel void audio_causal_tiles_half(device const float* q, device const half* k, device const half* v,
+                                    device float* partial, AL) {
+    audio_causal_tile(q, k, v, partial, p, i, l);
 }
 
 kernel void audio_causal_merge(device const float* partial, device float* output, AL) {

@@ -16,14 +16,16 @@ Swift 客户端将 `packaging/ios` 加到模块搜索路径，链接 `libKernStr
 连续朗读调用 `ks_tts_speak_paragraph`，从 1 开始递增段落编号。每次最多传入 8192 个 UTF-8 字节，
 回调包含段落编号及该段内从零开始的 PCM 帧位置。相邻段落使用同一音色和语言时复用 Talker 缓存。
 合成时保留完整的上下文，在注意力中降低旧段的权重，避免之前的文字或结束标记干扰当前段。
-跨段缓存预算为 2048 个位置。KernStride 为下一段预留空间，预算不足时在段落边界重置。
+跨段缓存预算为 4096 个位置。iPad Talker 将旋转后的 K 和 V 存为 FP16，注意力点积和归约仍使用 FP32。
+按预算分配时，28 层 KV 共占 448 MiB。KernStride 为下一段预留空间，预算不足时在段落边界重置。
 请求结束后可调用 `ks_tts_get_context_info` 读取当前位置、预算和本次重置次数。停止朗读后，在合成线程调用
 `ks_tts_reset_context` 可释放上下文并保留已加载的模型。
 
 构建 `bash packaging/ios/probe.sh tests/ios/ParagraphProbe.swift`，将
 `tests/generation/speech_paragraphs_zh.txt` 放入 Probe.app 后签名安装。
 传入 `--batch --rollover` 来逐段合成并观察三次自然重置，核对重置后仍能复用上下文。
-段落编号、缓存位置、合成耗时和供音延迟记录在 `Documents/paragraph-rollover/progress.jsonl`，
+段落编号、缓存位置、合成耗时、供音延迟以及采样得到的 Metal 和进程内存峰值
+记录在 `Documents/paragraph-rollover/progress.jsonl`，
 同目录包含逐段音频。省略 `--rollover` 时运行短段编号、PCM 和复位回归。
 Mac 用同一文本运行 `tests/generation/speech_paragraphs.py` 的 `--rollover` 模式。
 

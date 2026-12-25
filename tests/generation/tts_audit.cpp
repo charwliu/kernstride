@@ -112,6 +112,59 @@ static void compareAudio(const std::string& name, std::span<const float> v) {
 #define KS_TTS_AUDIT
 #include "qwen/speech.cpp"
 
+static void checkHalfKV() {
+    using namespace engine::gpu;
+    AudioTensor gpu;
+    std::mt19937 random(42);
+    std::uniform_real_distribution<float> value(-2, 2);
+    auto input = [&](unsigned rows, unsigned width) {
+        AudioTensor::F data(size_t(rows) * width);
+        for (auto& x : data) x = value(random);
+        return gpu.upload(data, width);
+    };
+    constexpr unsigned dim = 128, heads = 16, kvHeads = 8, width = kvHeads * dim;
+    for (auto [position, rows, history, capacity, budget, expectedCapacity] :
+         {std::array{0u, 10u, 0u, 0u, 3072u, 16u},
+          {1023u, 2u, 784u, 1024u, 3072u, 3072u},
+          {3069u, 3u, 2580u, 3072u, 3072u, 3072u},
+          {1023u, 2u, 784u, 1024u, 4096u, 2048u},
+          {2047u, 2u, 1650u, 2048u, 4096u, 4096u},
+          {4093u, 3u, 3380u, 4096u, 4096u, 4096u}}) {
+        const auto q = input(rows, heads * dim), k = input(rows, width), v = input(rows, width);
+        AudioTensor::KV full{input(position + rows, width), input(position + rows, width)};
+        AudioTensor::KV::Compact half;
+        gpu.start();
+        if (position) {
+            const auto bytes = size_t(capacity) * width * sizeof(uint16_t);
+            half = {gpu.buffer(bytes), gpu.buffer(bytes), capacity};
+            gpu.run("audio_store_half", {full.key.buf(), half.key}, {0}, size_t(position) * width);
+            gpu.run("audio_store_half", {full.value.buf(), half.value}, {0}, size_t(position) * width);
+        }
+        auto compact = gpu.attentionHalfKV(q, k, v, half, position, speech_context, speech_talker.rope_theta,
+                                           speech_context, history, budget);
+        auto reference = gpu.attention(q, k, v, full, position, speech_context, dim, speech_talker.rope_theta,
+                                       speech_context, {}, {}, history);
+        gpu.sync();
+
+        const auto expectedBytes = size_t(expectedCapacity) * width * sizeof(uint16_t);
+        ensure(half.capacity == expectedCapacity && half.key->length() == expectedBytes &&
+                   half.value->length() == expectedBytes,
+               "Compact Talker KV allocation exceeded its expected capacity");
+        double maximum = 0, squareError = 0, squareReference = 0;
+        for (size_t i = 0; i < size_t(rows) * heads * dim; ++i) {
+            const double expected = reference.data()[i], error = compact.data()[i] - expected;
+            ensure(std::isfinite(error), "Nonfinite compact attention");
+            maximum = std::max(maximum, std::abs(error));
+            squareError += error * error;
+            squareReference += expected * expected;
+        }
+        const auto relative = std::sqrt(squareError / squareReference);
+        std::cout << "FP16 Talker KV at " << position << " budget " << budget << " capacity " << half.capacity << " max " << maximum
+                  << " relative RMS " << relative << std::endl;
+        ensure(maximum < 0.001 && relative < 0.001, "FP16 Talker KV differs from the FP32 reference");
+    }
+}
+
 static void checkTiledAttention() {
     using namespace engine::gpu;
     AudioTensor gpu;
@@ -170,6 +223,10 @@ int main(int argc, char** argv) try {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     if (argc == 2 && std::string_view(argv[1]) == "--check-tiled-attention") {
         checkTiledAttention();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--check-half-kv") {
+        checkHalfKV();
         return 0;
     }
     ks_test::ModelLock model_lock;

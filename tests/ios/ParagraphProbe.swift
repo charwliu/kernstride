@@ -1,7 +1,51 @@
 import Foundation
 import KernStrideTTS
+import Metal
 import SwiftUI
 import UIKit
+import os
+
+private final class MemoryPeak: @unchecked Sendable {
+    private let device: any MTLDevice
+    private let lock = NSLock()
+    private let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "KernStride.MemoryProbe"))
+    private var metal: UInt64 = 0
+    private var physical: UInt64 = 0
+    private var available = UInt64.max
+
+    init?(interval: DispatchTimeInterval = .milliseconds(10)) {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        self.device = device
+        sample()
+        timer.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in self?.sample() }
+        timer.activate()
+    }
+
+    deinit { timer.cancel() }
+
+    private func sample() {
+        let metal = UInt64(device.currentAllocatedSize)
+        let available = UInt64(os_proc_available_memory())
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        lock.withLock {
+            self.metal = max(self.metal, metal)
+            if result == KERN_SUCCESS { self.physical = max(self.physical, info.phys_footprint) }
+            self.available = min(self.available, available)
+        }
+    }
+
+    func snapshot() -> [String: UInt64] {
+        sample()
+        return lock.withLock { ["metal_peak_bytes": metal, "physical_peak_bytes": physical, "min_available_bytes": available] }
+    }
+}
 
 private final class Capture {
     let paragraph: UInt32
@@ -32,7 +76,8 @@ private func synthesize(_ session: OpaquePointer, text: String, paragraph: UInt3
     return (result, capture)
 }
 
-private func verifyRollover(_ session: OpaquePointer, corpus: URL, directory: URL, error: inout [CChar]) throws -> String {
+private func verifyRollover(_ session: OpaquePointer, corpus: URL, directory: URL, memory: MemoryPeak,
+                            error: inout [CChar]) throws -> String {
     let paragraphs = try String(contentsOf: corpus, encoding: .utf8).split(whereSeparator: \.isNewline)
     let progress = directory.appending(path: "progress.jsonl")
     try Data().write(to: progress)
@@ -48,11 +93,12 @@ private func verifyRollover(_ session: OpaquePointer, corpus: URL, directory: UR
             return "FAIL paragraph \(paragraph): \(result) \(errorText(error))"
         }
         let state = ks_tts_get_context_info(session)
-        let metrics: [String: Any] = [
+        var metrics: [String: Any] = [
             "paragraph": paragraph, "previous_position": previous, "position": state.positions, "resets": state.resets,
             "budget": state.budget, "first_audio": first, "elapsed": ProcessInfo.processInfo.systemUptime - capture.started,
             "audio_seconds": Double(capture.pcm.count) / 96000, "stream_lag": capture.streamLag,
         ]
+        for (name, value) in memory.snapshot() { metrics[name] = value }
         var line = try JSONSerialization.data(withJSONObject: metrics, options: .sortedKeys)
         line.append(10)
         print(String(decoding: line, as: UTF8.self), terminator: "")
@@ -86,15 +132,17 @@ private func verify() throws -> String {
     let recordings = directory.appending(path: longRun ? "paragraph-rollover" : "paragraph-continuation")
     try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
     var error = [CChar](repeating: 0, count: 1024)
+    let memory = longRun ? MemoryPeak() : nil
     guard let session = ks_tts_open(directory.appending(path: "model").path, KS_TTS_INT8, &error, error.count) else {
         return "FAIL open: \(errorText(error))"
     }
     defer { ks_tts_close(session) }
     if longRun {
+        guard let memory else { return "FAIL missing Metal memory sampler" }
         guard let corpus = Bundle.main.url(forResource: "speech_paragraphs_zh", withExtension: "txt") else {
             return "FAIL missing rollover corpus"
         }
-        return try verifyRollover(session, corpus: corpus, directory: recordings, error: &error)
+        return try verifyRollover(session, corpus: corpus, directory: recordings, memory: memory, error: &error)
     }
 
     let sample = [

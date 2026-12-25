@@ -147,7 +147,54 @@ struct AudioTensor : VisionTensor {
     }
     struct KV {
         X key, value;
+        struct Compact {
+            Buffer key, value;
+            unsigned capacity = 0;
+        } compact{};
     };
+    void tiledAttention(X query, X output, const Buffer& keys, const Buffer& values, unsigned keyChannels,
+                        unsigned pos, unsigned window, unsigned history, const char* kernel) {
+        constexpr unsigned dim = 128, tileSize = 128;
+        const unsigned attended = std::min(window, pos + query.n);
+        const unsigned tiles = (attended + tileSize - 1) / tileSize;
+        const unsigned queryHeads = query.n * query.c / dim;
+        auto partial = allocate(queryHeads * tiles, dim + 2);
+        run(kernel, {query.buf(), keys, values, partial.buf()},
+            {tiles | (history << 8), window, keyChannels / dim, pos}, size_t(queryHeads / 2) * tiles * 32, 128);
+        run("audio_causal_merge", {partial.buf(), output.buf()}, {tiles}, size_t(queryHeads) * 32, 128);
+    }
+
+    X attentionHalfKV(X q, X k, X v, KV::Compact& cache, unsigned pos, unsigned limit, unsigned theta,
+                      unsigned window, unsigned history, unsigned budget) {
+        constexpr unsigned dim = 128;
+        const unsigned needed = pos + k.n;
+        ensure(q.c == 2 * k.c && k.c % dim == 0 && k.c == v.c && q.n == k.n && k.n == v.n &&
+                   needed <= limit && pos <= cache.capacity && budget <= limit,
+               "Compact Talker attention extent");
+        if (needed > cache.capacity) {
+            unsigned capacity = std::min(limit, std::bit_ceil(std::max(16u, needed)));
+            // Skip the last intermediate allocation below the retained budget
+            // so less storage is live while copying the old prefix.
+            if (needed <= budget && capacity > budget / 2) capacity = budget;
+            const size_t bytes = size_t(capacity) * k.c * sizeof(uint16_t);
+            KV::Compact next{buffer(bytes), buffer(bytes), capacity};
+            if (pos) {
+                run("audio_copy_half", {cache.key, next.key}, {}, size_t(pos) * k.c);
+                run("audio_copy_half", {cache.value, next.value}, {}, size_t(pos) * k.c);
+            }
+            // Persistent KV buffers bypass the scratch pool, including their
+            // retired allocations after a copy or a paragraph reset.
+            cache = std::move(next);
+        }
+        auto qr = allocate(q.n, q.c);
+        run("audio_rope", {q.buf(), qr.buf()}, {dim, q.c / dim, pos, theta | 0x80000000u}, q.n * q.c / 2);
+        run("audio_rope_store_half", {k.buf(), cache.key}, {dim, k.c / dim, pos, theta}, k.n * k.c / 2);
+        run("audio_store_half", {v.buf(), cache.value}, {pos * v.c}, v.n * v.c);
+        auto output = allocate(q.n, q.c);
+        tiledAttention(qr, output, cache.key, cache.value, k.c, pos, window, history, "audio_causal_tiles_half");
+        return output;
+    }
+
     X attention(X q, X k, X v, KV& cache, unsigned pos, unsigned limit, unsigned d, unsigned theta, unsigned window,
                 Buffer qNorm = {}, Buffer kNorm = {}, unsigned history = 0) {
         ensure((d == 64 || d == 128) && q.c % k.c == 0 && k.c % d == 0 && k.c == v.c && q.n == k.n && k.n == v.n &&
@@ -180,12 +227,7 @@ struct AudioTensor : VisionTensor {
         constexpr unsigned tileSize = 128;
         const unsigned attended = std::min(window, pos + q.n);
         if (d == 128 && q.c == 2 * k.c && (history || attended >= 4 * tileSize)) {
-            const unsigned tiles = (attended + tileSize - 1) / tileSize;
-            const unsigned queryHeads = q.n * q.c / d;
-            auto partial = allocate(queryHeads * tiles, d + 2);
-            run("audio_causal_tiles", {qr.buf(), cache.key.buf(), cache.value.buf(), partial.buf()},
-                {tiles | (history << 8), window, k.c / d, pos}, size_t(queryHeads / 2) * tiles * 32, 128);
-            run("audio_causal_merge", {partial.buf(), y.buf()}, {tiles}, size_t(queryHeads) * 32, 128);
+            tiledAttention(qr, y, cache.key.buf(), cache.value.buf(), k.c, pos, window, history, "audio_causal_tiles");
             return y;
         }
         const bool shortPredictor = qNorm && pos < window;
