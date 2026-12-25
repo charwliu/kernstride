@@ -60,6 +60,8 @@ KSPrepared* ks_prepare(const KSModel*, KSTask, const char* responses_json, const
 // A null or empty output selects PCM streaming. No chat session is used.
 KSPrepared* ks_prepare_speech(const KSModel*, KSTask, const char* input, const char* locale,
                               const char* voice, double speed, const char* output);
+// The reader already expanded at least one standalone letter in this text.
+KSPrepared* ks_prepare_reader_letters(const KSModel*, const char* text, const char* locale, const char* voice);
 KSPrepared* ks_prepare_voice_clone(const KSModel*, const char* text, const char* locale, const char* reference,
                                    const char* transcript, const char* output);
 typedef struct {

@@ -19,9 +19,8 @@ T take(kernstride::Result<T> result) {
     }
     return std::move(*result);
 }
-void emit_speech(kernstride::Model& model, const kernstride::InferenceRequest& request) {
+void emit_prepared_speech(kernstride::PreparedRequest prepared) {
     using namespace kernstride;
-    auto prepared = take(model.prepare(request));
     auto generation = take(Runtime::begin(prepared, take(Runtime::admit(prepared))));
     std::jthread monitor([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted) {
@@ -36,6 +35,10 @@ void emit_speech(kernstride::Model& model, const kernstride::InferenceRequest& r
         }
         if (boost::json::parse(line).at("type") == "speech.completed") return;
     }
+}
+
+void emit_speech(kernstride::Model& model, const kernstride::InferenceRequest& request) {
+    emit_prepared_speech(take(model.prepare(request)));
 }
 
 std::string speech_executable() {
@@ -63,15 +66,24 @@ int stream_speech(const std::string& checkpoint) {
     for (std::string line; !interrupted && std::getline(std::cin, line);) {
         if (line.size() > 64 * 1024) throw std::invalid_argument("Invalid speech stream request");
         auto value = boost::json::parse(line);
-        if (!value.is_object() || value.as_object().size() != 3) {
+        if (!value.is_object()) throw std::invalid_argument("Invalid speech stream request");
+        const auto& request = value.as_object();
+        const auto* expanded = request.if_contains("expanded_standalone_letters");
+        if (request.size() != 3u + bool(expanded) || (expanded && !expanded->is_bool())) {
             throw std::invalid_argument("Invalid speech stream request");
         }
-        const auto& request = value.as_object();
         SpeechSynthesisRequest passage;
         passage.text = request.at("text").as_string();
         passage.locale = request.at("locale").as_string();
         passage.voice = request.at("voice").as_string();
-        emit_speech(model, passage);
+        if (expanded && expanded->as_bool()) {
+            auto* prepared = ks_prepare_reader_letters(model.handle.get(), passage.text.c_str(), passage.locale.c_str(),
+                                                      passage.voice.c_str());
+            if (!prepared) throw std::runtime_error(lastError().message);
+            emit_prepared_speech(PreparedRequest(prepared));
+        } else {
+            emit_speech(model, passage);
+        }
     }
     return interrupted ? 130 : 0;
 }
@@ -85,7 +97,7 @@ int speech_command(int argc, char** argv) {
                            "[--speed 0.5..2] [--output NEW.wav]\n"
                            "kernstride speech synthesize --model QWEN3_TTS_DIR --text TEXT [--locale zh-CN] "
                            "[--voice NAME | --reference-audio FILE [--reference-text TEXT]] [--output NEW.wav]\n"
-                           "kernstride speech stream --model QWEN3_TTS_DIR (JSON lines on stdin: text, locale, voice)\n"
+                           "kernstride speech stream --model QWEN3_TTS_DIR (JSON lines: text, locale, voice, optional expanded_standalone_letters)\n"
                            "Without --output, synthesis streams JSON lines with base64 mono PCM s16le.";
     try {
         if (argc < 3 || (argc == 3 && argv[2] == "--help"sv)) {
@@ -283,8 +295,10 @@ int qwen_tts_worker() {
                 id = cfg.at("spk_id").as_object().at(voice).to_number<unsigned>();
             }
             const S speechText = field(q, "text");
-            const auto samplingSeed = engine::gpu::usesContractionSeed(speechText, languageName, voice, packed)
-                ? 43u : engine::gpu::speech_default_seed;
+            const auto* expanded = q.if_contains("expanded_standalone_letters");
+            if (expanded && !expanded->is_bool()) return invalid_speech_request();
+            const auto samplingSeed = engine::gpu::speechSamplingSeed(
+                speechText, languageName, voice, packed, expanded && expanded->as_bool());
             unsigned frames = 0;
             engine::gpu::speech(
                 root, speechText, language, languageName == "chinese", id, ref, str(text), [&](std::span<const float> signal) {

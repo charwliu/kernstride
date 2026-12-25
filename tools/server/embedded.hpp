@@ -517,6 +517,17 @@ KSPrepared* ks_prepare_speech(const KSModel* m, KSTask task, const char* input, 
                               double speed, const char* output) {
     return ks::MediaEndpoints::prepare_speech(m, task, input, locale, voice, speed, output, {});
 }
+KSPrepared* ks_prepare_reader_letters(const KSModel* m, const char* text, const char* locale, const char* voice) {
+    return embedded::boundary<KSPrepared*>([&] {
+        ks::check(m && m->qwenSpeech && !m->qwenSpeech->base, "reader letter expansion requires Qwen3-TTS CustomVoice");
+        auto p = std::make_unique<KSPrepared>();
+        auto plan = std::make_shared<embedded::SpeechPlan>(m->speech, KS_SPEECH_SYNTHESIZE, text, locale,
+                                                           voice ? voice : "", 1., "", m->qwenSpeech);
+        plan->request["expanded_standalone_letters"] = true;
+        p->speech = std::move(plan);
+        return p.release();
+    });
+}
 KSPrepared* ks_prepare_voice_clone(const KSModel* m, const char* text, const char* locale, const char* reference,
                                    const char* transcript, const char* output) {
     return ks::MediaEndpoints::prepare_speech(m, KS_SPEECH_SYNTHESIZE, text, locale, "", 1., output, {},

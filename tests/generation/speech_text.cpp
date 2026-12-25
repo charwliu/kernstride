@@ -6,6 +6,17 @@
 
 int main() {
     using namespace std::literals;
+    constexpr auto letterText = "Press tee, then ‘zee’ or 'eff'."sv;
+    constexpr auto contraction = "I don't, you can't."sv;
+    if (engine::gpu::speechSamplingSeed(letterText, "english", "vivian", false, true) != 43 ||
+        engine::gpu::speechSamplingSeed(letterText, "english", "vivian", false, false) != 42 ||
+        engine::gpu::speechSamplingSeed(letterText, "english", "vivian", true, true) != 42 ||
+        engine::gpu::speechSamplingSeed(letterText, "english", "serena", false, true) != 42 ||
+        engine::gpu::speechSamplingSeed(letterText, "chinese", "vivian", false, true) != 42 ||
+        engine::gpu::speechSamplingSeed(contraction, "english", "vivian", false, false) != 43) {
+        std::fputs("Unexpected seed for reader letter expansion or contraction\n", stderr);
+        return 1;
+    }
     constexpr std::pair<std::string_view, bool> seedCases[] = {
         {"I don't, you can't."sv, true},
         {"I don't, you can’t."sv, true},

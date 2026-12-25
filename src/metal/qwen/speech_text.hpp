@@ -53,6 +53,13 @@ inline bool usesContractionSeed(std::string_view text, std::string_view language
     return false;
 }
 
+inline unsigned speechSamplingSeed(std::string_view text, std::string_view language,
+                                   std::string_view voice, bool packed, bool expandedStandaloneLetters) {
+    if (!packed && language == "english" && voice == "vivian" &&
+        (expandedStandaloneLetters || usesContractionSeed(text, language, voice, packed))) return 43;
+    return speech_default_seed;
+}
+
 inline std::string_view trimSpeechSpace(std::string_view text) {
     constexpr auto space = " \t\r\n";
     const auto first = text.find_first_not_of(space);
