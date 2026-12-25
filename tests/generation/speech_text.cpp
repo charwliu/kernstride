@@ -29,8 +29,26 @@ int main() {
     for (auto [input, expected] : cases) {
         const auto stripped = engine::gpu::stripDanglingSpeechQuotes(input);
         if ((stripped ? std::string_view(*stripped) : input) != expected ||
-            stripped.has_value() != (input != expected)) {
+            stripped.has_value() != (input != expected) ||
+            engine::gpu::prepareSpeechConditioning(input, true) != expected) {
             std::fprintf(stderr, "Unexpected speech preprocessing for %.*s\n", int(input.size()), input.data());
+            return 1;
+        }
+    }
+
+    constexpr std::pair<std::string_view, std::string_view> ellipsisCases[] = {
+        {"“我……没有账户？”"sv, "“我——没有账户？”"sv},
+        {"「先等等⋯我想想。」"sv, "「先等等——我想想。」"sv},
+        {"你 …⋯… 再说一次。"sv, "你——再说一次。"sv},
+        {"“……我说完了……”"sv, "“我说完了”"sv},
+        {"先等等，……再说。"sv, "先等等，再说。"sv},
+        {"先等……\n再说。"sv, "先等\n再说。"sv},
+        {"区间1...3。"sv, "区间1...3。"sv},
+    };
+    for (auto [input, expected] : ellipsisCases) {
+        if (engine::gpu::prepareSpeechConditioning(input, true) != expected ||
+            engine::gpu::prepareSpeechConditioning(input, false) != input) {
+            std::fprintf(stderr, "Unexpected speech ellipsis handling for %.*s\n", int(input.size()), input.data());
             return 1;
         }
     }

@@ -822,13 +822,13 @@ namespace {
         return tokens && tokens->size() == 1;
     }
 
-    void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, unsigned id,
+    void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, bool chinese, unsigned id,
                   std::span<const float> ref, const S& transcript,
                   const std::function<void(std::span<const float>)>& emit,
                   const std::atomic_bool* cancelled = nullptr) {
         using F = AudioTensor::F;
-        const auto stripped = stripDanglingSpeechQuotes(text);
-        const std::string_view conditioning = stripped ? std::string_view(*stripped) : std::string_view(text);
+        const auto prepared = prepareSpeechConditioning(text, chinese);
+        const std::string_view conditioning(prepared);
         auto target = tokenizer.encode(conditioning);
         ensure(target && !target->empty(), "Invalid speech text");
         const bool shortCustomVoice = ref.empty() && transcript.empty() &&
@@ -1011,7 +1011,7 @@ namespace {
         throw std::runtime_error("Qwen3-TTS generation limit exceeded");
     }
 } // namespace
-void speech(const std::filesystem::path& root, const S& text, unsigned language, unsigned id,
+void speech(const std::filesystem::path& root, const S& text, unsigned language, bool chinese, unsigned id,
             std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit, bool packed) {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     // The dedicated worker is bound to one verified snapshot. Any exception
@@ -1029,7 +1029,7 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
     }();
     model.random.seed(42);
     try {
-        generate(model, *tokenizer, text, language, id, ref, transcript, emit);
+        generate(model, *tokenizer, text, language, chinese, id, ref, transcript, emit);
     } catch (...) {
         // A failed batch skips sync(). The static model must not retain its
         // inner pool past the request pool or submit a partially encoded buffer.

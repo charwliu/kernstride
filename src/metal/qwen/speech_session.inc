@@ -70,7 +70,7 @@ int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* 
         auto& m = *s->model;
         m.random.seed(42);
         try {
-            generate(m, s->tokenizer, text, lang, voice, {}, {}, [&](auto samples) {
+            generate(m, s->tokenizer, text, lang, std::string_view(language) == "chinese", voice, {}, {}, [&](auto samples) {
                 if (!s->cancelled && emit(context, samples.data(), samples.size())) s->cancelled = true;
             }, &s->cancelled);
             m.talker = Cache(speech_talker.layers);

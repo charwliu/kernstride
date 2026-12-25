@@ -51,6 +51,6 @@ inline constexpr SpeechTransformer speech_predictor{1024, 3072, 5, 16, 8, 128, 1
 inline constexpr SpeechTransformer speech_encoder{512, 2048, 8, 8, 8, 64, 10000};
 inline constexpr SpeechTransformer speech_decoder{512, 1024, 8, 16, 16, 64, 10000};
 
-void speech(const std::filesystem::path&, const std::string&, unsigned, unsigned, std::span<const float>,
+void speech(const std::filesystem::path&, const std::string&, unsigned language, bool chinese, unsigned speaker, std::span<const float>,
             const std::string&, const std::function<void(std::span<const float>)>&, bool packed = false);
 }

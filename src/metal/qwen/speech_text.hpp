@@ -76,4 +76,41 @@ inline std::optional<std::string> stripDanglingSpeechQuotes(std::string_view sou
     return result;
 }
 
+inline std::string prepareSpeechConditioning(std::string_view source, bool chinese) {
+    const auto stripped = stripDanglingSpeechQuotes(source);
+    const auto text = stripped ? std::string_view(*stripped) : source;
+    if (!chinese || (text.find("…") == text.npos && text.find("⋯") == text.npos)) return std::string(text);
+
+    constexpr auto horizontalSpace = " \t";
+    constexpr std::string_view pauses[] = {"，", "。", "；", "、", "：", "！", "？", ",", ".", "!", "?", ";", ":", "\r", "\n"};
+    constexpr std::string_view opening[] = {"“", "‘", "「", "『", "《", "〈", "（", "("};
+    constexpr std::string_view closing[] = {"”", "’", "」", "』", "》", "〉", "）", ")"};
+    const auto isEllipsis = [](std::string_view rest) { return rest.starts_with("…") || rest.starts_with("⋯"); };
+
+    std::string result;
+    result.reserve(text.size());
+    for (size_t cursor = 0; cursor < text.size();) {
+        if (!isEllipsis(text.substr(cursor))) {
+            result.push_back(text[cursor++]);
+            continue;
+        }
+        do { cursor += std::string_view("…").size(); } while (isEllipsis(text.substr(cursor)));
+        const auto next = text.find_first_not_of(horizontalSpace, cursor);
+        cursor = next == text.npos ? text.size() : next;
+        const auto last = result.find_last_not_of(horizontalSpace);
+        result.resize(last == result.npos ? 0 : last + 1);
+
+        const std::string_view before(result), after = text.substr(cursor);
+        const auto endsWith = [&](auto mark) { return before.ends_with(mark); };
+        const auto startsWith = [&](auto mark) { return after.starts_with(mark); };
+        if (!before.empty() && !after.empty() &&
+            std::ranges::none_of(pauses, [&](auto mark) { return endsWith(mark) || startsWith(mark); }) &&
+            std::ranges::none_of(opening, endsWith) && std::ranges::none_of(closing, startsWith)) {
+            result.append("——");
+        }
+    }
+    if (result.empty()) return std::string(text);
+    return result;
+}
+
 } // namespace engine::gpu

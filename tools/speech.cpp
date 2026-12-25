@@ -251,7 +251,8 @@ int qwen_tts_worker() {
             P root = field(q, "model");
             auto config = object(root / "config.json");
             const auto& cfg = config.at("talker_config").as_object();
-            auto language = cfg.at("codec_language_id").as_object().at(field(q, "language")).to_number<unsigned>();
+            const auto languageName = field(q, "language");
+            auto language = cfg.at("codec_language_id").as_object().at(languageName).to_number<unsigned>();
             S voice = field(q, "voice");
             unsigned id = 0;
             std::vector<float> ref;
@@ -282,7 +283,7 @@ int qwen_tts_worker() {
             }
             unsigned frames = 0;
             engine::gpu::speech(
-                root, field(q, "text"), language, id, ref, str(text), [&](std::span<const float> signal) {
+                root, field(q, "text"), language, languageName == "chinese", id, ref, str(text), [&](std::span<const float> signal) {
                     while (!signal.empty()) {
                         unsigned n = std::min<size_t>(4096, signal.size());
                         std::vector<int16_t> pcm(n);
