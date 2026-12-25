@@ -20,6 +20,7 @@ namespace engine::gpu {
 namespace {
     using S = std::string;
     using std::to_string;
+    enum class EndHint { None, Ranked, Near };
     using Frame = std::array<unsigned, speech_code_groups>;
     using Codes = std::vector<Frame>;
     using Cache = std::vector<AudioTensor::KV>;
@@ -439,7 +440,7 @@ namespace {
             return ranks[std::discrete_distribution<unsigned>(w, w + speech_top_k)(random)];
         }
         unsigned sample(X logits, const std::set<unsigned>* history = nullptr, bool allowEnd = false,
-                        std::span<const uint32_t> ranks = {}, bool* nearEnd = nullptr) {
+                        std::span<const uint32_t> ranks = {}, EndHint* endHint = nullptr) {
             const auto eligible = history && allowEnd ? speech_codec_eos + 1 : speech_codebook_size;
             ensure(logits.c == eligible || (history && logits.c == speech_talker_vocab_size), "Speech logits extent");
             auto v = logits.data() + (logits.n - 1) * logits.c;
@@ -461,12 +462,14 @@ namespace {
             }
             std::partial_sort(ids.begin(), ids.begin() + speech_top_k, ids.end(),
                               [&](auto a, auto b) { return v[a] > v[b]; });
-            if (nearEnd) {
+            if (endHint) {
                 constexpr unsigned endRank = 8;
                 constexpr float endMargin = 3.5f;
                 const auto top = std::span(ids).first(endRank);
-                *nearEnd = std::ranges::find(top, speech_codec_eos) != top.end() &&
-                    v[ids.front()] - v[speech_codec_eos] <= endMargin;
+                if (std::ranges::find(top, speech_codec_eos) != top.end()) {
+                    *endHint = v[ids.front()] - v[speech_codec_eos] <= endMargin
+                        ? EndHint::Near : EndHint::Ranked;
+                }
             }
             return drawSpeechRanks(v, ids);
         }
@@ -857,7 +860,9 @@ namespace {
             target->size() <= 6 && isSingleSpeechToken(tokenizer, text);
         constexpr unsigned minShortFrames = 6, endHintFrames = 4, quietFramesRequired = 2;
         unsigned endHint = 0, quietFrames = 0, inspectedFrames = 0;
-        std::array<bool, 8> endHints{};
+        std::array<EndHint, 8> endHints{};
+        unsigned rankedEnd = 0;
+        double speechPeak = 0;
         bool heardSpeech = false;
         unsigned pos = 0, pending = 0;
         TTS::Stream stream;
@@ -878,8 +883,13 @@ namespace {
                 // quiet frames at the end of the emitted prefix.
                 constexpr double speechPower = 0.000316227766; // -35 dBFS RMS
                 constexpr double quietPower = 0.00001; // -50 dBFS RMS
+                size_t quietCut = 0;
+                unsigned loudRestartFrames = 0;
+                double restartPower = 0;
                 for (size_t offset = 0; offset < pcm.size(); offset += speech_samples_per_frame) {
-                    if (endHints[offset / speech_samples_per_frame]) endHint = inspectedFrames;
+                    const auto hint = endHints[offset / speech_samples_per_frame];
+                    if (hint == EndHint::Near) endHint = inspectedFrames;
+                    if (hint != EndHint::None) rankedEnd = inspectedFrames;
                     double sum = 0;
                     for (float value : pcm.subspan(offset, speech_samples_per_frame)) {
                         sum += double(value) * value;
@@ -891,6 +901,32 @@ namespace {
                         quietFrames >= quietFramesRequired) {
                         emit(pcm.first(offset + speech_samples_per_frame));
                         return true;
+                    }
+                    if (m.int8) {
+                        // A weaker EOS hint needs an established utterance, a
+                        // longer quiet gap and a distinct, louder restart.
+                        // Only use lookahead already present in this PCM block.
+                        constexpr unsigned restartQuietFrames = 3, restartLookaheadFrames = 3;
+                        constexpr double minRestartPower = 0.001; // -30 dBFS RMS
+                        if (quietFrames >= restartQuietFrames && rankedEnd &&
+                            inspectedFrames - rankedEnd <= 5 && heardSpeech) {
+                            quietCut = offset + speech_samples_per_frame;
+                            restartPower = std::max(minRestartPower, 2 * speechPeak);
+                            loudRestartFrames = 0;
+                        }
+                        if (quietCut && offset >= quietCut) {
+                            const size_t lookahead = (offset - quietCut) / speech_samples_per_frame;
+                            if (lookahead >= restartLookaheadFrames) {
+                                quietCut = 0;
+                            } else {
+                                loudRestartFrames = power >= restartPower ? loudRestartFrames + 1 : 0;
+                                if (loudRestartFrames == 2) {
+                                    emit(pcm.first(quietCut));
+                                    return true;
+                                }
+                            }
+                        }
+                        speechPeak = std::max(speechPeak, power);
                     }
                     ++inspectedFrames;
                 }
@@ -908,10 +944,10 @@ namespace {
             auto logits = m.talkerLogits(x, allowEnd);
             m.sync();
             Frame f{};
-            bool nearEnd = false;
+            EndHint hint = EndHint::None;
             f[0] = m.sample(logits, &history, allowEnd, {},
-                            shortCustomVoice && step >= minShortFrames ? &nearEnd : nullptr);
-            if (shortCustomVoice) endHints[pending] = nearEnd;
+                            shortCustomVoice && step >= minShortFrames ? &hint : nullptr);
+            if (shortCustomVoice) endHints[pending] = hint;
             if (f[0] == speech_codec_eos) {
                 flush(false);
                 return;
