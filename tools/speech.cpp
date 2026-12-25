@@ -66,19 +66,27 @@ int stream_speech(const std::string& checkpoint) {
     for (std::string line; !interrupted && std::getline(std::cin, line);) {
         if (line.size() > 64 * 1024) throw std::invalid_argument("Invalid speech stream request");
         auto value = boost::json::parse(line);
-        if (!value.is_object()) throw std::invalid_argument("Invalid speech stream request");
+        if (!value.is_object()) {
+            throw std::invalid_argument("Invalid speech stream request");
+        }
         const auto& request = value.as_object();
+        const auto* paragraph = request.if_contains("paragraph");
         const auto* expanded = request.if_contains("expanded_standalone_letters");
-        if (request.size() != 3u + bool(expanded) || (expanded && !expanded->is_bool())) {
+        if (request.size() != 3u + bool(paragraph) + bool(expanded) || (expanded && !expanded->is_bool()) ||
+            (paragraph && (!paragraph->is_int64() || paragraph->as_int64() <= 0 || paragraph->as_int64() > UINT32_MAX))) {
             throw std::invalid_argument("Invalid speech stream request");
         }
         SpeechSynthesisRequest passage;
         passage.text = request.at("text").as_string();
         passage.locale = request.at("locale").as_string();
         passage.voice = request.at("voice").as_string();
+        if (paragraph) passage.paragraph = uint32_t(paragraph->as_int64());
         if (expanded && expanded->as_bool()) {
-            auto* prepared = ks_prepare_reader_letters(model.handle.get(), passage.text.c_str(), passage.locale.c_str(),
-                                                      passage.voice.c_str());
+            auto* prepared = passage.paragraph
+                ? ks_prepare_speech_paragraph(model.handle.get(), passage.text.c_str(), passage.locale.c_str(),
+                                               passage.voice.c_str(), passage.paragraph, 1)
+                : ks_prepare_reader_letters(model.handle.get(), passage.text.c_str(), passage.locale.c_str(),
+                                             passage.voice.c_str());
             if (!prepared) throw std::runtime_error(lastError().message);
             emit_prepared_speech(PreparedRequest(prepared));
         } else {
@@ -97,7 +105,7 @@ int speech_command(int argc, char** argv) {
                            "[--speed 0.5..2] [--output NEW.wav]\n"
                            "kernstride speech synthesize --model QWEN3_TTS_DIR --text TEXT [--locale zh-CN] "
                            "[--voice NAME | --reference-audio FILE [--reference-text TEXT]] [--output NEW.wav]\n"
-                           "kernstride speech stream --model QWEN3_TTS_DIR (JSON lines: text, locale, voice, optional expanded_standalone_letters)\n"
+                           "kernstride speech stream --model QWEN3_TTS_DIR (JSON lines: text, locale, voice, optional paragraph and expanded_standalone_letters)\n"
                            "Without --output, synthesis streams JSON lines with base64 mono PCM s16le.";
     try {
         if (argc < 3 || (argc == 3 && argv[2] == "--help"sv)) {
@@ -258,6 +266,8 @@ int qwen_tts_worker() {
     try {
         engine::runtime::memory.attach(true);
         uint64_t generation = 0;
+        engine::gpu::SpeechContinuation continuation;
+        uint32_t preceding = 0;
         for (S line; std::getline(std::cin, line);) {
             O q;
             if (!speech_request(line, q)) return invalid_speech_request();
@@ -271,6 +281,11 @@ int qwen_tts_worker() {
             std::vector<float> ref;
             const bool clone = field(config, "tts_model_type") == "base";
             const bool packed = get(q, "precision") == "int8";
+            const auto* paragraphField = q.if_contains("paragraph");
+            if (paragraphField && (!paragraphField->is_int64() || paragraphField->as_int64() <= 0 ||
+                                   paragraphField->as_int64() > UINT32_MAX || clone)) return invalid_speech_request();
+            const auto paragraph = paragraphField ? uint32_t(paragraphField->as_int64()) : 0;
+            if (paragraph <= 1 || preceding == UINT32_MAX || paragraph != preceding + 1) continuation = {};
             if ((q.contains("precision") && (!packed || clone || field(config, "tts_model_type") != "custom_voice")) ||
                 clone != (voice == "clone") ||
                 (!clone && (q.contains("reference") || q.contains("reference_frames") ||
@@ -309,23 +324,25 @@ int qwen_tts_worker() {
                             check(std::isfinite(signal[i]), "nonfinite PCM");
                             pcm[i] = std::clamp(std::lround(std::clamp(signal[i], -1.f, 1.f) * 32768), -32768L, 32767L);
                         }
-                        std::cout << serialize(O{
+                        O event{
                                          {"type", "speech.audio"},
                                          {"sample_rate", engine::gpu::speech_sample_rate},
                                          {"channels", 1},
                                          {"format", "pcm_s16le"},
                                          {"start_frame", frames},
                                          {"frames", n},
-                                         {"audio", base64(S(reinterpret_cast<const char*>(pcm.data()), n * 2), false)}})
-                                  << std::endl;
+                                         {"audio", base64(S(reinterpret_cast<const char*>(pcm.data()), n * 2), false)}};
+                        if (paragraph) event["paragraph"] = paragraph;
+                        std::cout << serialize(event) << std::endl;
                         frames += n;
                         signal = signal.subspan(n);
                     }
-                }, packed, samplingSeed);
+                }, packed, samplingSeed, paragraph ? &continuation : nullptr);
+            preceding = paragraph;
             engine::runtime::memory.sample();
             rusage usage{};
             getrusage(RUSAGE_SELF, &usage);
-            std::cout << serialize(O{{"type", "speech.completed"},
+            O completed{{"type", "speech.completed"},
                                      {"sample_rate", engine::gpu::speech_sample_rate},
                                      {"channels", 1},
                                      {"voice", voice},
@@ -333,8 +350,13 @@ int qwen_tts_worker() {
                                      {"mode", mode},
                                      {"frames", frames},
                                      {"worker_generation", ++generation},
-                                     {"worker_peak_rss_bytes", usage.ru_maxrss}})
-                      << std::endl;
+                                     {"worker_peak_rss_bytes", usage.ru_maxrss}};
+            if (paragraph) {
+                completed["paragraph"] = paragraph;
+                completed["context_resets"] = continuation.resets;
+                completed["context_positions"] = continuation.position;
+            }
+            std::cout << serialize(completed) << std::endl;
         }
         return 0;
     }

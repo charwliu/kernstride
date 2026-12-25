@@ -10,6 +10,8 @@ struct ks_tts {
     std::unique_ptr<engine::gpu::TTS> model;
     ks_tts_precision precision;
     std::atomic_bool cancelled{false};
+    engine::gpu::SpeechContinuation continuation;
+    uint32_t preceding = 0;
 
     void load() {
         bool packed = precision == KS_TTS_INT8 && std::filesystem::exists(root / engine::gpu::speech_int8_file);
@@ -52,8 +54,9 @@ ks_tts* ks_tts_open(const char* checkpoint, ks_tts_precision precision, char* er
     return nullptr;
 }
 
-int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* speaker,
-                 ks_tts_pcm emit, void* context, char* error, size_t capacity) {
+namespace {
+int speak(ks_tts* s, const char* text, const char* language, const char* speaker, uint32_t paragraph,
+          const std::function<int(std::span<const float>, uint64_t)>& emit, char* error, size_t capacity) {
     using namespace engine::gpu;
     if (!s || !text || !*text || !language || !speaker || !emit) {
         report(error, capacity, "Invalid speech request");
@@ -72,14 +75,21 @@ int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* 
         ensure(lang < speech_talker_vocab_size && voice < speech_talker_vocab_size, "Invalid voice or language");
         if (!s->model) s->load();
         auto& m = *s->model;
+        if (paragraph <= 1 || s->preceding == UINT32_MAX || paragraph != s->preceding + 1) s->continuation = {};
+        uint64_t frames = 0;
         try {
             synthesize(m, s->tokenizer, text, lang, std::string_view(language) == "chinese", voice, {}, {}, [&](auto samples) {
-                if (!s->cancelled && emit(context, samples.data(), samples.size())) s->cancelled = true;
-            }, &s->cancelled);
+                if (!s->cancelled && emit(samples, frames)) s->cancelled = true;
+                frames += samples.size();
+            }, &s->cancelled, paragraph ? &s->continuation : nullptr, speech_default_seed, speech_embedded_context);
+            if (s->cancelled) ks_tts_reset_context(s);
+            else s->preceding = paragraph;
         } catch (...) {
             m.commands = nullptr;
             m.pool.reset();
             s->model.reset();
+            s->continuation = {};
+            s->preceding = 0;
             throw;
         }
         return s->cancelled ? 1 : 0;
@@ -89,6 +99,47 @@ int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* 
         report(error, capacity, "Qwen3-TTS generation failed");
     }
     return -1;
+}
+} // namespace
+
+int ks_tts_speak(ks_tts* s, const char* text, const char* language, const char* speaker,
+                 ks_tts_pcm emit, void* context, char* error, size_t capacity) {
+    if (!emit) {
+        report(error, capacity, "Missing speech callback");
+        return -1;
+    }
+    return speak(s, text, language, speaker, 0, [&](auto samples, auto) {
+        return emit(context, samples.data(), samples.size());
+    }, error, capacity);
+}
+
+int ks_tts_speak_paragraph(ks_tts* s, const char* text, const char* language, const char* speaker,
+                           uint32_t paragraph, ks_tts_paragraph_pcm emit, void* context, char* error, size_t capacity) {
+    if (!paragraph || !emit) {
+        report(error, capacity, "Missing paragraph ID or speech callback");
+        return -1;
+    }
+    return speak(s, text, language, speaker, paragraph, [&](auto samples, auto start) {
+        return emit(context, paragraph, start, samples.data(), samples.size());
+    }, error, capacity);
+}
+
+ks_tts_context_info ks_tts_get_context_info(const ks_tts* s) {
+    return s ? ks_tts_context_info{s->continuation.position, s->continuation.resets, engine::gpu::speech_embedded_context}
+             : ks_tts_context_info{};
+}
+
+void ks_tts_reset_context(ks_tts* s) {
+    if (!s) return;
+    auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    s->continuation = {};
+    s->preceding = 0;
+    if (auto& model = s->model) {
+        // Reuse the vector allocation to keep the reset allocation-free.
+        for (auto& kv : model->talker) kv = {};
+        model->freeBuffers.clear();
+        model->cached = 0;
+    }
 }
 
 void ks_tts_cancel(ks_tts* session) {

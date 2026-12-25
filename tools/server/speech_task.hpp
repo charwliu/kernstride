@@ -496,6 +496,8 @@ struct SpeechTask {
                     transcript.accept(obj);
                 }
                 auto type = field(obj, "type");
+                const auto* paragraph = plan->request.if_contains("paragraph");
+                if (paragraph) require_speech_event(get(obj, "paragraph") == *paragraph);
                 // Publish only fields belonging to this event. Paths and device counters
                 // are supplied by the parent, never by the worker.
                 auto select = [&](std::initializer_list<const char*> fields) {
@@ -520,6 +522,11 @@ struct SpeechTask {
                         }
                     };
                     copy_counter("worker_peak_rss_bytes");
+                    if (paragraph) {
+                        result["paragraph"] = *paragraph;
+                        copy_counter("context_resets");
+                        copy_counter("context_positions");
+                    }
                     if (plan->qwen) {
                         require_speech_event(get(obj, "model") == "Qwen3-TTS" && get(obj, "mode") == V(mode));
                         result["model"] = "Qwen3-TTS";
@@ -577,9 +584,10 @@ struct SpeechTask {
                         continue;
                     }
                 }
-                event = serialize(
-                    plan->recognize ? select({"text", "start_us", "end_us"})
-                                    : select({"format", "channels", "sample_rate", "start_frame", "frames", "audio"}));
+                auto result = plan->recognize ? select({"text", "start_us", "end_us"})
+                                              : select({"format", "channels", "sample_rate", "start_frame", "frames", "audio"});
+                if (paragraph) result["paragraph"] = *paragraph;
+                event = serialize(result);
                 // Cancellation can arrive during transcript assembly, PCM decoding or serialization.
                 check_active();
                 return event.c_str();

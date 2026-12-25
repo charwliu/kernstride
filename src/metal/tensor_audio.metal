@@ -227,6 +227,93 @@ kernel void audio_causal(device const float* q, device const float* k, device co
         y[h * dim + l + 32 * j] = b[j] / z;
     }
 }
+// For a long Talker prefix, process disjoint KV tiles in parallel. The two
+// query heads sharing each KV head reuse the same key and value loads.
+kernel void audio_causal_tiles(device const float* q, device const float* k, device const float* v,
+                               device float* partial, AL) {
+    constexpr uint dim = 128, tileSize = 128, stride = dim + 2;
+    const uint group = i / 32, tiles = p.x & 255, tile = group % tiles;
+    const uint history = p.x >> 8;
+    const uint pair = group / tiles, keyHead = pair % p.z;
+    const uint causalEnd = p.w + pair / p.z + 1;
+    const uint start = (causalEnd > p.y ? causalEnd - p.y : 0) + tile * tileSize;
+    const uint end = min(start + tileSize, causalEnd);
+    device float* first = partial + ((2 * pair) * tiles + tile) * stride;
+    device float* second = first + tiles * stride;
+    if (start >= end) {
+        if (!l) first[dim + 1] = second[dim + 1] = 0;
+        return;
+    }
+    float4 a, b, sumA = 0, sumB = 0;
+    const uint qBase = 2 * pair * dim + l;
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        a[j] = q[qBase + 32 * j] * rsqrt(float(dim));
+        b[j] = q[qBase + dim + 32 * j] * rsqrt(float(dim));
+    }
+    float2 maximum = -INFINITY, denominator = 0;
+    for (uint row = start; row < end; ++row) {
+        const uint offset = (row * p.z + keyHead) * dim + l;
+        float2 score = 0;
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const float key = k[offset + 32 * j];
+            score += float2(a[j], b[j]) * key;
+        }
+        score = float2(simd_sum(score.x), simd_sum(score.y));
+        // Earlier paragraphs are conditioning, not competing text or EOS.
+        // Leave them visible at low weight even when the cache is nearly full.
+        if (row < history) score -= 18.0f;
+        const float2 nextMax = max(maximum, score);
+        const bool2 newMax = score > maximum;
+        const float2 scale = exp(select(score - nextMax, maximum - nextMax, newMax));
+        const float2 keep = select(float2(1), scale, newMax), add = select(scale, float2(1), newMax);
+        denominator = denominator * keep + add;
+        maximum = nextMax;
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const float value = v[offset + 32 * j];
+            sumA[j] = sumA[j] * keep.x + add.x * value;
+            sumB[j] = sumB[j] * keep.y + add.y * value;
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        first[l + 32 * j] = sumA[j];
+        second[l + 32 * j] = sumB[j];
+    }
+    if (!l) {
+        first[dim] = maximum.x;
+        second[dim] = maximum.y;
+        first[dim + 1] = denominator.x;
+        second[dim + 1] = denominator.y;
+    }
+}
+
+kernel void audio_causal_merge(device const float* partial, device float* output, AL) {
+    constexpr uint dim = 128, stride = dim + 2;
+    const uint head = i / 32;
+    device const float* tile = partial + head * p.x * stride;
+    float4 sum = 0;
+    float maximum = -INFINITY, denominator = 0;
+    for (uint index = 0; index < p.x; ++index, tile += stride) {
+        const float count = tile[dim + 1];
+        if (!count) continue;
+        const float nextMax = max(maximum, tile[dim]);
+        const float keep = exp(maximum - nextMax), add = exp(tile[dim] - nextMax);
+        denominator = denominator * keep + count * add;
+        maximum = nextMax;
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            sum[j] = sum[j] * keep + tile[l + 32 * j] * add;
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        output[head * dim + l + 32 * j] = sum[j] / denominator;
+    }
+}
+
 // The single-row Predictor has 128-wide heads and attends to its entire
 // short KV prefix. One of the online softmax multipliers is always one.
 kernel void audio_predictor_causal(device const float* q, device const float* k,

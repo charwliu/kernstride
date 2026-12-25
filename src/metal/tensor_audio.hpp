@@ -149,7 +149,7 @@ struct AudioTensor : VisionTensor {
         X key, value;
     };
     X attention(X q, X k, X v, KV& cache, unsigned pos, unsigned limit, unsigned d, unsigned theta, unsigned window,
-                Buffer qNorm = {}, Buffer kNorm = {}) {
+                Buffer qNorm = {}, Buffer kNorm = {}, unsigned history = 0) {
         ensure((d == 64 || d == 128) && q.c % k.c == 0 && k.c % d == 0 && k.c == v.c && q.n == k.n && k.n == v.n &&
                    pos + k.n <= limit,
                "Audio attention");
@@ -176,6 +176,17 @@ struct AudioTensor : VisionTensor {
             run("audio_rope", {q.buf(), qr.buf()}, {d, q.c / d, pos, theta | 0x80000000u}, q.n * q.c / 2);
             run("audio_rope", {k.buf(), cache.key.buf()}, {d, k.c / d, pos, theta}, k.n * k.c / 2);
             run("audio_store", {v.buf(), cache.value.buf()}, {pos * v.c}, v.n * v.c);
+        }
+        constexpr unsigned tileSize = 128;
+        const unsigned attended = std::min(window, pos + q.n);
+        if (d == 128 && q.c == 2 * k.c && (history || attended >= 4 * tileSize)) {
+            const unsigned tiles = (attended + tileSize - 1) / tileSize;
+            const unsigned queryHeads = q.n * q.c / d;
+            auto partial = allocate(queryHeads * tiles, d + 2);
+            run("audio_causal_tiles", {qr.buf(), cache.key.buf(), cache.value.buf(), partial.buf()},
+                {tiles | (history << 8), window, k.c / d, pos}, size_t(queryHeads / 2) * tiles * 32, 128);
+            run("audio_causal_merge", {partial.buf(), y.buf()}, {tiles}, size_t(queryHeads) * 32, 128);
+            return y;
         }
         const bool shortPredictor = qNorm && pos < window;
         const bool paired = shortPredictor && q.c == 2 * k.c;

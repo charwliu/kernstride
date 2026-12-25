@@ -12,6 +12,7 @@
 #include <iostream>
 #include <map>
 #include <numeric>
+#include <random>
 #include <span>
 #include <vector>
 static std::vector<float> readFloats(const std::string& name) {
@@ -110,6 +111,50 @@ static void compareAudio(const std::string& name, std::span<const float> v) {
 }
 #define KS_TTS_AUDIT
 #include "qwen/speech.cpp"
+
+static void checkTiledAttention() {
+    using namespace engine::gpu;
+    AudioTensor gpu;
+    std::mt19937 random(42);
+    std::uniform_real_distribution<float> value(-2, 2);
+    auto input = [&](unsigned rows, unsigned width) {
+        AudioTensor::F data(size_t(rows) * width);
+        for (auto& x : data) x = value(random);
+        return gpu.upload(data, width);
+    };
+    constexpr unsigned dim = 128, heads = 16, kvHeads = 8;
+    for (auto [position, rows, window] : {std::array{511u, 2u, speech_context}, {4096u, 1u, speech_context},
+                                          {8701u, 3u, speech_context}, {8193u, 3u, 519u}}) {
+        const auto q = input(rows, heads * dim);
+        AudioTensor::KV cache{input(position + rows, kvHeads * dim), input(position + rows, kvHeads * dim)};
+        const auto k = input(rows, kvHeads * dim), v = input(rows, kvHeads * dim);
+
+        gpu.start();
+        auto tiled = gpu.attention(q, k, v, cache, position, speech_context, dim, speech_talker.rope_theta, window);
+        gpu.sync();
+        auto query = gpu.allocate(q.n, q.c), serial = gpu.allocate(q.n, q.c);
+        gpu.start();
+        gpu.run("audio_rope", {q.buf(), query.buf()},
+                {dim, heads, position, speech_talker.rope_theta | 0x80000000u}, q.n * q.c / 2);
+        gpu.run("audio_causal", {query.buf(), cache.key.buf(), cache.value.buf(), serial.buf()},
+                {dim | (window << 8), heads, kvHeads, position}, rows * heads * 32);
+        gpu.sync();
+
+        double maximum = 0, squareError = 0, squareReference = 0;
+        for (size_t i = 0; i < size_t(rows) * heads * dim; ++i) {
+            const double reference = serial.data()[i], error = tiled.data()[i] - reference;
+            ensure(std::isfinite(error), "Nonfinite tiled attention");
+            maximum = std::max(maximum, std::abs(error));
+            squareError += error * error;
+            squareReference += reference * reference;
+        }
+        const auto relative = std::sqrt(squareError / squareReference);
+        std::cout << "tiled causal attention " << position << " rows " << rows << " window " << window << " max " << maximum
+                  << " relative RMS " << relative << std::endl;
+        ensure(maximum < 2e-5 && relative < 3e-5, "Tiled attention differs from causal reference");
+    }
+}
+
 int main(int argc, char** argv) try {
     using namespace engine::gpu;
     rawReference = argc == 3 && std::string_view(argv[2]) == "--raw";
@@ -123,6 +168,10 @@ int main(int argc, char** argv) try {
         return 0;
     }
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    if (argc == 2 && std::string_view(argv[1]) == "--check-tiled-attention") {
+        checkTiledAttention();
+        return 0;
+    }
     ks_test::ModelLock model_lock;
     TTS t(argv[1]);
     if (pairs) {

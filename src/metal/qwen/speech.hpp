@@ -30,6 +30,9 @@ inline constexpr unsigned speech_samples_per_frame = 1920;
 inline constexpr unsigned speech_min_frames = 2;
 inline constexpr unsigned speech_step_limit = 8192;
 inline constexpr unsigned speech_context = 8704;
+// Limit retained FP32 Talker keys and values on devices sharing memory with
+// the host App. A 2048-position cache uses at most 448 MiB across 28 layers.
+inline constexpr unsigned speech_embedded_context = 2048;
 inline constexpr unsigned speech_top_k = 50;
 inline constexpr double speech_temperature = 0.9;
 inline constexpr double speech_repetition_penalty = 1.05;
@@ -51,6 +54,14 @@ inline constexpr SpeechTransformer speech_predictor{1024, 3072, 5, 16, 8, 128, 1
 inline constexpr SpeechTransformer speech_encoder{512, 2048, 8, 8, 8, 64, 10000};
 inline constexpr SpeechTransformer speech_decoder{512, 1024, 8, 16, 16, 64, 10000};
 
+struct SpeechContinuation {
+    unsigned position = 0;
+    unsigned language = 0;
+    unsigned speaker = 0;
+    unsigned resets = 0;
+};
+
 void speech(const std::filesystem::path&, const std::string&, unsigned language, bool chinese, unsigned speaker, std::span<const float>,
-            const std::string&, const std::function<void(std::span<const float>)>&, bool packed, unsigned samplingSeed);
+            const std::string&, const std::function<void(std::span<const float>)>&, bool packed, unsigned samplingSeed,
+            SpeechContinuation* continuation = nullptr);
 }

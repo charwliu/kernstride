@@ -167,6 +167,12 @@ inline std::string prepareSpeechConditioning(std::string_view source, bool chine
 
 inline constexpr size_t speech_segment_bytes = 768;
 
+// Leave room for audio positions as well as text rows. A very long request can
+// need several sentence-sized inputs even when it fits the transport byte limit.
+inline size_t speechContextReserve(size_t bytes, size_t capacity) {
+    return std::min(capacity, std::max<size_t>(512, bytes * 4));
+}
+
 inline std::vector<std::string_view> speechSegments(std::string_view text) {
     constexpr auto whitespace = " \t\r\n";
     constexpr std::string_view endings[] = {"。", "！", "？", ".", "!", "?"};

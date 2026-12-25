@@ -1,5 +1,6 @@
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,6 +18,16 @@ ks_tts *ks_tts_open(const char *checkpoint, ks_tts_precision precision, char *er
 // Returns 0 on success, 1 on cancellation and -1 on failure.
 int ks_tts_speak(ks_tts *session, const char *text, const char *language, const char *speaker,
                  ks_tts_pcm emit, void *context, char *error, size_t capacity);
+// First paragraph is 1. A new sequence starts a fresh context with the same weights.
+// Each callback identifies the paragraph and its zero-based PCM frame offset.
+typedef int (*ks_tts_paragraph_pcm)(void *context, uint32_t paragraph, uint64_t start_frame,
+                                    const float *samples, size_t count);
+int ks_tts_speak_paragraph(ks_tts *session, const char *text, const char *language, const char *speaker,
+                           uint32_t paragraph, ks_tts_paragraph_pcm emit, void *context, char *error, size_t capacity);
+typedef struct { uint32_t positions; uint32_t resets; uint32_t budget; } ks_tts_context_info;
+// Query between requests. The reset count applies to the last paragraph.
+ks_tts_context_info ks_tts_get_context_info(const ks_tts *session);
+void ks_tts_reset_context(ks_tts *session);
 void ks_tts_cancel(ks_tts *session);
 void ks_tts_close(ks_tts *session);
 #ifdef __cplusplus

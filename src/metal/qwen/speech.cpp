@@ -336,7 +336,7 @@ namespace {
                 {std::bit_cast<unsigned>(float(speech_language_eps))}, 32);
             return {std::move(residual), std::move(normalized)};
         }
-        X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit) {
+        X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit, unsigned history = 0) {
             bool lang = prefix.starts_with("talker."), enc = prefix.starts_with("encoder.");
             const auto& spec = lang ? (prefix == "talker.model" ? speech_talker : speech_predictor)
                                     : (enc ? speech_encoder : speech_decoder);
@@ -357,7 +357,8 @@ namespace {
                     q = norm(q, s + "q_norm", spec.head_dim);
                     k = norm(k, s + "k_norm", spec.head_dim);
                 }
-                auto a = attention(q, k, v, cache[i], pos, limit, spec.head_dim, spec.rope_theta, limit, qNorm, kNorm);
+                auto a = attention(q, k, v, cache[i], pos, limit, spec.head_dim, spec.rope_theta,
+                                   limit, qNorm, kNorm, history);
                 auto residual = [&](X delta, S name) {
                     return lang ? point(x, Add, delta)
                                 : point(x, ScaledAdd, delta, vector(p + name + "_layer_scale.scale", x.c));
@@ -833,7 +834,7 @@ namespace {
     void generate(TTS& m, const QwenTokenizer& tokenizer, std::string_view conditioning, unsigned language, unsigned id,
                   std::span<const float> ref, const S& transcript,
                   const std::function<void(std::span<const float>)>& emit,
-                  const std::atomic_bool* cancelled = nullptr) {
+                  const std::atomic_bool* cancelled = nullptr, SpeechContinuation* continuation = nullptr) {
         using F = AudioTensor::F;
         auto target = tokenizer.encode(conditioning);
         ensure(target && !target->empty(), "Invalid speech text");
@@ -904,7 +905,8 @@ namespace {
         unsigned rankedEnd = 0, briefPauseEnd = 0;
         double speechPeak = 0;
         bool heardSpeech = false;
-        unsigned pos = 0, pending = 0;
+        const unsigned paragraphStart = continuation ? continuation->position : 0;
+        unsigned pos = paragraphStart, pending = 0;
         TTS::Stream stream;
         std::set<unsigned> history;
         auto flush = [&](bool allowEarlyStop) {
@@ -983,9 +985,9 @@ namespace {
         for (unsigned step = 0; step < speech_step_limit; step++) {
             if (cancelled && cancelled->load()) return;
             m.start();
-            auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, speech_context);
+            auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, speech_context, paragraphStart);
             pos += x.n;
-            const bool allowEnd = step >= speech_min_frames;
+            const bool allowEnd = step >= speech_min_frames && (!paragraphStart || textIndex >= t.n);
             auto logits = m.talkerLogits(x, allowEnd);
             m.sync();
             Frame f{};
@@ -995,6 +997,7 @@ namespace {
             if (shortCustomVoice) endHints[pending] = hint;
             if (f[0] == speech_codec_eos) {
                 flush(false);
+                if (continuation) continuation->position = pos;
                 return;
             }
             history.insert(f[0]);
@@ -1012,7 +1015,10 @@ namespace {
                 block = step < 20 ? 4 : 6;
             }
 #endif
-            if (++pending == block && flush(true)) return;
+            if (++pending == block && flush(true)) {
+                if (continuation) continuation->position = pos;
+                return;
+            }
         }
         throw std::runtime_error("Qwen3-TTS generation limit exceeded");
     }
@@ -1020,18 +1026,36 @@ namespace {
     void synthesize(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, bool chinese,
                     unsigned id, std::span<const float> ref, const S& transcript,
                     const std::function<void(std::span<const float>)>& emit,
-                    const std::atomic_bool* cancelled = nullptr, unsigned samplingSeed = speech_default_seed) {
+                    const std::atomic_bool* cancelled = nullptr, SpeechContinuation* continuation = nullptr,
+                    unsigned samplingSeed = speech_default_seed, unsigned contextBudget = speech_context) {
         const auto prepared = prepareSpeechConditioning(text, chinese);
+        if (continuation) continuation->resets = 0;
+        const auto prepareContext = [&](size_t bytes) {
+            if (!continuation) return;
+            const auto reserve = speechContextReserve(bytes, contextBudget);
+            if (continuation->position && continuation->language == language && continuation->speaker == id &&
+                continuation->position <= contextBudget - reserve) return;
+            m.talker = Cache(speech_talker.layers);
+            // The retired cache cannot remain in the scratch pool while the
+            // first paragraph of the next context allocates its own buffers.
+            m.freeBuffers.clear();
+            m.cached = 0;
+            continuation->position = 0;
+            continuation->language = language;
+            continuation->speaker = id;
+            ++continuation->resets;
+        };
+        prepareContext(prepared.size());
         const auto speak = [&](std::string_view segment) {
             m.random.seed(samplingSeed);
-            generate(m, tokenizer, segment, language, id, ref, transcript, emit, cancelled);
-            // Keep model weights warm and release each segment's growing KV caches.
-            m.talker = Cache(speech_talker.layers);
+            generate(m, tokenizer, segment, language, id, ref, transcript, emit, cancelled, continuation);
+            if (!continuation) m.talker = Cache(speech_talker.layers);
             m.predictor = Cache(speech_predictor.layers);
             m.freeBuffers.clear();
             m.cached = 0;
         };
-        if (!m.prepacked || prepared.size() <= speech_segment_bytes) {
+        const bool splitForContext = continuation && speechContextReserve(prepared.size(), speech_context) == speech_context;
+        if ((!m.prepacked && !splitForContext) || prepared.size() <= speech_segment_bytes) {
             speak(prepared);
             return;
         }
@@ -1040,13 +1064,16 @@ namespace {
         ensure(!segments.empty(), "Invalid speech text");
         for (auto segment : segments) {
             if (cancelled && cancelled->load()) return;
+            if (continuation && continuation->position > contextBudget - speechContextReserve(segment.size(), contextBudget)) {
+                prepareContext(segment.size());
+            }
             speak(segment);
         }
     }
 } // namespace
 void speech(const std::filesystem::path& root, const S& text, unsigned language, bool chinese, unsigned id,
             std::span<const float> ref, const S& transcript, const std::function<void(std::span<const float>)>& emit, bool packed,
-            unsigned samplingSeed) {
+            unsigned samplingSeed, SpeechContinuation* continuation) {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     // The dedicated worker is bound to one verified snapshot. Any exception
     // terminates it, so a partially encoded stream is never reused.
@@ -1062,7 +1089,7 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
         return next;
     }();
     try {
-        synthesize(model, *tokenizer, text, language, chinese, id, ref, transcript, emit, nullptr, samplingSeed);
+        synthesize(model, *tokenizer, text, language, chinese, id, ref, transcript, emit, nullptr, continuation, samplingSeed);
     } catch (...) {
         // A failed batch skips sync(). The static model must not retain its
         // inner pool past the request pool or submit a partially encoded buffer.

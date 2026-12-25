@@ -6,6 +6,12 @@
 
 int main() {
     using namespace std::literals;
+    if (engine::gpu::speechContextReserve(24, 8704) != 512 ||
+        engine::gpu::speechContextReserve(768, 8704) != 3072 ||
+        engine::gpu::speechContextReserve(8192, 8704) != 8704) {
+        std::fprintf(stderr, "Unexpected paragraph headroom\n");
+        return 1;
+    }
     constexpr auto letterText = "Press tee, then ‘zee’ or 'eff'."sv;
     constexpr auto contraction = "I don't, you can't."sv;
     if (engine::gpu::speechSamplingSeed(letterText, "english", "vivian", false, true) != 43 ||

@@ -94,6 +94,7 @@ struct SpeechSynthesisRequest {
     std::filesystem::path output{};
     std::filesystem::path referenceAudio{};
     std::string referenceText{};
+    uint32_t paragraph = 0;
 };
 using InferenceRequest = std::variant<ChatRequest, ImageGenerationRequest, ImageEditingRequest,
                                       SpeechRecognitionRequest, SpeechSynthesisRequest>;
@@ -208,8 +209,12 @@ struct Model : Owner<KSModel, ks_model_close> {
             return std::unexpected(Error{400, "Embedded NUL in request"});
         }
         if (auto q = std::get_if<SpeechSynthesisRequest>(&request);
+            q && q->paragraph && (q->speed != 1 || !q->output.empty())) {
+            return std::unexpected(Error{400, "Paragraph synthesis requires native-speed PCM streaming"});
+        }
+        if (auto q = std::get_if<SpeechSynthesisRequest>(&request);
             q && (!q->referenceAudio.empty() || !q->referenceText.empty())) {
-            if (q->referenceAudio.empty() || !q->voice.empty() || q->speed != 1) {
+            if (q->referenceAudio.empty() || !q->voice.empty() || q->speed != 1 || q->paragraph) {
                 return std::unexpected(
                     Error{400, "Cloning requires reference audio, native speed and no preset voice"});
             }
@@ -232,6 +237,10 @@ struct Model : Owner<KSModel, ks_model_close> {
                     return ks_prepare_speech(
                         handle.get(), KS_SPEECH_RECOGNIZE, q.audio.c_str(), q.locale.c_str(), nullptr, 1, nullptr);
                 } else if constexpr (std::is_same_v<T, SpeechSynthesisRequest>) {
+                    if (q.paragraph) {
+                        return ks_prepare_speech_paragraph(handle.get(), q.text.c_str(), q.locale.c_str(),
+                                                           q.voice.c_str(), q.paragraph, 0);
+                    }
                     return ks_prepare_speech(handle.get(), KS_SPEECH_SYNTHESIZE, q.text.c_str(), q.locale.c_str(),
                                              q.voice.c_str(), q.speed, q.output.c_str());
                 } else {
