@@ -72,7 +72,13 @@ int stream_speech(const std::string& checkpoint) {
         const auto& request = value.as_object();
         const auto* paragraph = request.if_contains("paragraph");
         const auto* expanded = request.if_contains("expanded_standalone_letters");
-        if (request.size() != 3u + bool(paragraph) + bool(expanded) || (expanded && !expanded->is_bool()) ||
+        const auto* reference = request.if_contains("reference_audio");
+        const auto* transcript = request.if_contains("reference_text");
+        if (request.size() != 3u + bool(paragraph) + bool(expanded) + bool(reference) + bool(transcript) ||
+            (expanded && !expanded->is_bool()) ||
+            (reference && (!reference->is_string() || reference->as_string().empty() || paragraph ||
+                           (expanded && expanded->as_bool()))) ||
+            (transcript && (!reference || !transcript->is_string())) ||
             (paragraph && (!paragraph->is_int64() || paragraph->as_int64() <= 0 || paragraph->as_int64() > UINT32_MAX))) {
             throw std::invalid_argument("Invalid speech stream request");
         }
@@ -81,6 +87,8 @@ int stream_speech(const std::string& checkpoint) {
         passage.locale = request.at("locale").as_string();
         passage.voice = request.at("voice").as_string();
         if (paragraph) passage.paragraph = uint32_t(paragraph->as_int64());
+        if (reference) passage.referenceAudio = std::string(reference->as_string());
+        if (transcript) passage.referenceText = transcript->as_string();
         if (expanded && expanded->as_bool()) {
             auto* prepared = passage.paragraph
                 ? ks_prepare_speech_paragraph(model.handle.get(), passage.text.c_str(), passage.locale.c_str(),
@@ -105,7 +113,8 @@ int speech_command(int argc, char** argv) {
                            "[--speed 0.5..2] [--output NEW.wav]\n"
                            "kernstride speech synthesize --model QWEN3_TTS_DIR --text TEXT [--locale zh-CN] "
                            "[--voice NAME | --reference-audio FILE [--reference-text TEXT]] [--output NEW.wav]\n"
-                           "kernstride speech stream --model QWEN3_TTS_DIR (JSON lines: text, locale, voice, optional paragraph and expanded_standalone_letters)\n"
+                           "kernstride speech stream --model QWEN3_TTS_DIR (JSON lines: text, locale, voice, optional "
+                           "paragraph and expanded_standalone_letters, or reference_audio and reference_text for Base)\n"
                            "Without --output, synthesis streams JSON lines with base64 mono PCM s16le.";
     try {
         if (argc < 3 || (argc == 3 && argv[2] == "--help"sv)) {
