@@ -692,24 +692,25 @@ kernel void audio_dense_int8_decode(device const float4* x [[buffer(0)]], device
 
 // Each SIMD group produces two Q channels and one K and V channel,
 // loading each activation lane once for all four dot products.
-kernel void audio_predictor_int8_qkv(device const float4* x [[buffer(0)]],
-                                    device const char4* q [[buffer(1)]],
-                                    device const float* qScales [[buffer(2)]],
-                                    device const char4* k [[buffer(3)]],
-                                    device const float* kScales [[buffer(4)]],
-                                    device const char4* v [[buffer(5)]],
-                                    device const float* vScales [[buffer(6)]],
-                                    device float* qOut [[buffer(7)]],
-                                    device float* kOut [[buffer(8)]],
-                                    device float* vOut [[buffer(9)]],
-                                    constant uint4& p [[buffer(10)]],
-                                    uint i [[thread_position_in_grid]],
-                                    uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint width = 256, blocks = width / 32;
+template <uint Width>
+inline void audio_int8_qkv(device const float4* x,
+                           device const char4* q,
+                           device const float* qScales,
+                           device const char4* k,
+                           device const float* kScales,
+                           device const char4* v,
+                           device const float* vScales,
+                           device float* qOut,
+                           device float* kOut,
+                           device float* vOut,
+                           constant uint4& p,
+                           uint i,
+                           uint lane) {
+    constexpr uint blocks = Width / 32;
     const uint row = i / 32;
-    q += (p.x & 0xffff) + 2 * row * width;
-    k += (p.y & 0xffff) + row * width;
-    v += (p.z & 0xffff) + row * width;
+    q += (p.x & 0xffff) + 2 * row * Width;
+    k += (p.y & 0xffff) + row * Width;
+    v += (p.z & 0xffff) + row * Width;
     qScales += (p.x >> 16) + 2 * row * blocks;
     kScales += (p.y >> 16) + row * blocks;
     vScales += (p.z >> 16) + row * blocks;
@@ -719,7 +720,7 @@ kernel void audio_predictor_int8_qkv(device const float4* x [[buffer(0)]],
         const uint j = block * 32 + lane;
         const float4 input = x[j];
         q0Sum += dot(input, float4(q[j])) * qScales[block];
-        q1Sum += dot(input, float4(q[width + j])) * qScales[blocks + block];
+        q1Sum += dot(input, float4(q[Width + j])) * qScales[blocks + block];
         kSum += dot(input, float4(k[j])) * kScales[block];
         vSum += dot(input, float4(v[j])) * vScales[block];
     }
@@ -733,25 +734,59 @@ kernel void audio_predictor_int8_qkv(device const float4* x [[buffer(0)]],
     }
 }
 
-// The Code Predictor MLP projects a 1024-element activation into gate
-// and up. Each lane keeps the original accumulator and scale order.
-kernel void audio_predictor_int8_swiglu(device const float4* x [[buffer(0)]],
-                                       device const char4* gate [[buffer(1)]],
-                                       device const float* gateScales [[buffer(2)]],
-                                       device const char4* up [[buffer(3)]],
-                                       device const float* upScales [[buffer(4)]],
-                                       device float* y [[buffer(5)]],
-                                       constant uint4& p [[buffer(7)]],
-                                       uint i [[thread_position_in_grid]],
-                                       uint lane [[thread_index_in_simdgroup]]) {
+kernel void audio_predictor_int8_qkv(device const float4* x [[buffer(0)]],
+                                     device const char4* q [[buffer(1)]],
+                                     device const float* qScales [[buffer(2)]],
+                                     device const char4* k [[buffer(3)]],
+                                     device const float* kScales [[buffer(4)]],
+                                     device const char4* v [[buffer(5)]],
+                                     device const float* vScales [[buffer(6)]],
+                                     device float* qOut [[buffer(7)]],
+                                     device float* kOut [[buffer(8)]],
+                                     device float* vOut [[buffer(9)]],
+                                     constant uint4& p [[buffer(10)]],
+                                     uint i [[thread_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    audio_int8_qkv<256>(x, q, qScales, k, kScales, v, vScales, qOut, kOut, vOut, p, i, lane);
+}
+
+kernel void audio_talker_int8_qkv(device const float4* x [[buffer(0)]],
+                                  device const char4* q [[buffer(1)]],
+                                  device const float* qScales [[buffer(2)]],
+                                  device const char4* k [[buffer(3)]],
+                                  device const float* kScales [[buffer(4)]],
+                                  device const char4* v [[buffer(5)]],
+                                  device const float* vScales [[buffer(6)]],
+                                  device float* qOut [[buffer(7)]],
+                                  device float* kOut [[buffer(8)]],
+                                  device float* vOut [[buffer(9)]],
+                                  constant uint4& p [[buffer(10)]],
+                                  uint i [[thread_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    audio_int8_qkv<512>(x, q, qScales, k, kScales, v, vScales, qOut, kOut, vOut, p, i, lane);
+}
+
+// The MLP projects the activation into gate and up. Each lane keeps
+// the original accumulator and scale order.
+template <uint Width>
+inline void audio_int8_swiglu(device const float4* x,
+                              device const char4* gate,
+                              device const float* gateScales,
+                              device const char4* up,
+                              device const float* upScales,
+                              device float* y,
+                              constant uint4& p,
+                              uint i,
+                              uint lane) {
+    constexpr uint blocks = Width / 32;
     const uint row = i / 32;
-    gate += p.x + row * 256;
-    gateScales += p.y + row * 8;
-    up += p.z + row * 256;
-    upScales += p.w + row * 8;
+    gate += p.x + row * Width;
+    gateScales += p.y + row * blocks;
+    up += p.z + row * Width;
+    upScales += p.w + row * blocks;
     float gateSum = 0, upSum = 0;
 #pragma unroll 4
-    for (uint block = 0; block < 8; ++block) {
+    for (uint block = 0; block < blocks; ++block) {
         const uint j = block * 32 + lane;
         const float4 input = x[j];
         gateSum += dot(input, float4(gate[j])) * gateScales[block];
@@ -759,6 +794,30 @@ kernel void audio_predictor_int8_swiglu(device const float4* x [[buffer(0)]],
     }
     const float g = simd_sum(gateSum), u = simd_sum(upSum);
     if (!lane) y[row] = g / (1 + exp(-g)) * u;
+}
+
+kernel void audio_predictor_int8_swiglu(device const float4* x [[buffer(0)]],
+                                        device const char4* gate [[buffer(1)]],
+                                        device const float* gateScales [[buffer(2)]],
+                                        device const char4* up [[buffer(3)]],
+                                        device const float* upScales [[buffer(4)]],
+                                        device float* y [[buffer(5)]],
+                                        constant uint4& p [[buffer(7)]],
+                                        uint i [[thread_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    audio_int8_swiglu<256>(x, gate, gateScales, up, upScales, y, p, i, lane);
+}
+
+kernel void audio_talker_int8_swiglu(device const float4* x [[buffer(0)]],
+                                     device const char4* gate [[buffer(1)]],
+                                     device const float* gateScales [[buffer(2)]],
+                                     device const char4* up [[buffer(3)]],
+                                     device const float* upScales [[buffer(4)]],
+                                     device float* y [[buffer(5)]],
+                                     constant uint4& p [[buffer(7)]],
+                                     uint i [[thread_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    audio_int8_swiglu<512>(x, gate, gateScales, up, upScales, y, p, i, lane);
 }
 
 kernel void audio_dense_mapped(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],

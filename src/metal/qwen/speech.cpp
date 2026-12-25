@@ -276,14 +276,14 @@ namespace {
             return denseBF16(x, w.buffer, out, w.offset, true);
 #endif
         }
-        std::array<X, 3> predictorQKV(X x, const S& prefix) {
-            constexpr auto spec = speech_predictor;
-            static_assert(spec.hidden == 1024 && spec.heads == 2 * spec.kv_heads);
+        std::array<X, 3> packedQKV(X x, const S& prefix, const SpeechTransformer& spec) {
+            static_assert(speech_predictor.hidden == 1024 && speech_predictor.heads == 2 * speech_predictor.kv_heads);
+            static_assert(speech_talker.hidden == 2048 && speech_talker.heads == 2 * speech_talker.kv_heads);
             const auto packedProjection = [&](const char* name) {
                 const auto key = prefix + name;
                 const auto [weight, weightOffset] = mapped(key, 4);
                 const auto [scales, scaleOffset] = mapped(key + ".scales", 4);
-                ensure(weightOffset <= UINT16_MAX && scaleOffset <= UINT16_MAX, "Predictor QKV offset");
+                ensure(weightOffset <= UINT16_MAX && scaleOffset <= UINT16_MAX, "Packed speech QKV offset");
                 return std::tuple{weight, scales, weightOffset | (scaleOffset << 16)};
             };
             const auto [qw, qs, qOffset] = packedProjection("q_proj.weight");
@@ -292,20 +292,21 @@ namespace {
             auto q = allocate(1, spec.heads * spec.head_dim);
             auto k = allocate(1, spec.kv_heads * spec.head_dim);
             auto v = allocate(1, k.c);
-            run("audio_predictor_int8_qkv",
+            run(&spec == &speech_talker ? "audio_talker_int8_qkv" : "audio_predictor_int8_qkv",
                 {x.buf(), qw, qs, kw, ks, vw, vs, q.buf(), k.buf(), v.buf()},
                 {qOffset, kOffset, vOffset}, size_t(k.c) * 32);
             return {std::move(q), std::move(k), std::move(v)};
         }
-        X predictorSwiGLU(X x, const S& prefix) {
-            static_assert(speech_predictor.hidden == 1024);
+        X packedSwiGLU(X x, const S& prefix, const SpeechTransformer& spec) {
+            static_assert(speech_predictor.hidden == 1024 && speech_talker.hidden == 2048);
             const auto gate = prefix + "gate_proj.weight", up = prefix + "up_proj.weight";
             const auto [g, gOffset] = mapped(gate, 4);
             const auto [gs, gsOffset] = mapped(gate + ".scales", 4);
             const auto [u, uOffset] = mapped(up, 4);
             const auto [us, usOffset] = mapped(up + ".scales", 4);
-            auto y = allocate(1, speech_predictor.intermediate);
-            run("audio_predictor_int8_swiglu", {x.buf(), g, gs, u, us, y.buf()},
+            auto y = allocate(1, spec.intermediate);
+            run(&spec == &speech_talker ? "audio_talker_int8_swiglu" : "audio_predictor_int8_swiglu",
+                {x.buf(), g, gs, u, us, y.buf()},
                 {gOffset, gsOffset, uOffset, usOffset}, size_t(y.c) * 32);
             return y;
         }
@@ -331,12 +332,13 @@ namespace {
             bool lang = prefix.starts_with("talker."), enc = prefix.starts_with("encoder.");
             const auto& spec = lang ? (prefix == "talker.model" ? speech_talker : speech_predictor)
                                     : (enc ? speech_encoder : speech_decoder);
-            const bool fusedPredictor = prepacked && &spec == &speech_predictor && x.n == 1;
+            const bool fusedProjections = prepacked && lang && x.n == 1;
+            const bool fusedPredictor = fusedProjections && &spec == &speech_predictor;
             X nextNormalized;
             for (unsigned i = 0; i < cache.size(); i++) {
                 S p = prefix + ".layers." + to_string(i) + ".", s = p + "self_attn.", m = p + "mlp.";
                 auto u = nextNormalized.storage ? std::move(nextNormalized) : norm(x, p + "input_layernorm", 0, enc);
-                auto [q, k, v] = fusedPredictor ? predictorQKV(u, s)
+                auto [q, k, v] = fusedProjections ? packedQKV(u, s, spec)
                     : std::array{fc(u, s + "q_proj"), fc(u, s + "k_proj"), fc(u, s + "v_proj")};
                 Buffer qNorm, kNorm;
                 if (fusedPredictor) {
@@ -363,8 +365,8 @@ namespace {
                 if (enc) {
                     h = fc(point(fc(u, m + "fc1"), Gelu), m + "fc2");
                 } else {
-                    auto gate = fusedPredictor
-                        ? predictorSwiGLU(u, m)
+                    auto gate = fusedProjections
+                        ? packedSwiGLU(u, m, spec)
                         : point(fc(u, m + "gate_proj"), SwiGLU, fc(u, m + "up_proj"));
                     h = fc(gate, m + "down_proj");
                 }
