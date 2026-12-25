@@ -2,6 +2,7 @@
 #include "speech_text.hpp"
 #ifdef KS_EMBEDDED_TTS
 #include "speech_int8.hpp"
+#include <TargetConditionals.h>
 #endif
 #include <unistd.h>
 #include <algorithm>
@@ -305,9 +306,15 @@ namespace {
             const auto [u, uOffset] = mapped(up, 4);
             const auto [us, usOffset] = mapped(up + ".scales", 4);
             auto y = allocate(1, spec.intermediate);
-            run(&spec == &speech_talker ? "audio_talker_int8_swiglu" : "audio_predictor_int8_swiglu",
+            const bool talker = &spec == &speech_talker;
+#if defined(KS_EMBEDDED_TTS) && TARGET_OS_IOS
+            const unsigned group = talker ? 128 : 64;
+#else
+            constexpr unsigned group = 128;
+#endif
+            run(talker ? "audio_talker_int8_swiglu" : "audio_predictor_int8_swiglu",
                 {x.buf(), g, gs, u, us, y.buf()},
-                {gOffset, gsOffset, uOffset, usOffset}, size_t(y.c) * 32);
+                {gOffset, gsOffset, uOffset, usOffset}, size_t(y.c) * 32, group);
             return y;
         }
         X norm(X x, const S& key, unsigned width = 0, bool ln = false) {
