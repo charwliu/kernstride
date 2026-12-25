@@ -788,7 +788,28 @@ namespace {
         memcpy(result.data(), ids.data(), result.size() * sizeof(Frame));
         return result;
     }
+    std::string_view trimSpeechSpace(std::string_view text) {
+        constexpr auto space = " \t\r\n";
+        const auto first = text.find_first_not_of(space);
+        if (first == text.npos) return {};
+        return text.substr(first, text.find_last_not_of(space) - first + 1);
+    }
+
+    std::string_view unwrapSpeechQuotes(std::string_view text) {
+        constexpr std::pair<std::string_view, std::string_view> quotes[] = {
+            {"“", "”"}, {"‘", "’"}, {"「", "」"}, {"『", "』"}, {"\"", "\""}, {"'", "'"}
+        };
+        text = trimSpeechSpace(text);
+        for (auto [open, close] : quotes) {
+            if (text.size() >= open.size() + close.size() && text.starts_with(open) && text.ends_with(close)) {
+                return trimSpeechSpace(text.substr(open.size(), text.size() - open.size() - close.size()));
+            }
+        }
+        return text;
+    }
+
     bool isSingleSpeechToken(const QwenTokenizer& tokenizer, std::string_view text) {
+        text = unwrapSpeechQuotes(text);
         constexpr std::string_view endings[] = {"!", "?", ".", "！", "？", "。"};
         while (!text.empty()) {
             const auto last = text.find_last_not_of(" \t\r\n");
@@ -798,10 +819,22 @@ namespace {
             if (ending == std::end(endings)) break;
             text.remove_suffix(ending->size());
         }
-        const auto first = text.find_first_not_of(" \t\r\n");
-        if (first == text.npos) return false;
-        const auto tokens = tokenizer.encode(text.substr(first));
+        if (text.empty()) return false;
+        const auto tokens = tokenizer.encode(trimSpeechSpace(text));
         return tokens && tokens->size() == 1;
+    }
+
+    S shortHanExclamation(std::string_view text) {
+        auto word = unwrapSpeechQuotes(text);
+        if (word.ends_with("！")) word.remove_suffix(std::string_view("！").size());
+        else if (word.ends_with("!")) word.remove_suffix(1);
+        else return {};
+        word = trimSpeechSpace(word);
+        constexpr std::string_view firstHan = "\u4e00", lastHan = "\u9fff";
+        if (word.size() != firstHan.size() || word < firstHan || word > lastHan) return {};
+        // Keep the exclamatory prosody, without conditioning the model on
+        // typographic quote marks or a full-width punctuation token.
+        return S(word) + "!";
     }
 
     void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, unsigned id,
@@ -809,7 +842,9 @@ namespace {
                   const std::function<void(std::span<const float>)>& emit,
                   const std::atomic_bool* cancelled = nullptr) {
         using F = AudioTensor::F;
-        auto target = tokenizer.encode(text);
+        const bool customVoice = ref.empty() && transcript.empty();
+        const S normalized = customVoice ? shortHanExclamation(text) : S{};
+        auto target = tokenizer.encode(normalized.empty() ? text : normalized);
         ensure(target && !target->empty(), "Invalid speech text");
         std::vector<unsigned> ids{speech_im_start, speech_assistant, speech_newline, speech_tts_pad, speech_tts_bos};
         Codes codes;
@@ -856,8 +891,7 @@ namespace {
             }
             append(e, textIndex++);
         }
-        const bool shortCustomVoice = ref.empty() && transcript.empty() &&
-            target->size() <= 6 && isSingleSpeechToken(tokenizer, text);
+        const bool shortCustomVoice = customVoice && target->size() <= 6 && isSingleSpeechToken(tokenizer, text);
         constexpr unsigned minShortFrames = 6, endHintFrames = 4, quietFramesRequired = 2;
         unsigned endHint = 0, quietFrames = 0, inspectedFrames = 0;
         std::array<EndHint, 8> endHints{};
