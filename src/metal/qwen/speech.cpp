@@ -439,7 +439,7 @@ namespace {
             return ranks[std::discrete_distribution<unsigned>(w, w + speech_top_k)(random)];
         }
         unsigned sample(X logits, const std::set<unsigned>* history = nullptr, bool allowEnd = false,
-                        std::span<const uint32_t> ranks = {}) {
+                        std::span<const uint32_t> ranks = {}, bool* nearEnd = nullptr) {
             const auto eligible = history && allowEnd ? speech_codec_eos + 1 : speech_codebook_size;
             ensure(logits.c == eligible || (history && logits.c == speech_talker_vocab_size), "Speech logits extent");
             auto v = logits.data() + (logits.n - 1) * logits.c;
@@ -461,6 +461,13 @@ namespace {
             }
             std::partial_sort(ids.begin(), ids.begin() + speech_top_k, ids.end(),
                               [&](auto a, auto b) { return v[a] > v[b]; });
+            if (nearEnd) {
+                constexpr unsigned endRank = 8;
+                constexpr float endMargin = 3.5f;
+                const auto top = std::span(ids).first(endRank);
+                *nearEnd = std::ranges::find(top, speech_codec_eos) != top.end() &&
+                    v[ids.front()] - v[speech_codec_eos] <= endMargin;
+            }
             return drawSpeechRanks(v, ids);
         }
         X predictorStep(X input, unsigned group) {
@@ -778,6 +785,22 @@ namespace {
         memcpy(result.data(), ids.data(), result.size() * sizeof(Frame));
         return result;
     }
+    bool isSingleSpeechToken(const QwenTokenizer& tokenizer, std::string_view text) {
+        constexpr std::string_view endings[] = {"!", "?", ".", "！", "？", "。"};
+        while (!text.empty()) {
+            const auto last = text.find_last_not_of(" \t\r\n");
+            if (last == text.npos) return false;
+            text = text.substr(0, last + 1);
+            const auto ending = std::ranges::find_if(endings, [&](auto suffix) { return text.ends_with(suffix); });
+            if (ending == std::end(endings)) break;
+            text.remove_suffix(ending->size());
+        }
+        const auto first = text.find_first_not_of(" \t\r\n");
+        if (first == text.npos) return false;
+        const auto tokens = tokenizer.encode(text.substr(first));
+        return tokens && tokens->size() == 1;
+    }
+
     void generate(TTS& m, const QwenTokenizer& tokenizer, const S& text, unsigned language, unsigned id,
                   std::span<const float> ref, const S& transcript,
                   const std::function<void(std::span<const float>)>& emit,
@@ -830,20 +853,51 @@ namespace {
             }
             append(e, textIndex++);
         }
+        const bool shortCustomVoice = ref.empty() && transcript.empty() &&
+            target->size() <= 6 && isSingleSpeechToken(tokenizer, text);
+        constexpr unsigned minShortFrames = 6, endHintFrames = 4, quietFramesRequired = 2;
+        unsigned endHint = 0, quietFrames = 0, inspectedFrames = 0;
+        std::array<bool, 8> endHints{};
+        bool heardSpeech = false;
         unsigned pos = 0, pending = 0;
         TTS::Stream stream;
         std::set<unsigned> history;
-        auto flush = [&] {
+        auto flush = [&](bool allowEarlyStop) {
             if (!pending) {
-                return;
+                return false;
             }
             unsigned n = std::min<size_t>(codes.size(), pending + 16);
             m.start();
             auto y = m.decode(codes, stream, pending);
             m.sync();
             ensure(y.c == 1 && y.n == speech_samples_per_frame * n, "Invalid waveform shape");
-            emit({y.data() + (n - pending) * speech_samples_per_frame, pending * speech_samples_per_frame});
+            const std::span<const float> pcm(y.data() + (n - pending) * speech_samples_per_frame,
+                                             pending * speech_samples_per_frame);
+            if (shortCustomVoice && allowEarlyStop) {
+                // Inspect the already decoded PCM in order, keeping the two
+                // quiet frames at the end of the emitted prefix.
+                constexpr double speechPower = 0.000316227766; // -35 dBFS RMS
+                constexpr double quietPower = 0.00001; // -50 dBFS RMS
+                for (size_t offset = 0; offset < pcm.size(); offset += speech_samples_per_frame) {
+                    if (endHints[offset / speech_samples_per_frame]) endHint = inspectedFrames;
+                    double sum = 0;
+                    for (float value : pcm.subspan(offset, speech_samples_per_frame)) {
+                        sum += double(value) * value;
+                    }
+                    const double power = sum / speech_samples_per_frame;
+                    heardSpeech |= power >= speechPower;
+                    quietFrames = power <= quietPower ? quietFrames + 1 : 0;
+                    if (endHint && inspectedFrames - endHint < endHintFrames && heardSpeech &&
+                        quietFrames >= quietFramesRequired) {
+                        emit(pcm.first(offset + speech_samples_per_frame));
+                        return true;
+                    }
+                    ++inspectedFrames;
+                }
+            }
+            emit(pcm);
             pending = 0;
+            return false;
         };
         for (unsigned step = 0; step < speech_step_limit; step++) {
             if (cancelled && cancelled->load()) return;
@@ -854,9 +908,12 @@ namespace {
             auto logits = m.talkerLogits(x, allowEnd);
             m.sync();
             Frame f{};
-            f[0] = m.sample(logits, &history, allowEnd);
+            bool nearEnd = false;
+            f[0] = m.sample(logits, &history, allowEnd, {},
+                            shortCustomVoice && step >= minShortFrames ? &nearEnd : nullptr);
+            if (shortCustomVoice) endHints[pending] = nearEnd;
             if (f[0] == speech_codec_eos) {
-                flush();
+                flush(false);
                 return;
             }
             history.insert(f[0]);
@@ -874,9 +931,7 @@ namespace {
                 block = step < 20 ? 4 : 6;
             }
 #endif
-            if (++pending == block) {
-                flush();
-            }
+            if (++pending == block && flush(true)) return;
         }
         throw std::runtime_error("Qwen3-TTS generation limit exceeded");
     }
