@@ -165,22 +165,24 @@ struct AudioTensor : VisionTensor {
     }
 
     X attentionHalfKV(X q, X k, X v, KV::Compact& cache, unsigned pos, unsigned limit, unsigned theta,
-                      unsigned window, unsigned history, unsigned budget) {
+                      unsigned window, unsigned history, unsigned budget, const KV::Compact* prefix = nullptr) {
         constexpr unsigned dim = 128;
-        const unsigned needed = pos + k.n;
+        const unsigned prefixRows = prefix ? prefix->capacity : 0;
         ensure(q.c == 2 * k.c && k.c % dim == 0 && k.c == v.c && q.n == k.n && k.n == v.n &&
-                   needed <= limit && pos <= cache.capacity && budget <= limit,
+                   pos + k.n <= limit && prefixRows <= pos && pos - prefixRows <= cache.capacity &&
+                   budget <= limit && (!prefix || (!history && pos < 65536)),
                "Compact Talker attention extent");
+        const unsigned suffixPos = pos - prefixRows, needed = suffixPos + k.n;
         if (needed > cache.capacity) {
-            unsigned capacity = std::min(limit, std::bit_ceil(std::max(16u, needed)));
+            unsigned capacity = std::min(limit - prefixRows, std::bit_ceil(std::max(16u, needed)));
             // Skip the last intermediate allocation below the retained budget
             // so less storage is live while copying the old prefix.
-            if (needed <= budget && capacity > budget / 2) capacity = budget;
+            if (pos + k.n <= budget && capacity + prefixRows > budget / 2) capacity = budget - prefixRows;
             const size_t bytes = size_t(capacity) * k.c * sizeof(uint16_t);
             KV::Compact next{buffer(bytes), buffer(bytes), capacity};
-            if (pos) {
-                run("audio_copy_half", {cache.key, next.key}, {}, size_t(pos) * k.c);
-                run("audio_copy_half", {cache.value, next.value}, {}, size_t(pos) * k.c);
+            if (suffixPos) {
+                run("audio_copy_half", {cache.key, next.key}, {}, size_t(suffixPos) * k.c);
+                run("audio_copy_half", {cache.value, next.value}, {}, size_t(suffixPos) * k.c);
             }
             // Persistent KV buffers bypass the scratch pool, including their
             // retired allocations after a copy or a paragraph reset.
@@ -188,10 +190,22 @@ struct AudioTensor : VisionTensor {
         }
         auto qr = allocate(q.n, q.c);
         run("audio_rope", {q.buf(), qr.buf()}, {dim, q.c / dim, pos, theta | 0x80000000u}, q.n * q.c / 2);
-        run("audio_rope_store_half", {k.buf(), cache.key}, {dim, k.c / dim, pos, theta}, k.n * k.c / 2);
-        run("audio_store_half", {v.buf(), cache.value}, {pos * v.c}, v.n * v.c);
+        run(prefix ? "audio_rope_store_half_suffix" : "audio_rope_store_half", {k.buf(), cache.key},
+            {dim, k.c / dim, pos | (prefix ? suffixPos << 16 : 0), theta}, k.n * k.c / 2);
+        run("audio_store_half", {v.buf(), cache.value}, {suffixPos * v.c}, v.n * v.c);
         auto output = allocate(q.n, q.c);
-        tiledAttention(qr, output, cache.key, cache.value, k.c, pos, window, history, "audio_causal_tiles_half");
+        if (prefix) {
+            constexpr unsigned tileSize = 128;
+            const unsigned tiles = (std::min(window, pos + q.n) + tileSize - 1) / tileSize;
+            const unsigned heads = q.n * q.c / dim;
+            auto partial = allocate(heads * tiles, dim + 2);
+            run("audio_causal_tiles_half_prefix",
+                {qr.buf(), cache.key, cache.value, partial.buf(), prefix->key, prefix->value},
+                {tiles | (prefixRows << 8), window, k.c / dim, pos}, size_t(heads / 2) * tiles * 32, 128);
+            run("audio_causal_merge", {partial.buf(), output.buf()}, {tiles}, size_t(heads) * 32, 128);
+        } else {
+            tiledAttention(qr, output, cache.key, cache.value, k.c, pos, window, history, "audio_causal_tiles_half");
+        }
         return output;
     }
 

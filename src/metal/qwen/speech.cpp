@@ -27,6 +27,16 @@ namespace {
     using Frame = std::array<unsigned, speech_code_groups>;
     using Codes = std::vector<Frame>;
     using Cache = std::vector<AudioTensor::KV>;
+#ifdef KS_EMBEDDED_TTS
+    struct ClonePrefix {
+        AudioTensor::F reference;
+        S transcript;
+        unsigned language = 0;
+        AudioTensor::F speaker;
+        Codes codes;
+        std::vector<AudioTensor::KV::Compact> layers;
+    };
+#endif
     // Qwen3-TTS 12Hz, native checkpoint order. Conditioning and codec topology
     // checked against speech-swift (1f54e56cf137078ed681a03e0955e777f7314610),
     // via the local Qwen3ASR package. Independent C++ and Metal implementation.
@@ -73,6 +83,44 @@ namespace {
 #endif
         std::mt19937 random{speech_default_seed};
         Cache talker{speech_talker.layers}, predictor{speech_predictor.layers};
+#ifdef KS_EMBEDDED_TTS
+        std::array<ClonePrefix, 2> clonePrefixes;
+        unsigned mostRecentClonePrefix = 0;
+
+        ClonePrefix& clonePrefix(std::span<const float> ref, const S& transcript, unsigned language) {
+            for (unsigned i = 0; i < clonePrefixes.size(); ++i) {
+                auto& entry = clonePrefixes[i];
+                if (entry.language == language && entry.transcript == transcript &&
+                    entry.reference.size() == ref.size() &&
+                    std::memcmp(entry.reference.data(), ref.data(), ref.size_bytes()) == 0) {
+                    mostRecentClonePrefix = i;
+                    return entry;
+                }
+            }
+            const unsigned slot = 1 - mostRecentClonePrefix;
+            auto& entry = clonePrefixes[slot];
+            entry = {};
+            auto codes = encode(ref);
+            auto voice = speaker(ref);
+            entry = {F(ref.begin(), ref.end()), transcript, language, std::move(voice), std::move(codes), {}};
+            mostRecentClonePrefix = slot;
+            return entry;
+        }
+
+        void saveClonePrefix(ClonePrefix& entry, unsigned rows) {
+            const size_t bytes = size_t(rows) * speech_talker.kv_heads * speech_talker.head_dim * sizeof(uint16_t);
+            std::vector<KV::Compact> layers;
+            layers.reserve(talker.size());
+            for (const auto& layer : talker) {
+                ensure(layer.compact.capacity >= rows, "Missing clone Talker prefix");
+                KV::Compact prefix{buffer(bytes), buffer(bytes), rows};
+                std::memcpy(prefix.key->contents(), layer.compact.key->contents(), bytes);
+                std::memcpy(prefix.value->contents(), layer.compact.value->contents(), bytes);
+                layers.push_back(std::move(prefix));
+            }
+            entry.layers = std::move(layers);
+        }
+#endif
         TTS(const std::filesystem::path& root, const char* filename = "model.safetensors") {
             auto a = read_safetensors(root / filename),
                  b = read_safetensors(root / "speech_tokenizer/model.safetensors");
@@ -343,7 +391,8 @@ namespace {
                 {std::bit_cast<unsigned>(float(speech_language_eps))}, 32);
             return {std::move(residual), std::move(normalized)};
         }
-        X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit, unsigned history = 0) {
+        X transformer(X x, const S& prefix, Cache& cache, unsigned pos, unsigned limit, unsigned history = 0,
+                      [[maybe_unused]] std::span<const KV::Compact> immutablePrefix = {}) {
             bool lang = prefix.starts_with("talker."), enc = prefix.starts_with("encoder.");
             const auto& spec = lang ? (prefix == "talker.model" ? speech_talker : speech_predictor)
                                     : (enc ? speech_encoder : speech_decoder);
@@ -368,7 +417,8 @@ namespace {
 #if defined(KS_EMBEDDED_TTS)
                 if (&spec == &speech_talker) {
                     a = attentionHalfKV(q, k, v, cache[i].compact, pos, limit, spec.rope_theta,
-                                        limit, history, speech_embedded_context);
+                                        limit, history, speech_embedded_context,
+                                        immutablePrefix.empty() ? nullptr : &immutablePrefix[i]);
                 } else
 #endif
                 {
@@ -872,15 +922,32 @@ namespace {
         }
         std::vector<unsigned> ids{speech_im_start, speech_assistant, speech_newline, speech_tts_pad, speech_tts_bos};
         Codes codes;
+        F spk;
+        std::span<const AudioTensor::KV::Compact> immutablePrefix;
+#ifdef KS_EMBEDDED_TTS
+        ClonePrefix* clone = nullptr;
+        unsigned transcriptRows = 0;
+#endif
         if (!transcript.empty()) {
             auto t = tokenizer.encode(transcript);
             ensure(t && !t->empty() && !ref.empty(), "Invalid voice reference");
             ids.insert(ids.end(), t->begin(), t->end());
-            codes = m.encode(ref);
+#ifdef KS_EMBEDDED_TTS
+            transcriptRows = unsigned(t->size());
+            if (!continuation) {
+                clone = &m.clonePrefix(ref, transcript, language);
+                codes = clone->codes;
+                spk = clone->speaker;
+                immutablePrefix = clone->layers;
+            } else
+#endif
+            {
+                codes = m.encode(ref);
+            }
         }
         ids.insert(ids.end(), target->begin(), target->end());
         ids.push_back(speech_tts_eos);
-        F spk = ref.empty() ? m.embedding(id) : m.speaker(ref);
+        if (spk.empty()) spk = ref.empty() ? m.embedding(id) : m.speaker(ref);
         F in;
         for (auto i : ids) {
             auto e = m.embedding(i, -1);
@@ -923,6 +990,18 @@ namespace {
         bool heardSpeech = false;
         const unsigned paragraphStart = continuation ? continuation->position : 0;
         unsigned pos = paragraphStart, pending = 0;
+#ifdef KS_EMBEDDED_TTS
+        // After nine fixed rows, reference codec rows are overlaid with
+        // transcript embeddings. The following rows already depend on target text.
+        const unsigned reusableRows = clone
+            ? std::min(unsigned(in.size() / speech_talker.hidden) - 1, 9 + transcriptRows)
+            : 0;
+        if (!immutablePrefix.empty()) {
+            ensure(immutablePrefix.front().capacity == reusableRows, "Changed clone Talker prefix extent");
+            pos += reusableRows;
+            in.erase(in.begin(), in.begin() + size_t(reusableRows) * speech_talker.hidden);
+        }
+#endif
         TTS::Stream stream;
         std::set<unsigned> history;
         auto flush = [&](bool allowEarlyStop) {
@@ -1001,11 +1080,15 @@ namespace {
         for (unsigned step = 0; step < speech_step_limit; step++) {
             if (cancelled && cancelled->load()) return;
             m.start();
-            auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, speech_context, paragraphStart);
+            auto x = m.transformer(m.upload(in, 2048), "talker.model", m.talker, pos, speech_context, paragraphStart,
+                                   immutablePrefix);
             pos += x.n;
             const bool allowEnd = step >= speech_min_frames && (!paragraphStart || textIndex >= t.n);
             auto logits = m.talkerLogits(x, allowEnd);
             m.sync();
+#ifdef KS_EMBEDDED_TTS
+            if (step == 0 && clone && immutablePrefix.empty()) m.saveClonePrefix(*clone, reusableRows);
+#endif
             Frame f{};
             EndHint hint = EndHint::None;
             f[0] = m.sample(logits, &history, allowEnd, {},
