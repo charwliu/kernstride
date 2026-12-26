@@ -97,6 +97,8 @@ if(ENGINE_ENABLE_METAL_MATVEC)
         "LINKER:SHELL:-sectcreate __TEXT __muser_metal \"${_cli_metallib}\""
         "LINKER:-sectalign,__TEXT,__muser_metal,10"
         "LINKER:-exported_symbol,_ks_chat_*"
+        "LINKER:-exported_symbol,_ks_tts_*"
+        "LINKER:-u,_ks_tts_open"
         "LINKER:-dead_strip_dylibs")
     target_link_libraries(ks_chat PRIVATE "${KS_LLVM_ROOT}/lib/c++/libc++.a"
         "${KS_LLVM_ROOT}/lib/c++/libc++abi.a" "${KS_LLVM_ROOT}/lib/unwind/libunwind.a")

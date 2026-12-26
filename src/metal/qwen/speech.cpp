@@ -1199,6 +1199,6 @@ void speech(const std::filesystem::path& root, const S& text, unsigned language,
 }
 } // namespace engine::gpu
 
-#ifdef KS_EMBEDDED_TTS
+#if defined(KS_EMBEDDED_TTS) || defined(KS_TTS_SESSION)
 #include "speech_session.inc"
 #endif

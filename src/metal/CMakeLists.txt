@@ -89,7 +89,7 @@ add_custom_target(ks_metal_shaders ALL DEPENDS "${PROJECT_BINARY_DIR}/matvec.met
 add_dependencies(ks_metal ks_metal_shaders)
 
 add_library(ks_vision STATIC qwen/speech.cpp qwen/vision.cpp qwen/image21.cpp)
-target_compile_definitions(ks_vision PRIVATE ACCELERATE_NEW_LAPACK)
+target_compile_definitions(ks_vision PRIVATE ACCELERATE_NEW_LAPACK KS_TTS_SESSION)
 target_link_libraries(ks_vision PRIVATE "-framework Accelerate" "-framework CoreGraphics" "-framework ImageIO" "-framework CoreFoundation" z)
 target_include_directories(ks_vision SYSTEM PRIVATE "${KS_METAL_CPP_ROOT}")
 target_compile_options(ks_vision PRIVATE -fblocks)

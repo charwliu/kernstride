@@ -31,6 +31,13 @@ typedef int (*ks_tts_paragraph_pcm)(void *context, uint32_t paragraph, uint64_t 
                                     const float *samples, size_t count);
 int ks_tts_speak_paragraph(ks_tts *session, const char *text, const char *language, const char *speaker,
                            uint32_t paragraph, ks_tts_paragraph_pcm emit, void *context, char *error, size_t capacity);
+// Arm a reader request on the model's serial queue before exposing cancellation.
+// Unlike the other speak calls, speak_reader preserves cancellation set after arming.
+void ks_tts_arm_request(ks_tts *session);
+int ks_tts_speak_reader(ks_tts *session, const char *text, const char *language, const char *speaker,
+                        uint32_t paragraph, int expanded_standalone_letters,
+                        const float *reference, size_t reference_frames, const char *transcript,
+                        ks_tts_paragraph_pcm emit, void *context, char *error, size_t capacity);
 typedef struct { uint32_t positions; uint32_t resets; uint32_t budget; } ks_tts_context_info;
 // Query between requests. The reset count applies to the last paragraph.
 ks_tts_context_info ks_tts_get_context_info(const ks_tts *session);
